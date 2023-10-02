@@ -9,6 +9,7 @@ import logging
 
 logging.basicConfig(level=logging.INFO)
 
+# Data preparation
 n_samples = 1000
 x_data = np.linspace(0, 10, n_samples).astype(np.float32)
 y_data = np.sin(x_data).astype(np.float32)
@@ -21,38 +22,23 @@ X = np.array(X)
 y = np.array(y)
 
 train_size = int(0.8 * len(X))
-
 X_train, X_test = torch.tensor(X[:train_size]), torch.tensor(X[train_size:])
 y_train, y_test = torch.tensor(y[:train_size]), torch.tensor(y[train_size:])
-
 train_dataset = TensorDataset(X_train, y_train)
 test_dataset = TensorDataset(X_test, y_test)
-
 train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
 test_loader = DataLoader(test_dataset, batch_size=32, shuffle=False)
 
-class NegativeLogLikelihood(nn.Module):
-    def __init__(self):
-        super(NegativeLogLikelihood, self).__init__()
-
-    def forward(self, output, target):
-        mean = output[:, 0]
-        std_dev = torch.exp(output[:, 1])
-        normal_dist = torch.distributions.Normal(mean, std_dev)
-        return -torch.mean(normal_dist.log_prob(target))
-
-        
+# Model
 class ProbabilisticBNN(nn.Module):
     def __init__(self):
         super(ProbabilisticBNN, self).__init__()
         self.fc1 = nn.Linear(window, 100)
         self.fc2 = nn.Linear(100, 100)
         self.fc3 = nn.Linear(100, 2)
-        self.running_mean = torch.zeros(window)
-        self.running_var = torch.ones(window)
 
     def forward(self, x):
-        x = F.batch_norm(x, self.running_mean, self.running_var, training=True)
+        x = F.batch_norm(x, torch.zeros(window), torch.ones(window), training=True)
         x = torch.sigmoid(self.fc1(x))
         x = torch.sigmoid(self.fc2(x))
         x = self.fc3(x)
@@ -60,41 +46,38 @@ class ProbabilisticBNN(nn.Module):
 
 model = ProbabilisticBNN()
 
-criterion = NegativeLogLikelihood()
+# Loss and optimizer
+criterion = nn.MSELoss()
 optimizer = optim.Adam(model.parameters(), lr=1e-3)
 
+# Training
 for epoch in range(500):
     for batch_x, batch_y in train_loader:
         optimizer.zero_grad()
         output = model(batch_x)
-        loss = criterion(output, batch_y)
+        loss = criterion(output, batch_y.unsqueeze(-1))
         loss.backward()
         optimizer.step()
 
-# Test the model and collect predictions
-predictions = []
-with torch.no_grad():
-    for batch_x, _ in test_loader:
-        output = model(batch_x)
-        predictions.extend(output.numpy())
-
-predictions = np.array(predictions)
-
-        
-# Test model and collect predictions
+# Test and collect predictions
 model.eval()
 means = []
 stddevs = []
-
 with torch.no_grad():
     for batch_x, _ in test_loader:
         output = model(batch_x)
         means.extend(output[:, 0].numpy())
         stddevs.extend(torch.exp(output[:, 1]).numpy())
 
+logging.info(f"Length of means: {len(means)}")
+logging.info(f"Length of stddevs: {len(stddevs)}")
+
 # Reshape prediction arrays
 prediction_mean = np.array(means).flatten()
 prediction_stddev = np.array(stddevs).flatten()
+
+logging.info(f"Shape of prediction_mean: {prediction_mean.shape}")
+logging.info(f"Shape of prediction_stddev: {prediction_stddev.shape}")
 
 # Confidence intervals
 upper_bound = prediction_mean + prediction_stddev
@@ -106,15 +89,15 @@ plt.plot(x_data[window:], y_data[window:], label='Input Data (sin)', color='gree
 plt.plot(x_data[window:], y_output[window:], label='True Output Data (cos)', color='blue')
 
 # Check for length match
-if len(x_data[train_size + window:]) == len(prediction_mean):
-    plt.scatter(x_data[train_size + window:], prediction_mean, label='Predicted Means', color='red')
+x_plot = x_data[train_size + window:]
+if len(x_plot) == len(prediction_mean):
+    plt.scatter(x_plot, prediction_mean, label='Predicted Means', color='red')
 else:
-    print("x and y lengths do not match. Skipping scatter plot.")
+    logging.warning("x and y lengths do not match. Skipping scatter plot.")
 
-plt.fill_between(x_data[train_size + window:], lower_bound, upper_bound, color='pink', alpha=0.5, label='95% CI')
+plt.fill_between(x_plot, lower_bound, upper_bound, color='pink', alpha=0.5, label='95% CI')
 plt.title('Probabilistic Bayesian Neural Network Predictions')
 plt.xlabel('Time')
 plt.ylabel('Value')
 plt.legend()
 plt.show()
-
