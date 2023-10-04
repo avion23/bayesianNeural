@@ -104,8 +104,8 @@ class ProbabilisticNN_VI:
         y_output = np.cos(x_data).astype(np.float32)
 
         plt.figure(figsize=(14, 7))
-        plt.plot(x_data[self.window:], y_data[self.window:], label='Input Data (sin)', color='green')
-        plt.plot(x_data[self.window:], y_output[self.window:], label='True Output Data (cos)', color='blue')
+        plt.plot(x_data, y_data, label='Input Data (sin)', color='green')
+        plt.plot(x_data, y_output, label='True Output Data (cos)', color='blue')
         plt.scatter(x_plot, prediction_mean, label='Predicted Means', color='red')
         plt.fill_between(x_plot, lower_bound, upper_bound, color='pink', alpha=0.5, label='95% CI')
         plt.title('Probabilistic Bayesian Neural Network with Variational Inference')
