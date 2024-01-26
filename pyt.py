@@ -11,32 +11,30 @@ import cma
 
 logging.basicConfig(level=logging.INFO)
 
-def activation_function_dispatcher(encoded_value):
-    if 0 <= encoded_value < 0.33:
-        return F.relu
-    elif 0.33 <= encoded_value < 0.66:
-        return torch.sigmoid
-    else:
-        return torch.tanh
+
+def choose_activation(encoded_value):
+    return F.relu if encoded_value < 0.33 else torch.sigmoid if encoded_value < 0.66 else torch.tanh
 
 class VariationalLinear(nn.Module):
-    def __init__(self, in_features, out_features):
+    def __init__(self, in_features, out_features, bayesian=True):
         super().__init__()
         self.mean = nn.Parameter(torch.randn(out_features, in_features) * 0.1)
         self.rho = nn.Parameter(torch.full((out_features, in_features), -3.0))
+        self.bayesian = bayesian
 
     def forward(self, x):
         sigma = torch.log1p(torch.exp(self.rho))
-        weights = self.mean + sigma * torch.randn_like(self.mean)
+        weights = self.mean + sigma * \
+            torch.randn_like(self.mean) if self.bayesian else self.mean
         return F.linear(x, weights)
 
 class InnerProbabilisticNN(nn.Module):
-    def __init__(self, input_dim, activation):
+    def __init__(self, input_dim, activation_index, bayesian=True):
         super().__init__()
-        self.fc1 = VariationalLinear(input_dim, 100)
-        self.fc2 = VariationalLinear(100, 100)
+        self.activation = choose_activation(activation_index)
+        self.fc1 = VariationalLinear(input_dim, 100, bayesian)
+        self.fc2 = VariationalLinear(100, 100, bayesian)
         self.fc3 = nn.Linear(100, 2)
-        self.activation = activation
 
     def forward(self, x):
         x = self.activation(self.fc1(x))
@@ -45,10 +43,7 @@ class InnerProbabilisticNN(nn.Module):
         return x[:, 0], torch.exp(x[:, 1].clamp(min=1e-7))
 
 def train_model(params):
-    epochs, learning_rate, activation_encoded = params
-    epochs = int(epochs)
-    activation = activation_function_dispatcher(activation_encoded)
-    logging.info(f"Training with epochs: {epochs}, learning_rate: {learning_rate}, activation: {activation}")
+    epochs, learning_rate, activation_index, bayesian = map(int, params)
     x_data = np.linspace(0, 10, 1000).astype(np.float32)
     y_data, y_output = np.sin(x_data), np.cos(x_data)
     X = np.array([y_data[i: i + 250] for i in range(len(y_data) - 250)])
@@ -57,30 +52,34 @@ def train_model(params):
     X_train, X_test = torch.tensor(X[:train_size]), torch.tensor(X[train_size:])
     y_train, y_test = torch.tensor(y[:train_size]), torch.tensor(y[train_size:])
     train_loader = DataLoader(TensorDataset(X_train, y_train), batch_size=32, shuffle=True)
-    model = InnerProbabilisticNN(250, activation)
+    model = InnerProbabilisticNN(250, activation_index, bayesian)
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-
     for epoch in range(epochs):
         for batch_x, batch_y in train_loader:
             optimizer.zero_grad()
             output_mean, output_variance = model(batch_x)
             nll = torch.mean((batch_y - output_mean) ** 2 / (2 * output_variance) + 0.5 * torch.log(output_variance))
-            kl_divergence = 0
-            for param in model.parameters():
-                kl_divergence += dist.kl_divergence(dist.Normal(param, torch.log1p(torch.exp(param)).clamp(min=1e-7)), dist.Normal(0, 1)).sum()
+            kl_divergence = sum(dist.kl_divergence(dist.Normal(param, torch.log1p(torch.exp(
+                param)).clamp(min=1e-7)), dist.Normal(0, 1)).sum() for param in model.parameters())
             loss = nll + kl_divergence / len(train_loader.dataset)
             if torch.isnan(loss):
-                logging.info('Loss is NaN. Exiting...')
                 return None, None, None
             loss.backward()
             optimizer.step()
-
     return model, X_test, y_test
 
 def fitness_function(params):
-    model, _, _ = train_model(params)
-    performance = np.random.rand()
-    return -performance
+    model, X_test, y_test = train_model(params)
+    if model is None:
+        return float('inf')
+    total_loss = 0
+    with torch.no_grad():
+        for batch_x, batch_y in DataLoader(TensorDataset(X_test, y_test), batch_size=32):
+            output_mean, output_variance = model(batch_x)
+            nll = torch.mean((batch_y - output_mean) ** 2 / (2 *
+                             output_variance) + 0.5 * torch.log(output_variance))
+            total_loss += nll.item()
+    return total_loss
 
 def plot_best_model(model, X_test, y_test):
     means, variances = [], []
@@ -107,16 +106,15 @@ def plot_best_model(model, X_test, y_test):
     plt.legend()
     plt.show()
 
-initial_guess = [100, 1e-4, 0.5]
-initial_stddev = 0.5
-cma_stds = [50, 1e-4, 0.2]
-bounds = [[10, 1e-9, 0], [1000, 1e-3, 1]]
 
-es = cma.CMAEvolutionStrategy(initial_guess, initial_stddev, {'bounds': bounds, 'CMA_stds': cma_stds})
-es.optimize(fitness_function, iterations=5000)
+initial_guess = [100, 1e-4, 0.5, False]
+cma_stds = [50, 1e-5, 0.2]
+es = cma.CMAEvolutionStrategy(initial_guess, 0.5, {'bounds': [
+                              [10, 1e-9, 0, 0], [1000, 1e-3, 1, 1]], 'CMA_stds': cma_stds})
+es.optimize(fitness_function, iterations=500)
 optimized_params = es.result.xbest
 best_model, X_test, y_test = train_model(optimized_params)
-if best_model is not None:
+if best_model:
     plot_best_model(best_model, X_test, y_test)
     logging.info(f"Best Parameters: {optimized_params}")
 else:
