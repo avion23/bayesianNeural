@@ -3,7 +3,6 @@ import numpy as np
 import logging
 import cma
 import matplotlib.pyplot as plt
-# Ensure these are defined in nn_module.py
 from nn import plot_model, train_model
 
 logging.basicConfig(level=logging.INFO)
