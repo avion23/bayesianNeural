@@ -62,7 +62,7 @@ def optimize_model():
             'CMA_stds': cma_stds
         }
     )
-    es.optimize(lambda params: -fitness_function(*train_model(*params)),
+    es.optimize(lambda params: -fitness_function(*train_model(params[0], params[1], params[2], params[3])),
                 iterations=250, callback=optimization_callback)
     return es
 

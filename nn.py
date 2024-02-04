@@ -47,9 +47,8 @@ def plot_model(model, X_test, y_test):
     plt.legend()
     plt.show()
 
-def train_model(params):
-    """Adapted train_model function to accept a params list."""
-    epochs, learning_rate, activation_index, _ = params  # Ignoring bayesian flag for non-Bayesian model
+def train_model(epochs, learning_rate, activation_index, _):
+    """Adapted train_model function to accept individual parameters."""
     epochs, learning_rate, activation_index = int(
         epochs), float(learning_rate), float(activation_index)
 
