@@ -47,7 +47,7 @@ def fitness_function(model, X_test, y_test):
     # In a genetic algorithm, we often minimize the fitness, so return negative MSE for maximization
     return -mse_loss.item()
 
-def optimize_model():
+def optimize_model(epochs):
     # Adapt these parameters based on your model's expected input
     # Example: [epochs, learning_rate, activation_index, dummy_parameter]
     initial_guess = [50, 0.001, 0.5, 1]
@@ -61,12 +61,12 @@ def optimize_model():
             'CMA_stds': cma_stds
         }
     )
-    es.optimize(lambda params: -fitness_function(*train_model(*params)),
+    es.optimize(lambda params: -fitness_function(*train_model(*params, epochs=epochs)),
                 iterations=250, callback=optimization_callback)
     return es
 
 def main():
-    es = optimize_model()
+    es = optimize_model(epochs=10)
     optimized_params = es.result.xbest
     best_model, X_test, y_test = train_model(*optimized_params)
     if best_model:
