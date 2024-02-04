@@ -38,7 +38,6 @@ def optimization_callback(es):
         plot_optimization_progress()
     callback_counter += 1
 
-
 def fitness_function(model, X_test, y_test):
     """Evaluate the model's performance on the test set and return the negative MSE as fitness."""
     model.eval()  # Ensure the model is in evaluation mode
@@ -58,7 +57,6 @@ def optimize_model():
         initial_guess,
         0.5,  # Initial standard deviation
         {
-            # Bounds for each parameter
             'bounds': [[10, 1e-5, 0, 0], [100, 0.01, 1, 1]],
             'CMA_stds': cma_stds
         }
