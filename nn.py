@@ -47,10 +47,9 @@ def plot_model(model, X_test, y_test):
     plt.legend()
     plt.show()
 
-def train_model(epochs, learning_rate, activation_index, _):
+def train_model(learning_rate, activation_index, _):
     """Adapted train_model function to accept individual parameters."""
-    epochs, learning_rate, activation_index = int(
-        epochs), float(learning_rate), float(activation_index)
+    learning_rate, activation_index = float(learning_rate), float(activation_index)
 
     x_data = np.linspace(0, 10, 1000).astype(np.float32)
     y_data = np.sin(x_data)
@@ -66,7 +65,7 @@ def train_model(epochs, learning_rate, activation_index, _):
 
     model = SimpleNN(250, activation_index)
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-    for epoch in range(epochs):
+    for epoch in range(10):
         for batch_x, batch_y in train_loader:
             optimizer.zero_grad()
             output = model(batch_x)
@@ -78,11 +77,10 @@ def train_model(epochs, learning_rate, activation_index, _):
 def main():
     """Main function to initialize, train the model, and plot results, using the adapted interface."""
     # Good parameter values from a previous run
-    # Adding a dummy bayesian flag for compatibility
     good_params = [50, 0.001, 0.5, 1]
 
     # Train the model with the good parameters
-    model, X_test, y_test = train_model(good_params)
+    model, X_test, y_test = train_model(*good_params)
 
     # Plot the best model predictions, using the adapted plot function
     if model is not None:
