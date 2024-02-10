@@ -3,76 +3,70 @@ import numpy as np
 import logging
 import cma
 import matplotlib.pyplot as plt
-from nn import plot_model, train_model
+from nn import train_model
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format='%(message)s')
+
 optimization_history = {'fitness': [], 'params': []}
-callback_counter = 0  # Counter for callback calls
-
-def plot_optimization_progress():
-    fitness = np.array(optimization_history['fitness'])
-    params = np.array(optimization_history['params'])
-    if params.shape[1] >= 2:
-        fig = plt.figure(figsize=(10, 7))
-        ax = fig.add_subplot(111, projection='3d')
-        param1 = params[:, 0]
-        param2 = params[:, 1]
-        ax.plot(param1, param2, fitness,
-                label='Fitness Evolution', color='b', marker='o')
-        ax.set_xlabel('Param 1')
-        ax.set_ylabel('Param 2')
-        ax.set_zlabel('Fitness')
-        ax.set_title('Fitness Evolution in Parameter Space')
-        ax.legend()
-        plt.tight_layout()
-        plt.pause(0.1)
-    else:
-        logging.warning("Insufficient parameters for 3D plotting.")
+optimization_loss = []
+callback_counter = 0
 
 def optimization_callback(es):
-    global callback_counter
-    optimization_history['fitness'].append(es.result.fbest)
+    global optimization_history, callback_counter, optimization_loss
+    solutions = es.ask()
+    losses = [fitness_function(x) for x in solutions]
+    optimization_history['fitness'].append(min(losses))
     optimization_history['params'].append(es.result.xbest)
-    if callback_counter % 10 == 0:
-        plot_optimization_progress()
+    optimization_loss.append(min(losses))
     callback_counter += 1
 
-def fitness_function(model, X_test, y_test):
-    """Evaluate the model's performance on the test set and return the negative MSE as fitness."""
-    model.eval()  # Ensure the model is in evaluation mode
-    with torch.no_grad():
-        predictions = model(X_test)
-        mse_loss = torch.nn.functional.mse_loss(predictions, y_test)
-    # In a genetic algorithm, we often minimize the fitness, so return negative MSE for maximization
-    return -mse_loss.item()
 
-def optimize_model(epochs):
-    # Adapt these parameters based on your model's expected input
-    # Example: [epochs, learning_rate, activation_index, dummy_parameter]
-    initial_guess = [50, 0.001, 0.5, 1]
-    # Standard deviations for CMA-ES optimization
-    cma_stds = [10, 0.0001, 0.1, 0]
-    es = cma.CMAEvolutionStrategy(
-        initial_guess,
-        0.5,  # Initial standard deviation
-        {
-            'bounds': [[10, 1e-5, 0, 0], [100, 0.01, 1, 1]],
-            'CMA_stds': cma_stds
-        }
-    )
-    es.optimize(lambda params: -fitness_function(*train_model(*params, epochs=epochs)),
-                iterations=250, callback=optimization_callback)
-    return es
+def optimize_model():
+    global optimization_history, callback_counter, optimization_loss
+    initial_guess = [0.00104856797, 0.222197467, 1181.59513, 19.9234457]
+    bounds = [[0.0001, 0, 10, 5], [0.01, 3, 2000, 50]]
+    cma_stds = [0.00000002, 0.00000002, 0.00000002, 0.0008]
+    es = cma.CMAEvolutionStrategy(initial_guess, 0.00234, {
+        'bounds': bounds,
+        'verb_disp': 1,
+        'verb_log': 1,
+        'verb_filename': None,
+        'CMA_stds': cma_stds
+    })
+    while not es.stop():
+        solutions = es.ask()
+        es.tell(solutions, [fitness_function(x) for x in solutions])
+        es.disp()
+        optimization_callback(es)
+    optimized_params = es.result.xbest
+    logging.info(f"Optimized Parameters: {optimized_params}")
+    return optimized_params
+
+
+def fitness_function(params):
+    model = train_model(params)
+    x_data = np.linspace(0, np.pi*2, 1000, dtype=np.float32)
+    X = torch.tensor(x_data.reshape(-1, 1), dtype=torch.float32)
+    y = torch.tensor(np.cos(x_data).reshape(-1, 1), dtype=torch.float32)
+    loss_fn = torch.nn.MSELoss()
+    model.eval()
+    with torch.no_grad():
+        mse = loss_fn(model(X), y)
+    return mse.item()
 
 def main():
-    es = optimize_model(epochs=10)
-    optimized_params = es.result.xbest
-    best_model, X_test, y_test = train_model(*optimized_params)
-    if best_model:
-        plot_model(best_model, X_test, y_test)
-        logging.info(f"Best Parameters: {optimized_params}")
-    else:
-        logging.info("Training was unsuccessful.")
+    optimized_params = optimize_model()
+    logging.info(f"Best Parameters: {optimized_params}")
+    model_loss = fitness_function(optimized_params)
+    logging.info(f"Model loss with optimized parameters: {model_loss}")
+
+    plt.figure(figsize=(10, 6))
+    plt.plot(optimization_loss, label='Model Loss', marker='o')
+    plt.xlabel('Run Number')
+    plt.ylabel('Model Loss (MSE)')
+    plt.title('Optimization Progress: Run Number vs Model Loss')
+    plt.legend()
+    plt.show()
 
 if __name__ == "__main__":
     main()
