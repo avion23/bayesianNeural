@@ -6,47 +6,36 @@ import numpy as np
 import matplotlib.pyplot as plt
 import copy
 
-def check_mps_availability():
-    return torch.device("cpu") if torch.backends.mps.is_available() else torch.device("cpu")
-
 class SimpleNN(nn.Module):
     def __init__(self, input_dim, neuron_size, activation_index):
         super(SimpleNN, self).__init__()
         activations = [nn.ReLU(), nn.Sigmoid(), nn.Tanh()]
-        activation = activations[int(activation_index % len(activations))]
-        self.network = nn.Sequential(
-            nn.Linear(input_dim, neuron_size), activation,
-            nn.Linear(neuron_size, neuron_size), activation,
-            nn.Linear(neuron_size, 1)
-        )
+        activation = activations[int(activation_index * len(activations))]
+        self.network = nn.Sequential(nn.Linear(input_dim, neuron_size), activation, nn.Linear(
+            neuron_size, neuron_size), activation, nn.Linear(neuron_size, 1))
 
     def forward(self, x):
         return self.network(x)
 
-
 def train_model(params):
-    device = check_mps_availability()
+    device = torch.device("cpu")
     learning_rate, activation_index, batch_size, neuron_size = params
-    batch_size = int(batch_size)
-    neuron_size = int(neuron_size)
-
-    # print(
-    #     f"LR: {learning_rate}, AI: {activation_index}, BS: {batch_size}, NS: {neuron_size}")
+    window_size = 16
     x_data = np.linspace(0, 2 * np.pi, 1000, dtype=np.float32)
-    X, y = torch.tensor(x_data[:, None], device=device), torch.tensor(
-        np.cos(x_data)[:, None], device=device)
-
-    model = SimpleNN(1, neuron_size, activation_index).to(device)
-    optimizer = optim.AdamW(model.parameters(), lr=learning_rate)
+    X = np.array([x_data[i:i+window_size]
+                 for i in range(len(x_data)-window_size+1)])
+    y = np.cos(X[:, -1])
+    X = torch.tensor(X, dtype=torch.float32, device=device)
+    y = torch.tensor(y, dtype=torch.float32, device=device).view(-1, 1)
+    model = SimpleNN(window_size, neuron_size, activation_index).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = nn.MSELoss()
-
     best_loss = float('inf')
-    patience, trials = 10, 0
-
+    best_model_wts = copy.deepcopy(model.state_dict())
     for epoch in range(2000):
         model.train()
-        permutation = torch.randperm(X.size()[0])
-        for i in range(0, X.size()[0], batch_size):
+        permutation = torch.randperm(X.size(0))
+        for i in range(0, X.size(0), batch_size):
             indices = permutation[i:i+batch_size]
             batch_x, batch_y = X[indices], y[indices]
             optimizer.zero_grad()
@@ -54,46 +43,43 @@ def train_model(params):
             loss = loss_fn(output, batch_y)
             loss.backward()
             optimizer.step()
-
         model.eval()
         with torch.no_grad():
-            epoch_loss = loss_fn(model(X), y).item()
-
-        if epoch_loss < best_loss:
-            best_loss = epoch_loss
-            best_model = copy.deepcopy(model.state_dict())
-            trials = 0
-        else:
-            trials += 1
-            if trials >= patience:
-                # print(f"Early stopping on epoch {epoch+1}")
-                break
-
-    model.load_state_dict(best_model)
+            val_loss = loss_fn(model(X), y).item()
+            if val_loss < best_loss:
+                best_loss = val_loss
+                best_model_wts = copy.deepcopy(model.state_dict())
+    model.load_state_dict(best_model_wts)
     return model
 
 def plot_model(model):
+    window_size = 16
     x_plot = np.linspace(0, 2 * np.pi, 1000, dtype=np.float32)
-    X_plot = torch.tensor(x_plot[:, None], dtype=torch.float32)
+    X_plot = np.array([x_plot[i:i+window_size]
+                      for i in range(len(x_plot)-window_size+1)])
+    X_plot_tensor = torch.tensor(
+        X_plot, dtype=torch.float32).view(-1, window_size)
     model.eval()
     with torch.no_grad():
-        predictions = model(X_plot).numpy()
+        predictions = model(X_plot_tensor).numpy().flatten()
     plt.figure(figsize=(14, 7))
-    plt.plot(x_plot, np.cos(x_plot), label='True Data (cos)', color='green')
-    plt.plot(x_plot, predictions, label='Predicted Outputs',
-             linestyle='--', color='red')
+    plt.plot(x_plot[window_size-1:], np.cos(x_plot)
+             [window_size-1:], 'g-', label='True Data (cos)')
+    plt.plot(x_plot[window_size-1:], predictions,
+             'r--', label='Predicted Outputs')
+    plt.plot(x_plot, np.sin(x_plot), 'b:', label='Input Data (sin)')
     plt.legend()
+    plt.xlabel('X')
+    plt.ylabel('Y')
+    plt.title('Simple MLP Neural Network Predictions')
     plt.show()
 
-
 def main():
-    # Learning rate, activation index, batch size, neuron size
-    params = [0.00104856797, 0.222197467, 1181.59513, 19.9234457]
+    params = [0.001, 0.5, 32, 20]
     start_time = time.time()
     model = train_model(params)
     end_time = time.time()
     print(f"Training completed in {end_time - start_time:.2f} seconds.")
-    model.to('cpu')
     plot_model(model)
 
 if __name__ == "__main__":
