@@ -11,7 +11,7 @@ def check_mps_availability():
 
 class SimpleNN(nn.Module):
     def __init__(self, input_dim, neuron_size, activation_index):
-        super().__init__()
+        super(SimpleNN, self).__init__()
         activations = [nn.ReLU(), nn.Sigmoid(), nn.Tanh()]
         activation = activations[int(activation_index % len(activations))]
         self.network = nn.Sequential(
@@ -24,8 +24,14 @@ class SimpleNN(nn.Module):
         return self.network(x)
 
 
-def train_model(params, device):
-    learning_rate, activation_index, _, neuron_size = params
+def train_model(params):
+    device = check_mps_availability()
+    learning_rate, activation_index, batch_size, neuron_size = params
+    batch_size = int(batch_size)
+    neuron_size = int(neuron_size)
+
+    # print(
+    #     f"LR: {learning_rate}, AI: {activation_index}, BS: {batch_size}, NS: {neuron_size}")
     x_data = np.linspace(0, 2 * np.pi, 1000, dtype=np.float32)
     X, y = torch.tensor(x_data[:, None], device=device), torch.tensor(
         np.cos(x_data)[:, None], device=device)
@@ -39,13 +45,19 @@ def train_model(params, device):
 
     for epoch in range(2000):
         model.train()
-        optimizer.zero_grad()
-        output = model(X)
-        loss = loss_fn(output, y)
-        loss.backward()
-        optimizer.step()
+        permutation = torch.randperm(X.size()[0])
+        for i in range(0, X.size()[0], batch_size):
+            indices = permutation[i:i+batch_size]
+            batch_x, batch_y = X[indices], y[indices]
+            optimizer.zero_grad()
+            output = model(batch_x)
+            loss = loss_fn(output, batch_y)
+            loss.backward()
+            optimizer.step()
 
-        epoch_loss = loss.item()
+        model.eval()
+        with torch.no_grad():
+            epoch_loss = loss_fn(model(X), y).item()
 
         if epoch_loss < best_loss:
             best_loss = epoch_loss
@@ -54,7 +66,7 @@ def train_model(params, device):
         else:
             trials += 1
             if trials >= patience:
-                print(f"Early stopping on epoch {epoch+1}")
+                # print(f"Early stopping on epoch {epoch+1}")
                 break
 
     model.load_state_dict(best_model)
@@ -73,16 +85,15 @@ def plot_model(model):
     plt.legend()
     plt.show()
 
+
 def main():
-    device = check_mps_availability()
     # Learning rate, activation index, batch size, neuron size
-    params = [0.001, 1, 1000, 20]
+    params = [0.00104856797, 0.222197467, 1181.59513, 19.9234457]
     start_time = time.time()
-    model = train_model(params, device)
+    model = train_model(params)
     end_time = time.time()
     print(f"Training completed in {end_time - start_time:.2f} seconds.")
-    if device:
-        model.to('cpu')
+    model.to('cpu')
     plot_model(model)
 
 if __name__ == "__main__":
