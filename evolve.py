@@ -44,22 +44,28 @@ def optimize_model():
 
 
 def fitness_function(params):
+    window_size = 16
     model = train_model(params)
     x_data = np.linspace(0, np.pi*2, 1000, dtype=np.float32)
-    X = torch.tensor(x_data.reshape(-1, 1), dtype=torch.float32)
-    y = torch.tensor(np.cos(x_data).reshape(-1, 1), dtype=torch.float32)
+    X_windows = np.array([x_data[i:i+window_size]
+                         for i in range(len(x_data)-window_size+1)])
+    X_windows_tensor = torch.tensor(
+        X_windows, dtype=torch.float32).view(-1, window_size)
+    y_values = np.cos(X_windows[:, -1])
+    y_tensor = torch.tensor(y_values, dtype=torch.float32).view(-1, 1)
     loss_fn = torch.nn.MSELoss()
     model.eval()
     with torch.no_grad():
-        mse = loss_fn(model(X), y)
+        predictions = model(X_windows_tensor)
+        mse = loss_fn(predictions, y_tensor)
     return mse.item()
+
 
 def main():
     optimized_params = optimize_model()
     logging.info(f"Best Parameters: {optimized_params}")
     model_loss = fitness_function(optimized_params)
     logging.info(f"Model loss with optimized parameters: {model_loss}")
-
     plt.figure(figsize=(10, 6))
     plt.plot(optimization_loss, label='Model Loss', marker='o')
     plt.xlabel('Run Number')
