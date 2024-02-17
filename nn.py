@@ -37,35 +37,18 @@ def train_model(params, device):
     learning_rate, activation, batch_size, neuron_size = params
     window_size = 16
     X, y = generate_data(window_size)
+    X, y = X.to(device), y.to(device)
     model = SimpleNN(window_size, int(neuron_size), activation).to(device)
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = nn.MSELoss()
-    best_loss = float('inf')
-
-    X, y = X.to(device), y.to(device)  # Move data to device a single time
 
     for epoch in range(2000):
-        model.train()
-        permutation = torch.randperm(X.size(0))
-        for i in range(0, X.size(0), batch_size):
-            indices = permutation[i:i+batch_size]
-            batch_x, batch_y = X[indices], y[indices]
-            optimizer.zero_grad()
-            output = model(batch_x)
-            loss = loss_fn(output, batch_y)
-            loss.backward()
-            optimizer.step()
+        optimizer.zero_grad()
+        output = model(X)
+        loss = loss_fn(output, y)
+        loss.backward()
+        optimizer.step()
 
-        # Reduce validation frequency to every 10 epochs
-        if epoch % 10 == 0:
-            model.eval()
-            with torch.no_grad():
-                val_loss = loss_fn(model(X), y).item()
-                if val_loss < best_loss:
-                    best_loss = val_loss
-                    best_model_wts = copy.deepcopy(model.state_dict())
-
-    model.load_state_dict(best_model_wts)
     return model
 
 
