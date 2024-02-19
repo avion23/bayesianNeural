@@ -11,8 +11,6 @@ import matplotlib.pyplot as plt
 
 
 class BayesianLayer(PyroModule):
-    """Custom Bayesian layer with learnable weights and per-layer sigma."""
-
     def __init__(self, input_dim, output_dim):
         super().__init__()
         self.fc = PyroModule[nn.Linear](input_dim, output_dim)
@@ -20,7 +18,6 @@ class BayesianLayer(PyroModule):
             [output_dim, input_dim]).to_event(2))
         self.fc.bias = PyroSample(dist.Normal(
             0., 10.).expand([output_dim]).to_event(1))
-        # Sigma now a parameter of the layer, with one sigma per output unit
         self.sigma = PyroSample(dist.LogNormal(
             0., 1.).expand([output_dim]).to_event(1))
 
@@ -41,17 +38,12 @@ class BayesianNN(PyroModule):
         x = self.activation(self.layer1(x))
         x = self.activation(self.layer2(x))
         mean = self.layer3(x).squeeze(-1)
-
-        # Adjust sigma to be correctly shaped for broadcasting with mean
-        # Check if sigma needs to be unsqueezed and expanded
         sigma = self.layer3.sigma
         if sigma.dim() == 1 and mean.dim() > 1:
             sigma = sigma.unsqueeze(0).expand(mean.shape)
-
         with pyro.plate("data", size=x.shape[0]):
             obs = pyro.sample("obs", dist.Normal(mean, sigma), obs=y)
         return mean
-
 
 def train_model(params):
     learning_rate, activation, batch_size, neuron_size = params
@@ -67,15 +59,12 @@ def train_model(params):
     print(f"Final Loss: {loss}")
     return model, guide
 
-
-
 def generate_data(window_size, total_points=1000):
     x_data = np.linspace(0, 2 * np.pi, total_points, dtype=np.float32)
     X = np.array([x_data[i:i+window_size]
                  for i in range(len(x_data)-window_size+1)])
     y = np.cos(X[:, -1])
     return torch.tensor(X, dtype=torch.float32), torch.tensor(y, dtype=torch.float32)
-
 
 def plot_model(model, guide):
     window_size = 16
