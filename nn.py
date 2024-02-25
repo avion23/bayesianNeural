@@ -45,19 +45,6 @@ class BayesianNN(PyroModule):
             obs = pyro.sample("obs", dist.Normal(mean, sigma), obs=y)
         return mean
 
-
-def train_model(window_size, X, Y, params):
-    learning_rate, activation, batch_size, neuron_size = params
-    model = BayesianNN(window_size, int(neuron_size), activation)
-    guide = pyro.infer.autoguide.AutoDelta(model)
-    optimizer = pyro_optim.AdamW({"lr": learning_rate})
-    svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
-    pyro.clear_param_store()
-    for epoch in range(2000):
-        loss = svi.step(X, Y.squeeze(-1))
-    print(f"Final Loss: {loss}")
-    return model, guide
-
 def generate_data(window_size, total_points=1000):
     x_data = np.linspace(0, 2 * np.pi, total_points, dtype=np.float32)
     X = np.array([x_data[i:i+window_size]
@@ -92,6 +79,18 @@ def plot_model(model, guide):
     plt.show()
 
 
+def train_model(window_size, X, Y, params):
+    learning_rate, activation, batch_size, neuron_size = params
+    model = BayesianNN(window_size, int(neuron_size), activation)
+    guide = pyro.infer.autoguide.AutoDelta(model)
+    optimizer = pyro_optim.AdamW({"lr": learning_rate})
+    svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
+    pyro.clear_param_store()
+    for epoch in range(2000):
+        loss = svi.step(X, Y.squeeze(-1))
+    print(f"Final Loss: {loss}")
+    return model, guide
+
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     window_size = 16
@@ -103,7 +102,6 @@ def main():
     end_time = time.time()
     print(f"Training completed in {end_time - start_time:.2f} seconds.")
     plot_model(model, guide)
-
 
 
 if __name__ == "__main__":
