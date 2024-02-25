@@ -60,7 +60,7 @@ def plot_model(model, guide, X, midprice, reward, window_size):
 
 def main(csv_file_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    params = [0.01, 'relu', 512, 20, 16]
+    params = [0.01, 0, 512, 64, 128]
     window_size = params[-1]
     X, Y, midprice, reward = load_and_preprocess_data(
         csv_file_path, window_size)
