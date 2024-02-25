@@ -24,46 +24,51 @@ def load_and_preprocess_data(csv_file_path, window_size):
 
 def plot_model(model, guide, X, midprice, reward, window_size):
     model.eval()
-    plot_range = window_size * 10  # Define the range as window_size * 10
+    plot_range = window_size * 10
     with torch.no_grad():
         predictive = Predictive(
             model, guide=guide, num_samples=100, return_sites=("obs",))
-        # Limit predictions to the plot_range
         sampled_preds = predictive(X[:plot_range])['obs']
         pred_mean = sampled_preds.mean(0)
         pred_std = sampled_preds.std(0)
 
-        plt.figure(figsize=(10, 5))
-        # Limit the x-axis range to plot_range for all plots
-        plt.plot(midprice[:plot_range], 'b-', label='Midprice')
-        plt.plot(reward[:plot_range], 'g-', label='True Reward')
-        plt.plot(np.arange(plot_range), pred_mean.numpy(),
-                 'r-', label='Predicted Reward')
-        plt.fill_between(np.arange(plot_range), pred_mean.numpy() - pred_std.numpy(),
-                         pred_mean.numpy() + pred_std.numpy(), color='orange', alpha=0.5, label='Uncertainty')
+        fig, ax1 = plt.subplots(figsize=(10, 5))
 
-        plt.legend()
-        plt.xlabel('Time Step')
-        plt.ylabel('Value')
+        color = 'tab:blue'
+        ax1.set_xlabel('Time Step')
+        ax1.set_ylabel('Midprice', color=color)
+        ax1.plot(midprice[:plot_range], color=color, label='Midprice')
+        ax1.tick_params(axis='y', labelcolor=color)
+
+        ax2 = ax1.twinx()
+        color = 'tab:red'
+        ax2.set_ylabel('Value', color=color)
+        ax2.plot(np.arange(plot_range), pred_mean.numpy(),
+                 'r-', label='Predicted Reward')
+        ax2.fill_between(np.arange(plot_range), pred_mean.numpy() - pred_std.numpy(),
+                         pred_mean.numpy() + pred_std.numpy(), color='orange', alpha=0.5, label='Uncertainty')
+        ax2.plot(np.arange(plot_range),
+                 reward[:plot_range], 'g-', label='True Reward')
+        ax2.tick_params(axis='y', labelcolor=color)
+
+        fig.tight_layout()
         plt.title('Model Predictions with Uncertainty (First ' +
                   str(plot_range) + ' Points)')
+        fig.legend(loc="upper left", bbox_to_anchor=(0.1, 0.9))
         plt.show()
 
 
 def main(csv_file_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    # Assuming window_size is still part of params
     params = [0.01, 'relu', 512, 20, 16]
-    window_size = params[-1]  # Extract window_size
+    window_size = params[-1]
     X, Y, midprice, reward = load_and_preprocess_data(
         csv_file_path, window_size)
     start_time = time.time()
-    # Make sure train_model function is adjusted accordingly
     model, guide = train_model(X, Y, params)
     model.to(device)
     end_time = time.time()
     print(f"Training completed in {end_time - start_time:.2f} seconds.")
-    # Pass window_size to plot_model
     plot_model(model, guide, X, midprice, reward, window_size)
 
 
