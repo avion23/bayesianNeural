@@ -14,6 +14,8 @@ import matplotlib.pyplot as plt
 class BayesianLayer(PyroModule):
     def __init__(self, input_dim, output_dim):
         super().__init__()
+        input_dim = int(input_dim)
+        output_dim = int(output_dim)
         self.fc = PyroModule[nn.Linear](input_dim, output_dim)
         self.fc.weight = PyroSample(dist.Normal(0., 1.).expand(
             [output_dim, input_dim]).to_event(2))
@@ -26,14 +28,17 @@ class BayesianLayer(PyroModule):
         return self.fc(x)
 
 class BayesianNN(PyroModule):
-    def __init__(self, input_dim, neuron_size, activation='relu'):
+    def __init__(self, input_dim, neuron_size, activation=0):
         super().__init__()
         self.layer1 = BayesianLayer(input_dim, neuron_size)
         self.layer2 = BayesianLayer(neuron_size, neuron_size)
         self.layer3 = BayesianLayer(neuron_size, 1)
         self.activations = {
-            'relu': nn.ReLU(), 'sigmoid': nn.Sigmoid(), 'tanh': nn.Tanh()}
-        self.activation = self.activations[activation]
+            0: nn.ReLU(),
+            1: nn.Sigmoid(),
+            2: nn.Tanh()
+        }
+        self.activation = self.activations[int(activation)]
 
     def forward(self, x, y=None):
         x = self.activation(self.layer1(x))
@@ -104,7 +109,7 @@ def train_model(X, Y, params, test_size=0.2):
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     window_size = 16
-    params = [0.01, 'relu', 512, 20, window_size]
+    params = [0.01, 0.2, 512, 20, window_size]
     X, Y = generate_data(window_size)
     start_time = time.time()
     model, guide = train_model(X, Y, params)
