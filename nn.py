@@ -45,17 +45,16 @@ class BayesianNN(PyroModule):
             obs = pyro.sample("obs", dist.Normal(mean, sigma), obs=y)
         return mean
 
-def train_model(params):
+
+def train_model(window_size, X, Y, params):
     learning_rate, activation, batch_size, neuron_size = params
-    window_size = 16
-    X, y = generate_data(window_size)
     model = BayesianNN(window_size, int(neuron_size), activation)
-    guide = pyro.infer.autoguide.AutoLaplaceApproximation(model)
+    guide = pyro.infer.autoguide.AutoDelta(model)
     optimizer = pyro_optim.AdamW({"lr": learning_rate})
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
     pyro.clear_param_store()
     for epoch in range(2000):
-        loss = svi.step(X, y.squeeze(-1))
+        loss = svi.step(X, Y.squeeze(-1))
     print(f"Final Loss: {loss}")
     return model, guide
 
@@ -92,15 +91,20 @@ def plot_model(model, guide):
     plt.title('Bayesian Neural Network Predictions with Uncertainty')
     plt.show()
 
+
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    params = [0.01, 'relu', 32, 20]
+    window_size = 16
+    params = [0.01, 'relu', 512, 20]
+    X, Y = generate_data(window_size)
     start_time = time.time()
-    model, guide = train_model(params)
+    model, guide = train_model(window_size, X, Y, params)
     model.to(device)
     end_time = time.time()
     print(f"Training completed in {end_time - start_time:.2f} seconds.")
     plot_model(model, guide)
+
+
 
 if __name__ == "__main__":
     main()
