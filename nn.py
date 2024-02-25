@@ -1,3 +1,4 @@
+from sklearn.model_selection import train_test_split
 import time
 import torch
 import torch.nn as nn
@@ -79,25 +80,34 @@ def plot_model(model, guide):
     plt.show()
 
 
-def train_model(window_size, X, Y, params):
-    learning_rate, activation, batch_size, neuron_size = params
+def train_model(X, Y, params, test_size=0.2):
+    X_train, X_val, Y_train, Y_val = train_test_split(
+        X, Y, test_size=test_size)
+
+    learning_rate, activation, batch_size, neuron_size, window_size = params
     model = BayesianNN(window_size, int(neuron_size), activation)
     guide = pyro.infer.autoguide.AutoDelta(model)
     optimizer = pyro_optim.AdamW({"lr": learning_rate})
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
+
     pyro.clear_param_store()
-    for epoch in range(2000):
-        loss = svi.step(X, Y.squeeze(-1))
-    print(f"Final Loss: {loss}")
+    num_epochs = 1000
+    for epoch in range(num_epochs):
+        loss = svi.step(X_train, Y_train.squeeze(-1))
+
+        if epoch % (num_epochs // 10) == 0:
+            val_loss = svi.evaluate_loss(X_val, Y_val.squeeze(-1))
+            print(
+                f"Epoch {epoch}: Training Loss: {loss}, Validation Loss: {val_loss}")
     return model, guide
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     window_size = 16
-    params = [0.01, 'relu', 512, 20]
+    params = [0.01, 'relu', 512, 20, window_size]
     X, Y = generate_data(window_size)
     start_time = time.time()
-    model, guide = train_model(window_size, X, Y, params)
+    model, guide = train_model(X, Y, params)
     model.to(device)
     end_time = time.time()
     print(f"Training completed in {end_time - start_time:.2f} seconds.")
