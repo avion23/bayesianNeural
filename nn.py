@@ -96,14 +96,14 @@ def train_model(X, Y, params, test_size=0.2):
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
 
     pyro.clear_param_store()
-    num_epochs = 1000
+    num_epochs = 10
     for epoch in range(num_epochs):
         loss = svi.step(X_train, Y_train.squeeze(-1))
 
-        if epoch % (num_epochs // 10) == 0:
-            val_loss = svi.evaluate_loss(X_val, Y_val.squeeze(-1))
-            print(
-                f"Epoch {epoch}: Training Loss: {loss}, Validation Loss: {val_loss}")
+        # if epoch % (num_epochs // 10) == 0:
+        # val_loss = svi.evaluate_loss(X_val, Y_val.squeeze(-1))
+        # print(
+        #     f"Epoch {epoch}: Training Loss: {loss}, Validation Loss: {val_loss}")
     return model, guide
 
 def main():
