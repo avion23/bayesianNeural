@@ -1,5 +1,5 @@
-import time
 import torch
+import torch.nn as nn
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -9,8 +9,6 @@ import pyro.distributions as dist
 from pyro.nn import PyroModule, PyroSample
 import pyro.optim as pyro_optim
 from pyro.infer import SVI, Trace_ELBO, Predictive
-import torch.nn as nn
-
 
 class BayesianNN(PyroModule):
     def __init__(self, input_dim, hidden_dim):
@@ -20,18 +18,11 @@ class BayesianNN(PyroModule):
         self.fc3 = PyroModule[nn.Linear](hidden_dim, 1)
         self.relu = nn.ReLU()
 
-        self.fc1.weight = PyroSample(dist.Normal(
-            0., 1. / np.sqrt(input_dim)).expand([hidden_dim, input_dim]).to_event(2))
-        self.fc2.weight = PyroSample(dist.Normal(
-            0., 1. / np.sqrt(hidden_dim)).expand([hidden_dim, hidden_dim]).to_event(2))
-        self.fc3.weight = PyroSample(dist.Normal(
-            0., 1. / np.sqrt(hidden_dim)).expand([1, hidden_dim]).to_event(2))
-
-        self.fc1.bias = PyroSample(dist.Normal(
-            0., 1.).expand([hidden_dim]).to_event(1))
-        self.fc2.bias = PyroSample(dist.Normal(
-            0., 1.).expand([hidden_dim]).to_event(1))
-        self.fc3.bias = PyroSample(dist.Normal(0., 1.).expand([1]).to_event(1))
+        for layer in [self.fc1, self.fc2, self.fc3]:
+            layer.weight = PyroSample(dist.Normal(
+                0., 1. / np.sqrt(layer.in_features)).expand([layer.out_features, layer.in_features]).to_event(2))
+            layer.bias = PyroSample(dist.Normal(0., 1.).expand(
+                [layer.out_features]).to_event(1))
 
     def forward(self, x, y=None):
         x = self.relu(self.fc1(x))
@@ -42,46 +33,64 @@ class BayesianNN(PyroModule):
             obs = pyro.sample("obs", dist.Normal(mean, sigma), obs=y)
         return mean
 
-
 @torch.jit.script
 def robust_scale(x):
-    q1, median, q3 = torch.quantile(x, torch.tensor([0.25, 0.5, 0.75]))
+    quantiles = torch.quantile(x, torch.tensor([0.25, 0.5, 0.75]))
+    q1, median, q3 = quantiles[0], quantiles[1], quantiles[2]
     return (x - median) / (q3 - q1 + 1e-8)
 
-
 @torch.jit.script
-def preprocess_data(midprice, reward, window: int):
+def preprocess_data(midprice: torch.Tensor, reward: torch.Tensor, window: int):
     midprice_scaled = robust_scale(midprice)
     X = torch.stack([x - x[0] for x in midprice_scaled.unfold(0, window, 1)])
     Y = robust_scale(reward)[window-1:]
     return X, Y
 
 
-def load_data(path, window):
-    df = pd.read_csv(path)
-    midprice = torch.tensor(df['midprice'].values, dtype=torch.float32)
-    reward = torch.tensor(df['reward'].values, dtype=torch.float32)
-    return *preprocess_data(midprice, reward, window), midprice, reward
-
-
 def train(X, Y, params):
-    model = BayesianNN(params[-1], params[3])
+    learning_rate = float(params[0])
+    hidden_dim = int(params[3])
+    window_size = int(params[4])
+    batch_size = 64
+
+    input_size = X.shape[1]  # Use actual input dimension from data
+    model = BayesianNN(input_size, hidden_dim)
     guide = pyro.infer.autoguide.AutoDelta(model)
-    adam = pyro_optim.Adam({"lr": params[0]})
-    svi = SVI(model, guide, adam, loss=Trace_ELBO())
+    optimizer = pyro_optim.AdamW({"lr": learning_rate, "weight_decay": 0.01})
+    svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
+
+    dataset = torch.utils.data.TensorDataset(X, Y)
+    dataloader = torch.utils.data.DataLoader(
+        dataset, batch_size=batch_size, shuffle=True)
 
     pyro.clear_param_store()
-    X_train, X_val, Y_train, Y_val = train_test_split(X, Y, test_size=0.2)
+    num_epochs = 100
 
-    for epoch in range(10):
-        loss = svi.step(X_train, Y_train)
-        if epoch % 2 == 0:
-            val_loss = svi.evaluate_loss(X_val, Y_val)
+    for epoch in range(num_epochs):
+        total_loss = 0
+        for batch_x, batch_y in dataloader:
+            loss = svi.step(batch_x, batch_y)
+            total_loss += loss
+
+        if epoch % 10 == 0:
+            val_loss = svi.evaluate_loss(X, Y)
             print(
-                f"Epoch {epoch}: Loss = {loss:.4f}, Val Loss = {val_loss:.4f}")
+                f"Epoch {epoch}: Loss = {total_loss/len(dataloader):.4f}, Val Loss = {val_loss:.4f}")
 
     return model, guide
 
+
+def load_data(csv_file_path, window_size):
+    df = pd.read_csv(csv_file_path)
+    midprice = torch.tensor(df['midprice'].values, dtype=torch.float32)
+    reward = torch.tensor(df['reward'].values, dtype=torch.float32)
+
+    # Ensure X has shape [num_samples, window_size]
+    X = torch.stack([midprice[i:i+window_size]
+                    for i in range(len(midprice)-window_size)])
+    Y = reward[window_size:]
+
+    return X, Y, midprice, reward
 
 def plot_model(model, guide, X, midprice, reward):
     model.eval()
@@ -115,17 +124,14 @@ def plot_model(model, guide, X, midprice, reward):
     plt.tight_layout()
     plt.show()
 
-
 def main(csv_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     params = [0.01, 0, 1024, 1024, 160]
 
     X, Y, midprice, reward = load_data(csv_path, params[-1])
 
-    start = time.time()
     model, guide = train(X, Y, params)
     model.to(device)
-    print(f"Training time: {time.time() - start:.2f}s")
 
     plot_model(model, guide, X, midprice, reward)
 

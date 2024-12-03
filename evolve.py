@@ -3,71 +3,90 @@ import numpy as np
 import logging
 import cma
 import matplotlib.pyplot as plt
-from train_csv import train_model, load_and_preprocess_data
-
-csv_file_path = '../../trading/discountedRewards/data/xbt-test.csv'
+from functools import partial
+from train_csv import load_data, train
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
-optimization_history = {'fitness': [], 'params': []}
-optimization_loss = []
-callback_counter = 0
 
 def optimization_callback(es):
-    global optimization_history, callback_counter, optimization_loss
-    losses = [fitness_function(x, csv_file_path) for x in es.ask()]
-    min_loss_current_generation = min(losses)
-    optimization_history['fitness'].append(min_loss_current_generation)
-    optimization_history['params'].append(es.result.xbest)
-    optimization_loss.append(min_loss_current_generation)
-    callback_counter += 1
-    print(f"Params: {es.result.xbest}, Global Min Loss: {es.result.fbest}, Current Gen Min Loss: {min_loss_current_generation}")
+   min_loss = es.result.fbest
+   print(f"Params: {es.result.xbest}, Global Min Loss: {min_loss}")
+   return {'fitness': min_loss, 'params': es.result.xbest}
 
-def optimize_model():
-    initial_guess = [0.01, 1.13927998e-19, 1024, 19.9999981, 16.0000012]
-    es = cma.CMAEvolutionStrategy(initial_guess, 0.00234, {
-        'bounds': [[0.0001, 0, 10, 5], [0.01, 3, 2000, 50]],
-        'verb_disp': 1,
-        'verb_log': 0,
-        'CMA_stds': [0.00000002, 0.00000002, 0.00000002, 0.0008]
-    })
-    while not es.stop():
-        solutions = es.ask()
-        es.tell(solutions, [fitness_function(x, csv_file_path)
-                for x in solutions])
-        es.disp()
-        optimization_callback(es)
-    optimized_params = es.result.xbest
-    logging.info(f"Optimized Parameters: {optimized_params}")
-    return optimized_params
+
+def validate_params(params):
+    """Validate and convert parameters to appropriate types"""
+    try:
+        window_size = max(1, min(100, int(params[-1])))  # Clamp between 1-100
+        hidden_dim = max(1, min(2000, int(params[3])))   # Clamp between 1-2000
+        learning_rate = float(params[0])
+
+        return [learning_rate, params[1], params[2], hidden_dim, window_size]
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"Parameter validation failed: {e}")
+
 
 def fitness_function(params, csv_file_path):
-    window_size = int(params[-1])  # Ensure window_size is an integer
-    X_tensor, Y_tensor, _, _ = load_and_preprocess_data(
-        csv_file_path, window_size)
-    model, guide = train_model(X_tensor, Y_tensor, params)
-    loss_fn = torch.nn.MSELoss()
-    model.eval()
-    with torch.no_grad():
-        predictions = model(X_tensor)
-        # Ensure predictions are properly sized
-        predictions = predictions.view(-1,
-                                       1) if predictions.dim() == 1 else predictions
-        mse = loss_fn(predictions, Y_tensor.view(-1, 1))
-    return mse.item()
+    try:
+        # Params expected by train_csv.py: [learning_rate, ?, ?, hidden_dim, window_size]
+        window_size = max(1, min(100, int(params[4])))
+        hidden_dim = max(1, min(2000, int(params[3])))
 
-def main():
-    optimized_params = optimize_model()
-    logging.info(f"Best Parameters: {optimized_params}")
-    model_loss = fitness_function(optimized_params, csv_file_path)
-    logging.info(f"Model loss with optimized parameters: {model_loss}")
+        X_tensor, Y_tensor, _, _ = load_data(csv_file_path, window_size)
+        model, _ = train(X_tensor, Y_tensor, params)
+
+        with torch.no_grad():
+            predictions = model(X_tensor).view(-1, 1)
+            mse = torch.nn.functional.mse_loss(
+                predictions, Y_tensor.view(-1, 1))
+        return mse.item()
+    except Exception as e:
+        print(f"Error in fitness evaluation: {e}")
+        return float('inf')
+
+
+def optimize_model(csv_file_path, fitness_function):
+    # [lr, ?, batch_size, hidden_dim, window_size]
+    initial_guess = [1e-4, 0.0, 1024, 512, 160]
+    bounds = [[1e-5, 0, 64, 256, 80], [1e-3, 3, 2048, 1024, 320]]
+
+    es = cma.CMAEvolutionStrategy(initial_guess, 0.00234, {
+        'bounds': bounds,
+        'verb_disp': 1,
+        'CMA_stds': [1e-6, 1e-6, 1e-6, 1e-6, 1e-6]
+    })
+
+    history = []
+    while not es.stop():
+        solutions = es.ask()
+        fitnesses = [fitness_function(x) for x in solutions]
+        es.tell(solutions, fitnesses)
+        history.append(optimization_callback(es))
+
+    return es.result.xbest, history
+
+
+def plot_optimization_progress(history):
     plt.figure(figsize=(10, 6))
-    plt.plot(optimization_loss, label='Model Loss', marker='o')
+    plt.plot([h['fitness'] for h in history], marker='o')
     plt.xlabel('Run Number')
     plt.ylabel('Model Loss (MSE)')
     plt.title('Optimization Progress: Run Number vs Model Loss')
-    plt.legend()
     plt.show()
 
+
+def main(csv_file_path):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def fitness_func(params):
+        return fitness_function(params, csv_file_path)
+
+    best_params, history = optimize_model(csv_file_path, fitness_func)
+    logging.info(f"Best Parameters: {best_params}")
+    logging.info(
+        f"Model loss with optimized parameters: {fitness_func(best_params)}")
+    plot_optimization_progress(history)
+
 if __name__ == "__main__":
-    main()
+    main('../../trading/discountedRewards/data/xbt-test.csv')
