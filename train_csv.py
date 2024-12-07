@@ -27,10 +27,10 @@ class BayesianNN(PyroModule):
     def forward(self, x, y=None):
         x = self.relu(self.fc1(x))
         x = self.relu(self.fc2(x))
-        mean = self.fc3(x).squeeze(-1)
+        mean = self.fc3(x)  # Already gives shape [batch_size, 1]
         sigma = pyro.sample("sigma", dist.LogNormal(0., 0.5))
         with pyro.plate("data", x.shape[0]):
-            obs = pyro.sample("obs", dist.Normal(mean, sigma), obs=y)
+            obs = pyro.sample("obs", dist.Normal(mean.squeeze(-1), sigma), obs=y)
         return mean
 
 @torch.jit.script
@@ -44,21 +44,18 @@ def preprocess_data(midprice, reward, window):
     midprice_scaled = robust_scale(midprice)
     reward_scaled = robust_scale(reward)
     
-    # Convert tensor length to int for range
     seq_length = int(len(midprice_scaled)-int(window))
     
-    # Create sequences
     X = torch.stack([midprice_scaled[i:i+int(window)] for i in range(seq_length)])
-    Y = reward_scaled[int(window):]  # Align Y with X by removing first window elements
+    Y = reward_scaled[int(window):]  # Align Y with X
     
-    return X, Y
+    return X, Y.view(-1, 1)  # Ensure Y has shape [batch_size, 1]
 
 def load_data(csv_file_path, window_size):
     df = pd.read_csv(csv_file_path)
     print(f"Read {len(df)} rows from CSV")
     midprice = torch.tensor(df['midprice'].values, dtype=torch.float32)
     reward = torch.tensor(df['reward'].values, dtype=torch.float32)
-    # Convert window_size to tensor
     window_tensor = torch.tensor(window_size, dtype=torch.int32)
     X, Y = preprocess_data(midprice, reward, window_tensor)
     return X, Y, midprice, reward
@@ -66,9 +63,9 @@ def load_data(csv_file_path, window_size):
 def train(X, Y, params):
     learning_rate = float(params[0])
     hidden_dim = int(params[3])
-    batch_size = 64
-    max_epochs = 20
-    patience = 3
+    batch_size = 256  # Increased from 64
+    max_epochs = 30   # Increased from 20
+    patience = 5      # Increased from 3
 
     X_train, X_val, Y_train, Y_val = train_test_split(X.numpy(), Y.numpy(), test_size=0.2)
     X_train = torch.from_numpy(X_train).float()
@@ -83,7 +80,7 @@ def train(X, Y, params):
 
     train_dataset = torch.utils.data.TensorDataset(X_train, Y_train)
     train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True)
+        train_dataset, batch_size=batch_size, shuffle=True, num_workers=4)
 
     pyro.clear_param_store()
     best_loss = float('inf')
@@ -92,16 +89,17 @@ def train(X, Y, params):
     for epoch in range(max_epochs):
         total_loss = 0
         for batch_x, batch_y in train_loader:
-            loss = svi.step(batch_x, batch_y)
+            loss = svi.step(batch_x, batch_y.squeeze(-1))  # Pyro expects 1D target
             total_loss += loss
 
-        val_loss = svi.evaluate_loss(X_val, Y_val)
+        val_loss = svi.evaluate_loss(X_val, Y_val.squeeze(-1))
         if val_loss < best_loss:
             best_loss = val_loss
             no_improve = 0
         else:
             no_improve += 1
             if no_improve >= patience:
+                print(f"Early stopping at epoch {epoch}")
                 break
 
         if epoch % 5 == 0:
@@ -147,7 +145,7 @@ def plot_model(model, guide, X, midprice, reward, max_samples=2000):
 
 def main(csv_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    params = [0.01, 0, 1024, 1024, 160]
+    params = [5e-3, 0.0, 128, 128, 30]  # Adjusted default parameters
     print("Loading data...")
     X, Y, midprice, reward = load_data(csv_path, params[-1])
     print(f"Data loaded. X shape: {X.shape}, Y shape: {Y.shape}")

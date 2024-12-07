@@ -1,10 +1,8 @@
-import torch
-import numpy as np
 import logging
+import torch
 import cma
 import matplotlib.pyplot as plt
-from functools import partial
-from train_csv import load_data, train
+from train_csv import load_data, train, plot_model
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
@@ -14,43 +12,44 @@ def optimization_callback(es):
     return {'fitness': min_loss, 'params': es.result.xbest}
 
 def validate_params(params):
-    window_size = max(10, min(50, int(params[-1])))
-    hidden_dim = max(32, min(256, int(params[3])))
+    window_size = max(20, min(50, int(params[-1])))  # Keep window size reasonable
+    hidden_dim = max(64, min(256, int(params[3])))   # Larger hidden_dim
     learning_rate = max(1e-4, min(1e-2, float(params[0])))
     return [learning_rate, params[1], params[2], hidden_dim, window_size]
 
-
-def fitness_function(params, csv_file_path, subset_size=50000):
+def fitness_function(params, csv_file_path, subset_size=100000):
     try:
         params = validate_params(params)
         window_size = int(params[4])
 
         X_tensor, Y_tensor, _, _ = load_data(csv_file_path, window_size)
         if len(X_tensor) > subset_size:
-            X_tensor = X_tensor[:subset_size]
-            Y_tensor = Y_tensor[:subset_size]
+            idx = torch.randperm(len(X_tensor))[:subset_size]
+            X_tensor = X_tensor[idx]
+            Y_tensor = Y_tensor[idx]
 
         model, _ = train(X_tensor, Y_tensor, params)
 
         with torch.no_grad():
-            predictions = model(X_tensor).view(-1, 1)
-            mse = torch.nn.functional.mse_loss(
-                predictions, Y_tensor.view(-1, 1))
+            predictions = model(X_tensor)  # Already gives shape [batch_size, 1]
+            mse = torch.nn.MSELoss()(predictions, Y_tensor)
         return mse.item()
     except Exception as e:
         logging.error(f"Fitness evaluation failed: {e}")
         return float('inf')
 
-
 def optimize_model(csv_file_path):
-    initial_guess = [5e-3, 0.0, 128, 64, 30]
-    bounds = [[1e-3, 0, 64, 32, 20], [1e-2, 1, 256, 128, 50]]
+    initial_guess = [5e-3, 0.0, 128, 128, 30]  # Adjusted initial guess
+    bounds = [
+        [1e-4, 0, 64, 64, 20],     # lower bounds
+        [1e-2, 1, 512, 256, 50]     # upper bounds
+    ]
 
     es = cma.CMAEvolutionStrategy(initial_guess, 0.5, {
         'bounds': bounds,
-        'popsize': 6,
-        'maxiter': 30,
-        'CMA_stds': [1e-3, 0.2, 32, 16, 5]
+        'popsize': 8,              # Increased population
+        'maxiter': 40,             # Increased max iterations
+        'CMA_stds': [1e-3, 0.2, 32, 32, 5]  # Adjusted standard deviations
     })
 
     history = []
@@ -73,7 +72,6 @@ def plot_optimization_progress(history):
     plt.ylabel('Model Loss (MSE)')
     plt.title('Optimization Progress')
     plt.show()
-
 
 def main(csv_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
