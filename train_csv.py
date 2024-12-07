@@ -20,7 +20,7 @@ class BayesianNN(PyroModule):
 
         for layer in [self.fc1, self.fc2, self.fc3]:
             layer.weight = PyroSample(dist.Normal(
-                0., 1. / np.sqrt(layer.in_features)).expand([layer.out_features, layer.in_features]).to_event(2))
+                0., 1./np.sqrt(layer.in_features)).expand([layer.out_features, layer.in_features]).to_event(2))
             layer.bias = PyroSample(dist.Normal(0., 1.).expand(
                 [layer.out_features]).to_event(1))
 
@@ -35,74 +35,94 @@ class BayesianNN(PyroModule):
 
 @torch.jit.script
 def robust_scale(x):
-    quantiles = torch.quantile(x, torch.tensor([0.25, 0.5, 0.75]))
-    q1, median, q3 = quantiles[0], quantiles[1], quantiles[2]
-    return (x - median) / (q3 - q1 + 1e-8)
+    quantiles = torch.quantile(x, torch.tensor([0.75, 0.5, 0.25]))
+    q75, median, q25 = quantiles[0], quantiles[1], quantiles[2]
+    return (x - median) / (q75 - q25 + 1e-8)
 
 @torch.jit.script
-def preprocess_data(midprice: torch.Tensor, reward: torch.Tensor, window: int):
+def preprocess_data(midprice, reward, window):
     midprice_scaled = robust_scale(midprice)
-    X = torch.stack([x - x[0] for x in midprice_scaled.unfold(0, window, 1)])
-    Y = robust_scale(reward)[window-1:]
+    reward_scaled = robust_scale(reward)
+    
+    # Convert tensor length to int for range
+    seq_length = int(len(midprice_scaled)-int(window))
+    
+    # Create sequences
+    X = torch.stack([midprice_scaled[i:i+int(window)] for i in range(seq_length)])
+    Y = reward_scaled[int(window):]  # Align Y with X by removing first window elements
+    
     return X, Y
 
+def load_data(csv_file_path, window_size):
+    df = pd.read_csv(csv_file_path)
+    print(f"Read {len(df)} rows from CSV")
+    midprice = torch.tensor(df['midprice'].values, dtype=torch.float32)
+    reward = torch.tensor(df['reward'].values, dtype=torch.float32)
+    # Convert window_size to tensor
+    window_tensor = torch.tensor(window_size, dtype=torch.int32)
+    X, Y = preprocess_data(midprice, reward, window_tensor)
+    return X, Y, midprice, reward
 
 def train(X, Y, params):
     learning_rate = float(params[0])
     hidden_dim = int(params[3])
-    window_size = int(params[4])
     batch_size = 64
+    max_epochs = 20
+    patience = 3
 
-    input_size = X.shape[1]  # Use actual input dimension from data
-    model = BayesianNN(input_size, hidden_dim)
+    X_train, X_val, Y_train, Y_val = train_test_split(X.numpy(), Y.numpy(), test_size=0.2)
+    X_train = torch.from_numpy(X_train).float()
+    X_val = torch.from_numpy(X_val).float()
+    Y_train = torch.from_numpy(Y_train).float()
+    Y_val = torch.from_numpy(Y_val).float()
+
+    model = BayesianNN(X.shape[1], hidden_dim)
     guide = pyro.infer.autoguide.AutoDelta(model)
     optimizer = pyro_optim.AdamW({"lr": learning_rate, "weight_decay": 0.01})
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
 
-    dataset = torch.utils.data.TensorDataset(X, Y)
-    dataloader = torch.utils.data.DataLoader(
-        dataset, batch_size=batch_size, shuffle=True)
+    train_dataset = torch.utils.data.TensorDataset(X_train, Y_train)
+    train_loader = torch.utils.data.DataLoader(
+        train_dataset, batch_size=batch_size, shuffle=True)
 
     pyro.clear_param_store()
-    num_epochs = 100
+    best_loss = float('inf')
+    no_improve = 0
 
-    for epoch in range(num_epochs):
+    for epoch in range(max_epochs):
         total_loss = 0
-        for batch_x, batch_y in dataloader:
+        for batch_x, batch_y in train_loader:
             loss = svi.step(batch_x, batch_y)
             total_loss += loss
 
-        if epoch % 10 == 0:
-            val_loss = svi.evaluate_loss(X, Y)
-            print(
-                f"Epoch {epoch}: Loss = {total_loss/len(dataloader):.4f}, Val Loss = {val_loss:.4f}")
+        val_loss = svi.evaluate_loss(X_val, Y_val)
+        if val_loss < best_loss:
+            best_loss = val_loss
+            no_improve = 0
+        else:
+            no_improve += 1
+            if no_improve >= patience:
+                break
+
+        if epoch % 5 == 0:
+            print(f"Epoch {epoch}: Train Loss = {total_loss/len(train_loader):.4f}, Val Loss = {val_loss:.4f}")
 
     return model, guide
 
-
-def load_data(csv_file_path, window_size):
-    df = pd.read_csv(csv_file_path)
-    midprice = torch.tensor(df['midprice'].values, dtype=torch.float32)
-    reward = torch.tensor(df['reward'].values, dtype=torch.float32)
-
-    # Ensure X has shape [num_samples, window_size]
-    X = torch.stack([midprice[i:i+window_size]
-                    for i in range(len(midprice)-window_size)])
-    Y = reward[window_size:]
-
-    return X, Y, midprice, reward
-
-def plot_model(model, guide, X, midprice, reward):
+def plot_model(model, guide, X, midprice, reward, max_samples=2000):
     model.eval()
-    plot_range = min(1600, len(X))
+    plot_range = min(max_samples, len(X))
 
     with torch.no_grad():
         preds = Predictive(model, guide=guide, num_samples=100)(
             X[:plot_range])['obs']
 
-    pred_mean, pred_std = preds.mean(0), preds.std(0)
+    pred_mean = preds.mean(0)
+    pred_std = preds.std(0)
+
     def normalize(x): return (x - x.min()) / (x.max() - x.min())
-    pred_norm, reward_norm = map(normalize, [pred_mean, reward[:plot_range]])
+    pred_norm = normalize(pred_mean)
+    reward_norm = normalize(reward[:plot_range])
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
 
@@ -111,28 +131,30 @@ def plot_model(model, guide, X, midprice, reward):
     ax1.legend(loc='upper left')
 
     ax2.plot(pred_norm, 'r-', label='Predicted Reward')
-    ax2.fill_between(range(plot_range), pred_norm - pred_std, pred_norm +
-                     pred_std, color='orange', alpha=0.3, label='Uncertainty')
+    ax2.fill_between(range(len(pred_norm)), 
+                     pred_norm - pred_std, 
+                     pred_norm + pred_std,
+                     color='orange', alpha=0.3, label='Uncertainty')
     ax2.plot(reward_norm, 'g-', label='True Reward')
     ax2.set_ylim(-0.1, 1.1)
     ax2.set_ylabel('Normalized Reward')
     ax2.set_xlabel('Time Step')
     ax2.legend(loc='upper left')
 
-    plt.suptitle(
-        f'Model Predictions with Uncertainty (First {plot_range} Points)')
+    plt.suptitle(f'Model Predictions with Uncertainty (First {plot_range} Points)')
     plt.tight_layout()
     plt.show()
 
 def main(csv_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     params = [0.01, 0, 1024, 1024, 160]
-
+    print("Loading data...")
     X, Y, midprice, reward = load_data(csv_path, params[-1])
-
+    print(f"Data loaded. X shape: {X.shape}, Y shape: {Y.shape}")
+    print("Training model...")
     model, guide = train(X, Y, params)
     model.to(device)
-
+    print("Plotting results...")
     plot_model(model, guide, X, midprice, reward)
 
 if __name__ == "__main__":
