@@ -28,7 +28,7 @@ class BayesianNN(PyroModule):
         x = self.relu(self.fc1(x))
         x = self.relu(self.fc2(x))
         mean = self.fc3(x)  # Already gives shape [batch_size, 1]
-        sigma = pyro.sample("sigma", dist.LogNormal(0., 0.5))
+        sigma = pyro.sample("sigma", dist.LogNormal(0., 2.28733993e-03))  # Updated uncertainty prior
         with pyro.plate("data", x.shape[0]):
             obs = pyro.sample("obs", dist.Normal(mean.squeeze(-1), sigma), obs=y)
         return mean
@@ -61,11 +61,11 @@ def load_data(csv_file_path, window_size):
     return X, Y, midprice, reward
 
 def train(X, Y, params):
-    learning_rate = float(params[0])
-    hidden_dim = int(params[3])
-    batch_size = 256  # Increased from 64
-    max_epochs = 30   # Increased from 20
-    patience = 5      # Increased from 3
+    learning_rate = 4.43985584e-03  # Updated from CMA-ES
+    hidden_dim = int(1.14429547e+02)  # Updated from CMA-ES, rounded
+    batch_size = 256
+    max_epochs = 30
+    patience = 5
 
     X_train, X_val, Y_train, Y_val = train_test_split(X.numpy(), Y.numpy(), test_size=0.2)
     X_train = torch.from_numpy(X_train).float()
@@ -145,9 +145,19 @@ def plot_model(model, guide, X, midprice, reward, max_samples=2000):
 
 def main(csv_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    params = [5e-3, 0.0, 128, 128, 30]  # Adjusted default parameters
+    
+    # Updated parameters from CMA-ES optimization
+    window_size = int(9.99373703e+01)  # Window size, rounded to 100
+    decay_factor = 3.00001754e+01  # Decay factor for rewards
+    
+    params = [4.43985584e-03,  # Learning rate
+              2.28733993e-03,  # Uncertainty prior
+              window_size,      # Window size
+              1.14429547e+02,  # Hidden dim
+              decay_factor]     # Decay factor
+              
     print("Loading data...")
-    X, Y, midprice, reward = load_data(csv_path, params[-1])
+    X, Y, midprice, reward = load_data(csv_path, params[2])  # Using window_size
     print(f"Data loaded. X shape: {X.shape}, Y shape: {Y.shape}")
     print("Training model...")
     model, guide = train(X, Y, params)
