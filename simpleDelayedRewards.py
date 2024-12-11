@@ -3,7 +3,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 
-def calculate_returns_based_rewards(prices, gamma=0.95, horizon=400):
+def calculate_returns_based_rewards(prices, gamma=0.999, horizon=1024):
     """
     Calculate discounted rewards based on returns using vectorized operations.
     Gamma of 0.95 means influence halves in ~14 minutes.
