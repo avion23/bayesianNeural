@@ -41,7 +41,6 @@ def load_data(csv_file_path, window_size):
 
 def train(X, Y, params):
     learning_rate, _, _, hidden_dim, _ = params
-    batch_size = 32
     model = BayesianNN(X.shape[1], int(hidden_dim))
     guide = pyro.infer.autoguide.AutoDelta(model)
     optimizer = pyro_optim.Adam({"lr": learning_rate})
@@ -50,7 +49,7 @@ def train(X, Y, params):
     X_train, X_val, Y_train, Y_val = train_test_split(X, Y, test_size=0.2)
     train_dataset = torch.utils.data.TensorDataset(X_train, Y_train)
     train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True)
+        train_dataset, batch_size=32, shuffle=True)
 
     pyro.clear_param_store()
     best_loss = float('inf')
@@ -64,7 +63,7 @@ def train(X, Y, params):
             total_loss += loss
 
         val_loss = svi.evaluate_loss(X_val, Y_val)
-        if val_loss < best_loss:
+        if val_loss < best_loss * 0.999:
             best_loss = val_loss
             no_improve = 0
         else:
@@ -89,7 +88,6 @@ def plot_model(model, guide, X, midprice, reward, max_samples=2000):
         pred_mean = preds.mean(0)
         pred_std = preds.std(0)
 
-    # Plot raw predictions and rewards without normalization
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10))
     ax1.plot(midprice[:plot_range], color='blue', label='Price')
     ax1.legend()
@@ -102,7 +100,6 @@ def plot_model(model, guide, X, midprice, reward, max_samples=2000):
     ax2.plot(reward[:plot_range], 'g-', label='True Reward', alpha=0.5)
     ax2.legend()
     plt.show()
-
 
 def main(csv_path='../../trading/discountedRewards/data/xbt-test.csv'):
     window_size = 100

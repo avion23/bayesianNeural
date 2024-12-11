@@ -16,17 +16,22 @@ class BayesianNN(PyroModule):
         self.layers = PyroModule[nn.ModuleList]([])  # Initialize with empty list
         for i in range(len(dims)-1):
             layer = PyroModule[nn.Linear](dims[i], dims[i+1])
-            input_scale = 1/np.sqrt(dims[i])
-            output_scale = 1/np.sqrt(dims[i+1])
-            layer.weight = PyroSample(dist.Normal(0., input_scale).expand([dims[i+1], dims[i]]).to_event(2))
-            layer.bias = PyroSample(dist.Normal(0., output_scale).expand([dims[i+1]]).to_event(1))
+            w_scale = (1.0 / np.sqrt(dims[i])) if i < len(dims)-1 else 0.1
+            b_scale = 0.1 if i < len(dims)-1 else 0.1
+            
+            layer.weight = PyroSample(
+                dist.Normal(0., w_scale).expand([dims[i+1], dims[i]]).to_event(2)
+            )
+            layer.bias = PyroSample(
+                dist.Normal(0., b_scale).expand([dims[i+1]]).to_event(1)
+            )
             self.layers.append(layer)
 
     def forward(self, x, y=None):
         for layer in self.layers[:-1]:
             x = torch.tanh(layer(x))
         mean = self.layers[-1](x).squeeze()
-        sigma = pyro.sample("sigma", dist.Gamma(1.0, 1.0)) * torch.std(x)
+        sigma = pyro.sample("sigma", dist.Gamma(2.0, 0.5))  # More informative prior
         
         with pyro.plate("data", x.shape[0]):
             obs = pyro.sample("obs", dist.Normal(mean, sigma), obs=y)
@@ -37,7 +42,7 @@ def train_model(X, Y, params, test_size=0.2):
     
     learning_rate, _, _, hidden_dim, _ = params
     model = BayesianNN(X.shape[1], int(hidden_dim))
-    guide = pyro.infer.autoguide.AutoDelta(model)
+    guide = pyro.infer.autoguide.AutoDiagonalNormal(model)  # Changed from AutoDelta
     optimizer = pyro.optim.Adam({"lr": learning_rate})
     svi = pyro.infer.SVI(model, guide, optimizer, loss=pyro.infer.Trace_ELBO())
 
@@ -58,7 +63,7 @@ def train_model(X, Y, params, test_size=0.2):
             
         val_loss = svi.evaluate_loss(X_val, Y_val)
         
-        if val_loss < best_loss * 0.999:
+        if val_loss < best_loss:  # Simplified early stopping condition
             best_loss = val_loss
             no_improve = 0
         else:
