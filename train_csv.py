@@ -1,13 +1,10 @@
 import torch
-import torch.nn as nn
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from sklearn.model_selection import train_test_split
 import pyro
 import pyro.distributions as dist
-from pyro.nn import PyroModule, PyroSample
-import pyro.optim as pyro_optim
 from pyro.infer import SVI, Trace_ELBO, Predictive
 from nn import BayesianNN
 import logging
@@ -44,12 +41,9 @@ def train(X, Y, params):
     learning_rate, hidden_dim, _ = params
     model = BayesianNN(X.shape[1], int(hidden_dim))
     guide = pyro.infer.autoguide.AutoDelta(model)
-    optimizer = pyro_optim.ClippedAdam({"lr": learning_rate})
+    optimizer = pyro.optim.Adam({"lr": learning_rate})
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
 
-    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    logging.debug(f"Network params={total_params}, samples={X.shape[0]}, ratio={total_params/X.shape[0]:.3f}")
-    
     X_train, X_val, Y_train, Y_val = train_test_split(X, Y, test_size=0.2)
     train_dataset = torch.utils.data.TensorDataset(X_train, Y_train)
     train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=128, shuffle=True)
@@ -69,7 +63,9 @@ def train(X, Y, params):
         val_loss = svi.evaluate_loss(X_val, Y_val)
         
         if epoch % 5 == 0:
-            param_stats = {name: p.abs().mean().item() for name, p in model.named_parameters() if p.requires_grad}
+            param_stats = {name: p.abs().mean().item() 
+                         for name, p in model.named_parameters() 
+                         if p.requires_grad}
             logging.debug(f"Param means: {param_stats}")
         
         logging.info(f"Epoch {epoch:3d} | Train: {avg_loss:.5f} | Val: {val_loss:.5f}")
