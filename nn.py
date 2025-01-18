@@ -13,7 +13,7 @@ class BayesianNN(PyroModule):
                 int(hidden_dim * 0.75),
                 int(hidden_dim * 0.5), 1]
         
-        self.layers = PyroModule[nn.ModuleList]([])  # Initialize with empty list
+        self.layers = PyroModule[nn.ModuleList]([])
         for i in range(len(dims)-1):
             layer = PyroModule[nn.Linear](dims[i], dims[i+1])
             w_scale = (1.0 / np.sqrt(dims[i])) if i < len(dims)-1 else 0.1
@@ -29,9 +29,9 @@ class BayesianNN(PyroModule):
 
     def forward(self, x, y=None):
         for layer in self.layers[:-1]:
-            x = torch.tanh(layer(x))
+            x = torch.tanh(layer(x))  # Hardcoded tanh activation
         mean = self.layers[-1](x).squeeze()
-        sigma = pyro.sample("sigma", dist.Gamma(2.0, 0.5))  # More informative prior
+        sigma = pyro.sample("sigma", dist.Gamma(2.0, 0.5))
         
         with pyro.plate("data", x.shape[0]):
             obs = pyro.sample("obs", dist.Normal(mean, sigma), obs=y)
@@ -40,9 +40,9 @@ class BayesianNN(PyroModule):
 def train_model(X, Y, params, test_size=0.2):
     X_train, X_val, Y_train, Y_val = train_test_split(X, Y, test_size=test_size)
     
-    learning_rate, _, _, hidden_dim, _ = params
+    learning_rate, hidden_dim, _ = params  # Updated to 3 params
     model = BayesianNN(X.shape[1], int(hidden_dim))
-    guide = pyro.infer.autoguide.AutoDiagonalNormal(model)  # Changed from AutoDelta
+    guide = pyro.infer.autoguide.AutoDiagonalNormal(model)
     optimizer = pyro.optim.Adam({"lr": learning_rate})
     svi = pyro.infer.SVI(model, guide, optimizer, loss=pyro.infer.Trace_ELBO())
 
@@ -63,7 +63,7 @@ def train_model(X, Y, params, test_size=0.2):
             
         val_loss = svi.evaluate_loss(X_val, Y_val)
         
-        if val_loss < best_loss:  # Simplified early stopping condition
+        if val_loss < best_loss:
             best_loss = val_loss
             no_improve = 0
         else:

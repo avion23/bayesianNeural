@@ -38,7 +38,7 @@ def load_data(csv_file_path, window_size):
     return X, Y, midprice, reward, Y_mean, Y_std
 
 def train(X, Y, params):
-    learning_rate, _, _, hidden_dim, _ = params
+    learning_rate, hidden_dim, _ = params  # Updated to 3 params
     model = BayesianNN(X.shape[1], int(hidden_dim))
     guide = pyro.infer.autoguide.AutoDelta(model)
     optimizer = pyro_optim.Adam({"lr": learning_rate})
@@ -103,7 +103,7 @@ def plot_model(model, guide, X, midprice, reward, Y_mean, Y_std, max_samples=200
 
 def main(csv_path='../../trading/discountedRewards/data/xbt-test.csv'):
     window_size = 100
-    params = [0.005, 0, 512, 128, window_size]
+    params = [0.005, 128, window_size]  # [lr, hidden_dim, window_size]
     X, Y, midprice, reward, Y_mean, Y_std = load_data(csv_path, window_size)
     model, guide = train(X, Y, params)
     plot_model(model, guide, X, midprice, reward, Y_mean, Y_std)
