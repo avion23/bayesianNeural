@@ -34,8 +34,6 @@ def preprocess_data(midprice: torch.Tensor, reward: torch.Tensor, window: torch.
     Y_mean = Y.mean()
     Y_std = Y.std()
     Y_scaled = (Y - Y_mean) / (Y_std + 1e-8)
-    
-    logging.debug(f"Data: X={X.shape}, Y: mean={Y_mean:.5f}, std={Y_std:.5f}, range=[{Y.min():.5f}, {Y.max():.5f}]")
     return X, Y_scaled, Y_mean, Y_std
 
 def load_data(csv_file_path, window_size):
@@ -44,6 +42,7 @@ def load_data(csv_file_path, window_size):
     midprice = torch.tensor(df['midprice'].values, dtype=torch.float32)
     reward = torch.tensor(df['reward'].values, dtype=torch.float32)
     X, Y, Y_mean, Y_std = preprocess_data(midprice, reward, torch.tensor(window_size))
+    logging.debug(f"Data: X={X.shape}, Y: mean={Y_mean:.5f}, std={Y_std:.5f}, range=[{Y.min():.5f}, {Y.max():.5f}]")
     return X, Y, midprice, reward, Y_mean, Y_std
 
 def train(X, Y, params):
