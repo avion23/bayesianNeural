@@ -18,26 +18,24 @@ def scale_window(x):
     return (x - mean) / (std + 1e-8)
 
 @torch.jit.script
-def preprocess_data(midprice: torch.Tensor, reward: torch.Tensor, window: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    # Create price windows first
+def preprocess_data(midprice: torch.Tensor, reward: torch.Tensor, window: torch.Tensor):
     seq_length = int(len(midprice) - int(window))
     windows = torch.stack([midprice[i:i+int(window)]
                           for i in range(seq_length)])
     
-    # Scale each window independently
     X = torch.stack([scale_window(w) for w in windows])
-    
-    # Keep rewards unscaled
     Y = reward[int(window):]
-    
-    return X, Y
+    Y_mean = Y.mean()
+    Y_std = Y.std()
+    Y_scaled = (Y - Y_mean) / (Y_std + 1e-8)
+    return X, Y_scaled, Y_mean, Y_std
 
 def load_data(csv_file_path, window_size):
     df = pd.read_csv(csv_file_path)
     midprice = torch.tensor(df['midprice'].values, dtype=torch.float32)
     reward = torch.tensor(df['reward'].values, dtype=torch.float32)
-    X, Y = preprocess_data(midprice, reward, torch.tensor(window_size))
-    return X, Y, midprice, reward
+    X, Y, Y_mean, Y_std = preprocess_data(midprice, reward, torch.tensor(window_size))
+    return X, Y, midprice, reward, Y_mean, Y_std
 
 def train(X, Y, params):
     learning_rate, _, _, hidden_dim, _ = params
@@ -49,7 +47,7 @@ def train(X, Y, params):
     X_train, X_val, Y_train, Y_val = train_test_split(X, Y, test_size=0.2)
     train_dataset = torch.utils.data.TensorDataset(X_train, Y_train)
     train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=32, shuffle=True)
+        train_dataset, batch_size=128, shuffle=True)
 
     pyro.clear_param_store()
     best_loss = float('inf')
@@ -63,7 +61,7 @@ def train(X, Y, params):
             total_loss += loss
 
         val_loss = svi.evaluate_loss(X_val, Y_val)
-        if val_loss < best_loss * 0.999:
+        if val_loss < best_loss * 0.995:
             best_loss = val_loss
             no_improve = 0
         else:
@@ -78,7 +76,7 @@ def train(X, Y, params):
 
     return model, guide
 
-def plot_model(model, guide, X, midprice, reward, max_samples=2000):
+def plot_model(model, guide, X, midprice, reward, Y_mean, Y_std, max_samples=2000):
     model.eval()
     plot_range = min(max_samples, len(X))
 
@@ -87,6 +85,8 @@ def plot_model(model, guide, X, midprice, reward, max_samples=2000):
         preds = predictive(X[:plot_range])['obs']
         pred_mean = preds.mean(0)
         pred_std = preds.std(0)
+        pred_mean = pred_mean * (Y_std + 1e-8) + Y_mean
+        pred_std = pred_std * (Y_std + 1e-8)
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10))
     ax1.plot(midprice[:plot_range], color='blue', label='Price')
@@ -104,9 +104,9 @@ def plot_model(model, guide, X, midprice, reward, max_samples=2000):
 def main(csv_path='../../trading/discountedRewards/data/xbt-test.csv'):
     window_size = 100
     params = [0.005, 0, 512, 128, window_size]
-    X, Y, midprice, reward = load_data(csv_path, window_size)
+    X, Y, midprice, reward, Y_mean, Y_std = load_data(csv_path, window_size)
     model, guide = train(X, Y, params)
-    plot_model(model, guide, X, midprice, reward)
+    plot_model(model, guide, X, midprice, reward, Y_mean, Y_std)
 
 if __name__ == "__main__":
     main()
