@@ -22,7 +22,6 @@ def scale_window(x):
 
 @torch.jit.script
 def preprocess_data(midprice: torch.Tensor, reward: torch.Tensor, window: torch.Tensor):
-    reward = torch.clamp(reward, -5 * torch.std(reward), 5 * torch.std(reward))
     seq_length = int(len(midprice) - int(window))
     windows = torch.stack([midprice[i:i+int(window)] for i in range(seq_length)])
     X = torch.stack([scale_window(w) for w in windows])
@@ -44,7 +43,7 @@ def load_data(csv_file_path, window_size):
 def train(X, Y, params):
     learning_rate, hidden_dim, _ = params
     model = BayesianNN(X.shape[1], int(hidden_dim))
-    guide = pyro.infer.autoguide.AutoNormal(model)
+    guide = pyro.infer.autoguide.AutoDelta(model)
     optimizer = pyro_optim.ClippedAdam({"lr": learning_rate})
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
 
