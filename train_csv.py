@@ -87,12 +87,15 @@ def train(X, Y, params):
 
     pyro.clear_param_store()
     best_loss = float('inf')
-    patience = 7
+    patience = 15  # Increased from 7
     no_improve = 0
+    threshold = 0.999  # Less aggressive early stopping
 
-    for epoch in range(30):
+    for epoch in range(50):  # Increased max epochs
         model.train()
         total_loss = 0
+        pred_stds = []  # Track prediction variance
+        
         for batch_idx, (batch_x, batch_y) in enumerate(train_loader):
             loss = svi.step(batch_x, batch_y)
             total_loss += loss
@@ -102,24 +105,28 @@ def train(X, Y, params):
                 log_gradients(model, epoch, batch_idx)
                 with torch.no_grad():
                     preds = model(batch_x)
+                    pred_stds.append(preds.std().item())
                     log_prediction_stats(preds, batch_y, batch_idx)
 
         avg_loss = total_loss/len(train_loader)
+        avg_pred_std = np.mean(pred_stds)
 
         model.eval()
         with torch.no_grad():
             val_loss = svi.evaluate_loss(X_val, Y_val)
             val_preds = model(X_val)
             val_error = (val_preds - Y_val).abs().mean()
+            val_std = val_preds.std().item()
 
         log_parameter_stats(model, epoch)
         
         logging.info(
             f"Epoch {epoch:3d} | Train: {avg_loss:.5f} | "
-            f"Val: {val_loss:.5f} | Error: {val_error:.5f}"
+            f"Val: {val_loss:.5f} | Error: {val_error:.5f} | "
+            f"Pred σ: {avg_pred_std:.5f}/{val_std:.5f}"
         )
 
-        if val_loss < best_loss * 0.995:
+        if val_loss < best_loss * threshold:
             best_loss = val_loss
             no_improve = 0
         else:
@@ -160,7 +167,7 @@ def plot_model(model, guide, X, midprice, reward, Y_mean, Y_std, max_samples=200
 
 def main(csv_path='../../trading/discountedRewards/data/xbt-test.csv'):
     window_size = 128
-    params = [0.005, 128, window_size]
+    params = [0.005, 512, window_size]  # Updated hidden_dim to 512
     X, Y, midprice, reward, Y_mean, Y_std = load_data(csv_path, window_size)
     model, guide = train(X, Y, params)
     plot_model(model, guide, X, midprice, reward, Y_mean, Y_std)
