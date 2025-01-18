@@ -12,10 +12,7 @@ from pyro.infer import SVI, Trace_ELBO, Predictive
 from nn import BayesianNN
 import logging
 
-logging.basicConfig(
-    level=logging.DEBUG,
-    format='%(asctime)s %(levelname)s: %(message)s'
-)
+logging.basicConfig(level=logging.DEBUG, format='%(asctime)s %(levelname)s: %(message)s')
 
 @torch.jit.script
 def scale_window(x):
@@ -25,10 +22,9 @@ def scale_window(x):
 
 @torch.jit.script
 def preprocess_data(midprice: torch.Tensor, reward: torch.Tensor, window: torch.Tensor):
+    reward = torch.clamp(reward, -5 * torch.std(reward), 5 * torch.std(reward))
     seq_length = int(len(midprice) - int(window))
-    windows = torch.stack([midprice[i:i+int(window)]
-                          for i in range(seq_length)])
-    
+    windows = torch.stack([midprice[i:i+int(window)] for i in range(seq_length)])
     X = torch.stack([scale_window(w) for w in windows])
     Y = reward[int(window):]
     Y_mean = Y.mean()
@@ -48,8 +44,8 @@ def load_data(csv_file_path, window_size):
 def train(X, Y, params):
     learning_rate, hidden_dim, _ = params
     model = BayesianNN(X.shape[1], int(hidden_dim))
-    guide = pyro.infer.autoguide.AutoDelta(model)
-    optimizer = pyro_optim.Adam({"lr": learning_rate})
+    guide = pyro.infer.autoguide.AutoNormal(model)
+    optimizer = pyro_optim.ClippedAdam({"lr": learning_rate})
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
 
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -57,8 +53,7 @@ def train(X, Y, params):
     
     X_train, X_val, Y_train, Y_val = train_test_split(X, Y, test_size=0.2)
     train_dataset = torch.utils.data.TensorDataset(X_train, Y_train)
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=128, shuffle=True)
+    train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=128, shuffle=True)
 
     pyro.clear_param_store()
     best_loss = float('inf')
@@ -120,7 +115,7 @@ def plot_model(model, guide, X, midprice, reward, Y_mean, Y_std, max_samples=200
 
 def main(csv_path='../../trading/discountedRewards/data/xbt-test.csv'):
     window_size = 100
-    params = [0.005, 128, window_size]  # [lr, hidden_dim, window_size]
+    params = [0.005, 128, window_size]
     X, Y, midprice, reward, Y_mean, Y_std = load_data(csv_path, window_size)
     model, guide = train(X, Y, params)
     plot_model(model, guide, X, midprice, reward, Y_mean, Y_std)
