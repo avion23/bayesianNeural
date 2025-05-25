@@ -1,2 +1,11 @@
 .aider*
 __pycache__
+
+# Fake benchmark files
+ai_agent_summary.py
+benchmark_dod.py
+detailed_profile.py
+profile_evolve.py
+test_optimized.py
+run_test.py
+test_data.csv
