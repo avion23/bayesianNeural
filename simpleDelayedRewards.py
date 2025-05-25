@@ -14,7 +14,7 @@ def calculate_returns_based_rewards(prices, gamma=0.999, horizon=1024):
     gammas = gamma ** np.arange(1, horizon + 1)
     returns = np.zeros((n, horizon))
     for h in range(1, horizon):
-        returns[:-h, h] = (prices[h:] - prices[h-1:-1]) / prices[:-h]
+        returns[:-h, h] = (prices[h:] - prices[h-1:-1]) / prices[h-1:-1]
     rewards = returns @ gammas
     return rewards
 
