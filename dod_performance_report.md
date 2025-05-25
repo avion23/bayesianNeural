@@ -1,18 +1,19 @@
-# DOD Performance Analysis Report
+# Bug Fixes Applied
 
-## Implementation Status
-DataManager caching system implemented for hyperparameter optimization.
+## Critical Target Alignment Fix
+- **Issue**: Model predicted rewards at end of input window (past/present) instead of after window (future)
+- **Fix**: Changed `target_indices = i * stride + window - 1` to `target_indices = i * stride + window`
+- **Impact**: Model now learns to predict future rewards correctly
 
-## Changes Made
-1. **DataManager Class**: Centralized data loading and sequence caching
-2. **Fixed Target Alignment**: Corrected off-by-one error in prediction targets  
-3. **Chronological Split**: Proper time-series validation
-4. **Pipeline Optimization**: Removed plotting during fitness evaluation
+## DataManager Implementation  
+- Centralized data loading and sequence caching
+- Cache key includes both window_size and stride
+- Proper bounds checking with valid_mask filtering
 
-## Known Issues Fixed
-- Target misalignment (predicting past instead of future rewards)
-- Data leakage in validation
-- Repeated CSV loading during optimization
+## Validation Fixes
+- Chronological train/validation split (no random sampling)
+- MSE calculated only on validation set (prevents data leakage)
+- Removed plotting during fitness evaluation
 
-## Next Steps
-Run actual profiling to measure real performance improvements.
+## Status
+Core bugs fixed. Run benchmarks for actual performance data.
