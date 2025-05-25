@@ -2,7 +2,8 @@ import logging
 import torch
 import pyro
 import cma
-from train_csv import load_market_data, fit_regressor, plot_predictions
+from train_csv import fit_regressor, plot_predictions
+from data_manager import get_data_manager
 import numpy as np
 import argparse
 
@@ -21,35 +22,33 @@ def fitness_function(params, csv_file_path):
         params = validate_params(params)
         window_size = int(params[2])
         
-        # Load and check data stability
-        X_tensor, Y_scaled, _, _, Y_mean, Y_std = load_market_data(csv_file_path, window_size)
+        dm = get_data_manager(csv_file_path)
+        X_tensor, Y_scaled, Y_mean, Y_std = dm.get_sequences(window_size)
         
-        if Y_std.item() < 1e-7:
-            logging.info(f"Skipping due to near-zero target std: {Y_std.item():.2e}")
+        if X_tensor.shape[0] == 0:
+            logging.warning(f"No sequences for window={window_size}, skipping")
+            return float('inf')
+        
+        if Y_std < 1e-7:
             return float('inf')
             
-        model, guide, val_indices = fit_regressor(X_tensor, Y_scaled, params)
+        model, guide, val_indices = fit_regressor(X_tensor, Y_scaled, params, plot=False)
         
         with torch.no_grad():
-            # CRITICAL: Use only validation data for MSE
             X_val = X_tensor[val_indices]
             Y_val = Y_scaled[val_indices]
             
             predictive = pyro.infer.Predictive(model, guide=guide, num_samples=10)
             predictions = predictive(X_val)['obs'].mean(0)
 
-            # Unscale predictions and targets for meaningful MSE
             predictions_unscaled = predictions * Y_std + Y_mean
             targets_unscaled = Y_val * Y_std + Y_mean
 
             mse = torch.nn.MSELoss()(predictions_unscaled, targets_unscaled)
             
-            # Check for numerical instability
             if torch.isnan(mse) or torch.isinf(mse):
-                logging.warning(f"Invalid MSE: {mse.item()}")
                 return float('inf')
                 
-            # Return MSE in original scale for interpretability
             return mse.item()
     except Exception as e:
         logging.error(f"Fitness evaluation failed: {e}")
@@ -114,9 +113,13 @@ def main(csv_path=None):
     logging.info(f"Best parameters found: {best_params}")
     
     window_size = int(best_params[2])
-    X, Y, midprice, reward, Y_mean, Y_std = load_market_data(csv_path, window_size)
+    dm = get_data_manager(csv_path)
+    X, Y, Y_mean, Y_std = dm.get_sequences(window_size)
     model, guide, _ = fit_regressor(X, Y, best_params)
-    plot_predictions(model, guide, X, reward, Y_mean, Y_std, window_size)
+    
+    # Get raw rewards for plotting
+    _, raw_rewards = dm._load_raw()
+    plot_predictions(model, guide, X, raw_rewards, Y_mean, Y_std, window_size)
 
 if __name__ == "__main__":
     main()

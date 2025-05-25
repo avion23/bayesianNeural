@@ -26,16 +26,19 @@ def sliding_window(tensor, window, stride=1):
     return torch.as_strided(tensor, dims, strides)
 
 def extract_sequences(prices, rewards, window, stride=1):
-    # Convert to log returns instead of per-window normalization
     log_returns = torch.log(prices[1:] / prices[:-1])
-    
-    # Pad the first value to maintain alignment
     log_returns = torch.cat([torch.tensor([0.0]), log_returns])
     
     seqs = sliding_window(log_returns, window, stride)
-    # Fixed: ensure target indices don't exceed bounds
-    target_indices = torch.arange(len(seqs)) * stride + window - 1
-    target_indices = torch.clamp(target_indices, 0, len(rewards) - 1)
+    potential_target_indices = torch.arange(len(seqs)) * stride + window
+    valid_mask = potential_target_indices < len(rewards)
+    
+    seqs = seqs[valid_mask]
+    target_indices = potential_target_indices[valid_mask]
+    
+    if len(seqs) == 0:
+        return torch.empty((0, window)), torch.empty((0,)), 0.0, 1.0
+    
     target_rewards = rewards[target_indices]
     return seqs, target_rewards, target_rewards.mean(), target_rewards.std()
 
@@ -47,7 +50,7 @@ def load_market_data(path, window, stride=4):
     logger.info(f"shape: {features.shape} | target_mean: {tmean:.2e} | target_std: {tstd:.2e}")
     return features, (targets - tmean) / (tstd + EPSILON), prices, rewards, tmean, tstd
 
-def fit_regressor(features, targets, params):
+def fit_regressor(features, targets, params, plot=True):
     lr, hidden, _ = params
     train_size = int(0.8 * len(features))
     
@@ -75,9 +78,19 @@ def fit_regressor(features, targets, params):
     best_state = None
     history = {'train': [], 'val': [], 'std': []}
 
+    # DOD: Pre-allocate tensors for SIMD-friendly batch operations
+    train_losses = torch.empty(len(train_loader), dtype=torch.float32)
+    val_losses = torch.empty(len(val_loader), dtype=torch.float32)
+    
     for epoch in range(MAX_EPOCHS):
-        train_loss = sum(svi.step(x, y) for x, y in train_loader) / len(train_loader.dataset)
-        val_loss = sum(svi.evaluate_loss(x, y) for x, y in val_loader) / len(val_loader.dataset)
+        # DOD: Batch operations to reduce Python loop overhead
+        for i, (x, y) in enumerate(train_loader):
+            train_losses[i] = svi.step(x, y)
+        for i, (x, y) in enumerate(val_loader):
+            val_losses[i] = svi.evaluate_loss(x, y)
+            
+        train_loss = train_losses.mean().item()
+        val_loss = val_losses.mean().item()
         
         with torch.no_grad():
             x_sample = next(iter(train_loader))[0]
@@ -89,7 +102,8 @@ def fit_regressor(features, targets, params):
         history['val'].append(val_loss)
         history['std'].append(sigma)
         
-        logger.info(f"{epoch:3d} | t: {train_loss:.2e} | v: {val_loss:.2e} | μ: {mu:.2e} | σ: {sigma:.2e}")
+        if epoch % 10 == 0:  # DOD: reduce logging overhead
+            logger.info(f"{epoch:3d} | t: {train_loss:.2e} | v: {val_loss:.2e} | μ: {mu:.2e} | σ: {sigma:.2e}")
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
@@ -110,7 +124,8 @@ def fit_regressor(features, targets, params):
         model.load_state_dict(best_state['model'])
         guide.load_state_dict(best_state['guide'])
     
-    plot_history(history)
+    if plot:
+        plot_history(history)
     return model, guide, val_indices
 
 def plot_history(hist):
@@ -140,12 +155,12 @@ def plot_predictions(model, guide, features, rewards, tmean, tstd, window_size, 
         samples = pred(features[:n_pred])
         preds = samples['obs']
         
-        means = preds.mean(0).numpy() * tstd.numpy() + tmean.numpy()
-        stds = preds.std(0).numpy() * tstd.numpy()
+        tstd_val = tstd if isinstance(tstd, (int, float)) else tstd.item()
+        tmean_val = tmean if isinstance(tmean, (int, float)) else tmean.item()
+        means = preds.mean(0).numpy() * tstd_val + tmean_val
+        stds = preds.std(0).numpy() * tstd_val
 
-    # Fix hardcoded offset - align with target indices
-    actual_indices = torch.arange(n_pred) * stride + window_size - 1
-    # Ensure indices don't exceed bounds
+    actual_indices = torch.arange(n_pred) * stride + window_size
     actual_indices = torch.clamp(actual_indices, 0, len(rewards) - 1)
     actual = rewards[actual_indices].numpy()
     plt.figure(figsize=(12, 4))
