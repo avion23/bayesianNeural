@@ -6,6 +6,7 @@ from train_csv import fit_regressor, plot_predictions
 from data_manager import get_data_manager
 import numpy as np
 import argparse
+from uncertainty import evaluate_with_uncertainty, compute_calibration_error
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
@@ -38,34 +39,46 @@ def fitness_function(params, csv_file_path):
             X_val = X_tensor[val_indices]
             Y_val = Y_scaled[val_indices]
             
-            predictive = pyro.infer.Predictive(model, guide=guide, num_samples=10)
-            predictions = predictive(X_val)['obs'].mean(0)
-
-            predictions_unscaled = predictions * Y_std + Y_mean
-            targets_unscaled = Y_val * Y_std + Y_mean
-
-            mse = torch.nn.MSELoss()(predictions_unscaled, targets_unscaled)
+            # Better uncertainty evaluation
+            results = evaluate_with_uncertainty(model, guide, X_val, n_samples=100)
             
-            if torch.isnan(mse) or torch.isinf(mse):
+            # Unscale predictions for metrics
+            pred_mean_unscaled = results['mean'] * Y_std + Y_mean
+            Y_val_unscaled = Y_val * Y_std + Y_mean
+            
+            # MSE for accuracy
+            mse = torch.nn.MSELoss()(pred_mean_unscaled, Y_val_unscaled)
+            
+            # NLL for uncertainty calibration (use scaled values)
+            nll = -torch.distributions.Normal(results['mean'], results['std']).log_prob(Y_val).mean()
+            
+            # Calibration error
+            calibration = compute_calibration_error(results, Y_val)
+            
+            # Combined fitness
+            fitness = mse + 0.5 * nll + 0.2 * calibration
+            
+            if torch.isnan(fitness) or torch.isinf(fitness):
                 return float('inf')
                 
-            return mse.item()
+            return fitness.item()
     except Exception as e:
         logging.error(f"Fitness evaluation failed: {e}")
         return float('inf')
 
 def optimize_model(csv_file_path):
-    # More conservative initial guess
-    initial_guess = [1e-3, 128, 64]  # Lower initial window size
-    bounds = [[1e-4, 32, 20], [1e-2, 256, 200]]
+    # Better starting point based on delayed rewards task
+    initial_guess = [2e-3, 256, 128]
+    bounds = [[5e-4, 128, 30], [5e-3, 512, 256]]
 
-    es = cma.CMAEvolutionStrategy(initial_guess, 0.5, {
+    es = cma.CMAEvolutionStrategy(initial_guess, 0.3, {
         'bounds': bounds,
-        'popsize': 8,  # Increased for better exploration
-        'maxiter': 50,  # Increased iterations
-        'CMA_stds': [1e-3, 32, 20],
-        'tolfun': 1e-3,  # Convergence criterion
-        'verb_disp': 1  # Display progress
+        'popsize': 16,  # More population for better search
+        'maxiter': 100,
+        'CMA_stds': [5e-4, 64, 32],
+        'CMA_diagonal': True,  # Faster for this problem
+        'seed': 42,
+        'verb_disp': 1
     })
 
     history = []

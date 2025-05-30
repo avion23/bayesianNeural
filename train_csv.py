@@ -4,12 +4,13 @@ import numpy as np
 import matplotlib.pyplot as plt
 import pyro
 from pyro.infer import SVI, Trace_ELBO, Predictive
-from pyro.infer.autoguide import AutoDiagonalNormal
+from pyro.infer.autoguide import AutoLowRankMultivariateNormal
 from nn import BayesianRegressor
 from torch.utils.data import DataLoader, TensorDataset
 from torch.utils.data.sampler import SubsetRandomSampler
 import logging
 import argparse
+from uncertainty import evaluate_with_uncertainty, compute_calibration_error
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 logger = logging.getLogger(__name__)
@@ -68,10 +69,14 @@ def fit_regressor(features, targets, params, plot=True):
     
     model = BayesianRegressor(features.shape[1], hidden)
     pyro.clear_param_store()
-    guide = AutoDiagonalNormal(model)
+    guide = AutoLowRankMultivariateNormal(model, rank=20)
     
-    optim = pyro.optim.ClippedAdam({"lr": lr, "clip_norm": 1.0})
-    svi = SVI(model, guide, optim, loss=Trace_ELBO(num_particles=3))
+    optim = pyro.optim.AdamW({
+        "lr": lr,
+        "betas": (0.95, 0.999),
+        "weight_decay": 1e-4
+    })
+    svi = SVI(model, guide, optim, loss=Trace_ELBO(num_particles=10))
     
     best_val_loss = float('inf')
     stall_cnt = 0
@@ -148,27 +153,45 @@ def plot_history(hist):
 
 def plot_predictions(model, guide, features, rewards, tmean, tstd, window_size, stride=4, n_pred=200):
     model.eval()
-    n_pred = min(n_pred, len(features))  # Bounds check
+    n_pred = min(n_pred, len(features))
     
     with torch.no_grad():
-        pred = Predictive(model, guide=guide, num_samples=1000)
-        samples = pred(features[:n_pred])
-        preds = samples['obs']
+        results = evaluate_with_uncertainty(model, guide, features[:n_pred], n_samples=100)
         
         tstd_val = tstd if isinstance(tstd, (int, float)) else tstd.item()
         tmean_val = tmean if isinstance(tmean, (int, float)) else tmean.item()
-        means = preds.mean(0).numpy() * tstd_val + tmean_val
-        stds = preds.std(0).numpy() * tstd_val
+        
+        means = results['mean'].numpy() * tstd_val + tmean_val
+        epistemic = results['epistemic'].numpy() * tstd_val
+        aleatoric = results['aleatoric'].numpy() * tstd_val
+        total_std = results['std'].numpy() * tstd_val
 
     actual_indices = torch.arange(n_pred) * stride + window_size
     actual_indices = torch.clamp(actual_indices, 0, len(rewards) - 1)
     actual = rewards[actual_indices].numpy()
-    plt.figure(figsize=(12, 4))
-    plt.plot(actual, 'g-', alpha=0.4, label='Actual')
-    plt.plot(means, 'r-', label='Predicted')
-    plt.fill_between(range(len(means)), means - 2*stds, means + 2*stds, alpha=0.2, color='red')
-    plt.legend()
-    plt.grid(True)
+    
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 8))
+    
+    # Main predictions plot
+    ax1.plot(actual, 'g-', alpha=0.6, label='Actual', linewidth=1.5)
+    ax1.plot(means, 'r-', label='Predicted', linewidth=1.5)
+    ax1.fill_between(range(len(means)), means - 2*total_std, means + 2*total_std, 
+                     alpha=0.2, color='red', label='Total Uncertainty (95%)')
+    ax1.fill_between(range(len(means)), means - epistemic, means + epistemic,
+                     alpha=0.3, color='blue', label='Model Uncertainty')
+    ax1.set_title('Predictions with Uncertainty Decomposition')
+    ax1.legend()
+    ax1.grid(True, alpha=0.3)
+    
+    # Uncertainty analysis
+    ax2.plot(epistemic, 'b-', label='Epistemic (Model)', alpha=0.7)
+    ax2.plot(aleatoric, 'm-', label='Aleatoric (Data)', alpha=0.7)
+    ax2.plot(total_std, 'k-', label='Total', alpha=0.8)
+    ax2.set_title('Uncertainty Components')
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
     plt.show()
 
 def train_pipeline(data_path=None):
