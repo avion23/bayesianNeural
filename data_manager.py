@@ -73,11 +73,6 @@ class DataManager:
         _, _, tmean, tstd, _ = self._get_processed_full()
         return features.clone(), targets.clone(), tmean, tstd
 
-# Global instance for evolve.py
-_data_manager: Optional[DataManager] = None
-
+# Factory function for backward compatibility
 def get_data_manager(csv_path: str) -> DataManager:
-    global _data_manager
-    if _data_manager is None or _data_manager.csv_path != csv_path:
-        _data_manager = DataManager(csv_path)
-    return _data_manager
+    return DataManager(csv_path)

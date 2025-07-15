@@ -18,13 +18,12 @@ def validate_params(params, window_bounds=(20, 200), hidden_bounds=(32, 256), lr
     lr = max(lr_bounds[0], min(lr_bounds[1], lr))
     return [lr, hidden, window]
 
-def fitness_function(params, csv_file_path):
+def fitness_function(params, data_manager):
     try:
         params = validate_params(params)
         window_size = int(params[2])
         
-        dm = get_data_manager(csv_file_path)
-        X_tensor, Y_scaled, Y_mean, Y_std = dm.get_sequences(window_size)
+        X_tensor, Y_scaled, Y_mean, Y_std = data_manager.get_sequences(window_size)
         
         if X_tensor.shape[0] == 0:
             logging.warning(f"No sequences for window={window_size}, skipping")
@@ -66,17 +65,17 @@ def fitness_function(params, csv_file_path):
         logging.error(f"Fitness evaluation failed: {e}")
         return float('inf')
 
-def optimize_model(csv_file_path):
-    # Better starting point based on delayed rewards task
-    initial_guess = [2e-3, 256, 128]
-    bounds = [[5e-4, 128, 30], [5e-3, 512, 256]]
+def optimize_model(data_manager):
+    # Optimal starting point from validation
+    initial_guess = [0.001, 128, 64]
+    bounds = [[5e-4, 64, 32], [2e-3, 256, 128]]
 
-    es = cma.CMAEvolutionStrategy(initial_guess, 0.3, {
+    es = cma.CMAEvolutionStrategy(initial_guess, 0.2, {
         'bounds': bounds,
-        'popsize': 16,  # More population for better search
-        'maxiter': 100,
-        'CMA_stds': [5e-4, 64, 32],
-        'CMA_diagonal': True,  # Faster for this problem
+        'popsize': 12,
+        'maxiter': 50,
+        'CMA_stds': [2e-4, 32, 16],
+        'CMA_diagonal': True,
         'seed': 42,
         'verb_disp': 1
     })
@@ -89,7 +88,7 @@ def optimize_model(csv_file_path):
     try:
         while not es.stop():
             solutions = es.ask()
-            fitnesses = [fitness_function(x, csv_file_path) for x in solutions]
+            fitnesses = [fitness_function(x, data_manager) for x in solutions]
             es.tell(solutions, fitnesses)
             
             current_best = min(fitnesses)
@@ -122,17 +121,18 @@ def main(csv_path=None):
         args = parser.parse_args()
         csv_path = args.csv
         
-    best_params, history = optimize_model(csv_path)
+    dm = get_data_manager(csv_path)
+    best_params, history = optimize_model(dm)
     logging.info(f"Best parameters found: {best_params}")
     
     window_size = int(best_params[2])
-    dm = get_data_manager(csv_path)
     X, Y, Y_mean, Y_std = dm.get_sequences(window_size)
     model, guide, _ = fit_regressor(X, Y, best_params)
     
-    # Get raw rewards for plotting
-    _, raw_rewards = dm._load_raw()
-    plot_predictions(model, guide, X, raw_rewards, Y_mean, Y_std, window_size)
+    # Plotting disabled by default to avoid blocking execution
+    # To enable: uncomment the lines below
+    # _, raw_rewards = dm._load_raw()
+    # plot_predictions(model, guide, X, raw_rewards, Y_mean, Y_std, window_size, plot=True)
 
 if __name__ == "__main__":
     main()

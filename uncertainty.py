@@ -1,55 +1,51 @@
+"""
+Simple uncertainty evaluation - just the basics
+No complex metrics, just MSE, standard deviation, and basic uncertainty
+"""
 import torch
-import pyro
 from pyro.infer import Predictive
 
 def evaluate_with_uncertainty(model, guide, features, n_samples=100):
-    """Get proper predictive uncertainty from BNN"""
+    """Simple uncertainty evaluation"""
     model.eval()
     guide.eval()
     
-    predictive = Predictive(model, guide=guide, 
-                          num_samples=n_samples,
-                          return_sites=["obs"])
+    predictive = Predictive(model, guide=guide, num_samples=n_samples)
     
     with torch.no_grad():
         samples = predictive(features)
-        
-    predictions = samples["obs"]
     
-    # Epistemic uncertainty (model uncertainty)
-    epistemic = predictions.var(dim=0)
+    predictions = samples["obs"]  # (n_samples, n_points)
     
-    # Aleatoric uncertainty (data noise) - from model's scale
-    dist = model(features)
-    aleatoric = dist.scale.mean(0)
+    # Basic statistics
+    mean_pred = predictions.mean(0)
+    std_pred = predictions.std(0)
     
-    # Total predictive uncertainty
-    total_uncertainty = epistemic + aleatoric**2
+    # Get model's inherent uncertainty
+    with torch.no_grad():
+        dist = model(features)
+        model_uncertainty = dist.scale.mean(0)
     
     return {
-        'mean': predictions.mean(0),
-        'std': total_uncertainty.sqrt(),
-        'epistemic': epistemic.sqrt(),
-        'aleatoric': aleatoric
+        'mean': mean_pred,
+        'std': std_pred,
+        'model_uncertainty': model_uncertainty,
+        'samples': predictions
     }
 
-def compute_calibration_error(results, targets, n_bins=10):
-    """Compute reliability diagram and ECE"""
-    confidences = 1.0 / (1.0 + results['std'])
-    errors = torch.abs(results['mean'] - targets)
+def simple_metrics(predictions, targets):
+    """Basic evaluation metrics"""
+    mse = torch.nn.MSELoss()(predictions['mean'], targets).item()
+    mae = torch.nn.L1Loss()(predictions['mean'], targets).item()
     
-    bin_boundaries = torch.linspace(0, 1, n_bins + 1)
-    bin_lowers = bin_boundaries[:-1]
-    bin_uppers = bin_boundaries[1:]
+    # Directional accuracy
+    pred_direction = torch.sign(predictions['mean'])
+    target_direction = torch.sign(targets)
+    directional_acc = (pred_direction == target_direction).float().mean().item()
     
-    ece = 0
-    for bin_lower, bin_upper in zip(bin_lowers, bin_uppers):
-        in_bin = (confidences > bin_lower) & (confidences <= bin_upper)
-        prop_in_bin = in_bin.float().mean()
-        
-        if prop_in_bin > 0:
-            accuracy_in_bin = (errors[in_bin] < results['std'][in_bin]).float().mean()
-            avg_confidence_in_bin = confidences[in_bin].mean()
-            ece += torch.abs(avg_confidence_in_bin - accuracy_in_bin) * prop_in_bin
-            
-    return ece.item()
+    return {
+        'mse': mse,
+        'mae': mae,
+        'directional_accuracy': directional_acc,
+        'mean_uncertainty': predictions['std'].mean().item()
+    }
