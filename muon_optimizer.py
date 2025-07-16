@@ -99,6 +99,9 @@ class MuonWithAuxAdam(Optimizer):
         adam_beta2=0.999,
         adam_eps=1e-8,
         weight_decay=0.0,
+        # Clipping and LR decay
+        clip_norm=1.0,
+        lrd=0.0,
     ):
         defaults = dict(
             lr=lr,
@@ -110,6 +113,8 @@ class MuonWithAuxAdam(Optimizer):
             adam_beta2=adam_beta2,
             adam_eps=adam_eps,
             weight_decay=weight_decay,
+            clip_norm=clip_norm,
+            lrd=lrd,
         )
         super().__init__(params, defaults)
 
@@ -162,7 +167,13 @@ class MuonWithAuxAdam(Optimizer):
 
                     # Orthogonalize the update
                     d_p = zeropower_via_newtonschulz5(d_p, steps=group['orthog_steps'])
-                    p.data.add_(d_p, alpha=-group['lr'])
+                    
+                    # Apply learning rate decay
+                    lr = group['lr']
+                    if group['lrd'] != 0:
+                        lr *= math.exp(group['lrd'] * state['step'])
+                    
+                    p.data.add_(d_p, alpha=-lr)
                 else:
                     # Adam optimization for 1D parameters
                     exp_avg, exp_avg_sq = state['exp_avg'], state['exp_avg_sq']
@@ -179,6 +190,10 @@ class MuonWithAuxAdam(Optimizer):
 
                     denom = corrected_exp_avg_sq.sqrt().add_(group['adam_eps'])
                     step_size = group['lr']
+                    
+                    # Apply learning rate decay
+                    if group['lrd'] != 0:
+                        step_size *= math.exp(group['lrd'] * state['step'])
 
                     p.data.addcdiv_(corrected_exp_avg, denom, value=-step_size)
 

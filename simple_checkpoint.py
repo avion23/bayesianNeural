@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 import pyro
 from pyro.infer import Predictive
-from train_scalable import ScalableTemporalBNN, TemporalSequenceDataset
+from train_single_pass import SinglePassBNN, SinglePassDataset
 from pyro.infer.autoguide import AutoDiagonalNormal
 import argparse
 import os
@@ -28,7 +28,7 @@ def save_simple_checkpoint(model, guide, history, suffix="final"):
         'guide_params': guide_params,
         'model_config': {
             'hidden_size': model.hidden_size,
-            'dropout_rate': model.dropout_rate,
+            'window_size': getattr(model, 'window_size', 512),
         },
         'history': history,
         'timestamp': timestamp
@@ -42,11 +42,13 @@ def load_simple_checkpoint(checkpoint_path):
     """Load model from simple checkpoint"""
     checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
     
-    # Recreate model
+    # Recreate model - handle both old and new formats
     config = checkpoint['model_config']
-    model = ScalableTemporalBNN(
-        hidden_size=config['hidden_size'],
-        dropout_rate=config['dropout_rate']
+    
+    # Create SinglePassBNN model
+    model = SinglePassBNN(
+        window_size=config.get('window_size', 512),
+        hidden_size=config['hidden_size']
     )
     
     # Recreate guide
@@ -75,7 +77,7 @@ def quick_inference(checkpoint_path, csv_path, window=64, stride=16, num_samples
     prices = torch.tensor(data['midprice'].values[-10000:], dtype=torch.float32)  # Last 10K points
     rewards = torch.tensor(data['reward'].values[-10000:], dtype=torch.float32)
     
-    dataset = TemporalSequenceDataset(prices, rewards, window, stride)
+    dataset = SinglePassDataset(prices, rewards, window, stride)
     print(f"Generated {len(dataset)} sequences")
     
     # Get last 20 sequences

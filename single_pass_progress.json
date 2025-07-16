@@ -1,0 +1,26 @@
+{
+  "config": {
+    "window_size": 1024,
+    "hidden_size": 512,
+    "lr": 0.002,
+    "stride": 4,
+    "batch_size": 1024,
+    "total_batches": 1611,
+    "total_samples": 1648870,
+    "dataset_size": 6596504,
+    "total_params": 1037860
+  },
+  "batches": [
+    {
+      "batch": 0,
+      "loss": 784456.1729398072,
+      "elapsed_time": 18.262887001037598,
+      "dataset_progress": 0.06207324643078833,
+      "timestamp": "2025-07-16T18:55:14.258022"
+    }
+  ],
+  "start_time": "2025-07-16T18:54:55.995126",
+  "end_time": null,
+  "total_batches": 0,
+  "current_batch": 0
+}

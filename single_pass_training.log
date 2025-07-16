@@ -1,0 +1,127 @@
+2025-07-15 23:28:17,584 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 23:28:22,474 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-15 23:28:22,477 | INFO | Price range: [-1.000, 1.000]
+2025-07-15 23:28:22,479 | INFO | Volume range: [-0.851, 1.000]
+2025-07-15 23:28:22,480 | INFO | Starting single-pass training...
+2025-07-15 23:28:22,826 | INFO | Model parameters: 415,144
+2025-07-15 23:28:22,826 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.0005, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 415144}
+2025-07-15 23:28:27,510 | INFO |   Batch 0: loss=8.18e+05, progress=0.1%, time=4.7s
+2025-07-15 23:32:07,798 | INFO |   Batch 50: loss=8.04e+05, progress=3.2%, time=225.0s
+2025-07-15 23:35:50,431 | INFO |   Batch 100: loss=7.88e+05, progress=6.3%, time=447.6s
+2025-07-15 23:39:35,686 | INFO |   Batch 150: loss=7.75e+05, progress=9.4%, time=672.9s
+2025-07-15 23:43:15,261 | INFO |   Batch 200: loss=7.60e+05, progress=12.5%, time=892.4s
+2025-07-15 23:46:52,534 | INFO |   Batch 250: loss=7.47e+05, progress=15.6%, time=1109.7s
+2025-07-15 23:50:33,071 | INFO |   Batch 300: loss=7.29e+05, progress=18.7%, time=1330.2s
+2025-07-15 23:54:14,706 | INFO |   Batch 350: loss=7.19e+05, progress=21.8%, time=1551.9s
+2025-07-15 23:57:55,641 | INFO |   Batch 400: loss=7.01e+05, progress=24.9%, time=1772.8s
+2025-07-16 00:01:38,280 | INFO |   Batch 450: loss=6.90e+05, progress=28.0%, time=1995.5s
+2025-07-16 00:05:21,309 | INFO |   Batch 500: loss=6.79e+05, progress=31.1%, time=2218.5s
+2025-07-16 00:09:01,723 | INFO |   Batch 550: loss=6.61e+05, progress=34.2%, time=2438.9s
+2025-07-16 00:12:41,307 | INFO |   Batch 600: loss=6.48e+05, progress=37.3%, time=2658.5s
+2025-07-16 00:16:21,445 | INFO |   Batch 650: loss=6.37e+05, progress=40.4%, time=2878.6s
+2025-07-16 00:20:01,197 | INFO |   Batch 700: loss=6.23e+05, progress=43.5%, time=3098.4s
+2025-07-16 00:23:41,214 | INFO |   Batch 750: loss=6.10e+05, progress=46.6%, time=3318.4s
+2025-07-16 00:27:21,088 | INFO |   Batch 800: loss=5.97e+05, progress=49.7%, time=3538.3s
+2025-07-16 00:31:01,036 | INFO |   Batch 850: loss=5.85e+05, progress=52.8%, time=3758.2s
+2025-07-16 00:34:41,274 | INFO |   Batch 900: loss=5.75e+05, progress=55.9%, time=3978.4s
+2025-07-16 00:38:22,457 | INFO |   Batch 950: loss=5.63e+05, progress=59.0%, time=4199.6s
+2025-07-16 00:42:02,321 | INFO |   Batch 1000: loss=5.49e+05, progress=62.1%, time=4419.5s
+2025-07-16 00:45:41,593 | INFO |   Batch 1050: loss=5.38e+05, progress=65.2%, time=4638.8s
+2025-07-16 00:49:20,867 | INFO |   Batch 1100: loss=5.28e+05, progress=68.3%, time=4858.0s
+2025-07-16 00:53:00,158 | INFO |   Batch 1150: loss=5.16e+05, progress=71.4%, time=5077.3s
+2025-07-16 00:56:39,131 | INFO |   Batch 1200: loss=5.05e+05, progress=74.5%, time=5296.3s
+2025-07-16 01:00:18,790 | INFO |   Batch 1250: loss=4.95e+05, progress=77.7%, time=5516.0s
+2025-07-16 01:03:59,417 | INFO |   Batch 1300: loss=4.84e+05, progress=80.8%, time=5736.6s
+2025-07-16 01:07:39,077 | INFO |   Batch 1350: loss=4.69e+05, progress=83.9%, time=5956.3s
+2025-07-16 01:11:18,545 | INFO |   Batch 1400: loss=4.60e+05, progress=87.0%, time=6175.7s
+2025-07-16 01:14:57,693 | INFO |   Batch 1450: loss=4.52e+05, progress=90.1%, time=6394.9s
+2025-07-16 01:18:36,914 | INFO |   Batch 1500: loss=4.41e+05, progress=93.2%, time=6614.1s
+2025-07-16 01:22:16,285 | INFO |   Batch 1550: loss=4.30e+05, progress=96.3%, time=6833.5s
+2025-07-16 01:25:55,220 | INFO |   Batch 1600: loss=4.24e+05, progress=99.4%, time=7052.4s
+2025-07-16 01:26:35,735 | INFO | Single-pass training completed in 7092.9s
+2025-07-16 01:26:35,736 | INFO | Final loss: 4.20e+05
+2025-07-16 01:26:35,736 | INFO | Total improvement: 48.6%
+2025-07-16 09:21:56,785 | INFO | Loaded 6596504 data points from btc_training_fixed.csv
+2025-07-16 09:21:56,787 | ERROR | Failed to load model: [Errno 2] No such file or directory: 'single_pass_simple_checkpoint.pkl'
+2025-07-16 09:21:56,787 | ERROR | Failed to create inference engine: [Errno 2] No such file or directory: 'single_pass_simple_checkpoint.pkl'
+2025-07-16 09:33:19,663 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 09:33:24,614 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 09:33:24,620 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 09:33:24,621 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 09:33:24,623 | INFO | Starting single-pass training...
+2025-07-16 09:33:25,010 | INFO | Model parameters: 415,144
+2025-07-16 09:33:25,011 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.01, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 415144}
+2025-07-16 09:33:29,791 | INFO |   Batch 0: loss=8.19e+05, progress=0.1%, time=4.8s
+2025-07-16 09:37:05,043 | INFO |   Batch 50: loss=6.48e+05, progress=3.2%, time=220.0s
+2025-07-16 09:40:42,578 | INFO |   Batch 100: loss=4.77e+05, progress=6.3%, time=437.6s
+2025-07-16 09:56:52,507 | INFO |   Batch 150: loss=3.48e+05, progress=9.4%, time=1407.5s
+2025-07-16 12:05:07,566 | INFO |   Batch 200: loss=2.51e+05, progress=12.5%, time=9102.6s
+2025-07-16 12:24:48,900 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 12:24:53,778 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 12:24:53,781 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 12:24:53,783 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 12:24:53,784 | INFO | Starting single-pass training...
+2025-07-16 12:24:54,128 | INFO | Model parameters: 415,144
+2025-07-16 12:24:54,128 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.01, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 415144}
+2025-07-16 12:24:58,789 | INFO |   Batch 0: loss=8.18e+05, progress=0.1%, time=4.7s
+2025-07-16 12:25:24,551 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 12:25:29,452 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 12:25:29,455 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 12:25:29,457 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 12:25:29,459 | INFO | Starting single-pass training...
+2025-07-16 12:25:29,815 | INFO | Model parameters: 415,144
+2025-07-16 12:25:29,815 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.01, 'stride': 4, 'batch_size': 2048, 'total_batches': 806, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 415144}
+2025-07-16 12:25:38,457 | INFO |   Batch 0: loss=8.19e+05, progress=0.1%, time=8.6s
+2025-07-16 12:31:00,925 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 12:31:05,916 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 12:31:05,918 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 12:31:05,919 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 12:31:05,921 | INFO | Starting single-pass training...
+2025-07-16 12:31:08,949 | INFO | Model parameters: 415,144
+2025-07-16 12:31:08,949 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.01, 'stride': 4, 'batch_size': 2048, 'total_batches': 806, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 415144}
+2025-07-16 12:31:19,972 | INFO |   Batch 0: loss=8.20e+05, progress=0.1%, time=11.0s
+2025-07-16 12:38:10,927 | INFO |   Batch 50: loss=6.61e+05, progress=6.3%, time=422.0s
+2025-07-16 13:25:39,214 | INFO |   Batch 100: loss=5.10e+05, progress=12.5%, time=3270.3s
+2025-07-16 13:28:44,961 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 13:28:49,814 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 13:28:49,817 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 13:28:49,818 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 13:28:49,820 | INFO | Starting single-pass training...
+2025-07-16 13:29:02,707 | INFO | Model parameters: 415,144
+2025-07-16 13:29:02,707 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.01, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 415144}
+2025-07-16 13:29:25,349 | INFO |   Batch 0: loss=8.19e+05, progress=0.1%, time=22.6s
+2025-07-16 13:43:55,111 | INFO |   Batch 50: loss=5.60e+05, progress=3.2%, time=892.4s
+2025-07-16 13:58:37,775 | INFO |   Batch 100: loss=3.46e+05, progress=6.3%, time=1775.1s
+2025-07-16 14:13:17,122 | INFO |   Batch 150: loss=2.07e+05, progress=9.4%, time=2654.4s
+2025-07-16 14:28:01,148 | INFO |   Batch 200: loss=1.25e+05, progress=12.5%, time=3538.4s
+2025-07-16 14:42:51,606 | INFO |   Batch 250: loss=7.84e+04, progress=15.6%, time=4428.9s
+2025-07-16 14:57:44,303 | INFO |   Batch 300: loss=5.34e+04, progress=18.7%, time=5321.6s
+2025-07-16 15:12:34,954 | INFO |   Batch 350: loss=3.97e+04, progress=21.8%, time=6212.2s
+2025-07-16 15:27:21,551 | INFO |   Batch 400: loss=3.26e+04, progress=24.9%, time=7098.8s
+2025-07-16 15:42:07,141 | INFO |   Batch 450: loss=2.75e+04, progress=28.0%, time=7984.4s
+2025-07-16 15:56:52,220 | INFO |   Batch 500: loss=2.56e+04, progress=31.1%, time=8869.5s
+2025-07-16 16:11:52,545 | INFO |   Batch 550: loss=2.36e+04, progress=34.2%, time=9769.8s
+2025-07-16 16:26:46,417 | INFO |   Batch 600: loss=2.34e+04, progress=37.3%, time=10663.7s
+2025-07-16 17:00:16,484 | INFO |   Batch 650: loss=2.29e+04, progress=40.4%, time=12673.8s
+2025-07-16 17:15:26,211 | INFO |   Batch 700: loss=2.16e+04, progress=43.5%, time=13583.5s
+2025-07-16 17:30:12,249 | INFO |   Batch 750: loss=2.23e+04, progress=46.6%, time=14469.5s
+2025-07-16 17:45:13,178 | INFO |   Batch 800: loss=2.17e+04, progress=49.7%, time=15370.5s
+2025-07-16 18:00:07,989 | INFO |   Batch 850: loss=2.16e+04, progress=52.8%, time=16265.3s
+2025-07-16 18:15:06,564 | INFO |   Batch 900: loss=2.18e+04, progress=55.9%, time=17163.9s
+2025-07-16 18:30:04,953 | INFO |   Batch 950: loss=2.18e+04, progress=59.0%, time=18062.2s
+2025-07-16 18:40:22,852 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 18:40:27,698 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 18:40:27,699 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 18:40:27,701 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 18:40:27,702 | INFO | Starting single-pass training...
+2025-07-16 18:40:32,884 | INFO | Model parameters: 4,566,584
+2025-07-16 18:40:32,885 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.002, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 4566584}
+2025-07-16 18:40:51,556 | INFO |   Batch 0: loss=8.63e+05, progress=0.1%, time=18.7s
+2025-07-16 18:54:46,131 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 18:54:50,930 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 18:54:50,932 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 18:54:50,933 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 18:54:50,935 | INFO | Starting single-pass training...
+2025-07-16 18:54:55,994 | INFO | Model parameters: 1,037,860
+2025-07-16 18:54:55,995 | INFO | Single-pass config: {'window_size': 1024, 'hidden_size': 512, 'lr': 0.002, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 1037860}
+2025-07-16 18:55:14,258 | INFO |   Batch 0: loss=7.84e+05, progress=0.1%, time=18.3s

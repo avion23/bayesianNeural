@@ -1,0 +1,495 @@
+2025-07-15 22:46:01,954 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 22:46:06,679 | INFO | Using 101485 records for dataset
+2025-07-15 22:46:06,685 | INFO | Dataset created: 25,115 samples
+2025-07-15 22:46:06,689 | INFO | Price range: [-1.000, 1.000]
+2025-07-15 22:46:06,689 | INFO | Volume range: [-0.592, 1.000]
+2025-07-15 22:46:06,696 | INFO | Starting instrumented training...
+2025-07-15 22:46:07,065 | INFO | Model parameters: 364,548
+2025-07-15 22:46:07,065 | INFO | Training config: {'window_size': 1024, 'hidden_size': 512, 'dropout_rate': 0.1, 'lr': 0.0005, 'epochs': 10, 'batch_size': 128, 'train_batches': 157, 'val_batches': 40, 'total_samples': 25115, 'total_params': 364548}
+2025-07-15 22:46:07,065 | INFO | Starting epoch 0
+2025-07-15 22:46:07,710 | INFO |   Batch 0: loss=8.37e+05, avg_time=0.64s
+2025-07-15 22:46:09,870 | INFO |   Batch 10: loss=8.38e+05, avg_time=1.84s
+2025-07-15 22:46:11,971 | INFO |   Batch 20: loss=8.33e+05, avg_time=3.96s
+2025-07-15 22:46:14,079 | INFO |   Batch 30: loss=8.30e+05, avg_time=6.06s
+2025-07-15 22:46:16,183 | INFO |   Batch 40: loss=8.27e+05, avg_time=8.16s
+2025-07-15 22:46:18,310 | INFO |   Batch 50: loss=8.24e+05, avg_time=10.29s
+2025-07-15 22:46:20,455 | INFO |   Batch 60: loss=8.21e+05, avg_time=12.41s
+2025-07-15 22:46:22,634 | INFO |   Batch 70: loss=8.20e+05, avg_time=14.60s
+2025-07-15 22:46:24,780 | INFO |   Batch 80: loss=8.14e+05, avg_time=16.74s
+2025-07-15 22:46:26,989 | INFO |   Batch 90: loss=8.08e+05, avg_time=18.94s
+2025-07-15 22:46:29,255 | INFO |   Batch 100: loss=8.05e+05, avg_time=21.16s
+2025-07-15 22:46:31,648 | INFO |   Batch 110: loss=8.03e+05, avg_time=23.44s
+2025-07-15 22:46:34,310 | INFO |   Batch 120: loss=8.00e+05, avg_time=26.12s
+2025-07-15 22:46:36,714 | INFO |   Batch 130: loss=7.97e+05, avg_time=28.54s
+2025-07-15 22:46:39,110 | INFO |   Batch 140: loss=7.95e+05, avg_time=30.94s
+2025-07-15 22:46:41,267 | INFO |   Batch 150: loss=7.92e+05, avg_time=33.25s
+2025-07-15 22:46:42,839 | INFO |   Batch 0: loss=7.88e+05, avg_time=34.76s
+2025-07-15 22:46:44,909 | INFO |   Batch 10: loss=7.88e+05, avg_time=36.91s
+2025-07-15 22:46:47,260 | INFO |   Batch 20: loss=7.92e+05, avg_time=39.10s
+2025-07-15 22:46:49,469 | INFO |   Batch 30: loss=7.90e+05, avg_time=41.44s
+2025-07-15 22:46:51,302 | INFO | Epoch 0 complete: train=8.14e+05, val=7.89e+05, time=44.2s, improvement=0.0%
+2025-07-15 22:46:51,303 | INFO | Starting epoch 1
+2025-07-15 22:46:51,542 | INFO |   Batch 0: loss=7.91e+05, avg_time=0.24s
+2025-07-15 22:46:53,809 | INFO |   Batch 10: loss=7.83e+05, avg_time=1.49s
+2025-07-15 22:46:56,054 | INFO |   Batch 20: loss=7.83e+05, avg_time=3.73s
+2025-07-15 22:46:58,246 | INFO |   Batch 30: loss=7.78e+05, avg_time=5.95s
+2025-07-15 22:47:00,412 | INFO |   Batch 40: loss=7.75e+05, avg_time=8.12s
+2025-07-15 22:47:02,948 | INFO |   Batch 50: loss=7.76e+05, avg_time=10.48s
+2025-07-15 22:47:05,191 | INFO |   Batch 60: loss=7.72e+05, avg_time=12.89s
+2025-07-15 22:47:07,348 | INFO |   Batch 70: loss=7.68e+05, avg_time=15.05s
+2025-07-15 22:47:09,584 | INFO |   Batch 80: loss=7.66e+05, avg_time=17.30s
+2025-07-15 22:47:12,296 | INFO |   Batch 90: loss=7.66e+05, avg_time=19.76s
+2025-07-15 22:47:14,850 | INFO |   Batch 100: loss=7.60e+05, avg_time=22.46s
+2025-07-15 22:47:17,427 | INFO |   Batch 110: loss=7.57e+05, avg_time=24.93s
+2025-07-15 22:47:19,768 | INFO |   Batch 120: loss=7.51e+05, avg_time=27.47s
+2025-07-15 22:47:21,932 | INFO |   Batch 130: loss=7.48e+05, avg_time=29.68s
+2025-07-15 22:47:24,049 | INFO |   Batch 140: loss=7.48e+05, avg_time=31.79s
+2025-07-15 22:47:26,194 | INFO |   Batch 150: loss=7.42e+05, avg_time=33.95s
+2025-07-15 22:47:27,719 | INFO |   Batch 0: loss=7.40e+05, avg_time=35.44s
+2025-07-15 22:47:29,805 | INFO |   Batch 10: loss=7.42e+05, avg_time=37.55s
+2025-07-15 22:47:31,931 | INFO |   Batch 20: loss=7.40e+05, avg_time=39.67s
+2025-07-15 22:47:33,998 | INFO |   Batch 30: loss=7.42e+05, avg_time=41.76s
+2025-07-15 22:47:35,708 | INFO | Epoch 1 complete: train=7.65e+05, val=7.41e+05, time=44.4s, improvement=6.0%
+2025-07-15 22:47:35,711 | INFO | Starting epoch 2
+2025-07-15 22:47:35,946 | INFO |   Batch 0: loss=7.40e+05, avg_time=0.23s
+2025-07-15 22:47:38,277 | INFO |   Batch 10: loss=7.39e+05, avg_time=1.52s
+2025-07-15 22:47:40,463 | INFO |   Batch 20: loss=7.33e+05, avg_time=3.77s
+2025-07-15 22:47:42,753 | INFO |   Batch 30: loss=7.33e+05, avg_time=6.04s
+2025-07-15 22:47:45,006 | INFO |   Batch 40: loss=7.31e+05, avg_time=8.27s
+2025-07-15 22:47:47,279 | INFO |   Batch 50: loss=7.25e+05, avg_time=10.57s
+2025-07-15 22:47:49,395 | INFO |   Batch 60: loss=7.24e+05, avg_time=12.73s
+2025-07-15 22:47:51,507 | INFO |   Batch 70: loss=7.23e+05, avg_time=14.84s
+2025-07-15 22:47:53,548 | INFO |   Batch 80: loss=7.18e+05, avg_time=16.91s
+2025-07-15 22:47:55,599 | INFO |   Batch 90: loss=7.15e+05, avg_time=18.97s
+2025-07-15 22:47:57,609 | INFO |   Batch 100: loss=7.11e+05, avg_time=21.00s
+2025-07-15 22:47:59,629 | INFO |   Batch 110: loss=7.10e+05, avg_time=23.01s
+2025-07-15 22:48:15,429 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 22:48:19,899 | INFO | Using 10010 records for dataset
+2025-07-15 22:48:19,900 | INFO | Dataset created: 2,438 samples
+2025-07-15 22:48:19,900 | INFO | Price range: [-1.000, 1.000]
+2025-07-15 22:48:19,900 | INFO | Volume range: [-0.600, 1.000]
+2025-07-15 22:48:19,901 | INFO | Starting instrumented training...
+2025-07-15 22:48:20,125 | INFO | Model parameters: 43,140
+2025-07-15 22:48:20,125 | INFO | Training config: {'window_size': 256, 'hidden_size': 128, 'dropout_rate': 0.1, 'lr': 0.0005, 'epochs': 3, 'batch_size': 128, 'train_batches': 16, 'val_batches': 4, 'total_samples': 2438, 'total_params': 43140}
+2025-07-15 22:48:20,125 | INFO | Starting epoch 0
+2025-07-15 22:48:20,560 | INFO |   Batch 0: loss=9.90e+04, avg_time=0.44s
+2025-07-15 22:48:21,132 | INFO |   Batch 10: loss=9.86e+04, avg_time=0.75s
+2025-07-15 22:48:21,441 | INFO |   Batch 0: loss=9.80e+04, avg_time=1.09s
+2025-07-15 22:48:21,585 | INFO | Epoch 0 complete: train=9.89e+04, val=9.83e+04, time=1.5s, improvement=0.0%
+2025-07-15 22:48:21,585 | INFO | Starting epoch 1
+2025-07-15 22:48:21,642 | INFO |   Batch 0: loss=9.90e+04, avg_time=0.06s
+2025-07-15 22:48:22,197 | INFO |   Batch 10: loss=9.83e+04, avg_time=0.36s
+2025-07-15 22:48:22,481 | INFO |   Batch 0: loss=9.91e+04, avg_time=0.68s
+2025-07-15 22:48:22,618 | INFO | Epoch 1 complete: train=9.85e+04, val=9.85e+04, time=1.0s, improvement=0.4%
+2025-07-15 22:48:22,619 | INFO | Starting epoch 2
+2025-07-15 22:48:22,673 | INFO |   Batch 0: loss=9.76e+04, avg_time=0.05s
+2025-07-15 22:48:23,236 | INFO |   Batch 10: loss=9.72e+04, avg_time=0.36s
+2025-07-15 22:48:23,522 | INFO |   Batch 0: loss=9.77e+04, avg_time=0.69s
+2025-07-15 22:48:23,661 | INFO | Epoch 2 complete: train=9.77e+04, val=9.74e+04, time=1.0s, improvement=0.8%
+2025-07-15 22:48:23,666 | INFO | Training completed. Results saved to training_progress.json
+2025-07-15 22:48:24,265 | INFO | Training progress plot saved to training_progress.png
+2025-07-15 22:48:24,265 | INFO | Training completed successfully!
+2025-07-15 22:51:02,058 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 22:52:32,593 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 22:52:37,063 | INFO | Using 101485 records for dataset
+2025-07-15 22:52:37,066 | INFO | Dataset created: 25,115 samples
+2025-07-15 22:52:37,066 | INFO | Price range: [-1.000, 1.000]
+2025-07-15 22:52:37,067 | INFO | Volume range: [-0.592, 1.000]
+2025-07-15 22:52:37,069 | INFO | Starting instrumented training...
+2025-07-15 22:52:37,338 | INFO | Model parameters: 364,548
+2025-07-15 22:52:37,338 | INFO | Training config: {'window_size': 1024, 'hidden_size': 512, 'dropout_rate': 0.1, 'lr': 0.0005, 'epochs': 10, 'batch_size': 128, 'train_batches': 157, 'val_batches': 40, 'total_samples': 25115, 'total_params': 364548}
+2025-07-15 22:52:37,338 | INFO | Starting epoch 0
+2025-07-15 22:52:37,876 | INFO |   Batch 0: loss=8.38e+05, avg_time=0.54s
+2025-07-15 22:52:39,947 | INFO |   Batch 10: loss=8.34e+05, avg_time=1.66s
+2025-07-15 22:52:42,042 | INFO |   Batch 20: loss=8.33e+05, avg_time=3.79s
+2025-07-15 22:52:44,103 | INFO |   Batch 30: loss=8.30e+05, avg_time=5.84s
+2025-07-15 22:52:46,131 | INFO |   Batch 40: loss=8.27e+05, avg_time=7.88s
+2025-07-15 22:52:48,195 | INFO |   Batch 50: loss=8.23e+05, avg_time=9.93s
+2025-07-15 22:52:50,257 | INFO |   Batch 60: loss=8.22e+05, avg_time=11.99s
+2025-07-15 22:52:52,334 | INFO |   Batch 70: loss=8.20e+05, avg_time=14.06s
+2025-07-15 22:52:54,394 | INFO |   Batch 80: loss=8.14e+05, avg_time=16.13s
+2025-07-15 22:52:56,447 | INFO |   Batch 90: loss=8.11e+05, avg_time=18.19s
+2025-07-15 22:52:58,464 | INFO |   Batch 100: loss=8.06e+05, avg_time=20.22s
+2025-07-15 22:53:00,533 | INFO |   Batch 110: loss=8.07e+05, avg_time=22.25s
+2025-07-15 22:53:02,600 | INFO |   Batch 120: loss=8.04e+05, avg_time=24.34s
+2025-07-15 22:53:04,653 | INFO |   Batch 130: loss=7.98e+05, avg_time=26.41s
+2025-07-15 22:53:06,786 | INFO |   Batch 140: loss=7.95e+05, avg_time=28.48s
+2025-07-15 22:53:08,891 | INFO |   Batch 150: loss=7.91e+05, avg_time=30.61s
+2025-07-15 22:53:10,332 | INFO |   Batch 0: loss=7.90e+05, avg_time=32.08s
+2025-07-15 22:53:12,375 | INFO |   Batch 10: loss=7.89e+05, avg_time=34.11s
+2025-07-15 22:53:14,319 | INFO |   Batch 20: loss=7.90e+05, avg_time=36.12s
+2025-07-15 22:53:16,550 | INFO |   Batch 30: loss=7.91e+05, avg_time=38.18s
+2025-07-15 22:53:18,409 | INFO | Epoch 0 complete: train=8.14e+05, val=7.89e+05, time=41.1s, improvement=0.0%
+2025-07-15 22:53:18,411 | INFO | Starting epoch 1
+2025-07-15 22:53:18,658 | INFO |   Batch 0: loss=7.92e+05, avg_time=0.25s
+2025-07-15 22:53:21,370 | INFO |   Batch 10: loss=7.85e+05, avg_time=1.87s
+2025-07-15 22:53:23,491 | INFO |   Batch 20: loss=7.83e+05, avg_time=4.11s
+2025-07-15 22:53:25,674 | INFO |   Batch 30: loss=7.83e+05, avg_time=6.28s
+2025-07-15 22:53:28,140 | INFO |   Batch 40: loss=7.75e+05, avg_time=8.52s
+2025-07-15 22:53:30,505 | INFO |   Batch 50: loss=7.77e+05, avg_time=11.09s
+2025-07-15 22:53:32,801 | INFO |   Batch 60: loss=7.72e+05, avg_time=13.37s
+2025-07-15 22:53:35,051 | INFO |   Batch 70: loss=7.68e+05, avg_time=15.62s
+2025-07-15 22:53:37,405 | INFO |   Batch 80: loss=7.65e+05, avg_time=17.94s
+2025-07-15 22:53:39,800 | INFO |   Batch 90: loss=7.60e+05, avg_time=20.34s
+2025-07-15 22:53:42,133 | INFO |   Batch 100: loss=7.57e+05, avg_time=22.70s
+2025-07-15 22:53:44,406 | INFO |   Batch 110: loss=7.56e+05, avg_time=24.97s
+2025-07-15 22:53:46,693 | INFO |   Batch 120: loss=7.51e+05, avg_time=27.27s
+2025-07-15 22:53:48,894 | INFO |   Batch 130: loss=7.47e+05, avg_time=29.48s
+2025-07-15 22:53:51,393 | INFO |   Batch 140: loss=7.45e+05, avg_time=31.85s
+2025-07-15 22:53:53,794 | INFO |   Batch 150: loss=7.42e+05, avg_time=34.30s
+2025-07-15 22:53:55,317 | INFO |   Batch 0: loss=7.43e+05, avg_time=35.94s
+2025-07-15 22:53:57,332 | INFO |   Batch 10: loss=7.40e+05, avg_time=38.00s
+2025-07-15 22:53:59,316 | INFO |   Batch 20: loss=7.40e+05, avg_time=40.01s
+2025-07-15 22:54:01,364 | INFO |   Batch 30: loss=7.41e+05, avg_time=42.03s
+2025-07-15 22:54:03,050 | INFO | Epoch 1 complete: train=7.65e+05, val=7.40e+05, time=44.6s, improvement=6.0%
+2025-07-15 22:54:03,053 | INFO | Starting epoch 2
+2025-07-15 22:54:03,262 | INFO |   Batch 0: loss=7.41e+05, avg_time=0.21s
+2025-07-15 22:54:05,424 | INFO |   Batch 10: loss=7.38e+05, avg_time=1.39s
+2025-07-15 22:54:07,610 | INFO |   Batch 20: loss=7.38e+05, avg_time=3.58s
+2025-07-15 22:54:09,746 | INFO |   Batch 30: loss=7.33e+05, avg_time=5.75s
+2025-07-15 22:54:11,931 | INFO |   Batch 40: loss=7.31e+05, avg_time=7.88s
+2025-07-15 22:54:14,088 | INFO |   Batch 50: loss=7.28e+05, avg_time=10.07s
+2025-07-15 22:54:16,210 | INFO |   Batch 60: loss=7.21e+05, avg_time=12.21s
+2025-07-15 22:54:18,342 | INFO |   Batch 70: loss=7.19e+05, avg_time=14.32s
+2025-07-15 22:54:20,495 | INFO |   Batch 80: loss=7.19e+05, avg_time=16.46s
+2025-07-15 22:54:22,779 | INFO |   Batch 90: loss=7.16e+05, avg_time=18.73s
+2025-07-15 22:54:25,002 | INFO |   Batch 100: loss=7.12e+05, avg_time=20.97s
+2025-07-15 22:54:27,145 | INFO |   Batch 110: loss=7.08e+05, avg_time=23.11s
+2025-07-15 22:54:29,267 | INFO |   Batch 120: loss=7.05e+05, avg_time=25.27s
+2025-07-15 22:54:31,446 | INFO |   Batch 130: loss=7.03e+05, avg_time=27.41s
+2025-07-15 22:54:33,642 | INFO |   Batch 140: loss=6.99e+05, avg_time=29.60s
+2025-07-15 22:54:35,847 | INFO |   Batch 150: loss=6.96e+05, avg_time=31.80s
+2025-07-15 22:54:37,363 | INFO |   Batch 0: loss=6.95e+05, avg_time=33.36s
+2025-07-15 22:54:39,308 | INFO |   Batch 10: loss=6.95e+05, avg_time=35.38s
+2025-07-15 22:54:41,264 | INFO |   Batch 20: loss=6.92e+05, avg_time=37.33s
+2025-07-15 22:54:43,232 | INFO |   Batch 30: loss=6.97e+05, avg_time=39.28s
+2025-07-15 22:54:44,891 | INFO | Epoch 2 complete: train=7.18e+05, val=6.95e+05, time=41.8s, improvement=6.2%
+2025-07-15 22:54:44,895 | INFO | Starting epoch 3
+2025-07-15 22:54:45,115 | INFO |   Batch 0: loss=6.95e+05, avg_time=0.22s
+2025-07-15 22:54:47,248 | INFO |   Batch 10: loss=6.91e+05, avg_time=1.39s
+2025-07-15 22:54:49,425 | INFO |   Batch 20: loss=6.91e+05, avg_time=3.56s
+2025-07-15 22:54:51,589 | INFO |   Batch 30: loss=6.85e+05, avg_time=5.71s
+2025-07-15 22:54:53,737 | INFO |   Batch 40: loss=6.82e+05, avg_time=7.88s
+2025-07-15 22:54:55,953 | INFO |   Batch 50: loss=6.82e+05, avg_time=10.04s
+2025-07-15 22:54:58,307 | INFO |   Batch 60: loss=6.77e+05, avg_time=12.31s
+2025-07-15 22:55:00,471 | INFO |   Batch 70: loss=6.75e+05, avg_time=14.60s
+2025-07-15 22:55:03,246 | INFO |   Batch 80: loss=6.70e+05, avg_time=17.18s
+2025-07-15 22:55:05,500 | INFO |   Batch 90: loss=6.69e+05, avg_time=19.61s
+2025-07-15 22:55:07,854 | INFO |   Batch 100: loss=6.65e+05, avg_time=21.90s
+2025-07-15 22:55:10,277 | INFO |   Batch 110: loss=6.65e+05, avg_time=24.19s
+2025-07-15 22:55:12,806 | INFO |   Batch 120: loss=6.61e+05, avg_time=26.80s
+2025-07-15 22:55:15,113 | INFO |   Batch 130: loss=6.59e+05, avg_time=29.15s
+2025-07-15 22:55:18,030 | INFO |   Batch 140: loss=6.54e+05, avg_time=31.85s
+2025-07-15 22:55:20,320 | INFO |   Batch 150: loss=6.51e+05, avg_time=34.43s
+2025-07-15 22:55:21,971 | INFO |   Batch 0: loss=6.51e+05, avg_time=36.03s
+2025-07-15 22:55:24,033 | INFO |   Batch 10: loss=6.50e+05, avg_time=38.22s
+2025-07-15 22:55:26,481 | INFO |   Batch 20: loss=6.49e+05, avg_time=40.54s
+2025-07-15 22:55:28,552 | INFO |   Batch 30: loss=6.48e+05, avg_time=42.74s
+2025-07-15 22:55:30,315 | INFO | Epoch 3 complete: train=6.72e+05, val=6.50e+05, time=45.4s, improvement=6.4%
+2025-07-15 22:55:30,319 | INFO | Starting epoch 4
+2025-07-15 22:55:30,539 | INFO |   Batch 0: loss=6.48e+05, avg_time=0.22s
+2025-07-15 22:55:33,478 | INFO |   Batch 10: loss=6.44e+05, avg_time=1.87s
+2025-07-15 22:55:35,755 | INFO |   Batch 20: loss=6.42e+05, avg_time=4.45s
+2025-07-15 22:55:38,106 | INFO |   Batch 30: loss=6.42e+05, avg_time=6.72s
+2025-07-15 22:55:40,459 | INFO |   Batch 40: loss=6.39e+05, avg_time=9.09s
+2025-07-15 22:55:42,591 | INFO |   Batch 50: loss=6.36e+05, avg_time=11.33s
+2025-07-15 22:55:44,821 | INFO |   Batch 60: loss=6.33e+05, avg_time=13.53s
+2025-07-15 22:55:47,212 | INFO |   Batch 70: loss=6.29e+05, avg_time=15.85s
+2025-07-15 22:55:49,327 | INFO |   Batch 80: loss=6.28e+05, avg_time=18.06s
+2025-07-15 22:55:51,471 | INFO |   Batch 90: loss=6.26e+05, avg_time=20.18s
+2025-07-15 22:55:53,755 | INFO |   Batch 100: loss=6.22e+05, avg_time=22.39s
+2025-07-15 22:55:55,893 | INFO |   Batch 110: loss=6.20e+05, avg_time=24.62s
+2025-07-15 22:55:58,032 | INFO |   Batch 120: loss=6.15e+05, avg_time=26.76s
+2025-07-15 22:56:00,321 | INFO |   Batch 130: loss=6.14e+05, avg_time=28.97s
+2025-07-15 22:56:02,471 | INFO |   Batch 140: loss=6.10e+05, avg_time=31.19s
+2025-07-15 22:56:04,671 | INFO |   Batch 150: loss=6.09e+05, avg_time=33.36s
+2025-07-15 22:56:06,152 | INFO |   Batch 0: loss=6.08e+05, avg_time=34.89s
+2025-07-15 22:56:08,044 | INFO |   Batch 10: loss=6.07e+05, avg_time=36.88s
+2025-07-15 22:56:09,930 | INFO |   Batch 20: loss=6.06e+05, avg_time=38.77s
+2025-07-15 22:56:11,895 | INFO |   Batch 30: loss=6.08e+05, avg_time=40.66s
+2025-07-15 22:56:13,609 | INFO | Epoch 4 complete: train=6.28e+05, val=6.07e+05, time=43.3s, improvement=6.6%
+2025-07-15 22:56:13,614 | INFO | Starting epoch 5
+2025-07-15 22:56:13,846 | INFO |   Batch 0: loss=6.07e+05, avg_time=0.23s
+2025-07-15 22:56:16,096 | INFO |   Batch 10: loss=6.03e+05, avg_time=1.48s
+2025-07-15 22:56:18,313 | INFO |   Batch 20: loss=6.01e+05, avg_time=3.71s
+2025-07-15 22:56:20,546 | INFO |   Batch 30: loss=6.00e+05, avg_time=5.93s
+2025-07-15 22:56:22,821 | INFO |   Batch 40: loss=5.95e+05, avg_time=8.19s
+2025-07-15 22:56:25,012 | INFO |   Batch 50: loss=5.95e+05, avg_time=10.42s
+2025-07-15 22:56:27,218 | INFO |   Batch 60: loss=5.90e+05, avg_time=12.62s
+2025-07-15 22:56:29,393 | INFO |   Batch 70: loss=5.86e+05, avg_time=14.81s
+2025-07-15 22:56:31,644 | INFO |   Batch 80: loss=5.85e+05, avg_time=17.01s
+2025-07-15 22:56:33,986 | INFO |   Batch 90: loss=5.84e+05, avg_time=19.34s
+2025-07-15 22:56:36,192 | INFO |   Batch 100: loss=5.82e+05, avg_time=21.57s
+2025-07-15 22:56:38,410 | INFO |   Batch 110: loss=5.77e+05, avg_time=23.82s
+2025-07-15 22:56:40,619 | INFO |   Batch 120: loss=5.79e+05, avg_time=26.01s
+2025-07-15 22:56:42,852 | INFO |   Batch 130: loss=5.74e+05, avg_time=28.22s
+2025-07-15 22:56:44,997 | INFO |   Batch 140: loss=5.71e+05, avg_time=30.43s
+2025-07-15 22:56:47,162 | INFO |   Batch 150: loss=5.67e+05, avg_time=32.59s
+2025-07-15 22:56:48,622 | INFO |   Batch 0: loss=5.65e+05, avg_time=34.08s
+2025-07-15 22:56:50,636 | INFO |   Batch 10: loss=5.65e+05, avg_time=36.12s
+2025-07-15 22:56:52,663 | INFO |   Batch 20: loss=5.64e+05, avg_time=38.14s
+2025-07-15 22:56:54,635 | INFO |   Batch 30: loss=5.67e+05, avg_time=40.15s
+2025-07-15 22:56:56,386 | INFO | Epoch 5 complete: train=5.86e+05, val=5.65e+05, time=42.8s, improvement=6.7%
+2025-07-15 22:56:56,393 | INFO | Starting epoch 6
+2025-07-15 22:56:56,630 | INFO |   Batch 0: loss=5.63e+05, avg_time=0.24s
+2025-07-15 22:56:58,827 | INFO |   Batch 10: loss=5.63e+05, avg_time=1.45s
+2025-07-15 22:57:01,050 | INFO |   Batch 20: loss=5.62e+05, avg_time=3.63s
+2025-07-15 22:57:03,319 | INFO |   Batch 30: loss=5.56e+05, avg_time=5.91s
+2025-07-15 22:57:05,597 | INFO |   Batch 40: loss=5.56e+05, avg_time=8.15s
+2025-07-15 22:57:07,958 | INFO |   Batch 50: loss=5.54e+05, avg_time=10.50s
+2025-07-15 22:57:10,182 | INFO |   Batch 60: loss=5.51e+05, avg_time=12.83s
+2025-07-15 22:57:12,251 | INFO |   Batch 70: loss=5.49e+05, avg_time=14.93s
+2025-07-15 22:57:14,421 | INFO |   Batch 80: loss=5.47e+05, avg_time=17.07s
+2025-07-15 22:57:16,515 | INFO |   Batch 90: loss=5.41e+05, avg_time=19.17s
+2025-07-15 22:57:18,749 | INFO |   Batch 100: loss=5.41e+05, avg_time=21.39s
+2025-07-15 22:57:20,952 | INFO |   Batch 110: loss=5.38e+05, avg_time=23.55s
+2025-07-15 22:57:23,220 | INFO |   Batch 120: loss=5.34e+05, avg_time=25.84s
+2025-07-15 22:57:25,362 | INFO |   Batch 130: loss=5.35e+05, avg_time=28.02s
+2025-07-15 22:57:27,459 | INFO |   Batch 140: loss=5.29e+05, avg_time=30.11s
+2025-07-15 22:57:29,627 | INFO |   Batch 150: loss=5.30e+05, avg_time=32.24s
+2025-07-15 22:57:31,139 | INFO |   Batch 0: loss=5.25e+05, avg_time=33.77s
+2025-07-15 22:57:33,257 | INFO |   Batch 10: loss=5.27e+05, avg_time=35.91s
+2025-07-15 22:57:35,334 | INFO |   Batch 20: loss=5.25e+05, avg_time=38.01s
+2025-07-15 22:57:37,369 | INFO |   Batch 30: loss=5.26e+05, avg_time=40.07s
+2025-07-15 22:57:39,101 | INFO | Epoch 6 complete: train=5.46e+05, val=5.27e+05, time=42.7s, improvement=6.9%
+2025-07-15 22:57:39,109 | INFO | Starting epoch 7
+2025-07-15 22:57:39,342 | INFO |   Batch 0: loss=5.27e+05, avg_time=0.23s
+2025-07-15 22:57:41,492 | INFO |   Batch 10: loss=5.24e+05, avg_time=1.42s
+2025-07-15 22:57:43,783 | INFO |   Batch 20: loss=5.23e+05, avg_time=3.65s
+2025-07-15 22:57:46,075 | INFO |   Batch 30: loss=5.21e+05, avg_time=5.92s
+2025-07-15 22:57:48,748 | INFO |   Batch 40: loss=5.17e+05, avg_time=8.49s
+2025-07-15 22:57:51,063 | INFO |   Batch 50: loss=5.14e+05, avg_time=10.94s
+2025-07-15 22:57:53,226 | INFO |   Batch 60: loss=5.12e+05, avg_time=13.15s
+2025-07-15 22:57:55,355 | INFO |   Batch 70: loss=5.08e+05, avg_time=15.32s
+2025-07-15 22:57:57,421 | INFO |   Batch 80: loss=5.07e+05, avg_time=17.39s
+2025-07-15 22:57:59,429 | INFO |   Batch 90: loss=5.04e+05, avg_time=19.42s
+2025-07-15 22:58:01,500 | INFO |   Batch 100: loss=5.02e+05, avg_time=21.45s
+2025-07-15 22:58:03,531 | INFO |   Batch 110: loss=5.02e+05, avg_time=23.51s
+2025-07-15 22:58:05,551 | INFO |   Batch 120: loss=4.98e+05, avg_time=25.53s
+2025-07-15 22:58:07,583 | INFO |   Batch 130: loss=4.95e+05, avg_time=27.57s
+2025-07-15 22:58:09,678 | INFO |   Batch 140: loss=4.94e+05, avg_time=29.62s
+2025-07-15 22:58:11,737 | INFO |   Batch 150: loss=4.91e+05, avg_time=31.69s
+2025-07-15 22:58:13,141 | INFO |   Batch 0: loss=4.88e+05, avg_time=33.14s
+2025-07-15 22:58:15,069 | INFO |   Batch 10: loss=4.90e+05, avg_time=35.08s
+2025-07-15 22:58:17,015 | INFO |   Batch 20: loss=4.89e+05, avg_time=37.05s
+2025-07-15 22:58:18,975 | INFO |   Batch 30: loss=4.89e+05, avg_time=39.00s
+2025-07-15 22:58:20,594 | INFO | Epoch 7 complete: train=5.08e+05, val=4.89e+05, time=41.5s, improvement=7.0%
+2025-07-15 22:58:20,602 | INFO | Starting epoch 8
+2025-07-15 22:58:20,831 | INFO |   Batch 0: loss=4.89e+05, avg_time=0.23s
+2025-07-15 22:58:22,988 | INFO |   Batch 10: loss=4.86e+05, avg_time=1.43s
+2025-07-15 22:58:25,161 | INFO |   Batch 20: loss=4.83e+05, avg_time=3.58s
+2025-07-15 22:58:27,208 | INFO |   Batch 30: loss=4.82e+05, avg_time=5.68s
+2025-07-15 22:58:29,355 | INFO |   Batch 40: loss=4.82e+05, avg_time=7.80s
+2025-07-15 22:58:31,463 | INFO |   Batch 50: loss=4.77e+05, avg_time=9.91s
+2025-07-15 22:58:33,595 | INFO |   Batch 60: loss=4.73e+05, avg_time=12.04s
+2025-07-15 22:58:35,697 | INFO |   Batch 70: loss=4.75e+05, avg_time=14.13s
+2025-07-15 22:58:37,880 | INFO |   Batch 80: loss=4.71e+05, avg_time=16.32s
+2025-07-15 22:58:39,977 | INFO |   Batch 90: loss=4.69e+05, avg_time=18.46s
+2025-07-15 22:58:41,999 | INFO |   Batch 100: loss=4.66e+05, avg_time=20.49s
+2025-07-15 22:58:44,186 | INFO |   Batch 110: loss=4.63e+05, avg_time=22.58s
+2025-07-15 22:58:46,275 | INFO |   Batch 120: loss=4.61e+05, avg_time=24.74s
+2025-07-15 22:58:48,276 | INFO |   Batch 130: loss=4.61e+05, avg_time=26.78s
+2025-07-15 22:58:50,420 | INFO |   Batch 140: loss=4.55e+05, avg_time=28.85s
+2025-07-15 22:58:52,558 | INFO |   Batch 150: loss=4.57e+05, avg_time=31.02s
+2025-07-15 22:58:53,957 | INFO |   Batch 0: loss=4.55e+05, avg_time=32.47s
+2025-07-15 22:58:55,863 | INFO |   Batch 10: loss=4.55e+05, avg_time=34.42s
+2025-07-15 22:58:57,786 | INFO |   Batch 20: loss=4.57e+05, avg_time=36.32s
+2025-07-15 22:58:59,650 | INFO |   Batch 30: loss=4.58e+05, avg_time=38.20s
+2025-07-15 22:59:01,293 | INFO | Epoch 8 complete: train=4.72e+05, val=4.54e+05, time=40.7s, improvement=7.1%
+2025-07-15 22:59:01,304 | INFO | Starting epoch 9
+2025-07-15 22:59:01,536 | INFO |   Batch 0: loss=4.54e+05, avg_time=0.23s
+2025-07-15 22:59:03,672 | INFO |   Batch 10: loss=4.53e+05, avg_time=1.43s
+2025-07-15 22:59:05,808 | INFO |   Batch 20: loss=4.48e+05, avg_time=3.54s
+2025-07-15 22:59:07,942 | INFO |   Batch 30: loss=4.47e+05, avg_time=5.69s
+2025-07-15 22:59:10,069 | INFO |   Batch 40: loss=4.45e+05, avg_time=7.78s
+2025-07-15 22:59:12,217 | INFO |   Batch 50: loss=4.42e+05, avg_time=9.92s
+2025-07-15 22:59:14,301 | INFO |   Batch 60: loss=4.42e+05, avg_time=12.07s
+2025-07-15 22:59:16,359 | INFO |   Batch 70: loss=4.39e+05, avg_time=14.15s
+2025-07-15 22:59:18,552 | INFO |   Batch 80: loss=4.37e+05, avg_time=16.25s
+2025-07-15 22:59:20,768 | INFO |   Batch 90: loss=4.35e+05, avg_time=18.46s
+2025-07-15 22:59:22,950 | INFO |   Batch 100: loss=4.31e+05, avg_time=20.67s
+2025-07-15 22:59:25,055 | INFO |   Batch 110: loss=4.29e+05, avg_time=22.83s
+2025-07-15 22:59:27,261 | INFO |   Batch 120: loss=4.26e+05, avg_time=24.95s
+2025-07-15 22:59:29,474 | INFO |   Batch 130: loss=4.28e+05, avg_time=27.16s
+2025-07-15 22:59:31,716 | INFO |   Batch 140: loss=4.25e+05, avg_time=29.41s
+2025-07-15 22:59:33,789 | INFO |   Batch 150: loss=4.21e+05, avg_time=31.53s
+2025-07-15 22:59:35,412 | INFO |   Batch 0: loss=4.20e+05, avg_time=33.08s
+2025-07-15 22:59:37,442 | INFO |   Batch 10: loss=4.22e+05, avg_time=35.23s
+2025-07-15 22:59:39,583 | INFO |   Batch 20: loss=4.19e+05, avg_time=37.30s
+2025-07-15 22:59:41,696 | INFO |   Batch 30: loss=4.20e+05, avg_time=39.43s
+2025-07-15 22:59:43,420 | INFO | Epoch 9 complete: train=4.37e+05, val=4.21e+05, time=42.1s, improvement=7.3%
+2025-07-15 22:59:43,446 | INFO | Training completed. Results saved to training_progress.json
+2025-07-15 22:59:44,005 | INFO | Training progress plot saved to training_progress.png
+2025-07-15 22:59:44,005 | INFO | Training completed successfully!
+2025-07-15 23:03:50,370 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 23:03:54,891 | INFO | Using 101485 records for dataset
+2025-07-15 23:03:54,900 | INFO | Dataset created: 25,115 samples
+2025-07-15 23:03:54,900 | INFO | Price range: [-1.000, 1.000]
+2025-07-15 23:03:54,900 | INFO | Volume range: [-0.845, 1.000]
+2025-07-15 23:03:54,904 | INFO | 🆕 Starting fresh training
+2025-07-15 23:03:54,904 | INFO | Starting instrumented training...
+2025-07-15 23:03:55,243 | INFO | Model parameters: 364,548
+2025-07-15 23:03:55,243 | INFO | Training config: {'window_size': 1024, 'hidden_size': 512, 'dropout_rate': 0.1, 'lr': 0.0005, 'epochs': 50, 'batch_size': 1024, 'train_batches': 20, 'val_batches': 5, 'total_samples': 25115, 'total_params': 364548}
+2025-07-15 23:03:55,243 | INFO | Starting epoch 0
+2025-07-15 23:03:57,352 | INFO |   Batch 0: loss=8.36e+05, avg_time=2.11s
+2025-07-15 23:04:14,501 | INFO |   Batch 10: loss=8.35e+05, avg_time=11.54s
+2025-07-15 23:04:30,848 | INFO |   Batch 0: loss=8.34e+05, avg_time=28.59s
+2025-07-15 23:04:36,945 | INFO | Epoch 0 complete: train=8.36e+05, val=8.35e+05, time=41.7s, improvement=0.0%
+2025-07-15 23:04:36,945 | INFO | Starting epoch 1
+2025-07-15 23:04:38,598 | INFO |   Batch 0: loss=8.33e+05, avg_time=1.65s
+2025-07-15 23:04:55,604 | INFO |   Batch 10: loss=8.29e+05, avg_time=10.99s
+2025-07-15 23:05:11,832 | INFO |   Batch 0: loss=8.30e+05, avg_time=27.97s
+2025-07-15 23:05:17,989 | INFO | Epoch 1 complete: train=8.29e+05, val=8.28e+05, time=41.0s, improvement=0.8%
+2025-07-15 23:05:17,990 | INFO | Starting epoch 2
+2025-07-15 23:05:19,718 | INFO |   Batch 0: loss=8.27e+05, avg_time=1.73s
+2025-07-15 23:05:37,005 | INFO |   Batch 10: loss=8.23e+05, avg_time=11.16s
+2025-07-15 23:05:54,106 | INFO |   Batch 0: loss=8.18e+05, avg_time=28.71s
+2025-07-15 23:06:00,237 | INFO | Epoch 2 complete: train=8.23e+05, val=8.20e+05, time=42.2s, improvement=0.7%
+2025-07-15 23:06:00,238 | INFO | Starting epoch 3
+2025-07-15 23:06:01,996 | INFO |   Batch 0: loss=8.21e+05, avg_time=1.76s
+2025-07-15 23:06:19,917 | INFO |   Batch 10: loss=8.16e+05, avg_time=11.38s
+2025-07-15 23:06:37,186 | INFO |   Batch 0: loss=8.15e+05, avg_time=29.56s
+2025-07-15 23:06:43,608 | INFO | Epoch 3 complete: train=8.18e+05, val=8.16e+05, time=43.4s, improvement=0.7%
+2025-07-15 23:06:43,609 | INFO | Starting epoch 4
+2025-07-15 23:06:45,536 | INFO |   Batch 0: loss=8.15e+05, avg_time=1.93s
+2025-07-15 23:07:02,691 | INFO |   Batch 10: loss=8.06e+05, avg_time=11.40s
+2025-07-15 23:07:17,777 | INFO |   Batch 0: loss=8.08e+05, avg_time=27.73s
+2025-07-15 23:07:32,040 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 23:07:36,633 | INFO | Using 101485 records for dataset
+2025-07-15 23:07:36,642 | INFO | Dataset created: 25,115 samples
+2025-07-15 23:07:36,642 | INFO | Price range: [-1.000, 1.000]
+2025-07-15 23:07:36,642 | INFO | Volume range: [-0.845, 1.000]
+2025-07-15 23:07:36,645 | INFO | 🆕 Starting fresh training
+2025-07-15 23:07:36,645 | INFO | Starting instrumented training...
+2025-07-15 23:07:36,968 | INFO | Model parameters: 364,548
+2025-07-15 23:07:36,968 | INFO | Training config: {'window_size': 1024, 'hidden_size': 512, 'dropout_rate': 0.1, 'lr': 0.0005, 'epochs': 50, 'batch_size': 1024, 'train_batches': 20, 'val_batches': 5, 'total_samples': 25115, 'total_params': 364548}
+2025-07-15 23:07:36,968 | INFO | Starting epoch 0
+2025-07-15 23:07:38,935 | INFO |   Batch 0: loss=8.41e+05, avg_time=1.97s
+2025-07-15 23:07:54,956 | INFO |   Batch 10: loss=8.35e+05, avg_time=10.69s
+2025-07-15 23:08:10,485 | INFO |   Batch 0: loss=8.34e+05, avg_time=26.87s
+2025-07-15 23:08:16,265 | INFO | Epoch 0 complete: train=8.37e+05, val=8.33e+05, time=39.3s, improvement=0.0%
+2025-07-15 23:08:16,266 | INFO | Starting epoch 1
+2025-07-15 23:08:17,890 | INFO |   Batch 0: loss=8.36e+05, avg_time=1.62s
+2025-07-15 23:08:34,771 | INFO |   Batch 10: loss=8.29e+05, avg_time=10.90s
+2025-07-15 23:08:50,627 | INFO |   Batch 0: loss=8.26e+05, avg_time=27.51s
+2025-07-15 23:08:56,649 | INFO | Epoch 1 complete: train=8.29e+05, val=8.26e+05, time=40.4s, improvement=0.9%
+2025-07-15 23:08:56,650 | INFO | Starting epoch 2
+2025-07-15 23:08:58,342 | INFO |   Batch 0: loss=8.24e+05, avg_time=1.69s
+2025-07-15 23:09:18,566 | INFO |   Batch 10: loss=8.23e+05, avg_time=13.19s
+2025-07-15 23:09:36,697 | INFO |   Batch 0: loss=8.21e+05, avg_time=32.09s
+2025-07-15 23:09:43,273 | INFO | Epoch 2 complete: train=8.24e+05, val=8.20e+05, time=46.6s, improvement=0.6%
+2025-07-15 23:09:43,274 | INFO | Starting epoch 3
+2025-07-15 23:09:45,209 | INFO |   Batch 0: loss=8.19e+05, avg_time=1.93s
+2025-07-15 23:10:03,366 | INFO |   Batch 10: loss=8.18e+05, avg_time=12.08s
+2025-07-15 23:10:19,569 | INFO |   Batch 0: loss=8.17e+05, avg_time=29.45s
+2025-07-15 23:10:25,949 | INFO | Epoch 3 complete: train=8.16e+05, val=8.15e+05, time=42.7s, improvement=0.9%
+2025-07-15 23:10:25,950 | INFO | Starting epoch 4
+2025-07-15 23:10:27,722 | INFO |   Batch 0: loss=8.15e+05, avg_time=1.77s
+2025-07-15 23:10:44,937 | INFO |   Batch 10: loss=8.13e+05, avg_time=11.40s
+2025-07-15 23:11:00,279 | INFO |   Batch 0: loss=8.06e+05, avg_time=27.78s
+2025-07-15 23:11:06,215 | INFO | Epoch 4 complete: train=8.12e+05, val=8.08e+05, time=40.3s, improvement=0.5%
+2025-07-15 23:11:06,216 | INFO | Starting epoch 5
+2025-07-15 23:11:07,864 | INFO |   Batch 0: loss=8.08e+05, avg_time=1.65s
+2025-07-15 23:11:24,354 | INFO |   Batch 10: loss=8.01e+05, avg_time=10.70s
+2025-07-15 23:11:40,069 | INFO |   Batch 0: loss=7.98e+05, avg_time=27.10s
+2025-07-15 23:11:45,854 | INFO | Epoch 5 complete: train=8.05e+05, val=8.01e+05, time=39.6s, improvement=0.9%
+2025-07-15 23:11:45,855 | INFO | Starting epoch 6
+2025-07-15 23:11:47,458 | INFO |   Batch 0: loss=8.02e+05, avg_time=1.60s
+2025-07-15 23:12:03,932 | INFO |   Batch 10: loss=7.98e+05, avg_time=10.61s
+2025-07-15 23:12:19,721 | INFO | Loading data from btc_training_fixed.csv
+2025-07-15 23:12:24,206 | INFO | Using 101485 records for dataset
+2025-07-15 23:12:24,215 | INFO | Dataset created: 25,115 samples
+2025-07-15 23:12:24,215 | INFO | Price range: [-1.000, 1.000]
+2025-07-15 23:12:24,215 | INFO | Volume range: [-0.845, 1.000]
+2025-07-15 23:12:24,217 | INFO | 🆕 Starting fresh training
+2025-07-15 23:12:24,217 | INFO | Starting instrumented training...
+2025-07-15 23:12:24,547 | INFO | Model parameters: 364,548
+2025-07-15 23:12:24,547 | INFO | Training config: {'window_size': 1024, 'hidden_size': 512, 'dropout_rate': 0.1, 'lr': 0.0005, 'epochs': 50, 'batch_size': 1024, 'train_batches': 20, 'val_batches': 5, 'total_samples': 25115, 'total_params': 364548}
+2025-07-15 23:12:24,547 | INFO | Starting epoch 0
+2025-07-15 23:12:26,604 | INFO |   Batch 0: loss=8.38e+05, avg_time=2.06s
+2025-07-15 23:12:43,515 | INFO |   Batch 10: loss=8.36e+05, avg_time=11.34s
+2025-07-15 23:13:00,119 | INFO |   Batch 0: loss=8.33e+05, avg_time=28.54s
+2025-07-15 23:13:06,346 | INFO | Epoch 0 complete: train=8.36e+05, val=8.33e+05, time=41.8s, improvement=0.0%
+2025-07-15 23:13:06,346 | INFO | Starting epoch 1
+2025-07-15 23:13:08,011 | INFO |   Batch 0: loss=8.35e+05, avg_time=1.67s
+2025-07-15 23:13:24,916 | INFO |   Batch 10: loss=8.29e+05, avg_time=10.88s
+2025-07-15 23:13:40,941 | INFO |   Batch 0: loss=8.27e+05, avg_time=27.77s
+2025-07-15 23:13:46,879 | INFO | Epoch 1 complete: train=8.31e+05, val=8.27e+05, time=40.5s, improvement=0.7%
+2025-07-15 23:13:46,880 | INFO | Starting epoch 2
+2025-07-15 23:13:48,571 | INFO |   Batch 0: loss=8.25e+05, avg_time=1.69s
+2025-07-15 23:14:05,291 | INFO |   Batch 10: loss=8.24e+05, avg_time=10.90s
+2025-07-15 23:14:22,149 | INFO |   Batch 0: loss=8.20e+05, avg_time=28.32s
+2025-07-15 23:14:28,118 | INFO | Epoch 2 complete: train=8.24e+05, val=8.20e+05, time=41.2s, improvement=0.8%
+2025-07-15 23:14:28,119 | INFO | Starting epoch 3
+2025-07-15 23:14:29,774 | INFO |   Batch 0: loss=8.22e+05, avg_time=1.65s
+2025-07-15 23:14:46,512 | INFO |   Batch 10: loss=8.18e+05, avg_time=10.94s
+2025-07-15 23:15:02,283 | INFO |   Batch 0: loss=8.15e+05, avg_time=27.35s
+2025-07-15 23:15:09,285 | INFO | Epoch 3 complete: train=8.18e+05, val=8.14e+05, time=41.2s, improvement=0.7%
+2025-07-15 23:15:09,286 | INFO | Starting epoch 4
+2025-07-15 23:15:11,420 | INFO |   Batch 0: loss=8.15e+05, avg_time=2.13s
+2025-07-15 23:15:32,021 | INFO |   Batch 10: loss=8.12e+05, avg_time=13.53s
+2025-07-15 23:15:48,397 | INFO |   Batch 0: loss=8.05e+05, avg_time=32.40s
+2025-07-15 23:15:54,899 | INFO | Epoch 4 complete: train=8.11e+05, val=8.06e+05, time=45.6s, improvement=0.8%
+2025-07-15 23:15:54,900 | INFO | Starting epoch 5
+2025-07-15 23:15:56,501 | INFO |   Batch 0: loss=8.08e+05, avg_time=1.60s
+2025-07-15 23:16:13,471 | INFO |   Batch 10: loss=8.06e+05, avg_time=10.88s
+2025-07-15 23:16:29,265 | INFO |   Batch 0: loss=8.02e+05, avg_time=27.45s
+2025-07-15 23:16:35,148 | INFO | Epoch 5 complete: train=8.05e+05, val=8.02e+05, time=40.2s, improvement=0.8%
+2025-07-15 23:16:35,149 | INFO | Starting epoch 6
+2025-07-15 23:16:36,838 | INFO |   Batch 0: loss=8.00e+05, avg_time=1.69s
+2025-07-15 23:16:53,427 | INFO |   Batch 10: loss=7.94e+05, avg_time=10.76s
+2025-07-15 23:17:09,130 | INFO |   Batch 0: loss=7.95e+05, avg_time=27.20s
+2025-07-15 23:17:15,063 | INFO | Epoch 6 complete: train=7.98e+05, val=7.95e+05, time=39.9s, improvement=0.9%
+2025-07-15 23:17:15,065 | INFO | Starting epoch 7
+2025-07-15 23:17:16,761 | INFO |   Batch 0: loss=7.96e+05, avg_time=1.70s
+2025-07-15 23:17:33,399 | INFO |   Batch 10: loss=7.93e+05, avg_time=10.87s
+2025-07-15 23:17:49,209 | INFO |   Batch 0: loss=7.90e+05, avg_time=27.36s
+2025-07-15 23:17:55,190 | INFO | Epoch 7 complete: train=7.93e+05, val=7.89e+05, time=40.1s, improvement=0.6%
+2025-07-15 23:17:55,191 | INFO | Starting epoch 8
+2025-07-15 23:17:56,810 | INFO |   Batch 0: loss=7.90e+05, avg_time=1.62s
+2025-07-15 23:18:13,591 | INFO |   Batch 10: loss=7.88e+05, avg_time=10.89s
+2025-07-15 23:18:30,508 | INFO |   Batch 0: loss=7.84e+05, avg_time=27.89s
+2025-07-15 23:18:36,668 | INFO | Epoch 8 complete: train=7.86e+05, val=7.82e+05, time=41.5s, improvement=0.9%
+2025-07-15 23:18:36,670 | INFO | Starting epoch 9
+2025-07-15 23:18:38,516 | INFO |   Batch 0: loss=7.82e+05, avg_time=1.85s
+2025-07-15 23:18:56,615 | INFO |   Batch 10: loss=7.77e+05, avg_time=11.77s
+2025-07-15 23:19:13,474 | INFO |   Batch 0: loss=7.79e+05, avg_time=29.65s
+2025-07-15 23:19:19,614 | INFO | Epoch 9 complete: train=7.80e+05, val=7.77e+05, time=42.9s, improvement=0.8%
+2025-07-15 23:19:19,616 | INFO | Starting epoch 10
+2025-07-15 23:19:21,619 | INFO |   Batch 0: loss=7.79e+05, avg_time=2.00s
+2025-07-15 23:19:38,754 | INFO |   Batch 10: loss=7.74e+05, avg_time=11.53s
+2025-07-15 23:19:55,613 | INFO |   Batch 0: loss=7.75e+05, avg_time=28.81s
+2025-07-15 23:20:01,839 | INFO | Epoch 10 complete: train=7.74e+05, val=7.73e+05, time=42.2s, improvement=0.8%
+2025-07-15 23:20:01,841 | INFO | Starting epoch 11
+2025-07-15 23:20:03,573 | INFO |   Batch 0: loss=7.71e+05, avg_time=1.73s
+2025-07-15 23:20:21,111 | INFO |   Batch 10: loss=7.67e+05, avg_time=11.39s
+2025-07-15 23:20:37,938 | INFO |   Batch 0: loss=7.63e+05, avg_time=28.87s
+2025-07-15 23:20:44,170 | INFO | Epoch 11 complete: train=7.68e+05, val=7.66e+05, time=42.3s, improvement=0.8%
+2025-07-15 23:20:44,173 | INFO | Starting epoch 12
+2025-07-15 23:20:45,791 | INFO |   Batch 0: loss=7.67e+05, avg_time=1.62s
+2025-07-15 23:21:03,921 | INFO |   Batch 10: loss=7.64e+05, avg_time=11.60s
+2025-07-15 23:21:20,197 | INFO |   Batch 0: loss=7.59e+05, avg_time=29.10s
+2025-07-15 23:21:26,311 | INFO | Epoch 12 complete: train=7.62e+05, val=7.59e+05, time=42.1s, improvement=0.8%
+2025-07-15 23:21:26,314 | INFO | Starting epoch 13
+2025-07-15 23:21:28,039 | INFO |   Batch 0: loss=7.58e+05, avg_time=1.73s
+2025-07-15 23:21:45,391 | INFO |   Batch 10: loss=7.55e+05, avg_time=11.13s
+2025-07-15 23:22:01,615 | INFO |   Batch 0: loss=7.51e+05, avg_time=28.36s
+2025-07-15 23:22:08,280 | INFO | Epoch 13 complete: train=7.56e+05, val=7.52e+05, time=42.0s, improvement=0.8%
+2025-07-15 23:22:08,282 | INFO | Starting epoch 14
+2025-07-15 23:22:10,078 | INFO |   Batch 0: loss=7.53e+05, avg_time=1.80s
+2025-07-15 23:22:26,721 | INFO |   Batch 10: loss=7.51e+05, avg_time=11.11s
+2025-07-15 23:22:42,147 | INFO |   Batch 0: loss=7.47e+05, avg_time=27.26s
+2025-07-15 23:22:47,910 | INFO | Epoch 14 complete: train=7.50e+05, val=7.46e+05, time=39.6s, improvement=0.8%
+2025-07-15 23:22:47,913 | INFO | Starting epoch 15
+2025-07-15 23:22:49,518 | INFO |   Batch 0: loss=7.47e+05, avg_time=1.60s
+2025-07-15 23:23:06,112 | INFO |   Batch 10: loss=7.43e+05, avg_time=10.72s
+2025-07-15 23:23:21,831 | INFO |   Batch 0: loss=7.42e+05, avg_time=27.12s
+2025-07-15 23:23:27,762 | INFO | Epoch 15 complete: train=7.44e+05, val=7.42e+05, time=39.8s, improvement=0.8%
+2025-07-15 23:23:27,764 | INFO | Starting epoch 16
+2025-07-15 23:23:29,420 | INFO |   Batch 0: loss=7.42e+05, avg_time=1.66s
+2025-07-15 23:23:46,224 | INFO |   Batch 10: loss=7.39e+05, avg_time=10.90s
+2025-07-15 23:24:01,742 | INFO |   Batch 0: loss=7.36e+05, avg_time=27.31s
+2025-07-15 23:24:07,857 | INFO | Epoch 16 complete: train=7.39e+05, val=7.35e+05, time=40.1s, improvement=0.7%
+2025-07-15 23:24:07,860 | INFO | Starting epoch 17
+2025-07-15 23:24:09,560 | INFO |   Batch 0: loss=7.34e+05, avg_time=1.70s
+2025-07-15 23:24:26,390 | INFO |   Batch 10: loss=7.32e+05, avg_time=11.01s
