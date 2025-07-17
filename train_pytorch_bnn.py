@@ -279,20 +279,7 @@ def train_pytorch_bnn(data_loader, config, progress_logger, device):
     model.to(device)
     logger.info(f"Model moved to device: {device}")
     
-    if device.type == "mps":
-        try:
-            import torch._dynamo
-            torch._dynamo.config.suppress_errors = True
-            model = torch.compile(model, mode="reduce-overhead")
-            logger.info(f"Model compiled for optimization on {device}")
-        except Exception as e:
-            logger.warning(f"torch.compile failed on MPS, using eager mode: {e}")
-    else:
-        try:
-            model = torch.compile(model)
-            logger.info(f"Model compiled for optimization on {device}")
-        except Exception as e:
-            logger.warning(f"Could not compile model: {e}")
+    logger.info(f"Skipping torch.compile on MPS for stability")
     
     muon_params = []
     adam_params = []
