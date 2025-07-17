@@ -1,0 +1,282 @@
+2025-07-16 23:16:58,403 | INFO | PyTorch threads set to: 6
+2025-07-16 23:16:58,427 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-16 23:16:58,427 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 23:17:04,065 | INFO | Subsampling 6596504 -> 50000 samples
+2025-07-16 23:17:04,207 | INFO | Single-pass dataset: 49,843 samples with stride 1
+2025-07-16 23:17:04,208 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 23:17:04,208 | INFO | Volume range: [-0.854, 1.000]
+2025-07-16 23:17:04,209 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-16 23:17:04,276 | INFO | Model moved to device: mps
+2025-07-16 23:17:04,276 | INFO | Skipping torch.compile on MPS (experimental)
+2025-07-16 23:17:05,120 | INFO | Model parameters: 142,038
+2025-07-16 23:17:05,120 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 512, 'hidden_size': 256, 'lr': 0.001, 'stride': 1, 'batch_size': 128, 'total_batches': 390, 'total_samples': 49843, 'dataset_size': 50355, 'total_params': 142038}
+2025-07-16 23:17:26,815 | INFO | PyTorch threads set to: 6
+2025-07-16 23:17:26,830 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-16 23:17:26,830 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 23:17:31,811 | INFO | Subsampling 6596504 -> 50000 samples
+2025-07-16 23:17:31,960 | INFO | Single-pass dataset: 49,843 samples with stride 1
+2025-07-16 23:17:31,960 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 23:17:31,961 | INFO | Volume range: [-0.854, 1.000]
+2025-07-16 23:17:31,961 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-16 23:17:31,975 | INFO | Model moved to device: mps
+2025-07-16 23:17:31,975 | INFO | Skipping torch.compile on MPS (experimental)
+2025-07-16 23:17:32,673 | INFO | Model parameters: 142,038
+2025-07-16 23:17:32,674 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 512, 'hidden_size': 256, 'lr': 0.001, 'stride': 1, 'batch_size': 128, 'total_batches': 390, 'total_samples': 49843, 'dataset_size': 50355, 'total_params': 142038}
+2025-07-16 23:17:36,315 | INFO |   Batch 0: loss=3.98e+03, progress=0.3%, time=3.6s
+2025-07-16 23:17:44,109 | INFO |   Batch 50: loss=3.69e+03, progress=13.1%, time=11.4s
+2025-07-16 23:17:51,850 | INFO |   Batch 100: loss=3.51e+03, progress=25.9%, time=19.2s
+2025-07-16 23:17:59,559 | INFO |   Batch 150: loss=3.38e+03, progress=38.7%, time=26.9s
+2025-07-16 23:18:07,384 | INFO |   Batch 200: loss=3.30e+03, progress=51.5%, time=34.7s
+2025-07-16 23:18:15,116 | INFO |   Batch 250: loss=3.25e+03, progress=64.4%, time=42.4s
+2025-07-16 23:18:22,898 | INFO |   Batch 300: loss=3.19e+03, progress=77.2%, time=50.2s
+2025-07-16 23:18:24,619 | INFO | Increased particles to 8 for final training phase
+2025-07-16 23:18:35,764 | INFO |   Batch 350: loss=3.16e+03, progress=90.0%, time=63.1s
+2025-07-16 23:18:47,876 | INFO | PyTorch BNN training completed in 75.2s
+2025-07-16 23:18:47,876 | INFO | Final loss: 3.16e+03
+2025-07-16 23:18:47,876 | INFO | Total improvement: 20.5%
+2025-07-16 23:18:47,888 | INFO | Model saved to pytorch_bnn_model.pth
+2025-07-16 23:18:47,888 | INFO | PyTorch BNN training completed successfully on mps!
+2025-07-16 23:18:57,225 | INFO | PyTorch threads set to: 6
+2025-07-16 23:18:57,240 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-16 23:18:57,241 | INFO | Loading data from btc_training_fixed.csv
+2025-07-16 23:19:02,834 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-16 23:19:02,838 | INFO | Price range: [-1.000, 1.000]
+2025-07-16 23:19:02,840 | INFO | Volume range: [-0.851, 1.000]
+2025-07-16 23:19:02,842 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-16 23:19:02,860 | INFO | Model moved to device: mps
+2025-07-16 23:19:02,860 | INFO | Skipping torch.compile on MPS (experimental)
+2025-07-16 23:19:03,647 | INFO | Model parameters: 142,038
+2025-07-16 23:19:03,647 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 1024, 'hidden_size': 256, 'lr': 0.002, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 142038}
+2025-07-16 23:19:05,739 | INFO |   Batch 0: loss=4.44e+03, progress=0.1%, time=2.1s
+2025-07-16 23:19:25,308 | INFO |   Batch 50: loss=3.79e+03, progress=3.2%, time=21.7s
+2025-07-16 23:19:41,334 | INFO |   Batch 100: loss=3.34e+03, progress=6.3%, time=37.7s
+2025-07-16 23:19:52,146 | INFO |   Batch 150: loss=2.94e+03, progress=9.4%, time=48.5s
+2025-07-16 23:20:03,354 | INFO |   Batch 200: loss=2.76e+03, progress=12.5%, time=59.7s
+2025-07-16 23:20:14,359 | INFO |   Batch 250: loss=2.51e+03, progress=15.6%, time=70.7s
+2025-07-16 23:20:25,356 | INFO |   Batch 300: loss=2.51e+03, progress=18.7%, time=81.7s
+2025-07-16 23:20:38,672 | INFO |   Batch 350: loss=2.45e+03, progress=21.8%, time=95.0s
+2025-07-16 23:20:50,589 | INFO |   Batch 400: loss=2.27e+03, progress=24.9%, time=106.9s
+2025-07-17 08:06:59,218 | INFO | PyTorch threads set to: 6
+2025-07-17 08:06:59,230 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-17 08:06:59,231 | INFO | Loading data from btc_training_fixed.csv
+2025-07-17 08:07:04,277 | INFO | Single-pass dataset: 3,297,740 samples with stride 2
+2025-07-17 08:07:04,280 | INFO | Price range: [-1.000, 1.000]
+2025-07-17 08:07:04,282 | INFO | Volume range: [-0.851, 1.000]
+2025-07-17 08:07:04,283 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-17 08:07:04,302 | INFO | Model moved to device: mps
+2025-07-17 08:07:04,302 | INFO | Skipping torch.compile on MPS (experimental)
+2025-07-17 08:07:04,838 | INFO | Model parameters: 413,654
+2025-07-17 08:07:04,838 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 1024, 'hidden_size': 512, 'lr': 0.002, 'stride': 2, 'batch_size': 1024, 'total_batches': 3221, 'total_samples': 3297740, 'dataset_size': 6596504, 'total_params': 413654}
+2025-07-17 08:07:06,953 | INFO |   Batch 0: loss=1.20e+04, progress=0.0%, time=2.1s
+2025-07-17 08:07:15,450 | INFO |   Batch 50: loss=1.03e+04, progress=1.6%, time=10.6s
+2025-07-17 08:07:23,933 | INFO |   Batch 100: loss=9.53e+03, progress=3.1%, time=19.1s
+2025-07-17 08:07:32,409 | INFO |   Batch 150: loss=8.54e+03, progress=4.7%, time=27.6s
+2025-07-17 08:07:40,954 | INFO |   Batch 200: loss=8.03e+03, progress=6.2%, time=36.1s
+2025-07-17 08:07:49,481 | INFO |   Batch 250: loss=7.66e+03, progress=7.8%, time=44.6s
+2025-07-17 08:07:58,008 | INFO |   Batch 300: loss=7.58e+03, progress=9.3%, time=53.2s
+2025-07-17 08:08:06,554 | INFO |   Batch 350: loss=7.31e+03, progress=10.9%, time=61.7s
+2025-07-17 08:08:15,156 | INFO |   Batch 400: loss=7.31e+03, progress=12.4%, time=70.3s
+2025-07-17 08:08:23,808 | INFO |   Batch 450: loss=6.88e+03, progress=14.0%, time=79.0s
+2025-07-17 08:08:32,298 | INFO |   Batch 500: loss=6.97e+03, progress=15.6%, time=87.5s
+2025-07-17 08:08:40,797 | INFO |   Batch 550: loss=6.83e+03, progress=17.1%, time=96.0s
+2025-07-17 08:08:49,296 | INFO |   Batch 600: loss=6.97e+03, progress=18.7%, time=104.5s
+2025-07-17 08:08:57,806 | INFO |   Batch 650: loss=7.22e+03, progress=20.2%, time=113.0s
+2025-07-17 08:09:06,330 | INFO |   Batch 700: loss=6.96e+03, progress=21.8%, time=121.5s
+2025-07-17 08:09:14,841 | INFO |   Batch 750: loss=6.73e+03, progress=23.3%, time=130.0s
+2025-07-17 08:09:23,386 | INFO |   Batch 800: loss=7.35e+03, progress=24.9%, time=138.5s
+2025-07-17 08:09:31,912 | INFO |   Batch 850: loss=6.73e+03, progress=26.4%, time=147.1s
+2025-07-17 08:09:40,441 | INFO |   Batch 900: loss=6.89e+03, progress=28.0%, time=155.6s
+2025-07-17 08:09:48,967 | INFO |   Batch 950: loss=6.88e+03, progress=29.5%, time=164.1s
+2025-07-17 08:09:57,474 | INFO |   Batch 1000: loss=6.81e+03, progress=31.1%, time=172.6s
+2025-07-17 08:10:05,985 | INFO |   Batch 1050: loss=7.05e+03, progress=32.6%, time=181.1s
+2025-07-17 08:10:14,457 | INFO |   Batch 1100: loss=6.66e+03, progress=34.2%, time=189.6s
+2025-07-17 08:10:22,965 | INFO |   Batch 1150: loss=7.40e+03, progress=35.7%, time=198.1s
+2025-07-17 08:10:31,479 | INFO |   Batch 1200: loss=6.71e+03, progress=37.3%, time=206.6s
+2025-07-17 08:10:39,975 | INFO |   Batch 1250: loss=6.96e+03, progress=38.8%, time=215.1s
+2025-07-17 08:10:48,493 | INFO |   Batch 1300: loss=7.00e+03, progress=40.4%, time=223.7s
+2025-07-17 08:10:57,036 | INFO |   Batch 1350: loss=6.95e+03, progress=41.9%, time=232.2s
+2025-07-17 08:11:05,586 | INFO |   Batch 1400: loss=6.77e+03, progress=43.5%, time=240.7s
+2025-07-17 08:11:14,109 | INFO |   Batch 1450: loss=7.17e+03, progress=45.0%, time=249.3s
+2025-07-17 08:11:22,649 | INFO |   Batch 1500: loss=6.73e+03, progress=46.6%, time=257.8s
+2025-07-17 08:11:31,135 | INFO |   Batch 1550: loss=6.77e+03, progress=48.2%, time=266.3s
+2025-07-17 08:11:39,671 | INFO |   Batch 1600: loss=7.04e+03, progress=49.7%, time=274.8s
+2025-07-17 08:11:48,145 | INFO |   Batch 1650: loss=7.00e+03, progress=51.3%, time=283.3s
+2025-07-17 08:11:56,652 | INFO |   Batch 1700: loss=6.91e+03, progress=52.8%, time=291.8s
+2025-07-17 08:12:05,175 | INFO |   Batch 1750: loss=6.73e+03, progress=54.4%, time=300.3s
+2025-07-17 08:12:13,675 | INFO |   Batch 1800: loss=7.09e+03, progress=55.9%, time=308.8s
+2025-07-17 08:12:22,211 | INFO |   Batch 1850: loss=6.64e+03, progress=57.5%, time=317.4s
+2025-07-17 08:12:30,740 | INFO |   Batch 1900: loss=6.54e+03, progress=59.0%, time=325.9s
+2025-07-17 08:12:39,295 | INFO |   Batch 1950: loss=6.60e+03, progress=60.6%, time=334.5s
+2025-07-17 08:12:47,820 | INFO |   Batch 2000: loss=6.92e+03, progress=62.1%, time=343.0s
+2025-07-17 08:12:56,349 | INFO |   Batch 2050: loss=6.80e+03, progress=63.7%, time=351.5s
+2025-07-17 08:13:04,845 | INFO |   Batch 2100: loss=6.65e+03, progress=65.2%, time=360.0s
+2025-07-17 08:13:13,411 | INFO |   Batch 2150: loss=6.58e+03, progress=66.8%, time=368.6s
+2025-07-17 08:13:21,961 | INFO |   Batch 2200: loss=7.07e+03, progress=68.3%, time=377.1s
+2025-07-17 08:13:30,543 | INFO |   Batch 2250: loss=6.78e+03, progress=69.9%, time=385.7s
+2025-07-17 08:13:39,022 | INFO |   Batch 2300: loss=7.27e+03, progress=71.4%, time=394.2s
+2025-07-17 08:13:47,497 | INFO |   Batch 2350: loss=6.69e+03, progress=73.0%, time=402.7s
+2025-07-17 08:13:55,944 | INFO |   Batch 2400: loss=7.18e+03, progress=74.5%, time=411.1s
+2025-07-17 08:14:04,439 | INFO |   Batch 2450: loss=6.74e+03, progress=76.1%, time=419.6s
+2025-07-17 08:14:12,920 | INFO |   Batch 2500: loss=6.68e+03, progress=77.6%, time=428.1s
+2025-07-17 08:14:21,373 | INFO |   Batch 2550: loss=6.66e+03, progress=79.2%, time=436.5s
+2025-07-17 08:14:25,587 | INFO | Increased particles to 8 for final training phase
+2025-07-17 08:14:34,186 | INFO |   Batch 2600: loss=6.72e+03, progress=80.8%, time=449.3s
+2025-07-17 08:14:50,984 | INFO |   Batch 2650: loss=6.87e+03, progress=82.3%, time=466.1s
+2025-07-17 08:15:07,854 | INFO |   Batch 2700: loss=6.85e+03, progress=83.9%, time=483.0s
+2025-07-17 08:15:24,729 | INFO |   Batch 2750: loss=6.64e+03, progress=85.4%, time=499.9s
+2025-07-17 08:15:41,849 | INFO |   Batch 2800: loss=6.77e+03, progress=87.0%, time=517.0s
+2025-07-17 08:15:59,038 | INFO |   Batch 2850: loss=6.63e+03, progress=88.5%, time=534.2s
+2025-07-17 08:16:16,056 | INFO |   Batch 2900: loss=6.77e+03, progress=90.1%, time=551.2s
+2025-07-17 08:16:33,077 | INFO |   Batch 2950: loss=6.63e+03, progress=91.6%, time=568.2s
+2025-07-17 08:16:50,283 | INFO |   Batch 3000: loss=7.30e+03, progress=93.2%, time=585.4s
+2025-07-17 08:17:07,441 | INFO |   Batch 3050: loss=6.77e+03, progress=94.7%, time=602.6s
+2025-07-17 08:17:24,646 | INFO |   Batch 3100: loss=6.65e+03, progress=96.3%, time=619.8s
+2025-07-17 08:17:41,824 | INFO |   Batch 3150: loss=6.95e+03, progress=97.8%, time=637.0s
+2025-07-17 08:17:59,001 | INFO |   Batch 3200: loss=6.61e+03, progress=99.4%, time=654.2s
+2025-07-17 08:18:06,436 | INFO | PyTorch BNN training completed in 661.6s
+2025-07-17 08:18:06,437 | INFO | Final loss: 6.61e+03
+2025-07-17 08:18:06,437 | INFO | Total improvement: 45.0%
+2025-07-17 08:18:06,448 | INFO | Model saved to pytorch_bnn_model.pth
+2025-07-17 08:18:07,040 | INFO | PyTorch BNN progress plot saved to pytorch_bnn_progress.png
+2025-07-17 08:18:07,040 | INFO | PyTorch BNN training completed successfully on mps!
+2025-07-17 08:35:59,201 | INFO | PyTorch threads set to: 6
+2025-07-17 08:35:59,214 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-17 08:35:59,215 | INFO | Loading data from btc_training_fixed.csv
+2025-07-17 08:36:04,131 | INFO | Single-pass dataset: 1,648,870 samples with stride 4
+2025-07-17 08:36:04,133 | INFO | Price range: [-1.000, 1.000]
+2025-07-17 08:36:04,135 | INFO | Volume range: [-0.851, 1.000]
+2025-07-17 08:36:04,137 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-17 08:36:04,153 | INFO | Model moved to device: mps
+2025-07-17 08:36:04,153 | INFO | Skipping torch.compile on MPS (experimental)
+2025-07-17 08:36:04,729 | INFO | Model parameters: 413,654
+2025-07-17 08:36:04,729 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 1024, 'hidden_size': 512, 'lr': 0.002, 'stride': 4, 'batch_size': 1024, 'total_batches': 1611, 'total_samples': 1648870, 'dataset_size': 6596504, 'total_params': 413654}
+2025-07-17 08:36:05,890 | INFO |   Batch 0: loss=1.21e+04, progress=0.1%, time=1.2s
+2025-07-17 08:36:14,417 | INFO |   Batch 50: loss=1.04e+04, progress=3.2%, time=9.7s
+2025-07-17 08:36:22,920 | INFO |   Batch 100: loss=9.54e+03, progress=6.3%, time=18.2s
+2025-07-17 08:36:31,389 | INFO |   Batch 150: loss=8.94e+03, progress=9.4%, time=26.7s
+2025-07-17 08:36:39,936 | INFO |   Batch 200: loss=8.19e+03, progress=12.5%, time=35.2s
+2025-07-17 08:36:48,488 | INFO |   Batch 250: loss=7.83e+03, progress=15.6%, time=43.8s
+2025-07-17 08:36:57,041 | INFO |   Batch 300: loss=7.95e+03, progress=18.7%, time=52.3s
+2025-07-17 08:37:05,558 | INFO |   Batch 350: loss=7.16e+03, progress=21.8%, time=60.8s
+2025-07-17 08:37:14,134 | INFO |   Batch 400: loss=7.13e+03, progress=24.9%, time=69.4s
+2025-07-17 08:37:22,713 | INFO |   Batch 450: loss=7.63e+03, progress=28.0%, time=78.0s
+2025-07-17 08:37:31,252 | INFO |   Batch 500: loss=7.06e+03, progress=31.1%, time=86.5s
+2025-07-17 08:37:39,830 | INFO |   Batch 550: loss=7.39e+03, progress=34.2%, time=95.1s
+2025-07-17 08:37:46,676 | INFO | PyTorch threads set to: 6
+2025-07-17 08:37:46,692 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-17 08:37:46,693 | INFO | Loading data from btc_training_fixed.csv
+2025-07-17 08:37:48,542 | INFO |   Batch 600: loss=7.23e+03, progress=37.3%, time=103.8s
+2025-07-17 08:37:51,742 | INFO | Subsampling 6596504 -> 25000 samples
+2025-07-17 08:37:51,869 | INFO | Single-pass dataset: 24,570 samples with stride 1
+2025-07-17 08:37:51,869 | INFO | Price range: [-1.000, 1.000]
+2025-07-17 08:37:51,869 | INFO | Volume range: [-0.855, 1.000]
+2025-07-17 08:37:51,870 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-17 08:37:51,924 | INFO | Model moved to device: mps
+2025-07-17 08:37:53,120 | INFO | Model compiled for optimization on mps
+2025-07-17 08:37:53,121 | INFO | Using fused AdamW optimizer for MPS
+2025-07-17 08:37:53,121 | INFO | Model parameters: 142,038
+2025-07-17 08:37:53,121 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 512, 'hidden_size': 256, 'lr': 0.001, 'stride': 1, 'batch_size': 256, 'total_batches': 96, 'total_samples': 24570, 'dataset_size': 25082, 'total_params': 142038}
+2025-07-17 08:37:57,392 | INFO |   Batch 650: loss=7.33e+03, progress=40.4%, time=112.7s
+2025-07-17 08:38:05,967 | INFO |   Batch 700: loss=7.31e+03, progress=43.5%, time=121.2s
+2025-07-17 08:38:13,407 | INFO | PyTorch threads set to: 6
+2025-07-17 08:38:13,421 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-17 08:38:13,422 | INFO | Loading data from btc_training_fixed.csv
+2025-07-17 08:38:14,748 | INFO |   Batch 750: loss=6.90e+03, progress=46.6%, time=130.0s
+2025-07-17 08:38:18,314 | INFO | Subsampling 6596504 -> 25000 samples
+2025-07-17 08:38:18,440 | INFO | Single-pass dataset: 24,570 samples with stride 1
+2025-07-17 08:38:18,441 | INFO | Price range: [-1.000, 1.000]
+2025-07-17 08:38:18,441 | INFO | Volume range: [-0.855, 1.000]
+2025-07-17 08:38:18,441 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-17 08:38:18,454 | INFO | Model moved to device: mps
+2025-07-17 08:38:19,582 | INFO | Model compiled for optimization on mps
+2025-07-17 08:38:19,582 | INFO | Using fused AdamW optimizer for MPS
+2025-07-17 08:38:19,582 | INFO | Model parameters: 142,038
+2025-07-17 08:38:19,582 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 512, 'hidden_size': 256, 'lr': 0.001, 'stride': 1, 'batch_size': 256, 'total_batches': 96, 'total_samples': 24570, 'dataset_size': 25082, 'total_params': 142038}
+2025-07-17 08:38:23,463 | INFO |   Batch 800: loss=7.08e+03, progress=49.7%, time=138.7s
+2025-07-17 08:38:25,548 | INFO |   Batch 0: loss=4.05e+03, progress=1.0%, time=6.0s
+2025-07-17 08:38:28,685 | INFO |   Batch 50: loss=2.11e+03, progress=53.1%, time=9.1s
+2025-07-17 08:38:30,257 | INFO | Increased particles to 8 for final training phase
+2025-07-17 08:38:33,516 | INFO | PyTorch BNN training completed in 13.9s
+2025-07-17 08:38:33,516 | INFO | Final loss: 2.11e+03
+2025-07-17 08:38:33,516 | INFO | Total improvement: 47.9%
+2025-07-17 08:38:33,527 | INFO | Model saved to pytorch_bnn_model.pth
+2025-07-17 08:38:33,527 | INFO | PyTorch BNN training completed successfully on mps!
+2025-07-17 08:38:33,797 | INFO |   Batch 850: loss=6.97e+03, progress=52.8%, time=149.1s
+2025-07-17 08:38:42,420 | INFO |   Batch 900: loss=7.40e+03, progress=55.9%, time=157.7s
+2025-07-17 08:38:51,113 | INFO |   Batch 950: loss=7.04e+03, progress=59.0%, time=166.4s
+2025-07-17 08:38:59,794 | INFO |   Batch 1000: loss=7.04e+03, progress=62.1%, time=175.1s
+2025-07-17 08:39:08,320 | INFO |   Batch 1050: loss=7.20e+03, progress=65.2%, time=183.6s
+2025-07-17 08:39:16,840 | INFO |   Batch 1100: loss=6.99e+03, progress=68.3%, time=192.1s
+2025-07-17 08:39:25,395 | INFO |   Batch 1150: loss=7.23e+03, progress=71.4%, time=200.7s
+2025-07-17 08:39:33,942 | INFO |   Batch 1200: loss=7.69e+03, progress=74.5%, time=209.2s
+2025-07-17 08:39:42,498 | INFO |   Batch 1250: loss=6.99e+03, progress=77.7%, time=217.8s
+2025-07-17 08:39:48,813 | INFO | Increased particles to 8 for final training phase
+2025-07-17 08:39:53,271 | INFO |   Batch 1300: loss=7.14e+03, progress=80.8%, time=228.5s
+2025-07-17 08:40:10,206 | INFO |   Batch 1350: loss=6.88e+03, progress=83.9%, time=245.5s
+2025-07-17 08:40:15,266 | INFO | PyTorch threads set to: 6
+2025-07-17 08:40:15,280 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-17 08:40:15,281 | INFO | Loading data from btc_training_fixed.csv
+2025-07-17 08:40:20,422 | INFO | Subsampling 6596504 -> 50000 samples
+2025-07-17 08:40:20,555 | INFO | Single-pass dataset: 49,843 samples with stride 1
+2025-07-17 08:40:20,555 | INFO | Price range: [-1.000, 1.000]
+2025-07-17 08:40:20,555 | INFO | Volume range: [-0.854, 1.000]
+2025-07-17 08:40:20,555 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-17 08:40:20,569 | INFO | Model moved to device: mps
+2025-07-17 08:40:21,840 | INFO | Model compiled for optimization on mps
+2025-07-17 08:40:21,840 | INFO | Using AdamW optimizer on mps
+2025-07-17 08:40:21,840 | INFO | Model parameters: 142,038
+2025-07-17 08:40:21,840 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 512, 'hidden_size': 256, 'lr': 0.001, 'stride': 1, 'batch_size': 512, 'total_batches': 98, 'total_samples': 49843, 'dataset_size': 50355, 'total_params': 142038}
+2025-07-17 08:40:24,812 | INFO |   Batch 0: loss=4.25e+03, progress=1.0%, time=3.0s
+2025-07-17 08:40:28,089 | INFO |   Batch 1400: loss=6.79e+03, progress=87.0%, time=263.4s
+2025-07-17 08:40:28,641 | INFO |   Batch 50: loss=2.17e+03, progress=52.0%, time=6.8s
+2025-07-17 08:40:30,683 | INFO | Increased particles to 8 for final training phase
+2025-07-17 08:40:33,715 | INFO | PyTorch BNN training completed in 11.9s
+2025-07-17 08:40:33,715 | INFO | Final loss: 2.17e+03
+2025-07-17 08:40:33,715 | INFO | Total improvement: 49.1%
+2025-07-17 08:40:33,725 | INFO | Model saved to pytorch_bnn_model.pth
+2025-07-17 08:40:33,725 | INFO | PyTorch BNN training completed successfully on mps!
+2025-07-17 08:40:45,654 | INFO |   Batch 1450: loss=6.99e+03, progress=90.1%, time=280.9s
+2025-07-17 08:41:02,447 | INFO |   Batch 1500: loss=6.96e+03, progress=93.2%, time=297.7s
+2025-07-17 08:41:19,284 | INFO |   Batch 1550: loss=7.01e+03, progress=96.3%, time=314.6s
+2025-07-17 08:41:36,125 | INFO |   Batch 1600: loss=6.96e+03, progress=99.4%, time=331.4s
+2025-07-17 08:41:39,907 | INFO | PyTorch BNN training completed in 335.2s
+2025-07-17 08:41:39,907 | INFO | Final loss: 6.96e+03
+2025-07-17 08:41:39,907 | INFO | Total improvement: 42.3%
+2025-07-17 08:41:39,917 | INFO | Model saved to pytorch_bnn_model.pth
+2025-07-17 08:41:40,506 | INFO | PyTorch BNN progress plot saved to pytorch_bnn_progress.png
+2025-07-17 08:41:40,506 | INFO | PyTorch BNN training completed successfully on mps!
+2025-07-17 08:43:33,558 | INFO | PyTorch threads set to: 6
+2025-07-17 08:43:33,569 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-17 08:43:33,570 | INFO | Loading data from btc_training_fixed.csv
+2025-07-17 08:43:37,960 | INFO | Subsampling 6596504 -> 10000 samples
+2025-07-17 08:43:38,043 | INFO | Single-pass dataset: 9,754 samples with stride 1
+2025-07-17 08:43:38,044 | INFO | Price range: [-1.000, 1.000]
+2025-07-17 08:43:38,044 | INFO | Volume range: [-0.869, 1.000]
+2025-07-17 08:43:38,044 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-17 08:43:38,057 | INFO | Model moved to device: mps
+2025-07-17 08:43:39,051 | INFO | Model compiled for optimization on mps
+2025-07-17 08:43:39,051 | INFO | Using AdamW optimizer on mps
+2025-07-17 08:43:39,051 | INFO | Model parameters: 142,038
+2025-07-17 08:43:39,051 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 256, 'hidden_size': 256, 'lr': 0.001, 'stride': 1, 'batch_size': 128, 'total_batches': 77, 'total_samples': 9754, 'dataset_size': 10010, 'total_params': 142038}
+2025-07-17 08:43:41,014 | INFO |   Batch 0: loss=3.99e+03, progress=1.3%, time=2.0s
+2025-07-17 08:43:44,166 | INFO |   Batch 50: loss=2.03e+03, progress=66.2%, time=5.1s
+2025-07-17 08:43:44,797 | INFO | Increased particles to 8 for final training phase
+2025-07-17 08:43:47,069 | INFO | PyTorch BNN training completed in 8.0s
+2025-07-17 08:43:47,069 | INFO | Final loss: 2.03e+03
+2025-07-17 08:43:47,069 | INFO | Total improvement: 49.1%
+2025-07-17 08:43:47,078 | INFO | Model saved to pytorch_bnn_model.pth
+2025-07-17 08:43:47,078 | INFO | PyTorch BNN training completed successfully on mps!
+2025-07-17 08:44:45,079 | INFO | PyTorch threads set to: 6
+2025-07-17 08:44:45,091 | INFO | MPS backend available - using Apple Silicon GPU acceleration
+2025-07-17 08:44:45,091 | INFO | Loading data from btc_training_fixed.csv
+2025-07-17 08:44:49,991 | INFO | Single-pass dataset: 3,297,740 samples with stride 2
+2025-07-17 08:44:49,993 | INFO | Price range: [-1.000, 1.000]
+2025-07-17 08:44:49,995 | INFO | Volume range: [-0.851, 1.000]
+2025-07-17 08:44:49,996 | INFO | Starting MPS-accelerated PyTorch BNN training...
+2025-07-17 08:44:50,010 | INFO | Model moved to device: mps
+2025-07-17 08:44:50,893 | INFO | Model compiled for optimization on mps
+2025-07-17 08:44:50,893 | INFO | Using AdamW optimizer on mps
+2025-07-17 08:44:50,893 | INFO | Model parameters: 413,654
+2025-07-17 08:44:50,893 | INFO | PyTorch BNN config: {'device': 'mps', 'window_size': 1024, 'hidden_size': 512, 'lr': 0.002, 'stride': 2, 'batch_size': 1024, 'total_batches': 3221, 'total_samples': 3297740, 'dataset_size': 6596504, 'total_params': 413654}
+2025-07-17 08:44:52,471 | INFO |   Batch 0: loss=1.21e+04, progress=0.0%, time=1.6s
+2025-07-17 08:44:58,152 | INFO |   Batch 50: loss=6.68e+03, progress=1.6%, time=7.3s
