@@ -281,21 +281,22 @@ def train_pytorch_bnn(data_loader, config, progress_logger, device):
     
     logger.info(f"Skipping torch.compile on MPS for stability")
     
-    muon_params = []
-    adam_params = []
+    has_2d_weights = any(param.dim() >= 2 and 'weight_mu' in name for name, param in model.named_parameters())
     
-    for name, param in model.named_parameters():
-        if param.dim() >= 2 and 'mu' in name:  # Weight parameters
-            muon_params.append(param)
-        else:  # Bias and logvar parameters
-            adam_params.append(param)
-    
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=config['lr'],
-        weight_decay=1e-5
-    )
-    logger.info(f"Using AdamW optimizer on {device}")
+    if has_2d_weights:
+        optimizer = MuonWithAuxAdam(
+            model.parameters(),
+            lr=config['lr'],
+            momentum=0.95
+        )
+        logger.info(f"Using Muon+AdamAux optimizer on {device}")
+    else:
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=config['lr'],
+            weight_decay=1e-5
+        )
+        logger.info(f"Using AdamW optimizer on {device}")
     
     loss_fn = ELBOLoss(num_particles=4)
     
