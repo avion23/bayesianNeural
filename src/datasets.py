@@ -6,7 +6,7 @@ from torch.utils.data import Dataset
 from .preprocessing import BitcoinPreprocessor
 
 class SinglePassDataset(Dataset):
-    def __init__(self, data, window_size, stride=1, gamma=0.90, horizon=50, 
+    def __init__(self, data, window_size, stride=1, gamma=0.9995, horizon=2000, 
                  target_stats=None, input_stats=None, preprocessor=None):
         if not isinstance(data, pd.DataFrame):
             raise ValueError("Data must be a pandas DataFrame")

@@ -20,6 +20,8 @@ def parse_args():
     parser.add_argument('--batch-size', type=int, default=256, help='Batch size')
     parser.add_argument('--lr', type=float, default=0.001, help='Learning rate')
     parser.add_argument('--hidden', type=int, default=256, help='Hidden layer size')
+    parser.add_argument('--gamma', type=float, default=0.9995, help='Gamma for delayed rewards')
+    parser.add_argument('--horizon', type=int, default=2000, help='Horizon for delayed rewards')
     parser.add_argument('--device', choices=['mps'], default='mps',
                        help='Device to use (MPS only for Apple Silicon)')
     parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
@@ -43,7 +45,7 @@ def main():
     
     print(f"🚀 Training Bitcoin Prediction BNN")
     print(f"📁 Data: {args.csv}")
-    print(f"⚙️  Config: {args.epochs} epochs, window={args.window}, stride={args.stride}, hidden={args.hidden}")
+    print(f"⚙️  Config: {args.epochs} epochs, window={args.window}, stride={args.stride}, hidden={args.hidden}, γ={args.gamma}, horizon={args.horizon}")
     print(f"🎯 Output: {args.output}")
     print(f"🔧 Device: {device}")
     
@@ -65,11 +67,11 @@ def main():
     print(f"📈 Training samples: {len(train_data)}")
     print(f"📉 Validation samples: {len(val_data)}")
     
-    # Create datasets
-    train_dataset = SinglePassDataset(train_data, args.window, stride=args.stride, gamma=0.90)
+    # Create datasets with specified gamma and horizon
+    train_dataset = SinglePassDataset(train_data, args.window, stride=args.stride, gamma=args.gamma, horizon=args.horizon)
     target_stats = (train_dataset.target_mean, train_dataset.target_std)
     input_stats = train_dataset.input_stats
-    val_dataset = SinglePassDataset(val_data, args.window, stride=args.stride, gamma=0.90, 
+    val_dataset = SinglePassDataset(val_data, args.window, stride=args.stride, gamma=args.gamma, horizon=args.horizon,
                                    target_stats=target_stats, input_stats=input_stats)
     
     print(f"🎯 Dataset sizes: train={len(train_dataset)}, val={len(val_dataset)} (stride={args.stride})")

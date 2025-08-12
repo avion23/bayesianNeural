@@ -48,22 +48,15 @@ class BNN(nn.Module):
         self.window_size = window_size
         input_size = window_size * 2
         
-        # Build feature layers with tanh+ELU+LayerNorm for optimal BNN performance
+        # Build feature layers with LeakyReLU (proven optimal)
         self.feature_layers = nn.ModuleList()
         in_dim = input_size
-        for i, out_dim in enumerate(feature_sizes):
-            self.feature_layers.append(nn.Linear(in_dim, out_dim))
-            
-            # First layer uses tanh (bounded, symmetric), others use ELU (smooth, mean-centering)
-            if i == 0:
-                self.feature_layers.append(nn.Tanh())
-            else:
-                self.feature_layers.append(nn.ELU(alpha=1.0))
-            
+        for out_dim in feature_sizes:
+            self.feature_layers.extend([
+                nn.Linear(in_dim, out_dim), 
+                nn.LeakyReLU(negative_slope=0.01)
+            ])
             in_dim = out_dim
-        
-        # Add LayerNorm before variational layers for stable posterior inference
-        self.feature_layers.append(nn.LayerNorm(in_dim))
         
         # Build variational layers
         self.bnn_layers = nn.ModuleList()
@@ -90,7 +83,7 @@ class BNN(nn.Module):
             h, kl = layer(h)
             total_kl += kl
             if i < len(self.bnn_layers) - 1:
-                h = F.elu(h, alpha=1.0)  # ELU for variational layers
+                h = F.leaky_relu(h, negative_slope=0.01)
                 
         return h.squeeze(-1), total_kl
     

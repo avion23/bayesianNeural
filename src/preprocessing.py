@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 class BitcoinPreprocessor:
     """Centralized preprocessing for Bitcoin price and volume data."""
     
-    def __init__(self, gamma: float = 0.9, horizon: int = 50):
+    def __init__(self, gamma: float = 0.9995, horizon: int = 2000):
         self.gamma = gamma
         self.horizon = horizon
         self.input_stats = None
