@@ -38,22 +38,21 @@ class BitcoinPreprocessor:
     
     def compute_delayed_rewards(self, returns: np.ndarray, window_size: int) -> np.ndarray:
         """Compute gamma-discounted future returns for each window."""
-        targets = []
+        n_samples = len(returns) - window_size
+        targets = np.zeros(n_samples)
         
-        for i in range(len(returns) - window_size):
+        gamma_powers = self.gamma ** np.arange(self.horizon)
+        
+        for i in range(n_samples):
             target_idx = i + window_size
             actual_end = min(target_idx + self.horizon, len(returns))
-            future_returns = returns[target_idx:actual_end]
+            future_length = actual_end - target_idx
             
-            # Compute discounted reward
-            discounted_returns = []
-            for j, ret in enumerate(future_returns):
-                discounted_returns.append(ret * (self.gamma ** j))
-            
-            target_return = sum(discounted_returns)
-            targets.append(target_return)
+            if future_length > 0:
+                future_returns = returns[target_idx:actual_end]
+                targets[i] = np.dot(future_returns, gamma_powers[:future_length])
         
-        return np.array(targets)
+        return targets
     
     def fit_normalization_stats(self, data: pd.DataFrame, window_size: int) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
         """Fit normalization statistics on training data."""

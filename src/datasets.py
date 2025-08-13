@@ -49,17 +49,17 @@ class SinglePassDataset(Dataset):
         self.normalized_volumes = normalized_volumes
         self.targets = normalized_targets
         
-        self.valid_indices = list(range(0, len(self.targets) - self.window_size, stride))
+        self.valid_indices = list(range(0, len(self.targets), stride))
     
     def __len__(self):
         return len(self.valid_indices)
     
     def __getitem__(self, idx):
         data_idx = self.valid_indices[idx]
-        # The target at position data_idx corresponds to input window ending at data_idx + window_size - 1
+        # Target at data_idx corresponds to window [data_idx:data_idx+window_size]
         input_start_idx = data_idx
         input_end_idx = data_idx + self.window_size
-        target_idx = data_idx  # The reward for this position
+        target_idx = data_idx  # Target aligns with window start
         
         price_sequence = torch.tensor(self.normalized_prices[input_start_idx:input_end_idx], dtype=torch.float32)
         volume_sequence = torch.tensor(self.normalized_volumes[input_start_idx:input_end_idx], dtype=torch.float32)
