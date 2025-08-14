@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from src import BNN, SinglePassDataset, BNNTrainer, set_seed
 
-OUTPUT_DIR = Path("cma_es_results")
+OUTPUT_DIR = Path("results/evaluations/cma_es_results")
 DATA_CSV = "btc_training_fixed.csv"
 
 BOUNDS = {
@@ -50,7 +50,7 @@ def denormalize(norm_params):
     
     return result
 
-def train_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, train_data, val_data, epochs=3, window=1024):
+def train_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, train_data, val_data, epochs=20, window=1024):
     
     if torch.backends.mps.is_available():
         device = torch.device('mps')
@@ -126,6 +126,7 @@ def evaluate_params(norm_params, train_data, val_data):
 
 def save_cma_state(es, path):
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = Path(str(path) + ".tmp")
         es.pickle(temp_path)
         temp_path.replace(path)
@@ -140,9 +141,15 @@ def main():
     data = pd.read_csv(DATA_CSV)
     data = data.iloc[-100000:]  # Use last 100k samples for CMA-ES search
     print(f"Using {len(data)} samples for optimization")
-    split_point = int(len(data) * 0.85)
-    train_data = data.iloc[:split_point]
+    
+    # Time-aware split with horizon gap to prevent leakage
+    max_horizon = 2500
+    split_point = int(len(data) * 0.80)  # More conservative split
+    gap = max_horizon + 1024  # Ensure no overlap between train targets and val period
+    
+    train_data = data.iloc[:split_point - gap]
     val_data = data.iloc[split_point:]
+    print(f"Train: {len(train_data)} samples, Val: {len(val_data)} samples, Gap: {gap}")
     
     if cma_state_path.exists():
         try:

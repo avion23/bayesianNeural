@@ -6,12 +6,12 @@ from torch.utils.data import Dataset
 from .preprocessing import BitcoinPreprocessor
 
 class SinglePassDataset(Dataset):
-    def __init__(self, data, window_size, stride=1, gamma=0.9995, horizon=2000, 
+    def __init__(self, data, window_size, stride=1, gamma=0.9983, horizon=1710, 
                  target_stats=None, input_stats=None, preprocessor=None):
         if not isinstance(data, pd.DataFrame):
             raise ValueError("Data must be a pandas DataFrame")
-        if 'midprice' not in data.columns or 'volume' not in data.columns:
-            raise ValueError("Data must contain 'midprice' and 'volume' columns")
+        if 'open' not in data.columns or 'volume' not in data.columns:
+            raise ValueError("Data must contain 'open' and 'volume' columns")
             
         self.data = data.copy()
         self.window_size = window_size

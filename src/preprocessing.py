@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 class BitcoinPreprocessor:
     """Centralized preprocessing for Bitcoin price and volume data."""
     
-    def __init__(self, gamma: float = 0.9995, horizon: int = 2000):
+    def __init__(self, gamma: float = 0.9983, horizon: int = 1710):
         self.gamma = gamma
         self.horizon = horizon
         self.input_stats = None
@@ -56,11 +56,11 @@ class BitcoinPreprocessor:
     
     def fit_normalization_stats(self, data: pd.DataFrame, window_size: int) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
         """Fit normalization statistics on training data."""
-        if 'midprice' not in data.columns or 'volume' not in data.columns:
-            raise ValueError("Data must contain 'midprice' and 'volume' columns")
+        if 'open' not in data.columns or 'volume' not in data.columns:
+            raise ValueError("Data must contain 'open' and 'volume' columns")
             
         # Compute features
-        returns = self.compute_log_returns(data['midprice'].values)
+        returns = self.compute_log_returns(data['open'].values)
         log_volumes = self.compute_log_volumes(data['volume'].values[1:])  # Match returns length
         targets = self.compute_delayed_rewards(returns, window_size)
         
@@ -120,7 +120,7 @@ class BitcoinPreprocessor:
             raise ValueError(f"Need at least {window_size + self.horizon} data points")
             
         # Compute features
-        returns = self.compute_log_returns(data['midprice'].values)
+        returns = self.compute_log_returns(data['open'].values)
         log_volumes = self.compute_log_volumes(data['volume'].values[1:])
         targets = self.compute_delayed_rewards(returns, window_size)
         

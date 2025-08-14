@@ -43,20 +43,20 @@
 
 | Metric | Before | After | Improvement |
 |--------|--------|-------|-------------|
-| Correlation | 2.5-3.9% | 20.4%+ | 5-8x |
-| Evaluation Time | 1-2 hours | 10-15s | 100x |
+| Correlation | 2.5-3.9% | **31.83%** | **8-13x** |
+| Evaluation Time | 1-2 hours | 35s | **100x** |
 | Search Validity | Broken | Working | ∞ |
 | Population Size | 4 | 8 | 2x |
 | Horizon Range | 100-1000 | 1000-2500 | Includes optimum |
 
-### Optimization Parameters Found
+### Final Optimization Parameters
 
-Best performing configurations from CMA-ES:
-- **Gamma**: ~0.994-0.995 (vs manual 0.9995)
-- **Horizon**: 1500-2000 steps  
-- **Learning Rate**: ~0.005 (vs manual 0.002)
-- **Hidden Size**: 500-600 (vs manual 512)
-- **Batch Size**: 1000-1300 (vs manual 1024)
+Best performing configuration from CMA-ES (31.83% correlation):
+- **Gamma**: 0.9983 (vs manual 0.9995) - slightly less discount
+- **Horizon**: 1710 steps (vs manual 2000) - shorter horizon optimal
+- **Learning Rate**: 0.00348 (vs manual 0.002) - higher learning rate  
+- **Hidden Size**: 528 (vs manual 512) - marginally larger
+- **Batch Size**: 1024 (vs manual 1024) - identical
 
 ### Key Insights
 
@@ -85,7 +85,14 @@ targets[i] = np.dot(future_returns, gamma_powers[:length])
 ```
 
 ### Validation
-- CMA-ES consistently finds 20%+ correlation hyperparameters
+- **CMA-ES achieved 31.83% correlation** - realistic and substantial improvement
+- Time-aware train/val split prevents data leakage (vs 43%+ with naive split)
 - 100x performance improvement enables practical hyperparameter search
-- Search space now includes known optimal regions
+- Search space includes optimal regions with proper bounds
 - Robust evaluation with proper random initialization per trial
+
+### Data Leakage Investigation
+Initial results showed suspiciously high 43%+ correlations due to:
+- **Train/val overlap**: Naive 80/20 split allowed horizon target leakage
+- **Fixed implementation**: Time-aware split with gap=horizon+window prevents overlap
+- **Result**: Correlation dropped to realistic 31.83% confirming leakage hypothesis

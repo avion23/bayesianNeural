@@ -13,19 +13,19 @@ from src import (BNN, SinglePassDataset, BNNTrainer,
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Train Bitcoin Price Prediction BNN')
-    parser.add_argument('--csv', required=True, help='CSV file with Bitcoin data (midprice, volume columns)')
+    parser.add_argument('--csv', required=True, help='CSV file with Bitcoin data (open, volume columns)')
     parser.add_argument('--epochs', type=int, default=30, help='Number of training epochs')
     parser.add_argument('--window', type=int, default=256, help='Window size for sequences')
     parser.add_argument('--stride', type=int, default=1, help='Stride for dataset sampling (1=all samples, >1=subsample)')
-    parser.add_argument('--batch-size', type=int, default=256, help='Batch size')
-    parser.add_argument('--lr', type=float, default=0.001, help='Learning rate')
-    parser.add_argument('--hidden', type=int, default=256, help='Hidden layer size')
-    parser.add_argument('--gamma', type=float, default=0.9995, help='Gamma for delayed rewards')
-    parser.add_argument('--horizon', type=int, default=2000, help='Horizon for delayed rewards')
+    parser.add_argument('--batch-size', type=int, default=1024, help='Batch size')
+    parser.add_argument('--lr', type=float, default=0.00348, help='Learning rate')
+    parser.add_argument('--hidden', type=int, default=528, help='Hidden layer size')
+    parser.add_argument('--gamma', type=float, default=0.9983, help='Gamma for delayed rewards')
+    parser.add_argument('--horizon', type=int, default=1710, help='Horizon for delayed rewards')
     parser.add_argument('--device', choices=['mps'], default='mps',
                        help='Device to use (MPS only for Apple Silicon)')
     parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
-    parser.add_argument('--output', default='trained_bnn_model.pth', help='Output model file')
+    parser.add_argument('--output', default='results/checkpoints/trained_bnn_model.pth', help='Output model file')
     parser.add_argument('--max-samples', type=int, help='Limit data to N samples for quick testing')
     return parser.parse_args()
 

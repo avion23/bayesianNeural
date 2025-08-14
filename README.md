@@ -26,12 +26,12 @@ python train.py --csv your_bitcoin_data.csv --epochs 30 --output my_model.pth
 ### 3. Make Predictions
 ```bash
 # CLI interface
-python predict.py --model my_model.pth --csv recent_data.csv --uncertainty
+python predict.py --model results/checkpoints/my_model.pth --csv recent_data.csv --uncertainty
 
 # Python interface
 python -c "
 from src import BNNInference
-bnn = BNNInference.from_checkpoint('my_model.pth', device='mps')
+bnn = BNNInference.from_checkpoint('results/checkpoints/my_model.pth', device='mps')
 result = bnn.predict(price_data, volume_data, price_stats, volume_stats, with_uncertainty=True)
 print(f'Prediction: {result[\"mean_prediction\"]:.4f} ± {result[\"std_prediction\"]:.4f}')
 "
@@ -45,8 +45,8 @@ print(f'Prediction: {result[\"mean_prediction\"]:.4f} ± {result[\"std_predictio
 - Risk-adjusted position sizing
 
 ### **Long-Horizon Delayed Reward Learning**
-- Gamma-discounted future returns (γ=0.9995) 
-- 2000-step prediction horizon (~230 hours effective)
+- Gamma-discounted future returns (γ=0.9983) 
+- 1710-step prediction horizon (~195 hours effective)
 - Captures multi-day institutional trading patterns
 - Optimized via systematic parameter benchmarking
 
@@ -101,7 +101,7 @@ from src import BNNInference
 import numpy as np
 
 # Load trained model
-bnn = BNNInference.from_checkpoint('modular_bnn_model.pth', device='mps')
+bnn = BNNInference.from_checkpoint('results/checkpoints/trained_bnn_model.pth', device='mps')
 
 # Generate example data (replace with real Bitcoin data)
 price_data = np.random.randn(300) * 0.01 + 50000
@@ -127,7 +127,7 @@ from src import PytorchBNN, BNNTrainer, SinglePassDataset, set_seed
 import pandas as pd
 
 # Load your Bitcoin data
-data = pd.read_csv('bitcoin_data.csv')  # Must have 'midprice' and 'volume' columns
+data = pd.read_csv('bitcoin_data.csv')  # Must have 'open' and 'volume' columns
 
 # Split and create datasets
 train_data = data.iloc[:int(len(data)*0.8)]
@@ -139,15 +139,15 @@ val_dataset = SinglePassDataset(val_data, window_size=256,
                                target_stats=(train_dataset.target_mean, train_dataset.target_std))
 
 # Train model
-model = PytorchBNN(window_size=256, hidden_size=256)
-trainer = BNNTrainer(model, torch.optim.Adam(model.parameters(), lr=0.001))
+model = PytorchBNN(window_size=256, hidden_size=528)
+trainer = BNNTrainer(model, torch.optim.Adam(model.parameters(), lr=0.00348))
 trained_model = trainer.train(train_loader, val_loader, num_epochs=30)
 ```
 
 ## 📋 Data Format
 
 ### **Input Requirements**
-- **CSV format** with `midprice` and `volume` columns
+- **CSV format** with `open` and `volume` columns
 - **Minimum 1024 data points** for single prediction
 - **Positive values** (prices > 0, volumes ≥ 0)
 - **No missing values** (NaN/Inf rejected)
@@ -157,24 +157,24 @@ trained_model = trainer.train(train_loader, val_loader, num_epochs=30)
 1. Log returns: `np.diff(np.log(prices))`
 2. Log volumes: `np.log(volumes + 1e-8)`
 3. Z-score normalization of both features
-4. Long-horizon delayed reward calculation (γ=0.9995, horizon=2000)
+4. Long-horizon delayed reward calculation (γ=0.9983, horizon=1710)
 5. Target normalization for stable training
 
 ## ⚡ Performance
 
 ### **Validation Results**
-- **Correlation**: 20%+ via CMA-ES hyperparameter optimization (300%+ improvement vs baseline)
+- **Correlation**: 31.83% via CMA-ES hyperparameter optimization (500%+ improvement vs baseline)
 - **Market microstructure**: Captures multi-day institutional patterns
 - **Parameter optimization**: Automated CMA-ES search with proper bounds and population size
 - **Inference speed**: 8.53ms per batch (32 samples) on M1 Max
-- **Trading horizon**: Optimized for 1500-2500 step prediction windows
+- **Trading horizon**: Optimized for 1700-2200 step prediction windows
 
 ### **CMA-ES Optimization Results**
 Systematic hyperparameter search using CMA-ES evolution strategy:
 
 | Method | Search Space | Population | Correlation | Training Time |
 |--------|-------------|------------|-------------|---------------|
-| **CMA-ES** | 5D (γ, horizon, lr, hidden, batch) | 8 | **20.4%** | **14s/eval** |
+| **CMA-ES** | 5D (γ, horizon, lr, hidden, batch) | 8 | **31.83%** | **35s/eval** |
 | Manual | γ only | 1 | 15.39% | hours |
 | Baseline | Fixed | - | 5.29% | - |
 
@@ -206,13 +206,10 @@ Systematic hyperparameter search using CMA-ES evolution strategy:
 ## 🧪 Testing
 
 ```bash
-# Run example usage script
-python example_usage.py
-
 # Test core inference system
 python -c "
 from src import BNNInference
-bnn = BNNInference.from_checkpoint('modular_bnn_model.pth')
+bnn = BNNInference.from_checkpoint('results/checkpoints/trained_bnn_model.pth')
 print('Model loaded successfully')
 "
 
@@ -220,7 +217,7 @@ print('Model loaded successfully')
 python -c "
 from src import BitcoinPreprocessor
 import pandas as pd, numpy as np
-data = pd.DataFrame({'midprice': np.random.randn(1000)+50000, 'volume': np.abs(np.random.randn(1000))})
+data = pd.DataFrame({'open': np.random.randn(1000)+50000, 'volume': np.abs(np.random.randn(1000))})
 proc = BitcoinPreprocessor()
 proc.preprocess_for_training(data, 256)
 print('Preprocessing working')

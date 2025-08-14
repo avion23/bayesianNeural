@@ -39,16 +39,16 @@ def log_config(config, log_file='progress.json'):
         logging.warning(f"Could not save config: {e}")
 
 def validate_data_schema(data):
-    required_cols = ['midprice', 'volume']
+    required_cols = ['open', 'volume']
     missing_cols = [col for col in required_cols if col not in data.columns]
     if missing_cols:
         raise ValueError(f"Missing required columns: {missing_cols}")
     
-    if data['midprice'].isna().any():
-        raise ValueError("Midprice contains NaN values")
+    if data['open'].isna().any():
+        raise ValueError("Open price contains NaN values")
     if data['volume'].isna().any():
         raise ValueError("Volume contains NaN values")
-    if (data['midprice'] <= 0).any():
-        raise ValueError("Midprice contains non-positive values")
+    if (data['open'] <= 0).any():
+        raise ValueError("Open price contains non-positive values")
     if (data['volume'] < 0).any():
         raise ValueError("Volume contains negative values")
