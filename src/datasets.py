@@ -17,26 +17,21 @@ class SinglePassDataset(Dataset):
         self.window_size = window_size
         self.stride = stride
         
-        # Use centralized preprocessor
         if preprocessor is None:
             self.preprocessor = BitcoinPreprocessor(gamma=gamma, horizon=horizon)
         else:
             self.preprocessor = preprocessor
         
-        # Validate minimum length before preprocessing
-        if len(data) < window_size + 50:  # horizon=50 default
+        if len(data) < window_size + 50:
             raise ValueError(f"Need at least {window_size + 50} data points, got {len(data)}")
         
-        # Preprocess data
         if input_stats is None and target_stats is None:
-            # First dataset - fit statistics
             normalized_returns, normalized_volumes, normalized_targets = self.preprocessor.preprocess_for_training(
                 data, window_size, fit_stats=True
             )
             self.input_stats = self.preprocessor.input_stats
             self.target_mean, self.target_std = self.preprocessor.target_stats
         else:
-            # Validation dataset - use provided statistics
             self.preprocessor.input_stats = input_stats
             self.preprocessor.target_stats = target_stats
             normalized_returns, normalized_volumes, normalized_targets = self.preprocessor.preprocess_for_training(
@@ -56,10 +51,9 @@ class SinglePassDataset(Dataset):
     
     def __getitem__(self, idx):
         data_idx = self.valid_indices[idx]
-        # Target at data_idx corresponds to window [data_idx:data_idx+window_size]
         input_start_idx = data_idx
         input_end_idx = data_idx + self.window_size
-        target_idx = data_idx  # Target aligns with window start
+        target_idx = data_idx
         
         price_sequence = torch.tensor(self.normalized_prices[input_start_idx:input_end_idx], dtype=torch.float32)
         volume_sequence = torch.tensor(self.normalized_volumes[input_start_idx:input_end_idx], dtype=torch.float32)

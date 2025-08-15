@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-"""
-Simple training interface for Bitcoin prediction BNN.
-"""
 import argparse
 import pandas as pd
 import torch
@@ -14,31 +11,28 @@ from src import (BNN, SinglePassDataset, BNNTrainer,
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Train Bitcoin Price Prediction BNN')
-    parser.add_argument('--csv', required=True, help='CSV file with Bitcoin data (open, volume columns)')
-    parser.add_argument('--epochs', type=int, default=50, help='Number of training epochs (default: 50 for BNN convergence)')
-    parser.add_argument('--window', type=int, default=256, help='Window size for sequences')
-    parser.add_argument('--stride', type=int, default=1, help='Stride for dataset sampling (1=all samples, >1=subsample)')
-    parser.add_argument('--batch-size', type=int, default=952, help='Batch size')
-    parser.add_argument('--lr', type=float, default=0.0018, help='Learning rate (reduced for aleatoric stability)')
-    parser.add_argument('--hidden', type=int, default=280, help='Hidden layer size')
-    parser.add_argument('--gamma', type=float, default=0.9984, help='Gamma for delayed rewards')
-    parser.add_argument('--horizon', type=int, default=2396, help='Horizon for delayed rewards')
-    parser.add_argument('--device', choices=['mps', 'cpu'], default='mps',
-                       help='Device to use (default: mps)')
-    parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
-    parser.add_argument('--output', default='results/checkpoints/trained_bnn_model.pth', help='Output model file')
-    parser.add_argument('--max-samples', type=int, help='Limit data to N samples for quick testing')
+    parser.add_argument('--csv', required=True)
+    parser.add_argument('--epochs', type=int, default=50)
+    parser.add_argument('--window', type=int, default=256)
+    parser.add_argument('--stride', type=int, default=1)
+    parser.add_argument('--batch-size', type=int, default=336)
+    parser.add_argument('--lr', type=float, default=0.0015)
+    parser.add_argument('--hidden', type=int, default=136)
+    parser.add_argument('--gamma', type=float, default=0.9974)
+    parser.add_argument('--horizon', type=int, default=1185)
+    parser.add_argument('--device', choices=['mps', 'cpu'], default='mps')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--output', default='results/checkpoints/trained_bnn_model.pth')
+    parser.add_argument('--max-samples', type=int)
     
-    parser.add_argument('--patience', type=int, default=25, help='Early stopping patience (default: 25 for BNN stability)')
-    parser.add_argument('--warmup-epochs', type=int, default=15, help='Epochs with minimal KL regularization (extended for stability)')
-    parser.add_argument('--max-beta', type=float, help='Maximum beta for KL regularization (default: auto)')
-    parser.add_argument('--beta-schedule', choices=['linear', 'cosine', 'exponential'], default='cosine', 
-                       help='Beta ramp schedule (default: cosine for smooth ramp)')
-    parser.add_argument('--validation-samples', type=int, default=3, help='Forward passes for validation stability')
-    parser.add_argument('--use-student-t', action='store_true', help='Use Student-t likelihood for heavy-tailed distributions')
-    parser.add_argument('--smooth-kl', action='store_true', help='Use smooth KL annealing without sudden ramps')
-    parser.add_argument('--profile', choices=['quick', 'standard', 'thorough'], 
-                       help='Training profile: quick(25 epochs), standard(50), thorough(100)')
+    parser.add_argument('--patience', type=int, default=25)
+    parser.add_argument('--warmup-epochs', type=int, default=15)
+    parser.add_argument('--max-beta', type=float)
+    parser.add_argument('--beta-schedule', choices=['linear', 'cosine', 'exponential'], default='cosine')
+    parser.add_argument('--validation-samples', type=int, default=3)
+    parser.add_argument('--use-student-t', action='store_true')
+    parser.add_argument('--smooth-kl', action='store_true')
+    parser.add_argument('--profile', choices=['quick', 'standard', 'thorough'])
     
     return parser.parse_args()
 
@@ -70,18 +64,18 @@ def main():
         device = torch.device('cpu')
         print("Using CPU")
     
-    print(f"🚀 Training Bitcoin Prediction BNN")
-    print(f"📁 Data: {args.csv}")
-    print(f"⚙️  Config: {args.epochs} epochs, window={args.window}, stride={args.stride}, hidden={args.hidden}, γ={args.gamma}, horizon={args.horizon}")
-    print(f"🎯 Output: {args.output}")
-    print(f"🔧 Device: {device}")
+    print(f"Training Bitcoin Prediction BNN")
+    print(f"Data: {args.csv}")
+    print(f"Config: {args.epochs} epochs, window={args.window}, stride={args.stride}, hidden={args.hidden}, gamma={args.gamma}, horizon={args.horizon}")
+    print(f"Output: {args.output}")
+    print(f"Device: {device}")
     
-    print("📊 Loading data...")
+    print("Loading data...")
     data = pd.read_csv(args.csv)
     
     if args.max_samples:
         data = data.tail(args.max_samples)
-        print(f"📝 Limited to {len(data)} samples for testing")
+        print(f"Limited to {len(data)} samples for testing")
     
     validate_data_schema(data)
     
@@ -89,8 +83,8 @@ def main():
     train_data = data.iloc[:split_point]
     val_data = data.iloc[split_point:]
     
-    print(f"📈 Training samples: {len(train_data)}")
-    print(f"📉 Validation samples: {len(val_data)}")
+    print(f"Training samples: {len(train_data)}")
+    print(f"Validation samples: {len(val_data)}")
     
     train_dataset = SinglePassDataset(train_data, args.window, stride=args.stride, gamma=args.gamma, horizon=args.horizon)
     target_stats = (train_dataset.target_mean, train_dataset.target_std)
@@ -98,7 +92,7 @@ def main():
     val_dataset = SinglePassDataset(val_data, args.window, stride=args.stride, gamma=args.gamma, horizon=args.horizon,
                                    target_stats=target_stats, input_stats=input_stats)
     
-    print(f"🎯 Dataset sizes: train={len(train_dataset)}, val={len(val_dataset)} (stride={args.stride})")
+    print(f"Dataset sizes: train={len(train_dataset)}, val={len(val_dataset)} (stride={args.stride})")
     
     cpu_count = os.cpu_count() or 1
     num_workers = min(4, max(1, cpu_count) - 1) if cpu_count > 1 else 0
@@ -112,13 +106,13 @@ def main():
                    feature_sizes=[args.hidden * 2, args.hidden], 
                    bnn_sizes=[args.hidden, 3],
                    use_student_t=True)
-        print(f"📈 Using Student-t likelihood for heavy-tailed distributions")
+        print(f"Using Student-t likelihood for heavy-tailed distributions")
     else:
         model = BNN(window_size=args.window, 
                    feature_sizes=[args.hidden * 2, args.hidden], 
                    bnn_sizes=[args.hidden, 2],
                    predict_variance=True)
-        print(f"📊 Using Gaussian likelihood with aleatoric uncertainty")
+        print(f"Using Gaussian likelihood with aleatoric uncertainty")
     model.to(device)
     
     variance_params = []
@@ -154,9 +148,9 @@ def main():
         'seed': args.seed
     }
     log_config(config, 'training_progress.json')
-    print(f"🧠 Model parameters: {config['total_params']:,}")
+    print(f"Model parameters: {config['total_params']:,}")
     
-    print("🎓 Starting training...")
+    print("Starting training...")
     trained_model = trainer.train(train_loader, val_loader, args.epochs, 
                                  None, target_stats)
     
@@ -179,9 +173,9 @@ def main():
         'beta_history': trainer.beta_history
     }, args.output)
     
-    print(f"✅ Training completed!")
-    print(f"📊 Best correlation: {trainer.best_correlation:.4f}")
-    print(f"💾 Model saved as: {args.output}")
+    print(f"Training completed!")
+    print(f"Best correlation: {trainer.best_correlation:.4f}")
+    print(f"Model saved as: {args.output}")
     
     if os.path.exists('training_progress.json'):
         os.remove('training_progress.json')

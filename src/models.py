@@ -40,12 +40,12 @@ class BNN(nn.Module):
         if window_size <= 0:
             raise ValueError(f"Window size must be positive: {window_size}")
         if feature_sizes is None:
-            feature_sizes = [1024, 512]  # Default: 2x, 1x hidden
+            feature_sizes = [1024, 512]
         if bnn_sizes is None:
             if use_student_t:
-                bnn_sizes = [512, 3]  # 3 outputs for Student-t: mean, log_scale, log_df
+                bnn_sizes = [512, 3]
             else:
-                bnn_sizes = [512, 2 if predict_variance else 1]  # 2 outputs for mean + log_var
+                bnn_sizes = [512, 2 if predict_variance else 1]
             
         super().__init__()
         self.window_size = window_size

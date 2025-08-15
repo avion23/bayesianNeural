@@ -16,11 +16,11 @@ OUTPUT_DIR = Path("results/evaluations/cma_es_results")
 DATA_CSV = "btc_training_fixed.csv"
 
 BOUNDS = {
-    "gamma": (0.99, 0.9999),
-    "horizon": (1000, 2500),
-    "learning_rate": (1e-4, 5e-3),
-    "hidden_size": (128, 512),
-    "batch_size": (256, 1024)
+    "gamma": (0.994, 0.9999),
+    "horizon": (1100, 2000),
+    "learning_rate": (0.0003, 0.003),
+    "hidden_size": (128, 200),
+    "batch_size": (250, 400)
 }
 
 def sigmoid(x):
@@ -94,7 +94,6 @@ def train_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, train_data
         correlation = trainer.best_correlation if not np.isnan(trainer.best_correlation) else 0.0
         
         if return_variance:
-            # Return both correlation and stability metrics
             loss_variance = np.var(trainer.loss_history[-10:]) if len(trainer.loss_history) >= 10 else 1.0
             loss_mean = np.mean(trainer.loss_history[-10:]) if len(trainer.loss_history) >= 10 else 1.0
             cv = np.sqrt(loss_variance) / (loss_mean + 1e-8)

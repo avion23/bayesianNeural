@@ -33,7 +33,6 @@ def batch_train_step(model, optimizer, x_price, x_volume, target, dataset_size, 
         scaler.step(optimizer)
         scaler.update()
     else:
-        # Standard precision
         if use_student_t and hasattr(model, 'use_student_t') and model.use_student_t:
             pred_mean, pred_log_scale, pred_log_df, kl_div = model(x_price, x_volume)
             loss = student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, dataset_size, beta)
@@ -240,11 +239,9 @@ class BNNTrainer:
             val_metrics = self.validate(val_loader, target_stats)
             correlation = val_metrics['correlation']
             
-            # Track history for trend analysis
             self.correlation_history.append(correlation)
             self.beta_history.append(current_beta)
             
-            # Check training stability
             is_stable = self._check_loss_stability()
             if not is_stable:
                 logger.warning(f"Training instability detected at epoch {epoch+1} (high loss variance)")
@@ -268,9 +265,8 @@ class BNNTrainer:
             stability_marker = "⚠️" if not is_stable else ""
             logger.info(f"Epoch {epoch+1:3d}: loss={train_loss:.4e}, val_corr={correlation:.4f}, "f"beta={current_beta:.3f}, patience={self.patience_counter}/{self.patience}{trend_info} {stability_marker}")
             
-            # Early stopping with trend consideration
             if self.patience_counter >= self.patience:
-                if epoch >= self.warmup_epochs * 2:  # Don't stop too early
+                if epoch >= self.warmup_epochs * 2:
                     logger.info(f"Early stopping at epoch {epoch+1} (best_corr={self.best_correlation:.4f})")
                     break
                 else:

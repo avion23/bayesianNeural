@@ -46,7 +46,6 @@ class BNNInference:
                    price_stats: Tuple[float, float], volume_stats: Tuple[float, float]) -> Tuple[torch.Tensor, torch.Tensor]:
         from .preprocessing import BitcoinPreprocessor
         
-        # Use centralized preprocessor to ensure identical preprocessing
         preprocessor = BitcoinPreprocessor()
         input_stats = (price_stats[0], price_stats[1], volume_stats[0], volume_stats[1])
         
@@ -74,12 +73,10 @@ class BNNInference:
         start_time = time.time()
         predictions = []
         
-        # Thread-safe approach: use a lock to prevent concurrent model state changes
         if not hasattr(self, '_inference_lock'):
             self._inference_lock = threading.Lock()
             
         with self._inference_lock:
-            # Store original mode
             was_training = self.model.training
             
             try:
@@ -89,8 +86,7 @@ class BNNInference:
                         pred, _ = self.model(x_price, x_volume)
                         predictions.append(pred.cpu().item())
             finally:
-                # Always restore original mode
-                self.model.train(was_training)
+                    self.model.train(was_training)
         
         predictions = np.array(predictions)
         mean_pred = float(np.mean(predictions))
