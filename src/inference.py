@@ -20,13 +20,15 @@ class BNNInference:
     @classmethod
     def from_checkpoint(cls, checkpoint_path: str, device='cpu', num_samples=20):
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-        config = checkpoint['config']
         
-        from .models import PytorchBNN
-        model = PytorchBNN(
-            window_size=config['window_size'],
-            hidden_size=config['hidden_size']
+        from .models import BNN
+        model = BNN(
+            window_size=checkpoint['window_size'],
+            feature_sizes=checkpoint['feature_sizes'],
+            bnn_sizes=checkpoint['bnn_sizes'],
+            use_student_t=checkpoint.get('use_student_t', False)
         )
+        
         model.load_state_dict(checkpoint['model_state_dict'])
         
         return cls(model, device, num_samples)
