@@ -51,18 +51,17 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         P,T,Vp,Vt = [],[],[],[]
         with torch.no_grad():
             for xp,xv,t,v in vl:
-                o = m(xp.to(device), xv.to(device))
-                P.append(o[0]); T.append(t.to(device))
-                Vp.append(o[3]); Vt.append(v.to(device))
+                xp, xv, t, v = xp.to(device).float(), xv.to(device).float(), t.to(device).float(), v.to(device).float()
+                o = m(xp, xv)
+                P.extend(o[0].cpu()); T.extend(t.cpu())
+                Vp.extend(o[3].cpu()); Vt.extend(v.cpu())
         
-        pred_tensor = torch.cat(P).cpu().numpy()
-        tgt_tensor = torch.cat(T).cpu().numpy()
-        vpred_tensor = torch.cat(Vp).cpu().numpy()  
-        vtgt_tensor = torch.cat(Vt).cpu().numpy()
+        pred_tensor = torch.tensor(P).numpy()
+        tgt_tensor = torch.tensor(T).numpy()
+        vpred_tensor = torch.tensor(Vp).numpy()  
+        vtgt_tensor = torch.tensor(Vt).numpy()
         
         return corr(pred_tensor,tgt_tensor), corr(vpred_tensor,vtgt_tensor)
-    except Exception:
-        return 0.0, 0.0
     except Exception as e:
         print(f"Training failed: {e}")
         return 0.0, 0.0
@@ -97,7 +96,7 @@ def main(mode='combined', maxevals=200, assets=['btc','eth']):
         g = 2500 + 512
         ad[a] = (d.iloc[:sp-g], d.iloc[sp:])
     
-    es = cma.CMAEvolutionStrategy([0]*8, 0.5, {'popsize':10, 'maxfevals':maxevals, 'bounds':[8*[-3],8*[3]], 'timeout':3600, 'verbose':-1})
+    es = cma.CMAEvolutionStrategy([0]*8, 0.5, {'popsize':10, 'maxfevals':maxevals, 'bounds':[8*[-3],8*[3]], 'verbose':-1})
     log = open(OUTPUT_DIR/"cma_multi_asset_log.csv", "a", newline="")
     writer = None
     it = 0
@@ -139,8 +138,12 @@ def main(mode='combined', maxevals=200, assets=['btc','eth']):
     
     log.close()
     best = denormalize(es.result.xbest)
+    print(f"\nBest hyperparameters (fitness={-es.result.fbest:.4f}):")
+    for k,v in best.items():
+        print(f"  {k}: {v}")
     with open(OUTPUT_DIR/"best_multi_asset_params.json", "w") as f:
         json.dump({"assets":assets, "hp":best, "best":-es.result.fbest}, f, indent=2)
+    print(f"\nResults saved to {OUTPUT_DIR}/best_multi_asset_params.json")
 if __name__ == "__main__":
     import sys
     mode = sys.argv[1] if len(sys.argv)>1 else 'combined'

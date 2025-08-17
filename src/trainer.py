@@ -8,8 +8,8 @@ logger = logging.getLogger(__name__)
 def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target, dataset_size, beta, scaler=None, use_aleatoric=True, use_student_t=False, vol_weight=0.2, multitask_wrapper=None):
     model.train()
     device = next(model.parameters()).device
-    x_price, x_volume, target = x_price.to(device), x_volume.to(device), target.to(device)
-    vol_target = vol_target.to(device) if vol_target is not None else None
+    x_price, x_volume, target = x_price.to(device).float(), x_volume.to(device).float(), target.to(device).float()
+    vol_target = vol_target.to(device).float() if vol_target is not None else None
     
     optimizer.zero_grad()
     

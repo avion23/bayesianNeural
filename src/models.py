@@ -9,7 +9,7 @@ class VariationalLayer(nn.Module):
         self.weight_logvar = nn.Parameter(torch.zeros(out_features, in_features) - 2.0)
         self.bias_mu = nn.Parameter(torch.zeros(out_features))
         self.bias_logvar = nn.Parameter(torch.zeros(out_features) - 2.0)
-        self.register_buffer('prior_std', torch.tensor(prior_std))
+        self.register_buffer('prior_std', torch.tensor(prior_std, dtype=torch.float32))
         
     def forward(self, x):
         if self.training:
