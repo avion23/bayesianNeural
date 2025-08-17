@@ -1,180 +1,315 @@
-import argparse
-import pandas as pd
 import torch
+import pandas as pd
+import numpy as np
 from torch.utils.data import DataLoader
+import time
 import os
-import logging
-from pathlib import Path
-from src import (BNN, SinglePassDataset, BNNTrainer, 
-                 set_seed, log_config, validate_data_schema)
-def parse_args():
-    parser = argparse.ArgumentParser(description='Train Bitcoin Price Prediction BNN')
-    parser.add_argument('--csv', required=True)
-    parser.add_argument('--epochs', type=int, default=50)
-    parser.add_argument('--window', type=int, default=256)
-    parser.add_argument('--stride', type=int, default=1)
-    parser.add_argument('--batch-size', type=int, default=336)
-    parser.add_argument('--lr', type=float, default=0.0015)
-    parser.add_argument('--hidden', type=int, default=136)
-    parser.add_argument('--gamma', type=float, default=0.9974)
-    parser.add_argument('--horizon', type=int, default=1185)
-    parser.add_argument('--device', choices=['mps', 'cpu'], default='mps')
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--output', default='results/checkpoints/trained_bnn_model.pth')
-    parser.add_argument('--max-samples', type=int)
-    
-    parser.add_argument('--patience', type=int, default=25)
-    parser.add_argument('--warmup-epochs', type=int, default=15)
-    parser.add_argument('--max-beta', type=float)
-    parser.add_argument('--beta-schedule', choices=['linear', 'cosine', 'exponential'], default='cosine')
-    parser.add_argument('--validation-samples', type=int, default=3)
-    parser.add_argument('--use-student-t', action='store_true')
-    parser.add_argument('--smooth-kl', action='store_true')
-    parser.add_argument('--profile', choices=['quick', 'standard', 'thorough'])
-    
-    return parser.parse_args()
-def main():
-    args = parse_args()
-    set_seed(args.seed)
-    
-    if args.profile:
-        if args.profile == 'quick':
-            args.epochs = 25
-            args.warmup_epochs = 5
-            args.patience = 15
-        elif args.profile == 'standard':
-            args.epochs = 50
-            args.warmup_epochs = 15
-            args.patience = 25
-        elif args.profile == 'thorough':
-            args.epochs = 100
-            args.warmup_epochs = 20
-            args.patience = 35
-            args.validation_samples = 5
-    
-    logging.basicConfig(level=logging.INFO, format='%(message)s')
-    
-    if args.device == 'mps' and torch.backends.mps.is_available():
-        device = torch.device('mps')
-        print("Using MPS acceleration on Apple Silicon")
-    else:
-        device = torch.device('cpu')
-        print("Using CPU")
-    
-    print(f"Training Bitcoin Prediction BNN")
-    print(f"Data: {args.csv}")
-    print(f"Config: {args.epochs} epochs, window={args.window}, stride={args.stride}, hidden={args.hidden}, gamma={args.gamma}, horizon={args.horizon}")
-    print(f"Output: {args.output}")
-    print(f"Device: {device}")
-    
-    print("Loading data...")
-    data = pd.read_csv(args.csv)
-    
-    if args.max_samples:
-        data = data.tail(args.max_samples)
-        print(f"Limited to {len(data)} samples for testing")
-    
-    validate_data_schema(data)
-    
-    split_point = int(len(data) * 0.85)
-    train_data = data.iloc[:split_point]
-    val_data = data.iloc[split_point:]
-    
-    print(f"Training samples: {len(train_data)}")
-    print(f"Validation samples: {len(val_data)}")
-    
-    train_dataset = SinglePassDataset(train_data, args.window, stride=args.stride, gamma=args.gamma, horizon=args.horizon)
-    target_stats = (train_dataset.target_mean, train_dataset.target_std)
-    input_stats = train_dataset.input_stats
-    val_dataset = SinglePassDataset(val_data, args.window, stride=args.stride, gamma=args.gamma, horizon=args.horizon,
-                                   target_stats=target_stats, input_stats=input_stats)
-    
-    print(f"Dataset sizes: train={len(train_dataset)}, val={len(val_dataset)} (stride={args.stride})")
-    
-    cpu_count = os.cpu_count() or 1
-    num_workers = min(4, max(1, cpu_count) - 1) if cpu_count > 1 else 0
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, 
-                             num_workers=num_workers, persistent_workers=num_workers>0)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, 
-                           num_workers=num_workers, persistent_workers=num_workers>0)
-    
-    if args.use_student_t:
-        model = BNN(window_size=args.window, 
-                   feature_sizes=[args.hidden * 2, args.hidden], 
-                   bnn_sizes=[args.hidden, 3],
-                   use_student_t=True)
-        print(f"Using Student-t likelihood for heavy-tailed distributions")
-    else:
-        model = BNN(window_size=args.window, 
-                   feature_sizes=[args.hidden * 2, args.hidden], 
-                   bnn_sizes=[args.hidden, 2],
-                   predict_variance=True)
-        print(f"Using Gaussian likelihood with aleatoric uncertainty")
-    model.to(device)
-    
-    variance_params = []
-    mean_params = []
-    
-    for name, param in model.named_parameters():
-        if 'bias_logvar' in name or 'weight_logvar' in name:
-            variance_params.append(param)
-        else:
-            mean_params.append(param)
-    
-    optimizer = torch.optim.Adam([
-        {'params': mean_params, 'lr': args.lr},
-        {'params': variance_params, 'lr': args.lr * 0.05}
-    ], weight_decay=0.0)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    
-    trainer = BNNTrainer(model, optimizer, scheduler, 
-                        patience=args.patience,
-                        warmup_epochs=args.warmup_epochs,
-                        max_beta=args.max_beta,
-                        beta_schedule=args.beta_schedule,
-                        validation_samples=args.validation_samples,
-                        use_student_t=args.use_student_t,
-                        use_smooth_schedule=args.smooth_kl)
+from src.models import BNN
+from src.datasets import SinglePassDataset
+from src.trainer import batch_train_step
+from src.multitask_loss import MultiTaskLossWrapper
+from src.utils import smooth_kl_annealing
+import matplotlib.pyplot as plt
+def train_cma_optimized_multitask():
+    print("🚀 Training CMA-ES Optimized Multi-Task BNN")
+    print("=" * 50)
     
     config = {
-        'window_size': args.window,
-        'hidden_size': args.hidden,
-        'lr': args.lr,
-        'max_epochs': args.epochs,
-        'total_params': sum(p.numel() for p in model.parameters()),
-        'seed': args.seed
+        'window_size': 256,
+        'batch_size': 152,
+        'learning_rate': 0.0008654675407006002,
+        'epochs': 35,
+        'gamma': 0.9982562772725936,
+        'horizon': 1952,
+        'hidden_size': 344
+        'device': 'mps' if torch.backends.mps.is_available() else 'cpu'
     }
-    log_config(config, 'training_progress.json')
-    print(f"Model parameters: {config['total_params']:,}")
     
-    print("Starting training...")
-    trained_model = trainer.train(train_loader, val_loader, args.epochs, 
-                                 None, target_stats)
+    print(f"CMA-ES Optimized Configuration:")
+    print(f"  Gamma: {config['gamma']:.6f}")
+    print(f"  Horizon: {config['horizon']}")
+    print(f"  Learning Rate: {config['learning_rate']:.6f}")
+    print(f"  Hidden Size: {config['hidden_size']}")
+    print(f"  Batch Size: {config['batch_size']}")
+    print(f"  Expected fitness: 34.55% (18.8% main + 52.5% vol)")
     
-    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     
-    torch.save({
-        'model_state_dict': trained_model.state_dict(),
-        'window_size': args.window,
-        'feature_sizes': [args.hidden * 2, args.hidden],
-        'bnn_sizes': [args.hidden, 3 if args.use_student_t else 2],
-        'use_student_t': args.use_student_t,
-        'use_smooth_kl': args.smooth_kl,
-        'gamma': args.gamma,
-        'horizon': args.horizon,
-        'config': config,
-        'target_stats': target_stats,
-        'input_stats': input_stats,
-        'best_correlation': trainer.best_correlation,
-        'correlation_history': trainer.correlation_history,
-        'beta_history': trainer.beta_history
-    }, args.output)
+    print("\n📊 Loading data...")
+    data = pd.read_csv('btc_training_fixed.csv').iloc[-120000:].reset_index(drop=True)
+    print(f"Using {len(data)} samples")
     
-    print(f"Training completed!")
-    print(f"Best correlation: {trainer.best_correlation:.4f}")
-    print(f"Model saved as: {args.output}")
+    train_size = int(0.8 * len(data))
+    gap = config['horizon'] + config['window_size'] + 100
     
-    if os.path.exists('training_progress.json'):
-        os.remove('training_progress.json')
+    if train_size - gap <= 0:
+        raise ValueError(f"Dataset too small: {len(data)} samples, need gap={gap}")
+    
+    train_data = data.iloc[:train_size - gap]
+    val_data = data.iloc[train_size:]
+    
+    print(f"Train: {len(train_data)}, Val: {len(val_data)}, Gap: {gap}")
+    
+    print("\n🔧 Creating datasets...")
+    train_dataset = SinglePassDataset(
+        train_data, config['window_size'], stride=8,
+        gamma=config['gamma'], horizon=config['horizon']
+    )
+    
+    val_dataset = SinglePassDataset(
+        val_data, config['window_size'], stride=25,
+        gamma=config['gamma'], horizon=config['horizon'],
+        input_stats=train_dataset.input_stats,
+        target_stats=(train_dataset.target_mean, train_dataset.target_std),
+        preprocessor=train_dataset.preprocessor
+    )
+    
+    train_loader = DataLoader(train_dataset, batch_size=config['batch_size'], shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=config['batch_size'], shuffle=False)
+    
+    print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}")
+    
+    print("\n🧠 Creating optimized model...")
+    model = BNN(
+        window_size=config['window_size'],
+        feature_sizes=[config['hidden_size'] * 2, config['hidden_size']],
+        bnn_sizes=[config['hidden_size'], 3],
+        use_student_t=True,
+        predict_volatility=True,
+        prior_std=0.5
+    )
+    
+    model = model.to(config['device'])
+    print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+    
+    multitask_wrapper = MultiTaskLossWrapper().to(config['device'])
+    
+    all_params = list(model.parameters()) + list(multitask_wrapper.parameters())
+    optimizer = torch.optim.Adam(all_params, lr=config['learning_rate'], weight_decay=1e-5)
+    
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='max', factor=0.8, patience=8
+    )
+    
+    history = {
+        'train_loss': [],
+        'train_vol_loss': [],
+        'val_loss': [],
+        'val_vol_loss': [],
+        'main_correlation': [],
+        'vol_correlation': [],
+        'main_precision': [],
+        'vol_precision': [],
+        'combined_fitness': []
+    }
+    
+    best_fitness = -float('inf')
+    best_main_corr = -float('inf')
+    patience_counter = 0
+    patience_limit = config.get('patience_limit', 12)
+    
+    print("\n🎯 Starting optimized training...")
+    for epoch in range(config['epochs']):
+        start_time = time.time()
+        
+        model.train()
+        multitask_wrapper.train()
+        train_losses = []
+        train_vol_losses = []
+        main_precisions = []
+        vol_precisions = []
+        beta = smooth_kl_annealing(epoch, config['epochs'], max_beta=0.1)
+        
+        for batch_idx, (x_price, x_volume, target, vol_target) in enumerate(train_loader):
+            loss, vol_loss, main_prec, vol_prec = batch_train_step(
+                model, optimizer, x_price, x_volume, target, vol_target,
+                dataset_size=len(train_dataset), beta=beta,
+                use_student_t=True, multitask_wrapper=multitask_wrapper
+            )
+            train_losses.append(loss)
+            train_vol_losses.append(vol_loss)
+            main_precisions.append(main_prec)
+            vol_precisions.append(vol_prec)
+            
+            if batch_idx % 40 == 0:
+                print(f"  Batch {batch_idx}: Loss={loss:.4f}, Vol={vol_loss:.4f}, MainPrec={main_prec:.3f}, VolPrec={vol_prec:.3f}")
+        
+        model.eval()
+        multitask_wrapper.eval()
+        val_losses = []
+        val_vol_losses = []
+        main_predictions = []
+        main_actuals = []
+        vol_predictions = []
+        vol_actuals = []
+        
+        with torch.no_grad():
+            for x_price, x_volume, target, vol_target in val_loader:
+                x_price = x_price.to(config['device'])
+                x_volume = x_volume.to(config['device'])
+                target = target.to(config['device'])
+                vol_target = vol_target.to(config['device'])
+                
+                outputs = model(x_price, x_volume)
+                pred_mean, pred_log_scale, pred_log_df, vol_pred, kl_div = outputs
+                
+                pred_log_df = torch.clamp(pred_log_df, min=-2, max=5)
+                
+                from src.utils import student_t_nll_loss
+                main_loss = student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, len(val_dataset), beta)
+                vol_loss = torch.nn.functional.mse_loss(vol_pred, vol_target)
+                
+                total_loss, _, _ = multitask_wrapper(main_loss, vol_loss)
+                
+                val_losses.append(total_loss.item())
+                val_vol_losses.append(vol_loss.item())
+                
+                main_predictions.extend(pred_mean.cpu().numpy())
+                main_actuals.extend(target.cpu().numpy())
+                vol_predictions.extend(vol_pred.cpu().numpy())
+                vol_actuals.extend(vol_target.cpu().numpy())
+        
+        if len(main_predictions) > 10:
+            main_corr = np.corrcoef(main_predictions, main_actuals)[0, 1]
+            vol_corr = np.corrcoef(vol_predictions, vol_actuals)[0, 1]
+            if np.isnan(main_corr): main_corr = 0.0
+            if np.isnan(vol_corr): vol_corr = 0.0
+        else:
+            main_corr = 0.0
+            vol_corr = 0.0
+        
+        vol_weight = 0.3
+        combined_fitness = main_corr + vol_weight * vol_corr
+        
+        avg_train_loss = np.mean(train_losses)
+        avg_train_vol_loss = np.mean(train_vol_losses)
+        avg_val_loss = np.mean(val_losses)
+        avg_val_vol_loss = np.mean(val_vol_losses)
+        avg_main_prec = np.mean(main_precisions)
+        avg_vol_prec = np.mean(vol_precisions)
+        
+        history['train_loss'].append(avg_train_loss)
+        history['train_vol_loss'].append(avg_train_vol_loss)
+        history['val_loss'].append(avg_val_loss)
+        history['val_vol_loss'].append(avg_val_vol_loss)
+        history['main_correlation'].append(main_corr)
+        history['vol_correlation'].append(vol_corr)
+        history['main_precision'].append(avg_main_prec)
+        history['vol_precision'].append(avg_vol_prec)
+        history['combined_fitness'].append(combined_fitness)
+        
+        epoch_time = time.time() - start_time
+        
+        print(f"Epoch {epoch+1}/{config['epochs']} ({epoch_time:.1f}s)")
+        print(f"  Train: Loss={avg_train_loss:.4f}, Vol={avg_train_vol_loss:.4f}")
+        print(f"  Val:   Loss={avg_val_loss:.4f}, Vol={avg_val_vol_loss:.4f}")
+        print(f"  Corr:  Main={main_corr:.4f}, Vol={vol_corr:.4f}")
+        print(f"  Fitness: {combined_fitness:.4f} (target: 0.3455)")
+        print(f"  Prec:  Main={avg_main_prec:.3f}, Vol={avg_vol_prec:.3f}, Beta={beta:.4f}")
+        
+        scheduler.step(combined_fitness)
+        
+        if combined_fitness > best_fitness:
+            best_fitness = combined_fitness
+            best_main_corr = main_corr
+            patience_counter = 0
+            print(f"  💾 New best fitness! Saving...")
+            
+            os.makedirs('results/checkpoints', exist_ok=True)
+            torch.save({
+                'model_state_dict': model.state_dict(),
+                'multitask_wrapper_state_dict': multitask_wrapper.state_dict(),
+                'window_size': config['window_size'],
+                'feature_sizes': [config['hidden_size'] * 2, config['hidden_size']],
+                'bnn_sizes': [config['hidden_size'], 3],
+                'use_student_t': True,
+                'predict_volatility': True,
+                'gamma': config['gamma'],
+                'horizon': config['horizon'],
+                'input_stats': train_dataset.input_stats,
+                'target_stats': (train_dataset.target_mean, train_dataset.target_std),
+                'volatility_stats': train_dataset.vol_stats,
+                'best_main_correlation': main_corr,
+                'best_vol_correlation': vol_corr,
+                'best_fitness': combined_fitness,
+                'epoch': epoch,
+                'config': config,
+        'cma_optimized': True
+            }, 'results/checkpoints/cma_optimized_multitask_bnn_model.pth')
+        else:
+            patience_counter += 1
+            
+        if patience_counter >= patience_limit:
+            print(f"  Early stopping: no improvement for {patience_limit} epochs")
+            break
+        
+        print()
+    
+    print("🎉 CMA-ES optimized training completed!")
+    
+    print("\n📈 Plotting training history...")
+    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(15, 10))
+    
+    epochs_range = range(1, len(history['train_loss']) + 1)
+    
+    ax1.plot(epochs_range, history['train_loss'], 'b-', label='Train Total')
+    ax1.plot(epochs_range, history['val_loss'], 'r-', label='Val Total')
+    ax1.set_title('Total Loss (CMA-ES Optimized)')
+    ax1.set_xlabel('Epoch')
+    ax1.set_ylabel('Loss')
+    ax1.legend()
+    ax1.grid(True)
+    
+    ax2.plot(epochs_range, history['main_correlation'], 'g-', label='Main Task')
+    ax2.plot(epochs_range, history['vol_correlation'], 'orange', label='Vol Task')
+    ax2.plot(epochs_range, history['combined_fitness'], 'purple', label='Combined Fitness')
+    ax2.axhline(y=0.3455, color='red', linestyle='--', alpha=0.7, label='CMA Target (34.55%)')
+    ax2.axhline(y=0, color='k', linestyle='--', alpha=0.5)
+    ax2.set_title('Validation Correlations vs CMA Target')
+    ax2.set_xlabel('Epoch')
+    ax2.set_ylabel('Correlation')
+    ax2.legend()
+    ax2.grid(True)
+    
+    ax3.plot(epochs_range, history['main_precision'], 'b-', label='Main Precision')
+    ax3.plot(epochs_range, history['vol_precision'], 'r-', label='Vol Precision')
+    ax3.set_title('Learned Task Precisions (CMA Optimized)')
+    ax3.set_xlabel('Epoch')
+    ax3.set_ylabel('Precision')
+    ax3.legend()
+    ax3.grid(True)
+    ax3.set_yscale('log')
+    
+    ax4.plot(epochs_range, history['train_vol_loss'], 'b-', label='Train Vol')
+    ax4.plot(epochs_range, history['val_vol_loss'], 'r-', label='Val Vol')
+    ax4.set_title('Volatility Task Loss')
+    ax4.set_xlabel('Epoch')
+    ax4.set_ylabel('Vol Loss')
+    ax4.legend()
+    ax4.grid(True)
+    
+    plt.tight_layout()
+    plt.savefig('cma_optimized_multitask_training.png', dpi=150, bbox_inches='tight')
+    print("Saved training plots to 'cma_optimized_multitask_training.png'")
+    
+    print(f"\n📊 CMA-ES Optimization Results:")
+    print(f"Target fitness: 34.55%")
+    print(f"Achieved fitness: {best_fitness:.4f} ({best_fitness*100:.2f}%)")
+    print(f"Best main correlation: {best_main_corr:.4f}")
+    print(f"Final vol correlation: {history['vol_correlation'][-1]:.4f}")
+    print(f"Final main precision: {history['main_precision'][-1]:.3f}")
+    print(f"Final vol precision: {history['vol_precision'][-1]:.3f}")
+    
+    baseline_fitness = 0.3026
+    improvement = (best_fitness - baseline_fitness) / baseline_fitness * 100
+    print(f"\nImprovement vs baseline: {improvement:+.1f}%")
+    
+    print(f"\n🔧 CMA-ES Optimized Parameters Applied:")
+    print(f"1. Gamma: 0.997 → {config['gamma']:.6f}")
+    print(f"2. Horizon: 1710 → {config['horizon']}")
+    print(f"3. Learning rate: 0.001 → {config['learning_rate']:.6f}")
+    print(f"4. Hidden size: 256 → {config['hidden_size']}")
+    print(f"5. Batch size: 128 → {config['batch_size']}")
+    
+    return model, multitask_wrapper, history, config
 if __name__ == "__main__":
-    main()
+    train_cma_optimized_multitask()

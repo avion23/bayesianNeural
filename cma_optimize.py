@@ -1,226 +1,116 @@
-import json
-import csv
-import numpy as np
-import pandas as pd
-import torch
-from torch.utils.data import DataLoader
-import cma
-import time
+import json, csv, gc
+import numpy as np, pandas as pd, torch, cma
 from datetime import datetime
 from pathlib import Path
-from src import BNN, SinglePassDataset, BNNTrainer, set_seed
-OUTPUT_DIR = Path("results/evaluations/cma_es_results")
-DATA_CSV = "btc_training_fixed.csv"
-BOUNDS = {
-    "gamma": (0.994, 0.9999),
-    "horizon": (1100, 2000),
-    "learning_rate": (0.0003, 0.003),
-    "hidden_size": (128, 200),
-    "batch_size": (250, 400)
-}
-def sigmoid(x):
-    return 1 / (1 + np.exp(-np.clip(x, -500, 500)))
-def denormalize(norm_params):
-    p = sigmoid(norm_params)
-    result = {}
-    keys = list(BOUNDS.keys())
-    
-    for i, key in enumerate(keys):
-        lo, hi = BOUNDS[key]
-        val = lo + p[i] * (hi - lo)
-        
-        if key in ("horizon", "hidden_size", "batch_size"):
-            val = int(round(val))
-            if key != "horizon":
-                val = max(lo, min(hi, int(round(val / 8) * 8)))
-            else:
-                val = max(lo, min(hi, val))
-        elif key == "gamma":
-            val = max(lo, min(hi, val))
-        else:
-            val = max(lo, min(hi, val))
-        
-        result[key] = val
-    
-    return result
-def train_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, train_data, val_data, epochs=20, window=1024, return_variance=False, use_student_t=True, use_smooth_kl=True):
-    
-    if torch.backends.mps.is_available():
-        device = torch.device('mps')
-    else:
-        device = torch.device('cpu')
-    
+from src import BNN, SinglePassDataset, set_seed
+from src.trainer import batch_train_step
+from src.multitask_loss import MultiTaskLossWrapper
+from src.utils import smooth_kl_annealing
+OUTPUT_DIR = Path("results/evaluations/cma_multi_asset_results")
+ASSETS = {'btc':"btc_training_fixed.csv",'eth':"ethusdt_training_data_full.csv"}
+BOUNDS = {"gamma":(0.995,0.999),"horizon":(1000,2000),"learning_rate":(0.0005,0.002),
+          "hidden_size":(200,400),"batch_size":(64,256),"vol_weight":(0.1,0.5)}
+def sigmoid(x): return 1/(1+np.exp(-np.clip(x,-500,500)))
+def corr(p,t): return 0.0 if len(p)<10 or np.isnan(c:=np.corrcoef(p,t)[0,1]) else c
+def denormalize(x):
+    p = sigmoid(x)
+    r = {}
+    for i,k in enumerate(BOUNDS): 
+        lo,hi = BOUNDS[k]
+        v = lo + p[i] * (hi - lo)
+        if k in ("horizon","hidden_size","batch_size"):
+            v = int(round(v))
+            v = max(lo, min(hi, (v//8*8) if k!="horizon" else v))
+        r[k] = v
+    return r
+def train_eval(hp, train, val, device, epochs=10, window=256):
     try:
+        set_seed(42)
+        tr = SinglePassDataset(train, window, stride=5, gamma=hp['gamma'], horizon=hp['horizon'])
+        va = SinglePassDataset(val, window, stride=20, gamma=hp['gamma'], horizon=hp['horizon'],
+                             input_stats=tr.input_stats, target_stats=(tr.target_mean,tr.target_std),
+                             preprocessor=tr.preprocessor)
+        tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True, num_workers=0)
+        vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False, num_workers=0)
+        m = BNN(window, [hp['hidden_size']*2, hp['hidden_size']], [hp['hidden_size'], 3],
+               use_student_t=True, predict_volatility=True).to(device)
+        w = MultiTaskLossWrapper().to(device)
+        opt = torch.optim.Adam(list(m.parameters()) + list(w.parameters()), lr=hp['learning_rate'])
         
-        train_dataset = SinglePassDataset(train_data, window, stride=1, gamma=gamma, horizon=horizon)
-        target_stats = (train_dataset.target_mean, train_dataset.target_std)
-        input_stats = train_dataset.input_stats
-        val_dataset = SinglePassDataset(val_data, window, stride=1, gamma=gamma, horizon=horizon,
-                                       target_stats=target_stats, input_stats=input_stats)
+        for e in range(epochs):
+            m.train(); w.train()
+            beta = smooth_kl_annealing(e, epochs, 0.1)
+            for xp,xv,t,v in tl:
+                batch_train_step(m, opt, xp, xv, t, v, len(tr), beta, use_student_t=True, multitask_wrapper=w)
         
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, 
-                                 num_workers=0, pin_memory=False)
-        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
-                               num_workers=0, pin_memory=False)
+        m.eval(); w.eval()
+        P,T,Vp,Vt = [],[],[],[]
+        with torch.no_grad():
+            for xp,xv,t,v in vl:
+                o = m(xp.to(device), xv.to(device))
+                P.extend(o[0].cpu()); T.extend(t)
+                Vp.extend(o[3].cpu()); Vt.extend(v)
         
-        if use_student_t:
-            model = BNN(window_size=window, 
-                       feature_sizes=[hidden_size * 2, hidden_size], 
-                       bnn_sizes=[hidden_size, 3],
-                       use_student_t=True)
-        else:
-            model = BNN(window_size=window, 
-                       feature_sizes=[hidden_size * 2, hidden_size], 
-                       bnn_sizes=[hidden_size, 2],
-                       predict_variance=True)
-        model.to(device)
-        
-        optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=0.0)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-        
-        trainer = BNNTrainer(model, optimizer, scheduler, patience=25, 
-                            warmup_epochs=8, beta_schedule='cosine', validation_samples=3,
-                            use_amp=False, per_batch_beta=True, use_aleatoric=not use_student_t, 
-                            use_student_t=use_student_t, use_smooth_schedule=use_smooth_kl)
-        trainer.train(train_loader, val_loader, epochs, None, target_stats)
-        
-        correlation = trainer.best_correlation if not np.isnan(trainer.best_correlation) else 0.0
-        
-        if return_variance:
-            loss_variance = np.var(trainer.loss_history[-10:]) if len(trainer.loss_history) >= 10 else 1.0
-            loss_mean = np.mean(trainer.loss_history[-10:]) if len(trainer.loss_history) >= 10 else 1.0
-            cv = np.sqrt(loss_variance) / (loss_mean + 1e-8)
-            return correlation, cv
-        
-        return correlation
-        
-    except Exception as e:
-        print(f"Training failed: {e}")
-        return 0.0
-def evaluate_params(norm_params, train_data, val_data, fitness_mode='correlation'):
-    hp = denormalize(norm_params)
-    start_time = time.time()
-    
-    use_student_t = True
-    use_smooth_kl = True
-    
-    if fitness_mode == 'stability':
-        corr, cv = train_bnn(
-            gamma=hp['gamma'],
-            horizon=hp['horizon'], 
-            learning_rate=hp['learning_rate'],
-            hidden_size=hp['hidden_size'],
-            batch_size=hp['batch_size'],
-            train_data=train_data,
-            val_data=val_data,
-            return_variance=True,
-            use_student_t=use_student_t,
-            use_smooth_kl=use_smooth_kl
-        )
-        fitness = corr - 0.1 * max(0, cv - 0.5)
-    else:
-        corr = train_bnn(
-            gamma=hp['gamma'],
-            horizon=hp['horizon'], 
-            learning_rate=hp['learning_rate'],
-            hidden_size=hp['hidden_size'],
-            batch_size=hp['batch_size'],
-            train_data=train_data,
-            val_data=val_data,
-            use_student_t=use_student_t,
-            use_smooth_kl=use_smooth_kl
-        )
-        fitness = corr
-        cv = 0.0
-    
-    duration = time.time() - start_time
-    
-    log_row = {
-        "timestamp": datetime.utcnow().isoformat(),
-        **hp,
-        "val_correlation": corr,
-        "fitness": fitness if 'fitness' in locals() else corr,
-        "loss_cv": cv if 'cv' in locals() else 0.0,
-        "duration_sec": duration
-    }
-    
-    OUTPUT_DIR.mkdir(exist_ok=True)
-    log_path = OUTPUT_DIR / "cma_log.csv"
-    write_header = not log_path.exists()
-    
-    with open(log_path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=log_row.keys())
-        if write_header:
-            w.writeheader()
-        w.writerow(log_row)
-    
-    loss = -fitness if 'fitness' in locals() else -corr
-    if 'cv' in locals() and cv > 0:
-        print(f"=== {hp} → corr={corr:.4f}, CV={cv:.3f}, fitness={fitness:.4f}, loss={loss:.4f}, time={duration:.1f}s ===")
-    else:
-        print(f"=== {hp} → corr={corr:.4f}, loss={loss:.4f}, time={duration:.1f}s ===")
-    return loss
-def save_cma_state(es, path):
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = Path(str(path) + ".tmp")
-        es.pickle(temp_path)
-        temp_path.replace(path)
+        return corr(P,T), corr(Vp,Vt)
     except Exception:
-        pass
-def main(fitness_mode='correlation'):
+        return 0.0, 0.0
+    finally:
+        del tr,va,tl,vl,m,w,opt
+        gc.collect()
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+def evaluate(norm, asset_data, fitness_mode, device):
+    hp = denormalize(norm)
+    res = {}
+    f = 0
+    for a,(tr,val) in asset_data.items():
+        mc,vc = train_eval(hp, tr, val, device)
+        fit = mc + 0.3*vc if fitness_mode=='combined' else (mc if fitness_mode=='main_only' else vc)
+        res[a] = (mc,vc,fit)
+        f += fit
+    return -f/len(asset_data), res, hp
+def main(mode='combined', maxevals=200, assets=['btc','eth']):
     OUTPUT_DIR.mkdir(exist_ok=True)
-    cma_state_path = OUTPUT_DIR / "cma_state.pkl"
+    dev = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
+    ad = {}
+    for a in assets:
+        d = pd.read_csv(ASSETS[a])
+        d = d.iloc[-150000:].reset_index(drop=True) if a=='btc' else d.iloc[-200000:].reset_index(drop=True)
+        sp = int(len(d)*0.8)
+        g = 2500 + 512
+        ad[a] = (d.iloc[:sp-g], d.iloc[sp:])
     
-    print("Loading data...")
-    data = pd.read_csv(DATA_CSV)
-    data = data.iloc[-100000:]
-    print(f"Using {len(data)} samples for optimization")
-    
-    max_horizon = 2500
-    split_point = int(len(data) * 0.80)
-    gap = max_horizon + 1024
-    
-    if split_point - gap <= 0:
-        raise ValueError(f"Dataset too small for split with gap: {len(data)} samples, gap={gap}, split_point={split_point}")
-    
-    train_data = data.iloc[:split_point - gap]
-    val_data = data.iloc[split_point:]
-    print(f"Train: {len(train_data)} samples, Val: {len(val_data)} samples, Gap: {gap}")
-    
-    if cma_state_path.exists():
-        try:
-            es = cma.CMAEvolutionStrategy(cma_state_path)
-        except Exception:
-            cma_state_path.unlink()
-            es = cma.CMAEvolutionStrategy(np.zeros(len(BOUNDS)), 0.5, {
-                "popsize": 8, "maxiter": 15, "verb_disp": 1, "seed": 42, "tolfun": 1e-5
-            })
-    else:
-        es = cma.CMAEvolutionStrategy(np.zeros(len(BOUNDS)), 0.5, {
-            "popsize": 8, "maxiter": 15, "verb_disp": 1, "seed": 42, "tolfun": 1e-5
-        })
+    es = cma.CMAEvolutionStrategy([0]*6, 0.5, {'popsize':12, 'maxfevals':maxevals, 'bounds':[6*[-3],6*[3]], 'timeout':10800})
+    log = open(OUTPUT_DIR/"cma_multi_asset_log.csv", "a", newline="")
+    writer = None
+    it = 0
     
     while not es.stop():
-        solutions = es.ask()
-        losses = [evaluate_params(np.array(s), train_data, val_data, fitness_mode) for s in solutions]
-        es.tell(solutions, losses)
-        es.disp()
-        save_cma_state(es, cma_state_path)
+        sols = es.ask()
+        vals = []
+        for s in sols:
+            loss,res,hp = evaluate(s, ad, mode, dev)
+            vals.append(loss)
+            row = {"ts":datetime.utcnow().isoformat(), **hp,
+                   **{f"{a}_mc":mc for a,(mc,vc,f) in res.items()},
+                   **{f"{a}_vc":vc for a,(mc,vc,f) in res.items()},
+                   "avg_fit":-loss}
+            if writer is None:
+                writer = csv.DictWriter(log, row.keys())
+                writer.writeheader()
+            writer.writerow(row)
+            log.flush()
+        es.tell(sols, vals)
+        if it%5==0:
+            print(f"Iter {it}: best avg={-es.result.fbest:.4f}")
+        it += 1
     
-    res = es.result
-    best_hp = denormalize(res.xbest)
-    
-    with open(OUTPUT_DIR / "best_params.json", "w") as f:
-        json.dump({"hyperparameters": best_hp, "best_correlation": -res.fbest}, f, indent=2)
-    
-    print(f"Best: {best_hp} → correlation={-res.fbest:.4f}")
+    log.close()
+    best = denormalize(es.result.xbest)
+    with open(OUTPUT_DIR/"best_multi_asset_params.json", "w") as f:
+        json.dump({"assets":assets, "hp":best, "best":-es.result.fbest}, f, indent=2)
 if __name__ == "__main__":
     import sys
-    fitness_mode = sys.argv[1] if len(sys.argv) > 1 else 'correlation'
-    if fitness_mode not in ['correlation', 'stability']:
-        print("Usage: python cma_optimize.py [correlation|stability]")
-        print("  correlation: optimize for correlation only (default)")
-        print("  stability: optimize for correlation with stability penalty")
-        sys.exit(1)
-    main(fitness_mode)
+    mode = sys.argv[1] if len(sys.argv)>1 else 'combined'
+    evals = int(sys.argv[2]) if len(sys.argv)>2 else 200
+    assets = sys.argv[3].split(',') if len(sys.argv)>3 else ['btc','eth']
+    main(mode, evals, assets)
