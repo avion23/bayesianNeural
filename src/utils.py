@@ -31,13 +31,11 @@ def gaussian_nll_loss(pred_mean, pred_log_var, target, kl_div, dataset_size, bet
     
     return nll + scaled_kl
 def student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, dataset_size, beta=1.0):
-    # Ensure float32 for MPS compatibility
     pred_scale = torch.clamp(torch.nn.functional.softplus(pred_log_scale) + 1e-4, min=1e-4, max=100.0).float()
     pred_df = torch.clamp(torch.nn.functional.softplus(pred_log_df) + 2.1, min=2.1, max=100.0).float()
     
     diff = (target - pred_mean).float()
     
-    # Force float32 for all operations to avoid MPS float64 issues
     pi_tensor = torch.tensor(torch.pi, dtype=torch.float32, device=pred_df.device)
     log_norm = (torch.lgamma((pred_df + 1) / 2).float() - torch.lgamma(pred_df / 2).float() - 
                0.5 * torch.log(pi_tensor * pred_df) - torch.log(pred_scale))

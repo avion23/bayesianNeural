@@ -7,7 +7,6 @@ from src.trainer import batch_train_step
 from src.multitask_loss import MultiTaskLossWrapper
 from src.utils import smooth_kl_annealing
 
-# Force float32 globally for MPS performance
 torch.set_default_dtype(torch.float32)
 OUTPUT_DIR = Path("results/evaluations/cma_multi_asset_results")
 ASSETS = {'btc':"btc_training_fixed.csv",'eth':"ethusdt_training_data_full.csv"}
@@ -17,7 +16,6 @@ BOUNDS = {"gamma":(0.994,0.999),"horizon":(800,2500),"learning_rate":(0.0003,0.0
 def sigmoid(x): return 1/(1+np.exp(-np.clip(x,-500,500)))
 def corr(p,t): 
     if len(p) < 10: return 0.0
-    # Fast correlation for MPS - avoid torch.corrcoef
     try:
         c = np.corrcoef(p, t)[0,1]
         return 0.0 if np.isnan(c) else c
@@ -33,7 +31,6 @@ def denormalize(x):
         if k in ("horizon","hidden_size","batch_size"):
             v = int(round(v))
             if k == "batch_size":
-                # M1 Max neural engine optimization: multiples of 4
                 v = max(lo, min(hi, int(round(v/4.0))*4))
             elif k != "horizon":
                 v = max(lo, min(hi, (v//8*8)))
@@ -61,7 +58,6 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
             m.train(); w.train()
             beta = smooth_kl_annealing(e, epochs, 0.1, schedule_type=hp['beta_schedule'])
             for xp,xv,t,v in tl:
-                # Transfer to device (pin_memory doesn't auto-transfer to MPS)
                 xp, xv, t, v = xp.to(device), xv.to(device), t.to(device), v.to(device)
                 batch_train_step(m, opt, xp, xv, t, v, len(tr), beta, use_student_t=True, multitask_wrapper=w)
         
@@ -69,13 +65,11 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         P,T,Vp,Vt = [],[],[],[]
         with torch.no_grad():
             for xp,xv,t,v in vl:
-                # Transfer to device (pin_memory doesn't auto-transfer to MPS)
                 xp, xv, t, v = xp.to(device), xv.to(device), t.to(device), v.to(device)
                 o = m(xp, xv)
                 P.extend(o[0].cpu().numpy()); T.extend(t.cpu().numpy())
                 Vp.extend(o[3].cpu().numpy()); Vt.extend(v.cpu().numpy())
         
-        # Direct NumPy arrays - avoid tensor conversion overhead
         pred_tensor = np.array(P)
         tgt_tensor = np.array(T)
         vpred_tensor = np.array(Vp)  
@@ -99,7 +93,6 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         if torch.cuda.is_available(): torch.cuda.empty_cache()
 def evaluate(norm, asset_data, fitness_mode, device):
     hp = denormalize(norm)
-    # Convert hyperparameters to appropriate types for MPS compatibility
     int_params = {'horizon', 'hidden_size', 'batch_size'}
     hp = {k: int(v) if k in int_params else (float(np.float32(v)) if isinstance(v, (int, float)) else v) 
           for k, v in hp.items()}

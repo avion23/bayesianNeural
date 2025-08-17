@@ -9,7 +9,6 @@ class VariationalLayer(nn.Module):
         self.weight_logvar = nn.Parameter(torch.zeros(out_features, in_features) - 2.0)
         self.bias_mu = nn.Parameter(torch.zeros(out_features))
         self.bias_logvar = nn.Parameter(torch.zeros(out_features) - 2.0)
-        # Global float32 setting handles dtype automatically
         self.register_buffer('prior_std', torch.tensor(prior_std))
         
     def forward(self, x):
