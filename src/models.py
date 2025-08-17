@@ -1,8 +1,6 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributions.normal import Normal
-from torch.distributions.kl import kl_divergence
 import math
 class VariationalLayer(nn.Module):
     def __init__(self, in_features, out_features, prior_std=1.0):
@@ -21,15 +19,15 @@ class VariationalLayer(nn.Module):
             bias_eps = torch.randn_like(bias_sigma)
             weight = self.weight_mu + weight_eps * weight_sigma
             bias = self.bias_mu + bias_eps * bias_sigma
-            weight_prior = Normal(torch.zeros_like(self.weight_mu), self.prior_std.to(self.weight_mu.device))
-            bias_prior = Normal(torch.zeros_like(self.bias_mu), self.prior_std.to(self.bias_mu.device))
-            weight_post = Normal(self.weight_mu, weight_sigma)
-            bias_post = Normal(self.bias_mu, bias_sigma)
-            kl_loss = kl_divergence(weight_post, weight_prior).sum() + kl_divergence(bias_post, bias_prior).sum()
+            
+            prior_std_sq = self.prior_std.to(self.weight_mu.device) ** 2
+            weight_kl = 0.5 * (weight_sigma**2 / prior_std_sq + self.weight_mu**2 / prior_std_sq - 1 - torch.log(weight_sigma**2 / prior_std_sq)).sum()
+            bias_kl = 0.5 * (bias_sigma**2 / prior_std_sq + self.bias_mu**2 / prior_std_sq - 1 - torch.log(bias_sigma**2 / prior_std_sq)).sum()
+            kl_loss = weight_kl + bias_kl
         else:
             weight = self.weight_mu
             bias = self.bias_mu
-            kl_loss = x.new_tensor(0.0)
+            kl_loss = torch.zeros(1, device=x.device)
         output = F.linear(x, weight, bias)
         return output, kl_loss
 class BNN(nn.Module):
@@ -93,7 +91,7 @@ class BNN(nn.Module):
         
         
         main_h = h
-        main_kl = x.new_tensor(0.0)
+        main_kl = torch.zeros(1, device=x.device)
         for i, layer in enumerate(self.main_bnn_layers):
             main_h, kl = layer(main_h)
             main_kl += kl
@@ -102,7 +100,7 @@ class BNN(nn.Module):
         
         
         vol_pred = None
-        vol_kl = x.new_tensor(0.0)
+        vol_kl = torch.zeros(1, device=x.device)
         if self.predict_volatility:
             vol_h = h
             for i, layer in enumerate(self.vol_bnn_layers):

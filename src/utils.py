@@ -31,28 +31,18 @@ def gaussian_nll_loss(pred_mean, pred_log_var, target, kl_div, dataset_size, bet
     
     return nll + scaled_kl
 def student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, dataset_size, beta=1.0):
-    from torch.distributions import StudentT
+    pred_scale = torch.clamp(torch.nn.functional.softplus(pred_log_scale) + 1e-4, min=1e-4, max=100.0)
+    pred_df = torch.clamp(torch.nn.functional.softplus(pred_log_df) + 2.1, min=2.1, max=100.0)
     
-    pred_scale = torch.nn.functional.softplus(pred_log_scale) + 1e-4
-    pred_df = torch.nn.functional.softplus(pred_log_df) + 2.1
-    pred_scale = torch.clamp(pred_scale, min=1e-4, max=100.0)
-    pred_df = torch.clamp(pred_df, min=2.1, max=100.0)
+    diff = target - pred_mean
+    log_norm = torch.lgamma((pred_df + 1) / 2) - torch.lgamma(pred_df / 2) - 0.5 * torch.log(torch.pi * pred_df) - torch.log(pred_scale)
+    nll = -log_norm + 0.5 * (pred_df + 1) * torch.log1p(diff**2 / (pred_df * pred_scale**2))
+    nll = nll.mean()
     
-    try:
-        dist = StudentT(df=pred_df, loc=pred_mean, scale=pred_scale)
-        nll = -dist.log_prob(target).mean()
-        
-        if torch.isnan(nll) or torch.isinf(nll):
-            mse = torch.nn.functional.mse_loss(pred_mean, target)
-            nll = mse
-            
-    except (ValueError, RuntimeError) as e:
+    if torch.isnan(nll) or torch.isinf(nll):
         nll = torch.nn.functional.mse_loss(pred_mean, target)
-        logging.warning(f"Student-t distribution failed, using MSE fallback: {e}")
     
-    scaled_kl = beta * kl_div / dataset_size
-    
-    return nll + scaled_kl
+    return nll + beta * kl_div / dataset_size
 def log_config(config, log_file='progress.json'):
     try:
         with open(log_file, 'w') as f:

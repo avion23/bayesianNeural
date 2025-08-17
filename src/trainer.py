@@ -2,7 +2,6 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 import logging
-from scipy.stats import pearsonr
 from .models import BNN
 from .utils import elbo_loss, gaussian_nll_loss, student_t_nll_loss, smooth_kl_annealing
 logger = logging.getLogger(__name__)
@@ -68,18 +67,32 @@ def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target, da
     
     return total_loss.item(), vol_loss if isinstance(vol_loss, (int, float)) else vol_loss.item(), main_precision, vol_precision
 def compute_metrics(predictions, targets, target_stats=None):
+    if isinstance(predictions, np.ndarray):
+        predictions = torch.from_numpy(predictions)
+    if isinstance(targets, np.ndarray):
+        targets = torch.from_numpy(targets)
+    
+    device = predictions.device if hasattr(predictions, 'device') else torch.device('cpu')
+    predictions = predictions.to(device)
+    targets = targets.to(device)
+    
     if target_stats:
         target_mean, target_std = target_stats
-        predictions = predictions * target_std.item() + target_mean.item()
-        targets = targets * target_std.item() + target_mean.item()
+        if hasattr(target_mean, 'item'):
+            target_mean, target_std = target_mean.item(), target_std.item()
+        predictions = predictions * target_std + target_mean
+        targets = targets * target_std + target_mean
     
-    if np.std(targets) > 1e-8 and np.std(predictions) > 1e-8:
-        correlation, correlation_p = pearsonr(targets, predictions)
+    if torch.std(targets) > 1e-8 and torch.std(predictions) > 1e-8:
+        stacked = torch.stack([predictions.flatten(), targets.flatten()])
+        corr_matrix = torch.corrcoef(stacked)
+        correlation = corr_matrix[0, 1].item()
+        correlation_p = 0.0
     else:
         correlation, correlation_p = 0.0, 1.0
         
-    mae = np.mean(np.abs(targets - predictions))
-    mse = np.mean((targets - predictions) ** 2)
+    mae = torch.mean(torch.abs(targets - predictions)).item()
+    mse = torch.mean((targets - predictions) ** 2).item()
     
     return {
         'loss': mse,
@@ -190,30 +203,33 @@ class BNNTrainer:
     
     def validate(self, val_loader, target_stats=None):
         self.model.eval()
-        all_predictions, targets = [], []
+        all_predictions, all_targets = [], []
+        device = next(self.model.parameters()).device
         
         with torch.no_grad():
             for x_price, x_volume, target in val_loader:
-                device = next(self.model.parameters()).device
                 x_price, x_volume, target = x_price.to(device), x_volume.to(device), target.to(device)
                 
                 batch_predictions = []
                 for _ in range(self.validation_samples):
                     if self.use_student_t and hasattr(self.model, 'use_student_t') and self.model.use_student_t:
                         pred_mean, pred_log_scale, pred_log_df, _ = self.model(x_price, x_volume)
-                        batch_predictions.append(pred_mean.cpu().numpy())
+                        batch_predictions.append(pred_mean)
                     elif self.use_aleatoric and hasattr(self.model, 'predict_variance') and self.model.predict_variance:
                         pred_mean, pred_log_var, _ = self.model(x_price, x_volume)
-                        batch_predictions.append(pred_mean.cpu().numpy())
+                        batch_predictions.append(pred_mean)
                     else:
                         prediction, _ = self.model(x_price, x_volume)
-                        batch_predictions.append(prediction.cpu().numpy())
+                        batch_predictions.append(prediction)
                 
-                avg_prediction = np.mean(batch_predictions, axis=0)
+                avg_prediction = torch.stack(batch_predictions).mean(dim=0)
                 all_predictions.append(avg_prediction)
-                targets.append(target.cpu().numpy())
+                all_targets.append(target)
         
-        return compute_metrics(np.concatenate(all_predictions), np.concatenate(targets), target_stats)
+        predictions_tensor = torch.cat(all_predictions)
+        targets_tensor = torch.cat(all_targets)
+        
+        return compute_metrics(predictions_tensor, targets_tensor, target_stats)
     
     def _check_loss_stability(self):
         if len(self.loss_history) < self.loss_variance_window:

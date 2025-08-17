@@ -8,10 +8,12 @@ from src.multitask_loss import MultiTaskLossWrapper
 from src.utils import smooth_kl_annealing
 OUTPUT_DIR = Path("results/evaluations/cma_multi_asset_results")
 ASSETS = {'btc':"btc_training_fixed.csv",'eth':"ethusdt_training_data_full.csv"}
-BOUNDS = {"gamma":(0.995,0.999),"horizon":(1000,2000),"learning_rate":(0.0005,0.002),
-          "hidden_size":(200,400),"batch_size":(64,256),"vol_weight":(0.1,0.5)}
+BOUNDS = {"gamma":(0.994,0.999),"horizon":(800,2500),"learning_rate":(0.0003,0.005),
+          "hidden_size":(128,512),"batch_size":(32,512),"vol_weight":(0.05,0.8),
+          "prior_std":(0.1,2.0),"beta_schedule":(0,2)}
 def sigmoid(x): return 1/(1+np.exp(-np.clip(x,-500,500)))
 def corr(p,t): return 0.0 if len(p)<10 or np.isnan(c:=np.corrcoef(p,t)[0,1]) else c
+SCHEDULES = ['linear', 'cosine', 'exponential']
 def denormalize(x):
     p = sigmoid(x)
     r = {}
@@ -21,9 +23,11 @@ def denormalize(x):
         if k in ("horizon","hidden_size","batch_size"):
             v = int(round(v))
             v = max(lo, min(hi, (v//8*8) if k!="horizon" else v))
+        elif k == "beta_schedule":
+            v = SCHEDULES[int(v) % len(SCHEDULES)]
         r[k] = v
     return r
-def train_eval(hp, train, val, device, epochs=10, window=256):
+def train_eval(hp, train, val, device, epochs=5, window=256):
     try:
         set_seed(42)
         tr = SinglePassDataset(train, window, stride=5, gamma=hp['gamma'], horizon=hp['horizon'])
@@ -33,13 +37,13 @@ def train_eval(hp, train, val, device, epochs=10, window=256):
         tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True, num_workers=0)
         vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False, num_workers=0)
         m = BNN(window, [hp['hidden_size']*2, hp['hidden_size']], [hp['hidden_size'], 3],
-               use_student_t=True, predict_volatility=True).to(device)
+               prior_std=hp['prior_std'], use_student_t=True, predict_volatility=True).to(device)
         w = MultiTaskLossWrapper().to(device)
         opt = torch.optim.Adam(list(m.parameters()) + list(w.parameters()), lr=hp['learning_rate'])
         
         for e in range(epochs):
             m.train(); w.train()
-            beta = smooth_kl_annealing(e, epochs, 0.1)
+            beta = smooth_kl_annealing(e, epochs, 0.1, schedule_type=hp['beta_schedule'])
             for xp,xv,t,v in tl:
                 batch_train_step(m, opt, xp, xv, t, v, len(tr), beta, use_student_t=True, multitask_wrapper=w)
         
@@ -48,14 +52,28 @@ def train_eval(hp, train, val, device, epochs=10, window=256):
         with torch.no_grad():
             for xp,xv,t,v in vl:
                 o = m(xp.to(device), xv.to(device))
-                P.extend(o[0].cpu()); T.extend(t)
-                Vp.extend(o[3].cpu()); Vt.extend(v)
+                P.append(o[0]); T.append(t.to(device))
+                Vp.append(o[3]); Vt.append(v.to(device))
         
-        return corr(P,T), corr(Vp,Vt)
+        pred_tensor = torch.cat(P).cpu().numpy()
+        tgt_tensor = torch.cat(T).cpu().numpy()
+        vpred_tensor = torch.cat(Vp).cpu().numpy()  
+        vtgt_tensor = torch.cat(Vt).cpu().numpy()
+        
+        return corr(pred_tensor,tgt_tensor), corr(vpred_tensor,vtgt_tensor)
     except Exception:
         return 0.0, 0.0
+    except Exception as e:
+        print(f"Training failed: {e}")
+        return 0.0, 0.0
     finally:
-        del tr,va,tl,vl,m,w,opt
+        if 'tr' in locals(): del tr
+        if 'va' in locals(): del va  
+        if 'tl' in locals(): del tl
+        if 'vl' in locals(): del vl
+        if 'm' in locals(): del m
+        if 'w' in locals(): del w
+        if 'opt' in locals(): del opt
         gc.collect()
         if torch.cuda.is_available(): torch.cuda.empty_cache()
 def evaluate(norm, asset_data, fitness_mode, device):
@@ -79,7 +97,7 @@ def main(mode='combined', maxevals=200, assets=['btc','eth']):
         g = 2500 + 512
         ad[a] = (d.iloc[:sp-g], d.iloc[sp:])
     
-    es = cma.CMAEvolutionStrategy([0]*6, 0.5, {'popsize':12, 'maxfevals':maxevals, 'bounds':[6*[-3],6*[3]], 'timeout':10800})
+    es = cma.CMAEvolutionStrategy([0]*8, 0.5, {'popsize':10, 'maxfevals':maxevals, 'bounds':[8*[-3],8*[3]], 'timeout':3600, 'verbose':-1})
     log = open(OUTPUT_DIR/"cma_multi_asset_log.csv", "a", newline="")
     writer = None
     it = 0
@@ -87,21 +105,36 @@ def main(mode='combined', maxevals=200, assets=['btc','eth']):
     while not es.stop():
         sols = es.ask()
         vals = []
-        for s in sols:
-            loss,res,hp = evaluate(s, ad, mode, dev)
-            vals.append(loss)
-            row = {"ts":datetime.utcnow().isoformat(), **hp,
-                   **{f"{a}_mc":mc for a,(mc,vc,f) in res.items()},
-                   **{f"{a}_vc":vc for a,(mc,vc,f) in res.items()},
-                   "avg_fit":-loss}
+        eval_failures = 0
+        for i,s in enumerate(sols):
+            try:
+                loss,res,hp = evaluate(s, ad, mode, dev)
+                vals.append(loss)
+                print(f"  Sol {i+1}/{len(sols)}: fit={-loss:.4f}")
+                row = {"ts":datetime.utcnow().isoformat(), "iter":it, "sol":i, **hp,
+                       **{f"{a}_mc":mc for a,(mc,vc,f) in res.items()},
+                       **{f"{a}_vc":vc for a,(mc,vc,f) in res.items()},
+                       "avg_fit":-loss, "eval_status":"success"}
+            except Exception as e:
+                print(f"  Sol {i+1}/{len(sols)}: FAILED - {e}")
+                vals.append(1.0)
+                eval_failures += 1
+                row = {"ts":datetime.utcnow().isoformat(), "iter":it, "sol":i, 
+                       "avg_fit":0.0, "eval_status":f"failed: {e}"}
+            
             if writer is None:
-                writer = csv.DictWriter(log, row.keys())
+                writer = csv.DictWriter(log, fieldnames=[*row.keys()])
                 writer.writeheader()
             writer.writerow(row)
             log.flush()
         es.tell(sols, vals)
-        if it%5==0:
-            print(f"Iter {it}: best avg={-es.result.fbest:.4f}")
+        print(f"Iter {it}: best={-es.result.fbest:.4f}, current_best={-min(vals):.4f}, failures={eval_failures}/{len(sols)}")
+        
+        if es.stop():
+            stop_dict = es.stop()
+            print(f"\nCMA-ES STOPPING: {stop_dict}")
+            print(f"Evals used: {es.result.evaluations}/{maxevals}")
+            break
         it += 1
     
     log.close()
