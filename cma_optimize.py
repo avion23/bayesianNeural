@@ -67,7 +67,7 @@ def worker(args):
     try: return 1,evaluate(s,ad,mode,dev)
     except Exception as e: return 0,(1.0,{},{})
 
-def main(mode='combined',maxevals=200,assets=['btc','eth'],workers=10):
+def main(mode='combined',maxevals=200,assets=['btc','eth'],workers=8):
     OUTPUT_DIR.mkdir(exist_ok=True)
     dev='cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
     ad={}
