@@ -74,7 +74,7 @@ def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
     for a in assets:
         d=pd.read_csv(ASSETS[a]); d=d.iloc[-150000:].reset_index(drop=True) if a=='btc' else d.iloc[-200000:].reset_index(drop=True)
         sp=int(len(d)*0.8); g=2500+512; ad[a]=(d.iloc[:sp-g],d.iloc[sp:])
-    es=cma.CMAEvolutionStrategy([0]*8,0.5,{'popsize':10,'maxfevals':maxevals,'bounds':[8*[-3],8*[3]],'verbose':-1})
+    es=cma.CMAEvolutionStrategy([-0.51,-1.66,-2.24,-1.1,1.34,-2.35,-0.08,0.0],0.5,{'popsize':10,'maxfevals':maxevals,'bounds':[8*[-3],8*[3]],'verbose':-1})
     log=open(OUTPUT_DIR/"cma_multi_asset_log.csv","a",newline=""); writer=None; it=0
     with ProcessPoolExecutor(max_workers=workers) as ex:
         while not es.stop():
