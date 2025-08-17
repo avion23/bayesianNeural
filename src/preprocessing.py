@@ -27,7 +27,7 @@ class BitcoinPreprocessor:
         return np.log1p(volumes)
     
     def compute_delayed_rewards(self, returns: np.ndarray, window_size: int) -> np.ndarray:
-        n_samples = len(returns) - window_size - self.horizon
+        n_samples = int(len(returns) - window_size - self.horizon)
         if n_samples <= 0:
             return np.array([])
         
@@ -37,8 +37,8 @@ class BitcoinPreprocessor:
         for i in range(n_samples):
             
             
-            future_start = i + window_size
-            future_end = min(future_start + self.horizon, len(returns))
+            future_start = int(i + window_size)
+            future_end = int(min(future_start + self.horizon, len(returns)))
             future_length = future_end - future_start
             
             if future_length > 0:
@@ -50,7 +50,7 @@ class BitcoinPreprocessor:
     def compute_volatility_targets(self, returns: np.ndarray, window_size: int, vol_horizon: int = 60) -> np.ndarray:
         """Compute realized volatility over next vol_horizon minutes as auxiliary target"""
         
-        n_samples = len(returns) - window_size - self.horizon
+        n_samples = int(len(returns) - window_size - self.horizon)
         if n_samples <= 0:
             return np.array([])
         
@@ -59,8 +59,8 @@ class BitcoinPreprocessor:
         for i in range(n_samples):
             
             
-            future_start = i + window_size
-            future_end = min(future_start + vol_horizon, len(returns))
+            future_start = int(i + window_size)
+            future_end = int(min(future_start + vol_horizon, len(returns)))
             
             if future_end - future_start > 1:
                 future_returns = returns[future_start:future_end]

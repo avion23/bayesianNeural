@@ -50,8 +50,8 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         va = SinglePassDataset(val, window, stride=20, gamma=hp['gamma'], horizon=hp['horizon'],
                              input_stats=tr.input_stats, target_stats=(tr.target_mean,tr.target_std),
                              preprocessor=tr.preprocessor)
-        tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True, num_workers=0, pin_memory=True)
-        vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False, num_workers=0, pin_memory=True)
+        tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True, num_workers=0)
+        vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False, num_workers=0)
         m = BNN(window, [hp['hidden_size']*2, hp['hidden_size']], [hp['hidden_size'], 3],
                prior_std=hp['prior_std'], use_student_t=True, predict_volatility=True).to(device)
         w = MultiTaskLossWrapper().to(device)
@@ -61,13 +61,16 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
             m.train(); w.train()
             beta = smooth_kl_annealing(e, epochs, 0.1, schedule_type=hp['beta_schedule'])
             for xp,xv,t,v in tl:
+                # Transfer to device (pin_memory doesn't auto-transfer to MPS)
+                xp, xv, t, v = xp.to(device), xv.to(device), t.to(device), v.to(device)
                 batch_train_step(m, opt, xp, xv, t, v, len(tr), beta, use_student_t=True, multitask_wrapper=w)
         
         m.eval(); w.eval()
         P,T,Vp,Vt = [],[],[],[]
         with torch.no_grad():
             for xp,xv,t,v in vl:
-                # Data already on device from DataLoader with pin_memory
+                # Transfer to device (pin_memory doesn't auto-transfer to MPS)
+                xp, xv, t, v = xp.to(device), xv.to(device), t.to(device), v.to(device)
                 o = m(xp, xv)
                 P.extend(o[0].cpu().numpy()); T.extend(t.cpu().numpy())
                 Vp.extend(o[3].cpu().numpy()); Vt.extend(v.cpu().numpy())
@@ -81,6 +84,8 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         return corr(pred_tensor,tgt_tensor), corr(vpred_tensor,vtgt_tensor)
     except Exception as e:
         print(f"Training failed: {e}")
+        import traceback
+        traceback.print_exc()
         return 0.0, 0.0
     finally:
         if 'tr' in locals(): del tr
@@ -94,6 +99,10 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         if torch.cuda.is_available(): torch.cuda.empty_cache()
 def evaluate(norm, asset_data, fitness_mode, device):
     hp = denormalize(norm)
+    # Convert hyperparameters to appropriate types for MPS compatibility
+    int_params = {'horizon', 'hidden_size', 'batch_size'}
+    hp = {k: int(v) if k in int_params else (float(np.float32(v)) if isinstance(v, (int, float)) else v) 
+          for k, v in hp.items()}
     res = {}
     f = 0
     for a,(tr,val) in asset_data.items():
