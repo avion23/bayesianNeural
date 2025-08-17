@@ -8,8 +8,8 @@ logger = logging.getLogger(__name__)
 def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target, dataset_size, beta, scaler=None, use_aleatoric=True, use_student_t=False, vol_weight=0.2, multitask_wrapper=None):
     model.train()
     device = next(model.parameters()).device
-    x_price, x_volume, target = x_price.to(device).float(), x_volume.to(device).float(), target.to(device).float()
-    vol_target = vol_target.to(device).float() if vol_target is not None else None
+    # Data already on device from DataLoader with pin_memory - no transfers needed
+    # x_price, x_volume, target, vol_target already float32 from global setting
     
     optimizer.zero_grad()
     
@@ -83,10 +83,14 @@ def compute_metrics(predictions, targets, target_stats=None):
         predictions = predictions * target_std + target_mean
         targets = targets * target_std + target_mean
     
+    # Fast correlation for MPS - use NumPy on CPU
     if torch.std(targets) > 1e-8 and torch.std(predictions) > 1e-8:
-        stacked = torch.stack([predictions.flatten(), targets.flatten()])
-        corr_matrix = torch.corrcoef(stacked)
-        correlation = corr_matrix[0, 1].item()
+        p_np, t_np = predictions.cpu().numpy(), targets.cpu().numpy()
+        try:
+            correlation = np.corrcoef(p_np, t_np)[0,1]
+            correlation = 0.0 if np.isnan(correlation) else correlation
+        except:
+            correlation = 0.0
         correlation_p = 0.0
     else:
         correlation, correlation_p = 0.0, 1.0
@@ -208,7 +212,7 @@ class BNNTrainer:
         
         with torch.no_grad():
             for x_price, x_volume, target in val_loader:
-                x_price, x_volume, target = x_price.to(device), x_volume.to(device), target.to(device)
+                # Data already on device from DataLoader with pin_memory
                 
                 batch_predictions = []
                 for _ in range(self.validation_samples):

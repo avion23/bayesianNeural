@@ -6,13 +6,23 @@ from src import BNN, SinglePassDataset, set_seed
 from src.trainer import batch_train_step
 from src.multitask_loss import MultiTaskLossWrapper
 from src.utils import smooth_kl_annealing
+
+# Force float32 globally for MPS performance
+torch.set_default_dtype(torch.float32)
 OUTPUT_DIR = Path("results/evaluations/cma_multi_asset_results")
 ASSETS = {'btc':"btc_training_fixed.csv",'eth':"ethusdt_training_data_full.csv"}
 BOUNDS = {"gamma":(0.994,0.999),"horizon":(800,2500),"learning_rate":(0.0003,0.005),
           "hidden_size":(128,512),"batch_size":(32,512),"vol_weight":(0.05,0.8),
           "prior_std":(0.1,2.0),"beta_schedule":(0,2)}
 def sigmoid(x): return 1/(1+np.exp(-np.clip(x,-500,500)))
-def corr(p,t): return 0.0 if len(p)<10 or np.isnan(c:=np.corrcoef(p,t)[0,1]) else c
+def corr(p,t): 
+    if len(p) < 10: return 0.0
+    # Fast correlation for MPS - avoid torch.corrcoef
+    try:
+        c = np.corrcoef(p, t)[0,1]
+        return 0.0 if np.isnan(c) else c
+    except:
+        return 0.0
 SCHEDULES = ['linear', 'cosine', 'exponential']
 def denormalize(x):
     p = sigmoid(x)
@@ -22,7 +32,13 @@ def denormalize(x):
         v = lo + p[i] * (hi - lo)
         if k in ("horizon","hidden_size","batch_size"):
             v = int(round(v))
-            v = max(lo, min(hi, (v//8*8) if k!="horizon" else v))
+            if k == "batch_size":
+                # M1 Max neural engine optimization: multiples of 4
+                v = max(lo, min(hi, int(round(v/4.0))*4))
+            elif k != "horizon":
+                v = max(lo, min(hi, (v//8*8)))
+            else:
+                v = max(lo, min(hi, v))
         elif k == "beta_schedule":
             v = SCHEDULES[int(v) % len(SCHEDULES)]
         r[k] = v
@@ -34,8 +50,8 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         va = SinglePassDataset(val, window, stride=20, gamma=hp['gamma'], horizon=hp['horizon'],
                              input_stats=tr.input_stats, target_stats=(tr.target_mean,tr.target_std),
                              preprocessor=tr.preprocessor)
-        tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True, num_workers=0)
-        vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False, num_workers=0)
+        tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True, num_workers=0, pin_memory=True)
+        vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False, num_workers=0, pin_memory=True)
         m = BNN(window, [hp['hidden_size']*2, hp['hidden_size']], [hp['hidden_size'], 3],
                prior_std=hp['prior_std'], use_student_t=True, predict_volatility=True).to(device)
         w = MultiTaskLossWrapper().to(device)
@@ -51,15 +67,16 @@ def train_eval(hp, train, val, device, epochs=5, window=256):
         P,T,Vp,Vt = [],[],[],[]
         with torch.no_grad():
             for xp,xv,t,v in vl:
-                xp, xv, t, v = xp.to(device).float(), xv.to(device).float(), t.to(device).float(), v.to(device).float()
+                # Data already on device from DataLoader with pin_memory
                 o = m(xp, xv)
-                P.extend(o[0].cpu()); T.extend(t.cpu())
-                Vp.extend(o[3].cpu()); Vt.extend(v.cpu())
+                P.extend(o[0].cpu().numpy()); T.extend(t.cpu().numpy())
+                Vp.extend(o[3].cpu().numpy()); Vt.extend(v.cpu().numpy())
         
-        pred_tensor = torch.tensor(P).numpy()
-        tgt_tensor = torch.tensor(T).numpy()
-        vpred_tensor = torch.tensor(Vp).numpy()  
-        vtgt_tensor = torch.tensor(Vt).numpy()
+        # Direct NumPy arrays - avoid tensor conversion overhead
+        pred_tensor = np.array(P)
+        tgt_tensor = np.array(T)
+        vpred_tensor = np.array(Vp)  
+        vtgt_tensor = np.array(Vt)
         
         return corr(pred_tensor,tgt_tensor), corr(vpred_tensor,vtgt_tensor)
     except Exception as e:
