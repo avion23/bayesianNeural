@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import torch
 import pandas as pd
 import numpy as np
@@ -11,7 +10,6 @@ from src.trainer import batch_train_step
 from src.multitask_loss import MultiTaskLossWrapper
 from src.utils import smooth_kl_annealing
 import matplotlib.pyplot as plt
-
 def train_cma_optimized_multitask():
     print("🚀 Training CMA-ES Optimized Multi-Task BNN")
     print("=" * 50)
@@ -35,7 +33,7 @@ def train_cma_optimized_multitask():
     print(f"  Batch Size: {config['batch_size']}")
     print(f"  Expected fitness: 34.55% (18.8% main + 52.5% vol)")
     
-    # Load data
+    
     print("\n📊 Loading data...")
     data = pd.read_csv('btc_training_fixed.csv').iloc[-120000:].reset_index(drop=True)
     print(f"Using {len(data)} samples")
@@ -313,6 +311,5 @@ def train_cma_optimized_multitask():
     print(f"5. Batch size: 128 → {config['batch_size']}")
     
     return model, multitask_wrapper, history, config
-
 if __name__ == "__main__":
     train_cma_optimized_multitask()

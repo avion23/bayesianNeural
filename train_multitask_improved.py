@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import torch
 import pandas as pd
 import numpy as np
@@ -11,7 +10,6 @@ from src.trainer import batch_train_step
 from src.multitask_loss import MultiTaskLossWrapper
 from src.utils import smooth_kl_annealing
 import matplotlib.pyplot as plt
-
 def train_improved_multitask():
     print("🚀 Training Improved Multi-Task BNN")
     print("=" * 50)
@@ -264,6 +262,5 @@ def train_improved_multitask():
     print(f"4. Extended training: 30 epochs for better convergence")
     
     return model, multitask_wrapper, history
-
 if __name__ == "__main__":
     train_improved_multitask()

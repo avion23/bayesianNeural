@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import json
 import csv
 import numpy as np
@@ -14,10 +12,9 @@ from src import BNN, SinglePassDataset, set_seed
 from src.trainer import batch_train_step
 from src.multitask_loss import MultiTaskLossWrapper
 from src.utils import smooth_kl_annealing
-
 OUTPUT_DIR = Path("results/evaluations/cma_multitask_results")
-DATA_CSV = "btc_training_fixed.csv"
-
+BTC_DATA_CSV = "btc_training_fixed.csv"
+ETH_DATA_CSV = "ethusdt_training_data_full.csv"
 BOUNDS = {
     "gamma": (0.995, 0.999),
     "horizon": (1000, 2000),
@@ -26,10 +23,8 @@ BOUNDS = {
     "batch_size": (64, 256),
     "vol_weight": (0.1, 0.5)
 }
-
 def sigmoid(x):
     return 1 / (1 + np.exp(-np.clip(x, -500, 500)))
-
 def denormalize(norm_params):
     p = sigmoid(norm_params)
     result = {}
@@ -51,7 +46,6 @@ def denormalize(norm_params):
         result[key] = val
     
     return result
-
 def train_multitask_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, vol_weight,
                        train_data, val_data, epochs=25, window=256, return_correlations=True,
                        use_uncertainty_weighting=True):
@@ -75,7 +69,7 @@ def train_multitask_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, 
         val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
                                num_workers=4, pin_memory=True)
         
-        # Create multi-task BNN
+        
         model = BNN(window_size=window, 
                    feature_sizes=[hidden_size * 2, hidden_size], 
                    bnn_sizes=[hidden_size, 3],
@@ -152,7 +146,6 @@ def train_multitask_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, 
             return 0.0, 0.0
         else:
             return 0.0
-
 def evaluate_multitask_params(norm_params, train_data, val_data, fitness_mode='combined'):
     hp = denormalize(norm_params)
     start_time = time.time()
@@ -204,7 +197,6 @@ def evaluate_multitask_params(norm_params, train_data, val_data, fitness_mode='c
     print(f"=== {hp} → main={main_corr:.4f}, vol={vol_corr:.4f}, fitness={fitness:.4f}, time={duration:.1f}s ===")
     
     return loss
-
 def save_cma_state(es, path):
     temp_path = path.with_suffix('.tmp')
     try:
@@ -212,14 +204,13 @@ def save_cma_state(es, path):
         temp_path.replace(path)
     except Exception:
         pass
-
-def main(fitness_mode='combined', max_evals=100):
+def main(fitness_mode='combined', max_evals=500, asset='btc'):
     OUTPUT_DIR.mkdir(exist_ok=True)
     cma_state_path = OUTPUT_DIR / "cma_multitask_state.pkl"
     
     print("Loading data for multi-task BNN optimization...")
-    data = pd.read_csv(DATA_CSV)
-    data = data.iloc[-150000:].reset_index(drop=True)  # Use more data for multi-task
+    data = pd.read_csv(BTC_DATA_CSV)
+    data = data.iloc[-150000:].reset_index(drop=True)  
     print(f"Using {len(data)} samples for optimization")
     
     max_horizon = 2500
@@ -241,10 +232,11 @@ def main(fitness_mode='combined', max_evals=100):
         params = 6 * [0.0]
         sigma = 0.5
         options = {
-            'popsize': 8,
+            'popsize': 12,
             'maxfevals': max_evals,
             'tolfun': 1e-6,
-            'bounds': [6 * [-3], 6 * [3]]
+            'bounds': [6 * [-3], 6 * [3]],
+            'timeout': 10800
         }
         es = cma.CMAEvolutionStrategy(params, sigma, options)
     
@@ -281,11 +273,10 @@ def main(fitness_mode='combined', max_evals=100):
     
     print(f"\\nBest multi-task hyperparameters: {best_hp}")
     print(f"Best fitness: {-res.fbest:.4f}")
-
 if __name__ == "__main__":
     import sys
     fitness_mode = sys.argv[1] if len(sys.argv) > 1 else 'combined'
-    max_evals = int(sys.argv[2]) if len(sys.argv) > 2 else 100
+    max_evals = int(sys.argv[2]) if len(sys.argv) > 2 else 500
     
     if fitness_mode not in ['combined', 'main_only', 'vol_only']:
         print("Usage: python cma_optimize_multitask.py [combined|main_only|vol_only] [max_evals]")

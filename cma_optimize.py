@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import json
 import csv
 import numpy as np
@@ -11,10 +9,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 from src import BNN, SinglePassDataset, BNNTrainer, set_seed
-
 OUTPUT_DIR = Path("results/evaluations/cma_es_results")
 DATA_CSV = "btc_training_fixed.csv"
-
 BOUNDS = {
     "gamma": (0.994, 0.9999),
     "horizon": (1100, 2000),
@@ -22,10 +18,8 @@ BOUNDS = {
     "hidden_size": (128, 200),
     "batch_size": (250, 400)
 }
-
 def sigmoid(x):
     return 1 / (1 + np.exp(-np.clip(x, -500, 500)))
-
 def denormalize(norm_params):
     p = sigmoid(norm_params)
     result = {}
@@ -49,7 +43,6 @@ def denormalize(norm_params):
         result[key] = val
     
     return result
-
 def train_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, train_data, val_data, epochs=20, window=1024, return_variance=False, use_student_t=True, use_smooth_kl=True):
     
     if torch.backends.mps.is_available():
@@ -104,7 +97,6 @@ def train_bnn(gamma, horizon, learning_rate, hidden_size, batch_size, train_data
     except Exception as e:
         print(f"Training failed: {e}")
         return 0.0
-
 def evaluate_params(norm_params, train_data, val_data, fitness_mode='correlation'):
     hp = denormalize(norm_params)
     start_time = time.time()
@@ -168,7 +160,6 @@ def evaluate_params(norm_params, train_data, val_data, fitness_mode='correlation
     else:
         print(f"=== {hp} → corr={corr:.4f}, loss={loss:.4f}, time={duration:.1f}s ===")
     return loss
-
 def save_cma_state(es, path):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -177,7 +168,6 @@ def save_cma_state(es, path):
         temp_path.replace(path)
     except Exception:
         pass
-
 def main(fitness_mode='correlation'):
     OUTPUT_DIR.mkdir(exist_ok=True)
     cma_state_path = OUTPUT_DIR / "cma_state.pkl"
@@ -225,7 +215,6 @@ def main(fitness_mode='correlation'):
         json.dump({"hyperparameters": best_hp, "best_correlation": -res.fbest}, f, indent=2)
     
     print(f"Best: {best_hp} → correlation={-res.fbest:.4f}")
-
 if __name__ == "__main__":
     import sys
     fitness_mode = sys.argv[1] if len(sys.argv) > 1 else 'correlation'

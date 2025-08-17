@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import torch
 import torch.nn.functional as F
 import numpy as np
@@ -6,49 +5,68 @@ import logging
 from scipy.stats import pearsonr
 from .models import BNN
 from .utils import elbo_loss, gaussian_nll_loss, student_t_nll_loss, smooth_kl_annealing
-
 logger = logging.getLogger(__name__)
-
-def batch_train_step(model, optimizer, x_price, x_volume, target, dataset_size, beta, scaler=None, use_aleatoric=True, use_student_t=False):
+def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target, dataset_size, beta, scaler=None, use_aleatoric=True, use_student_t=False, vol_weight=0.2, multitask_wrapper=None):
     model.train()
     device = next(model.parameters()).device
     x_price, x_volume, target = x_price.to(device), x_volume.to(device), target.to(device)
+    vol_target = vol_target.to(device) if vol_target is not None else None
     
     optimizer.zero_grad()
     
-    if scaler is not None:
+    
+    outputs = model(x_price, x_volume)
+    
+    
+    if hasattr(model, 'predict_volatility') and model.predict_volatility:
         if use_student_t and hasattr(model, 'use_student_t') and model.use_student_t:
-            pred_mean, pred_log_scale, pred_log_df, kl_div = model(x_price, x_volume)
-            loss = student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, dataset_size, beta)
+            pred_mean, pred_log_scale, pred_log_df, vol_pred, kl_div = outputs
+            
+            pred_log_df = torch.clamp(pred_log_df, min=-2, max=5)  
+            main_loss = student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, dataset_size, beta)
         elif use_aleatoric and hasattr(model, 'predict_variance') and model.predict_variance:
-            pred_mean, pred_log_var, kl_div = model(x_price, x_volume)
-            loss = gaussian_nll_loss(pred_mean, pred_log_var, target, kl_div, dataset_size, beta)
+            pred_mean, pred_log_var, vol_pred, kl_div = outputs
+            main_loss = gaussian_nll_loss(pred_mean, pred_log_var, target, kl_div, dataset_size, beta)
         else:
-            prediction, kl_div = model(x_price, x_volume)
-            loss = elbo_loss(prediction, target, kl_div, dataset_size, beta)
+            prediction, vol_pred, kl_div = outputs
+            main_loss = elbo_loss(prediction, target, kl_div, dataset_size, beta)
         
-        scaler.scale(loss).backward()
+        
+        vol_loss = F.mse_loss(vol_pred, vol_target) if vol_target is not None else 0.0
+        
+        
+        if multitask_wrapper is not None:
+            total_loss, main_precision, vol_precision = multitask_wrapper(main_loss, vol_loss)
+        else:
+            total_loss = main_loss + vol_weight * vol_loss
+            main_precision, vol_precision = 1.0, vol_weight
+    else:
+        
+        if use_student_t and hasattr(model, 'use_student_t') and model.use_student_t:
+            pred_mean, pred_log_scale, pred_log_df, kl_div = outputs
+            pred_log_df = torch.clamp(pred_log_df, min=-2, max=5)  
+            total_loss = student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, dataset_size, beta)
+        elif use_aleatoric and hasattr(model, 'predict_variance') and model.predict_variance:
+            pred_mean, pred_log_var, kl_div = outputs
+            total_loss = gaussian_nll_loss(pred_mean, pred_log_var, target, kl_div, dataset_size, beta)
+        else:
+            prediction, kl_div = outputs
+            total_loss = elbo_loss(prediction, target, kl_div, dataset_size, beta)
+        vol_loss = 0.0
+        main_precision, vol_precision = 1.0, 1.0
+    
+    if scaler is not None:
+        scaler.scale(total_loss).backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.4)
         scaler.step(optimizer)
         scaler.update()
     else:
-        if use_student_t and hasattr(model, 'use_student_t') and model.use_student_t:
-            pred_mean, pred_log_scale, pred_log_df, kl_div = model(x_price, x_volume)
-            loss = student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, dataset_size, beta)
-        elif use_aleatoric and hasattr(model, 'predict_variance') and model.predict_variance:
-            pred_mean, pred_log_var, kl_div = model(x_price, x_volume)
-            loss = gaussian_nll_loss(pred_mean, pred_log_var, target, kl_div, dataset_size, beta)
-        else:
-            prediction, kl_div = model(x_price, x_volume)
-            loss = elbo_loss(prediction, target, kl_div, dataset_size, beta)
-        
-        loss.backward()
+        total_loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.4)
         optimizer.step()
     
-    return loss.item()
-
+    return total_loss.item(), vol_loss if isinstance(vol_loss, (int, float)) else vol_loss.item(), main_precision, vol_precision
 def compute_metrics(predictions, targets, target_stats=None):
     if target_stats:
         target_mean, target_std = target_stats
@@ -69,7 +87,6 @@ def compute_metrics(predictions, targets, target_stats=None):
         'correlation_p': correlation_p,
         'mae': mae
     }
-
 def get_beta_schedule(step, total_steps, dataset_size, warmup_steps=None, max_beta=None, schedule_type='linear', use_smooth_schedule=False):
     if use_smooth_schedule:
         if max_beta is None:
@@ -96,7 +113,6 @@ def get_beta_schedule(step, total_steps, dataset_size, warmup_steps=None, max_be
         beta_factor = progress
     
     return min(max_beta, 0.001 + (max_beta - 0.001) * beta_factor)
-
 def get_beta_schedule_epoch(epoch, total_epochs, dataset_size, warmup_epochs=10, max_beta=None, schedule_type='linear'):
     if max_beta is None:
         max_beta = min(1.0, 100000.0 / dataset_size)
@@ -115,7 +131,6 @@ def get_beta_schedule_epoch(epoch, total_epochs, dataset_size, warmup_epochs=10,
         beta_factor = progress
     
     return min(max_beta, 0.01 + (max_beta - 0.01) * beta_factor)
-
 class BNNTrainer:
     def __init__(self, model, optimizer, scheduler=None, patience=25, 
                  warmup_epochs=10, max_beta=None, beta_schedule='linear',

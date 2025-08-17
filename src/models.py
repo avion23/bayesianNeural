@@ -1,11 +1,9 @@
-#!/usr/bin/env python3
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions.normal import Normal
 from torch.distributions.kl import kl_divergence
 import math
-
 class VariationalLayer(nn.Module):
     def __init__(self, in_features, out_features, prior_std=1.0):
         super().__init__()
@@ -34,16 +32,15 @@ class VariationalLayer(nn.Module):
             kl_loss = x.new_tensor(0.0)
         output = F.linear(x, weight, bias)
         return output, kl_loss
-
 class BNN(nn.Module):
-    def __init__(self, window_size=512, feature_sizes=None, bnn_sizes=None, prior_std=0.5, predict_variance=True, use_student_t=False):
+    def __init__(self, window_size=512, feature_sizes=None, bnn_sizes=None, prior_std=0.5, predict_variance=True, use_student_t=False, predict_volatility=True):
         if window_size <= 0:
             raise ValueError(f"Window size must be positive: {window_size}")
         if feature_sizes is None:
             feature_sizes = [1024, 512]
         if bnn_sizes is None:
             if use_student_t:
-                bnn_sizes = [512, 3]
+                bnn_sizes = [512, 3]  
             else:
                 bnn_sizes = [512, 2 if predict_variance else 1]
             
@@ -51,7 +48,9 @@ class BNN(nn.Module):
         self.window_size = window_size
         self.predict_variance = predict_variance
         self.use_student_t = use_student_t
+        self.predict_volatility = predict_volatility
         input_size = window_size * 2
+        
         
         self.feature_layers = nn.ModuleList()
         in_dim = input_size
@@ -62,10 +61,22 @@ class BNN(nn.Module):
             ])
             in_dim = out_dim
         
-        self.bnn_layers = nn.ModuleList()
+        
+        self.main_bnn_layers = nn.ModuleList()
+        main_in_dim = in_dim
         for out_dim in bnn_sizes:
-            self.bnn_layers.append(VariationalLayer(in_dim, out_dim, prior_std))
-            in_dim = out_dim
+            self.main_bnn_layers.append(VariationalLayer(main_in_dim, out_dim, prior_std))
+            main_in_dim = out_dim
+        
+        
+        if predict_volatility:
+            self.vol_bnn_layers = nn.ModuleList()
+            vol_in_dim = in_dim
+            
+            vol_sizes = [256, 1]  
+            for out_dim in vol_sizes:
+                self.vol_bnn_layers.append(VariationalLayer(vol_in_dim, out_dim, prior_std))
+                vol_in_dim = out_dim
     
     def forward(self, x_price, x_volume):
         if x_price.shape[1] != self.window_size:
@@ -75,41 +86,62 @@ class BNN(nn.Module):
             
         x = torch.cat([x_price, x_volume], dim=1)
         
+        
         h = x
         for layer in self.feature_layers:
             h = layer(h)
         
-        total_kl = x.new_tensor(0.0)
-        for i, layer in enumerate(self.bnn_layers):
-            h, kl = layer(h)
-            total_kl += kl
-            if i < len(self.bnn_layers) - 1:
-                h = F.leaky_relu(h, negative_slope=0.01)
+        
+        main_h = h
+        main_kl = x.new_tensor(0.0)
+        for i, layer in enumerate(self.main_bnn_layers):
+            main_h, kl = layer(main_h)
+            main_kl += kl
+            if i < len(self.main_bnn_layers) - 1:
+                main_h = F.leaky_relu(main_h, negative_slope=0.01)
+        
+        
+        vol_pred = None
+        vol_kl = x.new_tensor(0.0)
+        if self.predict_volatility:
+            vol_h = h
+            for i, layer in enumerate(self.vol_bnn_layers):
+                vol_h, kl = layer(vol_h)
+                vol_kl += kl
+                if i < len(self.vol_bnn_layers) - 1:
+                    vol_h = F.leaky_relu(vol_h, negative_slope=0.01)
+            vol_pred = vol_h.squeeze(-1)
+        
+        total_kl = main_kl + vol_kl
+        
         
         if self.use_student_t:
-            if h.shape[-1] >= 3:
-                mean, log_scale, log_df = h.chunk(3, dim=-1)
-                return mean.squeeze(-1), log_scale.squeeze(-1), log_df.squeeze(-1), total_kl
+            if main_h.shape[-1] >= 3:
+                mean, log_scale, log_df = main_h.chunk(3, dim=-1)
+                main_outputs = (mean.squeeze(-1), log_scale.squeeze(-1), log_df.squeeze(-1))
             else:
-                mean = h[:, 0] if h.shape[-1] > 0 else h.squeeze(-1)
-                log_scale = h[:, 1] if h.shape[-1] > 1 else torch.zeros_like(mean)
+                mean = main_h[:, 0] if main_h.shape[-1] > 0 else main_h.squeeze(-1)
+                log_scale = main_h[:, 1] if main_h.shape[-1] > 1 else torch.zeros_like(mean)
                 log_df = torch.ones_like(mean) * 1.0
-                return mean, log_scale, log_df, total_kl
+                main_outputs = (mean, log_scale, log_df)
         elif self.predict_variance:
-            if h.shape[-1] == 2:
-                mean, log_var = h.chunk(2, dim=-1)
-                return mean.squeeze(-1), log_var.squeeze(-1), total_kl
+            if main_h.shape[-1] == 2:
+                mean, log_var = main_h.chunk(2, dim=-1)
+                main_outputs = (mean.squeeze(-1), log_var.squeeze(-1))
             else:
-                return h.squeeze(-1), torch.zeros_like(h.squeeze(-1)), total_kl
+                main_outputs = (main_h.squeeze(-1), torch.zeros_like(main_h.squeeze(-1)))
         else:
-            return h.squeeze(-1), total_kl
+            main_outputs = (main_h.squeeze(-1),)
+        
+        if self.predict_volatility:
+            return (*main_outputs, vol_pred, total_kl)
+        else:
+            return (*main_outputs, total_kl)
     
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
 def PytorchBNN(window_size=512, hidden_size=256, predict_variance=True):
     return BNN(window_size, feature_sizes=[hidden_size * 2, hidden_size], 
                bnn_sizes=[hidden_size, 2 if predict_variance else 1], predict_variance=predict_variance)
-
 def FlexibleBNN(window_size=256, feature_layers=None, bnn_layers=None, prior_std=0.5, predict_variance=True):
     return BNN(window_size, feature_layers, bnn_layers, prior_std, predict_variance)

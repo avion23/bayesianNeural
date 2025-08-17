@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import torch
 import numpy as np
 import pandas as pd
@@ -6,9 +5,7 @@ from typing import Tuple, Dict, Any, Optional
 import json
 import time
 import logging
-
 logger = logging.getLogger(__name__)
-
 class BNNInference:
     def __init__(self, model, device='cpu', num_samples=20):
         self.model = model

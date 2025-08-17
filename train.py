@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import argparse
 import pandas as pd
 import torch
@@ -8,7 +7,6 @@ import logging
 from pathlib import Path
 from src import (BNN, SinglePassDataset, BNNTrainer, 
                  set_seed, log_config, validate_data_schema)
-
 def parse_args():
     parser = argparse.ArgumentParser(description='Train Bitcoin Price Prediction BNN')
     parser.add_argument('--csv', required=True)
@@ -35,7 +33,6 @@ def parse_args():
     parser.add_argument('--profile', choices=['quick', 'standard', 'thorough'])
     
     return parser.parse_args()
-
 def main():
     args = parse_args()
     set_seed(args.seed)
@@ -179,6 +176,5 @@ def main():
     
     if os.path.exists('training_progress.json'):
         os.remove('training_progress.json')
-
 if __name__ == "__main__":
     main()
