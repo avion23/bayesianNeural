@@ -28,6 +28,21 @@ def denormalize(x):
         elif k=="beta_schedule": v = SCHEDULES[int(v)%len(SCHEDULES)]
         r[k]=v
     return r
+
+def normalize(hp):
+    x = []
+    for k in BOUNDS:
+        lo,hi = BOUNDS[k]
+        if k == "beta_schedule":
+            v = SCHEDULES.index(hp[k]) + 0.5
+        else:
+            v = hp[k]
+        norm_v = (v - lo) / (hi - lo)
+        norm_v = max(0.001, min(0.999, norm_v))
+        logit_v = np.log(norm_v / (1 - norm_v))
+        logit_v = max(-2.9, min(2.9, logit_v))
+        x.append(logit_v)
+    return x
 def train_eval(hp,train,val,device,epochs=5,window=256):
     set_seed(42)
     tr = SinglePassDataset(train, window, stride=5, gamma=hp['gamma'], horizon=hp['horizon'])
@@ -74,28 +89,81 @@ def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
     for a in assets:
         d=pd.read_csv(ASSETS[a]); d=d.iloc[-150000:].reset_index(drop=True) if a=='btc' else d.iloc[-200000:].reset_index(drop=True)
         sp=int(len(d)*0.8); g=2500+512; ad[a]=(d.iloc[:sp-g],d.iloc[sp:])
-    es=cma.CMAEvolutionStrategy([-0.51,-1.66,-2.24,-1.1,1.34,-2.35,-0.08,0.0],0.5,{'popsize':10,'maxfevals':maxevals,'bounds':[8*[-3],8*[3]],'verbose':-1})
+    
+    try:
+        with open(OUTPUT_DIR/"best_multi_asset_params.json") as f:
+            best_data = json.load(f)
+            start_point = normalize(best_data['hp'])
+            print(f"Starting from previous best: {best_data['best']:.4f}")
+    except:
+        start_point = [-0.51,-1.66,-2.24,-1.1,1.34,-2.35,-0.08,0.0]
+        print("Starting from default initialization")
+    
+    es=cma.CMAEvolutionStrategy(start_point,0.5,{'popsize':10,'maxfevals':maxevals,'bounds':[8*[-3],8*[3]],'verbose':-1})
+    
     log=open(OUTPUT_DIR/"cma_multi_asset_log.csv","a",newline=""); writer=None; it=0
+    hall_of_fame=[]
+    running_best_fitness=-np.inf
+    running_best_params=None
+    gen_stats=[]
+    
     with ProcessPoolExecutor(max_workers=workers) as ex:
         while not es.stop():
             sols=es.ask()
             tasks=[ex.submit(worker,(s,ad,mode,dev)) for s in sols]
-            vals,eval_failures=[],0
+            vals,eval_failures,candidates=[],0,[]
+            
             for i,fut in enumerate(tasks):
                 ok,(loss,res,hp)=fut.result()
-                if ok: row={"ts":datetime.utcnow().isoformat(),"iter":it,"sol":i,**hp,
-                            **{f"{a}_mc":mc for a,(mc,vc,f) in res.items()},
-                            **{f"{a}_vc":vc for a,(mc,vc,f) in res.items()},
-                            "avg_fit":-loss,"eval_status":"success"}
-                else: row={"ts":datetime.utcnow().isoformat(),"iter":it,"sol":i,"avg_fit":0.0,"eval_status":"failed"}; loss=1.0; eval_failures+=1
+                if ok: 
+                    fitness=-loss
+                    row={"ts":datetime.utcnow().isoformat(),"iter":it,"sol":i,**hp,
+                         **{f"{a}_mc":mc for a,(mc,vc,f) in res.items()},
+                         **{f"{a}_vc":vc for a,(mc,vc,f) in res.items()},
+                         "avg_fit":fitness,"eval_status":"success"}
+                    candidates.append((fitness,hp,res))
+                    if fitness>running_best_fitness:
+                        running_best_fitness=fitness
+                        running_best_params=hp.copy()
+                        hall_of_fame.append({"iter":it,"fitness":fitness,"params":hp.copy(),"results":res})
+                else: 
+                    hp_default={k:0.0 if k!="beta_schedule" else "linear" for k in BOUNDS}
+                    res_default={a:(0.0,0.0,0.0) for a in assets}
+                    row={"ts":datetime.utcnow().isoformat(),"iter":it,"sol":i,**hp_default,
+                         **{f"{a}_mc":0.0 for a in assets},**{f"{a}_vc":0.0 for a in assets},
+                         "avg_fit":0.0,"eval_status":"failed"}
+                    loss=10.0; eval_failures+=1
                 vals.append(loss)
                 if writer is None: writer=csv.DictWriter(log,fieldnames=row.keys()); writer.writeheader()
                 writer.writerow(row); log.flush()
+            
             es.tell(sols,vals)
-            print(f"Iter {it}: best={-es.result.fbest:.4f}, current_best={-min(vals):.4f}, failures={eval_failures}/{len(sols)}")
+            gen_fits=[f for f,_,_ in candidates]
+            if gen_fits:
+                gen_stats.append({"iter":it,"min_fit":min(gen_fits),"mean_fit":np.mean(gen_fits),"max_fit":max(gen_fits),"std_fit":np.std(gen_fits)})
+                current_best_fitness=max(gen_fits)
+            else:
+                current_best_fitness=0.0
+            
+            print(f"Iter {it}: running_best={running_best_fitness:.4f}, current_best={current_best_fitness:.4f}, gen_mean={np.mean(gen_fits) if gen_fits else 0:.4f}, failures={eval_failures}/{len(sols)}")
             it+=1
-    log.close(); best=denormalize(es.result.xbest)
-    with open(OUTPUT_DIR/"best_multi_asset_params.json","w") as f: json.dump({"assets":assets,"hp":best,"best":-es.result.fbest},f,indent=2)
+    
+    log.close()
+    
+    with open(OUTPUT_DIR/"best_multi_asset_params.json","w") as f: 
+        json.dump({"assets":assets,"hp":running_best_params,"best":running_best_fitness},f,indent=2)
+    
+    with open(OUTPUT_DIR/"hall_of_fame.json","w") as f:
+        json.dump(hall_of_fame[-20:],f,indent=2)
+    
+    with open(OUTPUT_DIR/"generation_stats.json","w") as f:
+        json.dump(gen_stats,f,indent=2)
+    
+    print(f"\nFinal Results:")
+    print(f"Best fitness: {running_best_fitness:.4f}")
+    print(f"Best params: {running_best_params}")
+    print(f"Hall of fame entries: {len(hall_of_fame)}")
+    print(f"Convergence after {it} iterations")
 if __name__=="__main__":
     import sys
     mode=sys.argv[1] if len(sys.argv)>1 else 'combined'
