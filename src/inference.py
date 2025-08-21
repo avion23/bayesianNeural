@@ -19,11 +19,12 @@ class BNNInference:
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
         
         from .models import BNN
+        likelihood = "student-t" if checkpoint.get('use_student_t', False) else "gaussian"
         model = BNN(
             window_size=checkpoint['window_size'],
             feature_sizes=checkpoint['feature_sizes'],
             bnn_sizes=checkpoint['bnn_sizes'],
-            use_student_t=checkpoint.get('use_student_t', False)
+            likelihood=likelihood
         )
         
         model.load_state_dict(checkpoint['model_state_dict'])
@@ -82,8 +83,8 @@ class BNNInference:
                 self.model.train()
                 with torch.no_grad():
                     for _ in range(self.num_samples):
-                        pred, _ = self.model(x_price, x_volume)
-                        predictions.append(pred.cpu().item())
+                        outputs = self.model(x_price, x_volume)
+                        predictions.append(outputs["mean"].cpu().item())
             finally:
                     self.model.train(was_training)
         

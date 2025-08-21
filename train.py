@@ -8,7 +8,7 @@ from src.models import BNN
 from src.datasets import SinglePassDataset
 from src.trainer import batch_train_step
 from src.multitask_loss import MultiTaskLossWrapper
-from src.utils import smooth_kl_annealing
+from src.utils import beta_schedule
 import matplotlib.pyplot as plt
 def train_cma_optimized_multitask():
     print("🚀 Training CMA-ES Optimized Multi-Task BNN")
@@ -21,7 +21,7 @@ def train_cma_optimized_multitask():
         'epochs': 35,
         'gamma': 0.9982562772725936,
         'horizon': 1952,
-        'hidden_size': 344
+        'hidden_size': 344,
         'device': 'mps' if torch.backends.mps.is_available() else 'cpu'
     }
     
@@ -73,7 +73,7 @@ def train_cma_optimized_multitask():
         window_size=config['window_size'],
         feature_sizes=[config['hidden_size'] * 2, config['hidden_size']],
         bnn_sizes=[config['hidden_size'], 3],
-        use_student_t=True,
+        likelihood="student-t",
         predict_volatility=True,
         prior_std=0.5
     )
@@ -117,13 +117,13 @@ def train_cma_optimized_multitask():
         train_vol_losses = []
         main_precisions = []
         vol_precisions = []
-        beta = smooth_kl_annealing(epoch, config['epochs'], max_beta=0.1)
+        beta = beta_schedule(epoch, config['epochs'], len(train_dataset), "epoch", "sigmoid", max_beta=0.1)
         
         for batch_idx, (x_price, x_volume, target, vol_target) in enumerate(train_loader):
             loss, vol_loss, main_prec, vol_prec = batch_train_step(
                 model, optimizer, x_price, x_volume, target, vol_target,
                 dataset_size=len(train_dataset), beta=beta,
-                use_student_t=True, multitask_wrapper=multitask_wrapper
+                multitask_wrapper=multitask_wrapper
             )
             train_losses.append(loss)
             train_vol_losses.append(vol_loss)
@@ -150,17 +150,13 @@ def train_cma_optimized_multitask():
                 vol_target = vol_target.to(config['device'])
                 
                 outputs = model(x_price, x_volume)
-                pred_mean, pred_log_scale, pred_log_df, vol_pred, kl_div = outputs
-                
-                pred_log_df = torch.clamp(pred_log_df, min=-2, max=5)
-                
-                from src.utils import student_t_nll_loss
-                main_loss = student_t_nll_loss(pred_mean, pred_log_scale, pred_log_df, target, kl_div, len(val_dataset), beta)
-                vol_loss = torch.nn.functional.mse_loss(vol_pred, vol_target)
-                
+                from src.utils import compute_loss
+                main_loss, vol_loss = compute_loss(outputs, target, vol_target, model.likelihood, len(val_dataset), beta, vol_weight=0.0)
                 total_loss, _, _ = multitask_wrapper(main_loss, vol_loss)
                 
                 val_losses.append(total_loss.item())
+                pred_mean = outputs["mean"]
+                vol_pred = outputs["volatility"]
                 val_vol_losses.append(vol_loss.item())
                 
                 main_predictions.extend(pred_mean.cpu().numpy())

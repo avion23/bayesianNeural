@@ -11,8 +11,8 @@ class VariationalLayer(nn.Module):
         self.bias_logvar = nn.Parameter(torch.zeros(out_features) - 2.0)
         self.register_buffer('prior_std', torch.tensor(prior_std))
         
-    def forward(self, x):
-        if self.training:
+    def forward(self, x, sample=True):
+        if sample:
             weight_sigma = torch.exp(0.5 * self.weight_logvar)
             bias_sigma = torch.exp(0.5 * self.bias_logvar)
             weight_eps = torch.randn_like(weight_sigma)
@@ -31,21 +31,22 @@ class VariationalLayer(nn.Module):
         output = F.linear(x, weight, bias)
         return output, kl_loss
 class BNN(nn.Module):
-    def __init__(self, window_size=512, feature_sizes=None, bnn_sizes=None, prior_std=0.5, predict_variance=True, use_student_t=False, predict_volatility=True):
+    def __init__(self, window_size=512, feature_sizes=None, bnn_sizes=None, prior_std=0.5, likelihood="gaussian", predict_volatility=True):
         if window_size <= 0:
             raise ValueError(f"Window size must be positive: {window_size}")
         if feature_sizes is None:
             feature_sizes = [1024, 512]
         if bnn_sizes is None:
-            if use_student_t:
+            if likelihood == "student-t":
                 bnn_sizes = [512, 3]  
+            elif likelihood == "gaussian":
+                bnn_sizes = [512, 2]
             else:
-                bnn_sizes = [512, 2 if predict_variance else 1]
+                bnn_sizes = [512, 1]
             
         super().__init__()
         self.window_size = window_size
-        self.predict_variance = predict_variance
-        self.use_student_t = use_student_t
+        self.likelihood = likelihood
         self.predict_volatility = predict_volatility
         input_size = window_size * 2
         
@@ -76,7 +77,7 @@ class BNN(nn.Module):
                 self.vol_bnn_layers.append(VariationalLayer(vol_in_dim, out_dim, prior_std))
                 vol_in_dim = out_dim
     
-    def forward(self, x_price, x_volume):
+    def forward(self, x_price, x_volume, sample=True):
         if x_price.shape[1] != self.window_size:
             raise ValueError(f"Price input {x_price.shape[1]} != window_size {self.window_size}")
         if x_volume.shape[1] != self.window_size:
@@ -93,7 +94,7 @@ class BNN(nn.Module):
         main_h = h
         main_kl = torch.zeros(1, device=x.device)
         for i, layer in enumerate(self.main_bnn_layers):
-            main_h, kl = layer(main_h)
+            main_h, kl = layer(main_h, sample=sample)
             main_kl += kl
             if i < len(self.main_bnn_layers) - 1:
                 main_h = F.leaky_relu(main_h, negative_slope=0.01)
@@ -104,7 +105,7 @@ class BNN(nn.Module):
         if self.predict_volatility:
             vol_h = h
             for i, layer in enumerate(self.vol_bnn_layers):
-                vol_h, kl = layer(vol_h)
+                vol_h, kl = layer(vol_h, sample=sample)
                 vol_kl += kl
                 if i < len(self.vol_bnn_layers) - 1:
                     vol_h = F.leaky_relu(vol_h, negative_slope=0.01)
@@ -113,33 +114,40 @@ class BNN(nn.Module):
         total_kl = main_kl + vol_kl
         
         
-        if self.use_student_t:
+        result = {"kl": total_kl}
+        
+        if self.likelihood == "student-t":
             if main_h.shape[-1] >= 3:
                 mean, log_scale, log_df = main_h.chunk(3, dim=-1)
-                main_outputs = (mean.squeeze(-1), log_scale.squeeze(-1), log_df.squeeze(-1))
+                result.update({
+                    "mean": mean.squeeze(-1),
+                    "log_scale": log_scale.squeeze(-1), 
+                    "log_df": log_df.squeeze(-1)
+                })
             else:
                 mean = main_h[:, 0] if main_h.shape[-1] > 0 else main_h.squeeze(-1)
                 log_scale = main_h[:, 1] if main_h.shape[-1] > 1 else torch.zeros_like(mean)
                 log_df = torch.ones_like(mean) * 1.0
-                main_outputs = (mean, log_scale, log_df)
-        elif self.predict_variance:
+                result.update({"mean": mean, "log_scale": log_scale, "log_df": log_df})
+        elif self.likelihood == "gaussian":
             if main_h.shape[-1] == 2:
                 mean, log_var = main_h.chunk(2, dim=-1)
-                main_outputs = (mean.squeeze(-1), log_var.squeeze(-1))
+                result.update({"mean": mean.squeeze(-1), "log_var": log_var.squeeze(-1)})
             else:
-                main_outputs = (main_h.squeeze(-1), torch.zeros_like(main_h.squeeze(-1)))
+                result.update({"mean": main_h.squeeze(-1), "log_var": torch.zeros_like(main_h.squeeze(-1))})
         else:
-            main_outputs = (main_h.squeeze(-1),)
+            result["mean"] = main_h.squeeze(-1)
         
         if self.predict_volatility:
-            return (*main_outputs, vol_pred, total_kl)
-        else:
-            return (*main_outputs, total_kl)
+            result["volatility"] = vol_pred
+            
+        return result
     
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
-def PytorchBNN(window_size=512, hidden_size=256, predict_variance=True):
+    
+def PytorchBNN(window_size=512, hidden_size=256, likelihood="gaussian"):
     return BNN(window_size, feature_sizes=[hidden_size * 2, hidden_size], 
-               bnn_sizes=[hidden_size, 2 if predict_variance else 1], predict_variance=predict_variance)
-def FlexibleBNN(window_size=256, feature_layers=None, bnn_layers=None, prior_std=0.5, predict_variance=True):
-    return BNN(window_size, feature_layers, bnn_layers, prior_std, predict_variance)
+               bnn_sizes=[hidden_size, 2 if likelihood == "gaussian" else (3 if likelihood == "student-t" else 1)], likelihood=likelihood)
+def FlexibleBNN(window_size=256, feature_sizes=None, bnn_sizes=None, prior_std=0.5, likelihood="gaussian"):
+    return BNN(window_size, feature_sizes, bnn_sizes, prior_std, likelihood)

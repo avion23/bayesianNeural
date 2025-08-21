@@ -6,7 +6,7 @@ from concurrent.futures import ProcessPoolExecutor
 from src import BNN, SinglePassDataset, set_seed
 from src.trainer import batch_train_step
 from src.multitask_loss import MultiTaskLossWrapper
-from src.utils import smooth_kl_annealing
+from src.utils import beta_schedule
 
 torch.set_default_dtype(torch.float32)
 OUTPUT_DIR = Path("results/evaluations/cma_multi_asset_results")
@@ -52,19 +52,19 @@ def train_eval(hp,train,val,device,epochs=5,window=256):
     tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True)
     vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False)
     m = BNN(window,[hp['hidden_size']*2,hp['hidden_size']],[hp['hidden_size'],3],
-            prior_std=hp['prior_std'],use_student_t=True,predict_volatility=True).to(device)
+            prior_std=hp['prior_std'],likelihood="student-t",predict_volatility=True).to(device)
     w = MultiTaskLossWrapper().to(device)
     opt = torch.optim.Adam(list(m.parameters())+list(w.parameters()),lr=hp['learning_rate'])
     for e in range(epochs):
-        beta = smooth_kl_annealing(e,epochs,0.1,schedule_type=hp['beta_schedule'])
-        for xp,xv,t,v in tl: batch_train_step(m,opt,xp.to(device),xv.to(device),t.to(device),v.to(device),len(tr),beta,None,True,True,0.2,w)
+        beta = beta_schedule(e,epochs,len(tr),"epoch",hp['beta_schedule'],max_beta=0.1)
+        for xp,xv,t,v in tl: batch_train_step(m,opt,xp.to(device),xv.to(device),t.to(device),v.to(device),dataset_size=len(tr),beta=beta,vol_weight=0.2,multitask_wrapper=w)
     P,T,Vp,Vt=[],[],[],[]
     m.eval(); w.eval()
     with torch.no_grad():
         for xp,xv,t,v in vl:
             o = m(xp.to(device),xv.to(device))
-            P+=o[0].cpu().numpy().tolist();T+=t.cpu().numpy().tolist()
-            Vp+=o[3].cpu().numpy().tolist();Vt+=v.cpu().numpy().tolist()
+            P+=o["mean"].cpu().numpy().tolist();T+=t.cpu().numpy().tolist()
+            Vp+=o["volatility"].cpu().numpy().tolist();Vt+=v.cpu().numpy().tolist()
     gc.collect(); return corr(P,T), corr(Vp,Vt)
 def evaluate(norm,asset_data,fitness_mode,device):
     hp=denormalize(norm)
