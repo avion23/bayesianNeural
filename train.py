@@ -34,34 +34,53 @@ def train_cma_optimized_multitask():
     print(f"  Expected fitness: 34.55% (18.8% main + 52.5% vol)")
     
     
-    print("\n📊 Loading data...")
-    data = pd.read_csv('btc_training_fixed.csv').iloc[-120000:].reset_index(drop=True)
-    print(f"Using {len(data)} samples")
+    print("\n📊 Loading multi-asset data with per-asset normalization...")
+    from src.preprocessing import BitcoinPreprocessor
+    ASSETS = {'btc':"btc_training_fixed.csv",'eth':"ethusdt_training_data_full.csv",'doge':"doge_training_data.csv",'bnb':"bnb_training_data.csv"}
     
-    train_size = int(0.8 * len(data))
-    gap = config['horizon'] + config['window_size'] + 100
+    asset_splits = {}
+    total_samples = 0
+    for asset in ['btc', 'eth', 'doge', 'bnb']:
+        d = pd.read_csv(ASSETS[asset])
+        d = d.iloc[-150000:] if asset=='btc' else d.iloc[-200000:]
+        d = d.reset_index(drop=True)
+        sp = int(len(d)*0.8)
+        gap = config['horizon'] + config['window_size'] + 100
+        tr, va = d.iloc[:sp-gap], d.iloc[sp:]
+        pre = BitcoinPreprocessor(gamma=config['gamma'], horizon=config['horizon'])
+        _ = pre.preprocess_for_training(tr, config['window_size'], fit_stats=True)
+        asset_splits[asset] = (tr, va, pre)
+        total_samples += len(d)
     
-    if train_size - gap <= 0:
-        raise ValueError(f"Dataset too small: {len(data)} samples, need gap={gap}")
+    print(f"Using {total_samples} samples from 4 assets (per-asset normalization)")
     
-    train_data = data.iloc[:train_size - gap]
-    val_data = data.iloc[train_size:]
+    print("\n🔧 Creating multi-asset datasets...")
     
-    print(f"Train: {len(train_data)}, Val: {len(val_data)}, Gap: {gap}")
+    class MultiAssetDataset(torch.utils.data.Dataset):
+        def __init__(self, asset_data, window, stride=1):
+            self.samples = []
+            self.asset_stats = {}
+            for a,(tr,va,pre) in asset_data.items():
+                if tr is None or len(tr) < window + pre.horizon + 100:
+                    continue
+                ds = SinglePassDataset(tr, window, stride=stride, gamma=pre.gamma, horizon=pre.horizon,
+                                       preprocessor=pre, input_stats=pre.input_stats, 
+                                       target_stats=pre.target_stats)
+                self.asset_stats[a] = {'input_stats': pre.input_stats, 'target_stats': pre.target_stats, 'vol_stats': getattr(pre, 'volatility_stats', None)}
+                for i in range(len(ds)):
+                    self.samples.append((a, ds, i))
+
+        def __len__(self):
+            return len(self.samples)
+
+        def __getitem__(self, idx):
+            asset, ds, i = self.samples[idx]
+            return ds[i]
     
-    print("\n🔧 Creating datasets...")
-    train_dataset = SinglePassDataset(
-        train_data, config['window_size'], stride=8,
-        gamma=config['gamma'], horizon=config['horizon']
-    )
-    
-    val_dataset = SinglePassDataset(
-        val_data, config['window_size'], stride=25,
-        gamma=config['gamma'], horizon=config['horizon'],
-        input_stats=train_dataset.input_stats,
-        target_stats=(train_dataset.target_mean, train_dataset.target_std),
-        preprocessor=train_dataset.preprocessor
-    )
+    train_dataset = MultiAssetDataset({a:(tr,None,pre) for a,(tr,va,pre) in asset_splits.items()}, 
+                                    config['window_size'], stride=8)
+    val_dataset = MultiAssetDataset({a:(va,None,pre) for a,(tr,va,pre) in asset_splits.items()}, 
+                                   config['window_size'], stride=25)
     
     train_loader = DataLoader(train_dataset, batch_size=config['batch_size'], shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=config['batch_size'], shuffle=False)
@@ -221,9 +240,7 @@ def train_cma_optimized_multitask():
                 'predict_volatility': True,
                 'gamma': config['gamma'],
                 'horizon': config['horizon'],
-                'input_stats': train_dataset.input_stats,
-                'target_stats': (train_dataset.target_mean, train_dataset.target_std),
-                'volatility_stats': train_dataset.vol_stats,
+                'asset_stats': train_dataset.asset_stats,
                 'best_main_correlation': main_corr,
                 'best_vol_correlation': vol_corr,
                 'best_fitness': combined_fitness,

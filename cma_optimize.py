@@ -10,7 +10,7 @@ from src.utils import beta_schedule
 
 torch.set_default_dtype(torch.float32)
 OUTPUT_DIR = Path("results/evaluations/cma_multi_asset_results")
-ASSETS = {'btc':"btc_training_fixed.csv",'eth':"ethusdt_training_data_full.csv"}
+ASSETS = {'btc':"btc_training_fixed.csv",'eth':"ethusdt_training_data_full.csv",'doge':"doge_training_data.csv",'bnb':"bnb_training_data.csv"}
 BOUNDS = {"gamma":(0.994,0.999),"horizon":(800,2500),"learning_rate":(0.0003,0.005),
           "hidden_size":(128,512),"batch_size":(32,512),"vol_weight":(0.05,0.8),
           "prior_std":(0.1,2.0),"beta_schedule":(0,2)}
@@ -43,21 +43,60 @@ def normalize(hp):
         logit_v = max(-2.9, min(2.9, logit_v))
         x.append(logit_v)
     return x
-def train_eval(hp,train,val,device,epochs=5,window=256):
+def load_multi_asset(assets, window, gamma, horizon):
+    result = {}
+    for a in assets:
+        d = pd.read_csv(ASSETS[a])
+        d = d.iloc[-150000:] if a=='btc' else d.iloc[-200000:]
+        d = d.reset_index(drop=True)
+        sp = int(len(d)*0.8)
+        gap = horizon + window + 100
+        tr, va = d.iloc[:sp-gap], d.iloc[sp:]
+        result[a] = (tr, va)
+    return result
+
+class MultiAssetDataset(torch.utils.data.Dataset):
+    def __init__(self, asset_data, window, stride, gamma, horizon, is_validation=False):
+        self.samples = []
+        self.normalizers = {}
+        for a,(tr,va) in asset_data.items():
+            if len(tr) < window + horizon + 100:
+                continue
+            tr_ds = SinglePassDataset(tr, window, stride=stride, gamma=gamma, horizon=horizon)
+            input_stats = tuple(tr_ds.input_stats)
+            target_stats = (tr_ds.target_mean, tr_ds.target_std)
+            self.normalizers[a] = (input_stats, target_stats, tr_ds.preprocessor)
+            if is_validation and va is not None and len(va) >= window + 50:
+                va_ds = SinglePassDataset(va, window, stride=stride, gamma=gamma, horizon=horizon,
+                                        input_stats=input_stats, target_stats=target_stats, 
+                                        preprocessor=tr_ds.preprocessor)
+                for i in range(len(va_ds)):
+                    self.samples.append((a, va_ds, i))
+            elif not is_validation:
+                for i in range(len(tr_ds)):
+                    self.samples.append((a, tr_ds, i))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        asset, dataset, i = self.samples[idx]
+        return dataset[i]
+
+def train_eval(hp,asset_splits,device,epochs=5,window=256):
     set_seed(42)
-    tr = SinglePassDataset(train, window, stride=5, gamma=hp['gamma'], horizon=hp['horizon'])
-    va = SinglePassDataset(val, window, stride=20, gamma=hp['gamma'], horizon=hp['horizon'],
-                           input_stats=tr.input_stats, target_stats=(tr.target_mean,tr.target_std),
-                           preprocessor=tr.preprocessor)
-    tl = torch.utils.data.DataLoader(tr, batch_size=hp['batch_size'], shuffle=True)
-    vl = torch.utils.data.DataLoader(va, batch_size=hp['batch_size'], shuffle=False)
+    tr_ds = MultiAssetDataset(asset_splits, window, stride=5, gamma=hp['gamma'], horizon=hp['horizon'], is_validation=False)
+    va_ds = MultiAssetDataset(asset_splits, window, stride=20, gamma=hp['gamma'], horizon=hp['horizon'], is_validation=True)
+    
+    tl = torch.utils.data.DataLoader(tr_ds, batch_size=hp['batch_size'], shuffle=True)
+    vl = torch.utils.data.DataLoader(va_ds, batch_size=hp['batch_size'], shuffle=False)
     m = BNN(window,[hp['hidden_size']*2,hp['hidden_size']],[hp['hidden_size'],3],
             prior_std=hp['prior_std'],likelihood="student-t",predict_volatility=True).to(device)
     w = MultiTaskLossWrapper().to(device)
     opt = torch.optim.Adam(list(m.parameters())+list(w.parameters()),lr=hp['learning_rate'])
     for e in range(epochs):
-        beta = beta_schedule(e,epochs,len(tr),"epoch",hp['beta_schedule'],max_beta=0.1)
-        for xp,xv,t,v in tl: batch_train_step(m,opt,xp.to(device),xv.to(device),t.to(device),v.to(device),dataset_size=len(tr),beta=beta,vol_weight=0.2,multitask_wrapper=w)
+        beta = beta_schedule(e,epochs,len(tr_ds),"epoch",hp['beta_schedule'],max_beta=0.1)
+        for xp,xv,t,v in tl: batch_train_step(m,opt,xp.to(device),xv.to(device),t.to(device),v.to(device),dataset_size=len(tr_ds),beta=beta,vol_weight=0.2,multitask_wrapper=w)
     P,T,Vp,Vt=[],[],[],[]
     m.eval(); w.eval()
     with torch.no_grad():
@@ -66,30 +105,23 @@ def train_eval(hp,train,val,device,epochs=5,window=256):
             P+=o["mean"].cpu().numpy().tolist();T+=t.cpu().numpy().tolist()
             Vp+=o["volatility"].cpu().numpy().tolist();Vt+=v.cpu().numpy().tolist()
     gc.collect(); return corr(P,T), corr(Vp,Vt)
-def evaluate(norm,asset_data,fitness_mode,device):
+def evaluate(norm,assets,fitness_mode,device):
     hp=denormalize(norm)
     intp={'horizon','hidden_size','batch_size'}
     hp={k:int(v) if k in intp else (float(np.float32(v)) if isinstance(v,(int,float)) else v) for k,v in hp.items()}
-    res,f={},0
-    for a,(tr,val) in asset_data.items():
-        mc,vc=train_eval(hp,tr,val,device)
-        fit=mc+0.3*vc if fitness_mode=='combined' else (mc if fitness_mode=='main_only' else vc)
-        res[a]=(mc,vc,fit); f+=fit
-    return -f/len(asset_data),res,hp
+    asset_splits = load_multi_asset(assets, window=256, gamma=hp['gamma'], horizon=hp['horizon'])
+    mc,vc = train_eval(hp,asset_splits,device)
+    fit = mc+0.3*vc if fitness_mode=="combined" else (mc if fitness_mode=="main_only" else vc)
+    return -fit,(mc,vc),hp
 
 def worker(args): 
-    s,ad,mode,dev= args
-    try: return 1,evaluate(s,ad,mode,dev)
-    except Exception as e: return 0,(1.0,{},{})
+    s,assets,mode,dev= args
+    try: return 1,evaluate(s,assets,mode,dev)
+    except Exception as e: return 0,(1.0,(0,0),{})
 
 def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
     OUTPUT_DIR.mkdir(exist_ok=True)
     dev='cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
-    ad={}
-    for a in assets:
-        d=pd.read_csv(ASSETS[a]); d=d.iloc[-150000:].reset_index(drop=True) if a=='btc' else d.iloc[-200000:].reset_index(drop=True)
-        sp=int(len(d)*0.8); g=2500+512; ad[a]=(d.iloc[:sp-g],d.iloc[sp:])
-    
     try:
         with open(OUTPUT_DIR/"best_multi_asset_params.json") as f:
             best_data = json.load(f)
@@ -110,35 +142,31 @@ def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
     with ProcessPoolExecutor(max_workers=workers) as ex:
         while not es.stop():
             sols=es.ask()
-            tasks=[ex.submit(worker,(s,ad,mode,dev)) for s in sols]
+            tasks=[ex.submit(worker,(s,assets,mode,dev)) for s in sols]
             vals,eval_failures,candidates=[],0,[]
             
             for i,fut in enumerate(tasks):
-                ok,(loss,res,hp)=fut.result()
+                ok,(loss,(mc,vc),hp)=fut.result()
                 if ok: 
                     fitness=-loss
                     row={"ts":datetime.utcnow().isoformat(),"iter":it,"sol":i,**hp,
-                         **{f"{a}_mc":mc for a,(mc,vc,f) in res.items()},
-                         **{f"{a}_vc":vc for a,(mc,vc,f) in res.items()},
-                         "avg_fit":fitness,"eval_status":"success"}
-                    candidates.append((fitness,hp,res))
+                         "mc":mc,"vc":vc,"avg_fit":fitness,"eval_status":"success"}
+                    candidates.append((fitness,hp,mc,vc))
                     if fitness>running_best_fitness:
                         running_best_fitness=fitness
                         running_best_params=hp.copy()
-                        hall_of_fame.append({"iter":it,"fitness":fitness,"params":hp.copy(),"results":res})
+                        hall_of_fame.append({"iter":it,"fitness":fitness,"params":hp.copy(),"mc":mc,"vc":vc})
                 else: 
                     hp_default={k:0.0 if k!="beta_schedule" else "linear" for k in BOUNDS}
-                    res_default={a:(0.0,0.0,0.0) for a in assets}
                     row={"ts":datetime.utcnow().isoformat(),"iter":it,"sol":i,**hp_default,
-                         **{f"{a}_mc":0.0 for a in assets},**{f"{a}_vc":0.0 for a in assets},
-                         "avg_fit":0.0,"eval_status":"failed"}
+                         "mc":0.0,"vc":0.0,"avg_fit":0.0,"eval_status":"failed"}
                     loss=10.0; eval_failures+=1
                 vals.append(loss)
                 if writer is None: writer=csv.DictWriter(log,fieldnames=row.keys()); writer.writeheader()
                 writer.writerow(row); log.flush()
             
             es.tell(sols,vals)
-            gen_fits=[f for f,_,_ in candidates]
+            gen_fits=[f for f,_,_,_ in candidates]
             if gen_fits:
                 gen_stats.append({"iter":it,"min_fit":min(gen_fits),"mean_fit":np.mean(gen_fits),"max_fit":max(gen_fits),"std_fit":np.std(gen_fits)})
                 current_best_fitness=max(gen_fits)
