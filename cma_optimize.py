@@ -3,10 +3,8 @@ import numpy as np, pandas as pd, torch, cma
 from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor
-from src import BNN, SinglePassDataset, set_seed
-from src.trainer import batch_train_step
-from src.multitask_loss import MultiTaskLossWrapper
-from src.utils import beta_schedule
+from src import set_seed
+from train import train_multi_asset_bnn
 
 torch.set_default_dtype(torch.float32)
 OUTPUT_DIR = Path("results/evaluations/cma_multi_asset_results")
@@ -43,81 +41,40 @@ def normalize(hp):
         logit_v = max(-2.9, min(2.9, logit_v))
         x.append(logit_v)
     return x
-def load_multi_asset(assets, window, gamma, horizon):
-    result = {}
-    for a in assets:
-        d = pd.read_csv(ASSETS[a])
-        d = d.iloc[-150000:] if a=='btc' else d.iloc[-200000:]
-        d = d.reset_index(drop=True)
-        sp = int(len(d)*0.8)
-        gap = horizon + window + 100
-        tr, va = d.iloc[:sp-gap], d.iloc[sp:]
-        result[a] = (tr, va)
-    return result
 
-class MultiAssetDataset(torch.utils.data.Dataset):
-    def __init__(self, asset_data, window, stride, gamma, horizon, is_validation=False):
-        self.samples = []
-        self.normalizers = {}
-        for a,(tr,va) in asset_data.items():
-            if len(tr) < window + horizon + 100:
-                continue
-            tr_ds = SinglePassDataset(tr, window, stride=stride, gamma=gamma, horizon=horizon)
-            input_stats = tuple(tr_ds.input_stats)
-            target_stats = (tr_ds.target_mean, tr_ds.target_std)
-            self.normalizers[a] = (input_stats, target_stats, tr_ds.preprocessor)
-            if is_validation and va is not None and len(va) >= window + 50:
-                va_ds = SinglePassDataset(va, window, stride=stride, gamma=gamma, horizon=horizon,
-                                        input_stats=input_stats, target_stats=target_stats, 
-                                        preprocessor=tr_ds.preprocessor)
-                for i in range(len(va_ds)):
-                    self.samples.append((a, va_ds, i))
-            elif not is_validation:
-                for i in range(len(tr_ds)):
-                    self.samples.append((a, tr_ds, i))
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        asset, dataset, i = self.samples[idx]
-        return dataset[i]
-
-def train_eval(hp,asset_splits,device,epochs=5,window=256):
+def train_eval(hp,assets,device,epochs=5):
     set_seed(42)
-    tr_ds = MultiAssetDataset(asset_splits, window, stride=5, gamma=hp['gamma'], horizon=hp['horizon'], is_validation=False)
-    va_ds = MultiAssetDataset(asset_splits, window, stride=20, gamma=hp['gamma'], horizon=hp['horizon'], is_validation=True)
-    
-    tl = torch.utils.data.DataLoader(tr_ds, batch_size=hp['batch_size'], shuffle=True)
-    vl = torch.utils.data.DataLoader(va_ds, batch_size=hp['batch_size'], shuffle=False)
-    m = BNN(window,[hp['hidden_size']*2,hp['hidden_size']],[hp['hidden_size'],3],
-            prior_std=hp['prior_std'],likelihood="student-t",predict_volatility=True).to(device)
-    w = MultiTaskLossWrapper().to(device)
-    opt = torch.optim.Adam(list(m.parameters())+list(w.parameters()),lr=hp['learning_rate'])
-    for e in range(epochs):
-        beta = beta_schedule(e,epochs,len(tr_ds),"epoch",hp['beta_schedule'],max_beta=0.1)
-        for xp,xv,t,v in tl: batch_train_step(m,opt,xp.to(device),xv.to(device),t.to(device),v.to(device),dataset_size=len(tr_ds),beta=beta,vol_weight=0.2,multitask_wrapper=w)
-    P,T,Vp,Vt=[],[],[],[]
-    m.eval(); w.eval()
-    with torch.no_grad():
-        for xp,xv,t,v in vl:
-            o = m(xp.to(device),xv.to(device))
-            P+=o["mean"].cpu().numpy().tolist();T+=t.cpu().numpy().tolist()
-            Vp+=o["volatility"].cpu().numpy().tolist();Vt+=v.cpu().numpy().tolist()
-    gc.collect(); return corr(P,T), corr(Vp,Vt)
+    config = {
+        'window_size': 256,
+        'batch_size': hp['batch_size'],
+        'learning_rate': hp['learning_rate'],
+        'epochs': epochs,
+        'gamma': hp['gamma'],
+        'horizon': hp['horizon'],
+        'hidden_size': hp['hidden_size'],
+        'device': device,
+        'vol_weight': hp['vol_weight'],
+        'prior_std': hp['prior_std'],
+        'beta_schedule': hp['beta_schedule'],
+        'grokking_patience': epochs,
+        'grokking_threshold': 1.0,
+        'beta_warmup_epochs': 0
+    }
+    mc, vc = train_multi_asset_bnn(config, assets=assets, return_correlations_only=True)
+    gc.collect()
+    return mc, vc
 def evaluate(norm,assets,fitness_mode,device):
     hp=denormalize(norm)
     intp={'horizon','hidden_size','batch_size'}
     hp={k:int(v) if k in intp else (float(np.float32(v)) if isinstance(v,(int,float)) else v) for k,v in hp.items()}
-    asset_splits = load_multi_asset(assets, window=256, gamma=hp['gamma'], horizon=hp['horizon'])
-    mc,vc = train_eval(hp,asset_splits,device)
+    mc,vc = train_eval(hp,assets,device)
     fit = mc+0.3*vc if fitness_mode=="combined" else (mc if fitness_mode=="main_only" else vc)
     return -fit,(mc,vc),hp
 
 def worker(args): 
     s,assets,mode,dev= args
     try: return 1,evaluate(s,assets,mode,dev)
-    except Exception as e: return 0,(1.0,(0,0),{})
+    except Exception: return 0,(10.0,(0.0,0.0),{})
 
 def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
     OUTPUT_DIR.mkdir(exist_ok=True)
@@ -126,10 +83,10 @@ def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
         with open(OUTPUT_DIR/"best_multi_asset_params.json") as f:
             best_data = json.load(f)
             start_point = normalize(best_data['hp'])
-            print(f"Starting from previous best: {best_data['best']:.4f}")
+            print(f"Warm start: {best_data['best']:.4f}")
     except:
         start_point = [-0.51,-1.66,-2.24,-1.1,1.34,-2.35,-0.08,0.0]
-        print("Starting from default initialization")
+        print("Cold start")
     
     es=cma.CMAEvolutionStrategy(start_point,0.5,{'popsize':10,'maxfevals':maxevals,'bounds':[8*[-3],8*[3]],'verbose':-1})
     
@@ -173,7 +130,7 @@ def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
             else:
                 current_best_fitness=0.0
             
-            print(f"Iter {it}: running_best={running_best_fitness:.4f}, current_best={current_best_fitness:.4f}, gen_mean={np.mean(gen_fits) if gen_fits else 0:.4f}, failures={eval_failures}/{len(sols)}")
+            print(f"Gen {it}: best={running_best_fitness:.4f} curr={current_best_fitness:.4f} mean={np.mean(gen_fits) if gen_fits else 0:.4f} fail={eval_failures}/{len(sols)}")
             it+=1
     
     log.close()
@@ -187,11 +144,11 @@ def main(mode='combined',maxevals=10000,assets=['btc','eth'],workers=8):
     with open(OUTPUT_DIR/"generation_stats.json","w") as f:
         json.dump(gen_stats,f,indent=2)
     
-    print(f"\nFinal Results:")
-    print(f"Best fitness: {running_best_fitness:.4f}")
-    print(f"Best params: {running_best_params}")
-    print(f"Hall of fame entries: {len(hall_of_fame)}")
-    print(f"Convergence after {it} iterations")
+    print("Results:")
+    print(f"Best: {running_best_fitness:.4f}")
+    print(f"Params: {running_best_params}")
+    print(f"HoF: {len(hall_of_fame)}")
+    print(f"Iters: {it}")
 if __name__=="__main__":
     import sys
     mode=sys.argv[1] if len(sys.argv)>1 else 'combined'

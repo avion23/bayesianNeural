@@ -166,7 +166,7 @@ class BNNTrainer:
                 recent_trend = np.mean(self.correlation_history[-5:]) - np.mean(self.correlation_history[-10:-5]) if len(self.correlation_history) >= 10 else 0
                 trend_info = f", trend={recent_trend:+.4f}"
             
-            stability_marker = "⚠️" if not is_stable else ""
+            stability_marker = "" if not is_stable else ""
             logger.info(f"Epoch {epoch+1:3d}: loss={train_loss:.4e}, val_corr={correlation:.4f}, "f"beta={current_beta:.3f}, patience={self.patience_counter}/{self.patience}{trend_info} {stability_marker}")
             
             if self.patience_counter >= self.patience:

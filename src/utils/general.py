@@ -2,20 +2,22 @@ import torch
 import random
 import numpy as np
 import json
-import time
 import logging
 from datetime import datetime
+
 def set_seed(seed=42):
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
+
 def setup_mps_device():
     if torch.backends.mps.is_available():
         device = torch.device('mps')
-        print("Using MPS acceleration on Apple Silicon")
+        print("MPS enabled")
         return device
     else:
         raise RuntimeError("MPS not available. This system requires Apple Silicon.")
+
 def add_kl_term(loss, kl_div, dataset_size, beta):
     return loss + beta * kl_div / dataset_size
 
@@ -51,6 +53,7 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", datase
         return total_loss, vol_loss
     
     return total_loss, 0.0
+
 def log_config(config, log_file='progress.json'):
     try:
         with open(log_file, 'w') as f:
@@ -60,21 +63,38 @@ def log_config(config, log_file='progress.json'):
             }, f, indent=2)
     except Exception as e:
         logging.warning(f"Could not save config: {e}")
+
 def beta_schedule(step_or_epoch, total_steps_or_epochs, dataset_size, by="step", schedule_type="linear", 
-                  warmup_ratio=0.5, min_beta=1e-6, max_beta=None, smooth=False):
+                  warmup_ratio=0.5, min_beta=1e-6, max_beta=None, smooth=False, grokking_mode=False):
     if max_beta is None:
         if by == "step":
             max_beta = min(0.01 if smooth else 0.1, (20000.0 if smooth else 50000.0) / dataset_size)
         else:
             max_beta = min(1.0, 100000.0 / dataset_size)
     
+    if grokking_mode:
+        warmup_ratio = min(0.3, warmup_ratio)
+        max_beta = max_beta * 0.5
+        
     warmup_threshold = int(total_steps_or_epochs * warmup_ratio) if by == "step" else max(1, int(total_steps_or_epochs * warmup_ratio))
     
     if step_or_epoch < warmup_threshold:
         return 0.001 if by == "step" else 0.01
     
-    progress = (step_or_epoch - warmup_threshold) / max(1, total_steps_or_epochs - warmup_threshold)
-    progress = min(1.0, progress)
+    if grokking_mode:
+        phase1_end = int(total_steps_or_epochs * 0.6)
+        phase2_end = int(total_steps_or_epochs * 0.85)
+        
+        if step_or_epoch < phase1_end:
+            progress = (step_or_epoch - warmup_threshold) / max(1, phase1_end - warmup_threshold)
+            progress = min(1.0, progress)
+        elif step_or_epoch < phase2_end:
+            progress = 0.8 + 0.1 * (step_or_epoch - phase1_end) / max(1, phase2_end - phase1_end)
+        else:
+            progress = 0.9 + 0.1 * (step_or_epoch - phase2_end) / max(1, total_steps_or_epochs - phase2_end)
+    else:
+        progress = (step_or_epoch - warmup_threshold) / max(1, total_steps_or_epochs - warmup_threshold)
+        progress = min(1.0, progress)
     
     if smooth and schedule_type == "sigmoid":
         import math
@@ -132,6 +152,7 @@ def sample_predictions(model, x_price, x_volume, n_samples=10, return_samples=Fa
     if return_samples: 
         result['samples'] = samples
     return result
+
 def validate_data_schema(data):
     required_cols = ['open', 'volume']
     missing_cols = [col for col in required_cols if col not in data.columns]
