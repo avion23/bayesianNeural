@@ -1,0 +1,21 @@
+# Ethereum asset configuration  
+asset_name: "ethereum"
+data_file: "ethusdt_training_data_full.csv"
+
+# Preprocessing parameters
+preprocessing:
+  window_size: 256
+  horizon: 1200
+  gamma: 0.995
+  data_limit: 200000  # Use last N rows
+
+# Training overrides
+training:
+  batch_size: 256
+  learning_rate: 0.0008
+  vol_weight: 0.15
+  
+# Validation settings
+validation:
+  split_ratio: 0.8
+  gap_size: 100

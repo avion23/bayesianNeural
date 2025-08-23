@@ -1,0 +1,21 @@
+# Bitcoin asset configuration
+asset_name: "bitcoin"
+data_file: "btc_training_fixed.csv"
+
+# Preprocessing parameters
+preprocessing:
+  window_size: 256
+  horizon: 1000
+  gamma: 0.99
+  data_limit: 150000  # Use last N rows
+
+# Training overrides
+training:
+  batch_size: 256
+  learning_rate: 0.001
+  vol_weight: 0.1
+  
+# Validation settings
+validation:
+  split_ratio: 0.8
+  gap_size: 100
