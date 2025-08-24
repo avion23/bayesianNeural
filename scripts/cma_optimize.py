@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python3.11
 """
 CMA-ES optimization orchestration - uses core training functions
 Pure orchestration layer that calls run_training() for each evaluation
@@ -13,21 +13,25 @@ from typing import List, Dict, Any, Tuple
 import cma
 import numpy as np
 
-from src.training import run_training, get_default_config, validate_config
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src.training import run_training
+from src.training.config import get_default_config, validate_config
 
 class CMAOptimizer:
     """CMA-ES optimizer for BNN hyperparameters"""
     
     def __init__(self, asset_files: List[str], generations: int = 50, 
-                 population: int = 20, grokking: bool = False):
+                 population: int = 20):
         self.asset_files = asset_files
         self.generations = generations
         self.population = population
-        self.grokking = grokking
         
         # Parameter bounds and initial values
         self.param_bounds = {
-            'learning_rate': (0.0003, 0.005),
+            'learning_rate': (0.0005, 0.005),
             'gamma': (0.994, 0.999),
             'horizon': (500, 2000),
             'hidden_size': (64, 512),
@@ -76,11 +80,7 @@ class CMAOptimizer:
             else:
                 config[param_name] = float(denormalized)
         
-        # Set grokking flag
-        config['grokking'] = self.grokking
-        
-        # Reduce epochs for optimization (faster evaluation)
-        config['epochs'] = 50 if not self.grokking else 100
+        config['epochs'] = 50
         
         return config
     
@@ -103,7 +103,10 @@ class CMAOptimizer:
             result = run_training(config, self.asset_files)
             
             # Extract fitness (maximize correlation)
-            fitness = result.final_metrics.combined_fitness
+            fitness = (
+                0.8 * result.final_metrics.main_correlation +
+                0.2 * result.final_metrics.vol_correlation
+            )
             
             # Log result
             self.results_log.append({
@@ -139,7 +142,6 @@ class CMAOptimizer:
         print(f"Starting CMA-ES optimization")
         print(f"Assets: {self.asset_files}")
         print(f"Generations: {self.generations}, Population: {self.population}")
-        print(f"Grokking: {self.grokking}")
         print(f"Output: {output_dir}")
         print(f"Parameter space: {self.param_names}")
         print("-" * 60)
@@ -205,7 +207,6 @@ class CMAOptimizer:
             'total_evaluations': self.evaluation_count,
             'total_time': total_time,
             'asset_files': self.asset_files,
-            'grokking_enabled': self.grokking,
             'all_results': self.results_log
         }
         
@@ -241,7 +242,7 @@ def main():
         epilog="""
 Examples:
   %(prog)s --assets btc.csv --generations 30
-  %(prog)s --assets btc.csv,eth.csv --generations 50 --grokking
+  %(prog)s --assets btc.csv,eth.csv --generations 50
   %(prog)s --assets data/btc.csv --population 15 --output results/opt1
         """
     )
@@ -252,8 +253,6 @@ Examples:
                        help='Number of CMA-ES generations')
     parser.add_argument('--population', type=int, default=20,
                        help='Population size per generation')
-    parser.add_argument('--grokking', action='store_true',
-                       help='Enable grokking detection in training')
     parser.add_argument('--output', default=None,
                        help='Output directory')
     
@@ -269,15 +268,13 @@ Examples:
     # Setup output directory
     if args.output is None:
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        grok_suffix = "_grok" if args.grokking else ""
-        args.output = f"results/cma_opt_{timestamp}{grok_suffix}"
+        args.output = f"results/cma_opt_{timestamp}"
     
     # Create optimizer and run
     optimizer = CMAOptimizer(
         asset_files=asset_files,
         generations=args.generations,
-        population=args.population,
-        grokking=args.grokking
+        population=args.population
     )
     
     try:

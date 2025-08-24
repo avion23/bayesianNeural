@@ -117,24 +117,19 @@ class BNN(nn.Module):
         result = {"kl": total_kl}
         
         if self.likelihood == "student-t":
-            if main_h.shape[-1] >= 3:
-                mean, log_scale, log_df = main_h.chunk(3, dim=-1)
-                result.update({
-                    "mean": mean.squeeze(-1),
-                    "log_scale": log_scale.squeeze(-1), 
-                    "log_df": log_df.squeeze(-1)
-                })
-            else:
-                mean = main_h[:, 0] if main_h.shape[-1] > 0 else main_h.squeeze(-1)
-                log_scale = main_h[:, 1] if main_h.shape[-1] > 1 else torch.zeros_like(mean)
-                log_df = torch.ones_like(mean) * 1.0
-                result.update({"mean": mean, "log_scale": log_scale, "log_df": log_df})
+            if main_h.shape[-1] != 3:
+                raise ValueError(f"Student-t likelihood requires exactly 3 outputs, got {main_h.shape[-1]}")
+            mean, log_scale, log_df = main_h.chunk(3, dim=-1)
+            result.update({
+                "mean": mean.squeeze(-1),
+                "log_scale": log_scale.squeeze(-1), 
+                "log_df": log_df.squeeze(-1)
+            })
         elif self.likelihood == "gaussian":
-            if main_h.shape[-1] == 2:
-                mean, log_var = main_h.chunk(2, dim=-1)
-                result.update({"mean": mean.squeeze(-1), "log_var": log_var.squeeze(-1)})
-            else:
-                result.update({"mean": main_h.squeeze(-1), "log_var": torch.zeros_like(main_h.squeeze(-1))})
+            if main_h.shape[-1] != 2:
+                raise ValueError(f"Gaussian likelihood requires exactly 2 outputs, got {main_h.shape[-1]}")
+            mean, log_var = main_h.chunk(2, dim=-1)
+            result.update({"mean": mean.squeeze(-1), "log_var": log_var.squeeze(-1)})
         else:
             result["mean"] = main_h.squeeze(-1)
         

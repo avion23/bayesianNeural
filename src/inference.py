@@ -4,6 +4,7 @@ import pandas as pd
 from typing import Tuple, Dict, Any, Optional
 import json
 import time
+import threading
 import logging
 logger = logging.getLogger(__name__)
 class BNNInference:
@@ -13,6 +14,7 @@ class BNNInference:
         self.num_samples = num_samples
         self.model.to(device)
         self.model.eval()
+        self._inference_lock = threading.Lock()
         
     @classmethod
     def from_checkpoint(cls, checkpoint_path: str, device='cpu', num_samples=20):
@@ -69,13 +71,9 @@ class BNNInference:
         }
     
     def predict_with_uncertainty(self, x_price: torch.Tensor, x_volume: torch.Tensor) -> Dict[str, float]:
-        import threading
         start_time = time.time()
         predictions = []
         
-        if not hasattr(self, '_inference_lock'):
-            self._inference_lock = threading.Lock()
-            
         with self._inference_lock:
             was_training = self.model.training
             

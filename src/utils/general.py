@@ -65,36 +65,20 @@ def log_config(config, log_file='progress.json'):
         logging.warning(f"Could not save config: {e}")
 
 def beta_schedule(step_or_epoch, total_steps_or_epochs, dataset_size, by="step", schedule_type="linear", 
-                  warmup_ratio=0.5, min_beta=1e-6, max_beta=None, smooth=False, grokking_mode=False):
+                  warmup_ratio=0.5, min_beta=1e-6, max_beta=None, smooth=False):
     if max_beta is None:
         if by == "step":
             max_beta = min(0.01 if smooth else 0.1, (20000.0 if smooth else 50000.0) / dataset_size)
         else:
             max_beta = min(1.0, 100000.0 / dataset_size)
     
-    if grokking_mode:
-        warmup_ratio = min(0.3, warmup_ratio)
-        max_beta = max_beta * 0.5
-        
     warmup_threshold = int(total_steps_or_epochs * warmup_ratio) if by == "step" else max(1, int(total_steps_or_epochs * warmup_ratio))
     
     if step_or_epoch < warmup_threshold:
         return 0.001 if by == "step" else 0.01
     
-    if grokking_mode:
-        phase1_end = int(total_steps_or_epochs * 0.6)
-        phase2_end = int(total_steps_or_epochs * 0.85)
-        
-        if step_or_epoch < phase1_end:
-            progress = (step_or_epoch - warmup_threshold) / max(1, phase1_end - warmup_threshold)
-            progress = min(1.0, progress)
-        elif step_or_epoch < phase2_end:
-            progress = 0.8 + 0.1 * (step_or_epoch - phase1_end) / max(1, phase2_end - phase1_end)
-        else:
-            progress = 0.9 + 0.1 * (step_or_epoch - phase2_end) / max(1, total_steps_or_epochs - phase2_end)
-    else:
-        progress = (step_or_epoch - warmup_threshold) / max(1, total_steps_or_epochs - warmup_threshold)
-        progress = min(1.0, progress)
+    progress = (step_or_epoch - warmup_threshold) / max(1, total_steps_or_epochs - warmup_threshold)
+    progress = min(1.0, progress)
     
     if smooth and schedule_type == "sigmoid":
         import math
@@ -212,7 +196,8 @@ def compute_metrics(predictions, targets, target_stats=None, include_uncertainty
         try:
             correlation = np.corrcoef(p_np, t_np)[0,1]
             correlation = 0.0 if np.isnan(correlation) else correlation
-        except:
+        except Exception as e:
+            logging.warning(f"Correlation computation failed: {e}")
             correlation = 0.0
         correlation_p = 0.0
     else:
@@ -261,8 +246,12 @@ def compute_uncertainty_metrics(predictions_dict, targets, target_stats=None):
     rmse = np.sqrt(mse)
     
     if torch.std(targets) > 1e-8 and torch.std(mean_pred) > 1e-8:
-        correlation = np.corrcoef(mean_pred.cpu().numpy(), targets.cpu().numpy())[0,1]
-        correlation = 0.0 if np.isnan(correlation) else correlation
+        try:
+            correlation = np.corrcoef(mean_pred.cpu().numpy(), targets.cpu().numpy())[0,1]
+            correlation = 0.0 if np.isnan(correlation) else correlation
+        except Exception as e:
+            logging.warning(f"Correlation computation failed in uncertainty metrics: {e}")
+            correlation = 0.0
     else:
         correlation = 0.0
     

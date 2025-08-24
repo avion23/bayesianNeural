@@ -49,35 +49,17 @@ results/
 *.gif
 *.svg
 
-# Data files (large)
-*.csv
-data/
-datasets/
+# Data files (large - but keep structure)
+data/raw/
+data/processed/
+archive/
 
-# Temporary analysis files
-analyze_*.py
-test_*.py
-debug_*.py
-check_*.py
-investigate_*.py
-simple_*.py
-*_analysis.py
-*_test.py
-*_debug.py
-*_check.py
-temp_*.py
-tmp_*.py
-
-# Reports and documentation (temporary)
-*_REPORT.md
-*_ANALYSIS.md
-*_TEST.md
-
-# Evaluation results
-experiment_results.json
-activation_*.json
-benchmark_*.py
-*.json
+# Logs and temporary files
+*.jsonl
+/tmp/
+*_log.csv
+cma_opt_*/
+training_*/
 
 # OS
 .DS_Store

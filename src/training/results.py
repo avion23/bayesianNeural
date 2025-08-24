@@ -25,14 +25,13 @@ class TrainingResult:
     
     def __init__(self, model, multitask_wrapper, config: Dict[str, Any], 
                  history: Dict[str, list], final_metrics: TrainingMetrics,
-                 asset_stats: Dict[str, Any], grokking_data: Optional[Dict] = None):
+                 asset_stats: Dict[str, Any]):
         self.model = model
         self.multitask_wrapper = multitask_wrapper
         self.config = config
         self.history = history
         self.final_metrics = final_metrics
         self.asset_stats = asset_stats
-        self.grokking_data = grokking_data or {}
         self.timestamp = time.time()
         self.duration = 0  # Set by training function
         
@@ -54,7 +53,6 @@ class TrainingResult:
             'config': self.config,
             'final_metrics': self.final_metrics.to_dict(),
             'asset_stats': self.asset_stats,
-            'grokking_data': self.grokking_data,
             'timestamp': self.timestamp,
             'duration': self.duration,
             
@@ -77,7 +75,6 @@ class TrainingResult:
                 'config': self.config,
                 'final_metrics': self.final_metrics.to_dict(),
                 'history': self.history,
-                'grokking_data': self.grokking_data,
                 'timestamp': self.timestamp,
                 'duration': self.duration
             }, f, indent=2)
@@ -99,11 +96,9 @@ class TrainingResult:
             'final_metrics': self.final_metrics.to_dict(),
             'best_correlation': max(self.history.get('main_correlation', [0])),
             'best_fitness': max(self.history.get('combined_fitness', [0])),
-            'grokking_events': len(self.grokking_data.get('events', [])),
             'config_summary': {
                 'preset': self.config.get('preset', 'custom'),
                 'epochs': self.config['epochs'],
                 'hidden_size': self.config['hidden_size'],
-                'grokking': self.config.get('grokking', False)
             }
         }

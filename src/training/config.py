@@ -10,14 +10,11 @@ def get_default_config() -> Dict[str, Any]:
         'gamma': 0.99,
         'horizon': 1000,
         'hidden_size': 128,
-        'grokking_patience': 50,
-        'grokking_threshold': 0.08,
+        'patience': 30,
         'beta_warmup_epochs': 20,
         'vol_weight': 0.1,
         'prior_std': 1.0,
         'beta_schedule': 'linear',
-        'grokking': False,
-        'patience_limit': 30,
         'min_epochs': 10
     }
 
@@ -41,20 +38,6 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'horizon': 2000,
             'learning_rate': 0.0005
         },
-        'grokking': {
-            'epochs': 250,
-            'hidden_size': 344,
-            'batch_size': 152,
-            'learning_rate': 0.0008654675407006002,
-            'gamma': 0.9982562772725936,
-            'horizon': 1952,
-            'grokking': True,
-            'patience_limit': 35,
-            'min_epochs': 50,
-            'beta_schedule': 'sigmoid',
-            'vol_weight': 0.3,
-            'prior_std': 0.5
-        },
         'cma_optimized': {
             'epochs': 500,
             'hidden_size': 176,
@@ -62,7 +45,7 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'learning_rate': 0.0006903557223267853,
             'gamma': 0.995710015296936,
             'horizon': 992,
-            'grokking_patience': 75,
+            'patience': 75,
             'beta_warmup_epochs': 100,
             'vol_weight': 0.15275435149669647,
             'prior_std': 0.9929341673851013,
@@ -94,7 +77,6 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     config['batch_size'] = int(config['batch_size']) 
     config['epochs'] = int(config['epochs'])
     config['hidden_size'] = int(config['hidden_size'])
-    config['grokking'] = bool(config.get('grokking', False))
     
     # Validation
     if config['epochs'] <= 0:

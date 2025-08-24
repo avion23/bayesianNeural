@@ -1,10 +1,3 @@
-from .grokking import (
-    PlateauDetector,
-    GrokkingTracker,
-    MultiTaskGrokkingCoordinator,
-    GrokkingMetricsLogger,
-)
-
 from .general import (
     set_seed,
     setup_mps_device,
@@ -23,10 +16,6 @@ from .general import (
 )
 
 __all__ = [
-    "PlateauDetector",
-    "GrokkingTracker", 
-    "MultiTaskGrokkingCoordinator",
-    "GrokkingMetricsLogger",
     "set_seed",
     "setup_mps_device",
     "add_kl_term",

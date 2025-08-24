@@ -1,91 +1,99 @@
 # Multi-Task Bayesian Neural Network for Crypto Trading
 
-A unified, production-ready BNN system for crypto price prediction with grokking detection and uncertainty estimation.
+A unified, production-ready BNN system for crypto price prediction with uncertainty estimation.
 
 ## 🚀 What This System Does
 
-**Predicts crypto delayed rewards with grokking-enabled training** using advanced multi-task Bayesian deep learning.
+**Predicts crypto delayed rewards** using advanced multi-task Bayesian deep learning.
 
 - **Main Task**: Long-horizon discounted reward prediction 
 - **Auxiliary Task**: Realized volatility prediction for crisis detection  
-- **Grokking**: Detects delayed generalization breakthroughs during training
 - **Output**: Price predictions + volatility forecasts with uncertainty estimates
 - **Performance**: 40-50% volatility correlation, cross-asset generalization
 
 ## 🎯 Key Features
 
-### **Unified Training System**
-- **Single entrypoint**: `train.py` with configurable modes
-- **Three modes**: default, cma-es (optimized), grokking (research)
-- **Streamlined logging**: Clean console + structured batch logs
-- **Eliminated duplication**: 80% code reduction from consolidation
+### **Clean Architecture System**
+- **CLI interface**: `cli.py` with clean command structure
+- **Core training**: Pure functions in `src/training/core.py`
+- **CMA-ES optimization**: `scripts/cma_optimize.py` for hyperparameter tuning
+- **Organized data**: Structured `data/` directory with raw/processed separation
 
-### **Advanced Grokking Detection**
-- **Plateau detection**: Identifies performance plateaus
-- **Grokking events**: Detects sudden breakthroughs 
-- **Phase coordination**: Dynamic task weighting (main → vol → balanced)
-- **Extended training**: Continues through plateaus for delayed improvements
 
 ### **Clean Architecture**
-- **Organized utilities**: `src/utils/` package with grokking + general modules
+- **Organized utilities**: `src/utils/` package with general modules
 - **Backward compatibility**: Existing imports still work
 - **Data-oriented**: Structured logging, minimal abstractions
 
 ## 📁 Project Structure
 
 ```
-src/
-├── utils/
-│   ├── __init__.py         # Public API (backward compatibility)
-│   ├── grokking.py        # PlateauDetector, GrokkingTracker, MultiTaskGrokkingCoordinator
-│   └── general.py         # Math functions, schedules, loss computation
-├── logging_utils.py       # Streamlined logging system
-├── models.py              # BNN with Student-t likelihood
-├── trainer.py             # Training loop with multitask support
-├── datasets.py            # Multi-asset dataset pipeline
-├── preprocessing.py       # Feature preprocessing & normalization
-└── inference.py           # Production inference API
+data/
+├── raw/                   # Raw exchange data (reproducible sources)
+│   ├── btc_minute_data/
+│   ├── ethusdt_minute_data/
+│   └── xmrusdt_minute_data/
+├── processed/             # Clean training datasets
+│   ├── btc_training.csv
+│   ├── doge_training.csv
+│   ├── ethusdt_training.csv
+│   └── bnb_training.csv
+└── samples/               # Small test files
 
-train.py                   # 🎯 Main unified training script
-cma_optimize.py           # CMA-ES hyperparameter optimization
-train_baseline.py         # Legacy cleaned training
-train_original.py         # Original preserved
-train_grokking_original.py # Original grokking preserved
+src/
+├── training/              # Clean architecture training system
+│   ├── core.py           # Pure training functions
+│   ├── config.py         # Configuration validation
+│   └── results.py        # Result containers
+├── utils/
+│   └── general.py        # Math functions, schedules
+├── models.py             # BNN with Student-t likelihood
+├── trainer.py            # Batch training functions
+├── datasets.py           # Multi-asset data loading
+├── preprocessing.py      # Feature preprocessing
+├── multitask_loss.py     # Multi-task loss wrapper
+└── inference.py          # Production inference API
+
+scripts/
+└── cma_optimize.py       # CMA-ES hyperparameter optimization
+
+cli.py                    # 🎯 Main CLI interface
+results/                  # Training outputs and checkpoints
+archive/                  # Archived datasets
 ```
 
 ## 🔧 Usage
 
 ### **1. Quick Start**
 ```bash
-# Default training (100 epochs)
-python train.py
+# CLI training with clean architecture
+python cli.py train --assets data/processed/btc_training.csv --epochs 100
 
-# CMA-ES optimized training (500 epochs, optimized hyperparameters)  
-python train.py --mode cma-es
+# Multi-asset training
+python cli.py train --assets data/processed/btc_training.csv,data/processed/ethusdt_training.csv --epochs 50
 
-# Grokking-enabled training (250 epochs, extended plateau training)
-python train.py --mode grokking
+# Training with multi-task BNN
+python cli.py train --assets data/processed/btc_training.csv --epochs 100
 
-# Train on specific assets
-python train.py --mode grokking --assets btc,eth
+# CMA-ES hyperparameter optimization
+python scripts/cma_optimize.py --assets data/processed/btc_training.csv,data/processed/doge_training.csv --generations 50
+
 ```
 
 ### **2. Output Examples**
 
 **Clean Console Output:**
 ```
-[10:36:23] Training Mode: GROKKING
+[10:36:23] Training Mode: MULTI_TASK
 [10:36:23] Assets: btc, eth, doge, bnb
 [10:36:24] E1/250 (1.2s) | Fit=0.1234 | Main=0.1200 | Vol=0.0234 | Loss=0.4567 | Beta=0.0100 | Phase: main_focus
 [10:36:25] E15/250 (1.1s) 🏔️ | Fit=0.1245 | Main=0.1210 | Vol=0.0235 | Loss=0.4456 | Beta=0.0120 | Phase: main_focus
-[10:36:26] 🚀 Main task grokking detected at epoch 15
 [10:36:27] E50/250 (1.0s) | Fit=0.2567 | Main=0.2500 | Vol=0.0567 | Loss=0.3123 | Beta=0.0250 | Phase: vol_focus
 ```
 
 **Structured Logs:**
-- **Console**: Only epoch summaries + grokking events (clean)
+- **Console**: Only epoch summaries (clean)
 - **JSON**: `bnn_trader_batch_logs.jsonl` (detailed batch data)
-- **Grokking**: `results/grokking_metrics.json` (research analysis)
 
 ### **3. Configuration Details**
 
@@ -93,28 +101,14 @@ python train.py --mode grokking --assets btc,eth
 |------|--------|---------------|-------------|------------------|
 | **default** | 100 | 0.001 | 128 | Basic training |
 | **cma-es** | 500 | 0.00069 | 176 | CMA-optimized hyperparams |
-| **grokking** | 250 | 0.00087 | 344 | Plateau detection, phase coordination |
 
-## 🧠 Grokking System
+## 🧠 Multi-Task System
 
-### **How It Works**
-1. **PlateauDetector**: Monitors correlation windows for plateaus
-2. **GrokkingTracker**: Detects sudden improvements after plateaus  
-3. **MultiTaskCoordinator**: Adjusts main/vol task weights dynamically
-4. **MetricsLogger**: Comprehensive JSON logging + analysis
-
-### **Training Phases**
-- **main_focus** (0.8, 0.2): Focus on price prediction
-- **vol_focus** (0.4, 0.6): Focus on volatility after main grok
-- **balanced** (0.6, 0.4): Both tasks grokked
-
-### **Example Grokking Event**
-```
-🚀 Main task grokking detected at epoch 15
-Phase: main_focus → vol_focus at epoch 27
-🚀 Vol task grokking detected at epoch 45  
-Phase: vol_focus → balanced at epoch 58
-```
+### **Task Coordination** 
+Dynamic weighting system for multi-task optimization:
+- **main_focus** (0.8, 0.2): Price prediction priority  
+- **vol_focus** (0.4, 0.6): Volatility detection focus
+- **balanced** (0.6, 0.4): Equal task importance
 
 ## 📊 Performance Results
 
@@ -125,10 +119,6 @@ Phase: vol_focus → balanced at epoch 58
 | **ETH** | 15-25% | 45-55% | 0.25-0.35 |
 | **Combined** | 20-30% | 42-52% | 0.32-0.45 |
 
-### **Grokking Events** 
-- **Detection Rate**: 60-80% of runs show grokking
-- **Improvement**: 5-15% fitness boost after plateau
-- **Timing**: Typically epochs 50-150 for main, 100-200 for vol
 
 ## 🔍 Advanced Features
 
@@ -137,7 +127,7 @@ Phase: vol_focus → balanced at epoch 58
 from src.inference import BNNInference
 
 # Load trained model
-bnn = BNNInference.from_checkpoint("results/checkpoints/grokking_best_model.pth")
+bnn = BNNInference.from_checkpoint("results/checkpoints/best_model.pth")
 
 # Multi-sample prediction with uncertainty
 result = bnn.predict_with_uncertainty(price_data, volume_data, n_samples=20)
@@ -152,7 +142,7 @@ print(f"Volatility: {result['volatility_prediction']:.4f}")
 from train import get_config, run_training_session
 
 # Custom configuration
-config = get_config('grokking')
+config = get_config('default')
 config['epochs'] = 500
 config['hidden_size'] = 512
 
@@ -164,12 +154,12 @@ model, wrapper, history, config = run_training_session(config, 'custom', ['btc',
 ```python
 import json
 
-# Load grokking analysis
-with open('results/grokking_metrics.json', 'r') as f:
+# Load training analysis
+with open('results/training_metrics.json', 'r') as f:
     data = json.load(f)
 
 analysis = data['analysis']
-print(f"Grok events: {analysis['grok_events_count']}")
+print(f"Final fitness: {analysis['final_fitness']}")
 print(f"Phase transitions: {analysis['phase_transitions_count']}")
 print(f"Final fitness: {analysis['final_fitness']:.4f}")
 ```
@@ -191,9 +181,9 @@ python test_structure.py
 - **CUDA/MPS**: System automatically selects available device
 - **Memory**: ~2GB during training, reduce batch_size if needed
 
-### **Grokking Not Detected**
-- **Increase epochs**: Grokking can happen after 100+ epochs
-- **Adjust thresholds**: Lower `grok_threshold` in config
+### **Poor Performance**
+- **Increase epochs**: Better convergence with more training
+- **Adjust learning rate**: Try different schedules
 - **Check data**: Ensure sufficient training complexity
 
 ### **Logging Problems**
@@ -204,7 +194,6 @@ python test_structure.py
 ## 📈 Research Context
 
 This implementation is based on recent research in:
-- **Grokking**: Delayed generalization in neural networks (Power et al., 2022)
 - **Multi-task learning**: Joint optimization with dynamic task weighting
 - **Bayesian deep learning**: Uncertainty quantification in financial markets
 - **Student-t likelihood**: Heavy-tailed modeling for crypto returns
@@ -214,13 +203,11 @@ This implementation is based on recent research in:
 **✅ Completed:**
 - Unified training system with 3 modes
 - Streamlined logging (console + JSON)  
-- Grokking detection and phase coordination
 - Utils package reorganization
 - Backward compatibility maintained
 - Structure testing framework
 
 **🔄 Active Research:**
-- Extended grokking analysis
 - Cross-asset generalization patterns
 - Optimal plateau patience tuning
 - Advanced uncertainty calibration

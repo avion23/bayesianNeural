@@ -11,7 +11,6 @@ from ..trainer import batch_train_step
 from ..multitask_loss import MultiTaskLossWrapper
 from ..preprocessing import BitcoinPreprocessor
 from ..utils import beta_schedule, compute_loss
-from ..utils.grokking import GrokkingTracker, MultiTaskGrokkingCoordinator, GrokkingMetricsLogger
 
 from .results import TrainingResult, TrainingMetrics
 from .config import validate_config
@@ -25,8 +24,12 @@ class MultiAssetDataset(torch.utils.data.Dataset):
                 continue
             
             ds = SinglePassDataset(
-                data, window, stride, preprocessor.gamma, preprocessor.horizon,
-                preprocessor, preprocessor.input_stats, preprocessor.target_stats
+                data, window, stride,
+                gamma=preprocessor.gamma,
+                horizon=preprocessor.horizon,
+                preprocessor=preprocessor,
+                input_stats=preprocessor.input_stats,
+                target_stats=preprocessor.target_stats
             )
             self.asset_stats[asset] = {
                 'input_stats': preprocessor.input_stats, 
@@ -61,8 +64,8 @@ def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
         preprocessor.preprocess_for_training(train_df, config['window_size'], fit_stats=True)
         asset_splits[asset_name] = (train_df, val_df, preprocessor)
 
-    train_data = {a: (d[0], None, d[2]) for a, d in asset_splits.items()}
-    val_data = {a: (d[1], None, d[2]) for a, d in asset_splits.items()}
+    train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
+    val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
     
     train_dataset = MultiAssetDataset(train_data, config['window_size'], stride=8)
     val_dataset = MultiAssetDataset(val_data, config['window_size'], stride=25)
@@ -150,12 +153,6 @@ def run_training(
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.8, patience=10)
 
-    # Initialize grokking if enabled
-    grok_tracker, multitask_coordinator, metrics_logger = None, None, None
-    if config.get('grokking', False):
-        grok_tracker = GrokkingTracker(vol_task_weight=config['vol_weight'])
-        multitask_coordinator = MultiTaskGrokkingCoordinator()
-        metrics_logger = GrokkingMetricsLogger('/tmp/grokking_metrics.json')  # Temp location
 
     # Training history
     history = {k: [] for k in ['train_loss', 'val_loss', 'train_vol_loss', 'val_vol_loss', 
@@ -164,7 +161,6 @@ def run_training(
     
     best_fitness = -float('inf')
     plateau_counter = 0
-    grokking_events = []
 
     # Training loop
     for epoch in range(config['epochs']):
@@ -175,7 +171,7 @@ def run_training(
         beta_warmup = config.get('beta_warmup_epochs', 10)
         beta = 0.0 if epoch < beta_warmup else beta_schedule(
             epoch - beta_warmup, config['epochs'] - beta_warmup, len(train_loader.dataset),
-            "epoch", config['beta_schedule'], max_beta=0.1, grokking_mode=config.get('grokking', False)
+            "epoch", config['beta_schedule'], max_beta=0.1
         )
 
         # Training epoch
@@ -183,7 +179,8 @@ def run_training(
         for x_price, x_volume, target, vol_target in train_loader:
             loss, vol_loss, main_prec, vol_prec = batch_train_step(
                 model, optimizer, x_price, x_volume, target, vol_target,
-                len(train_loader.dataset), beta, multitask_wrapper
+                len(train_loader.dataset), beta, scaler=None, vol_weight=config['vol_weight'],
+                multitask_wrapper=multitask_wrapper
             )
             epoch_train_losses.append(loss)
             epoch_train_vol_losses.append(vol_loss)
@@ -193,12 +190,10 @@ def run_training(
         # Validation
         val_metrics = evaluate_model(model, val_loader, multitask_wrapper, beta, device)
 
-        # Task weights
-        main_weight, vol_weight = 1.0, config['vol_weight']
-        if config.get('grokking', False) and multitask_coordinator:
-            main_weight, vol_weight = multitask_coordinator.get_task_weights()
-        
-        combined_fitness = val_metrics['main_correlation'] * main_weight + val_metrics['vol_correlation'] * vol_weight
+        combined_fitness = (
+            0.8 * val_metrics['main_correlation'] + 
+            0.2 * val_metrics['vol_correlation']
+        )
         
         # Update history
         avg_train_loss = np.mean(epoch_train_losses)
@@ -214,14 +209,6 @@ def run_training(
         history['beta_values'].append(beta)
         history['learning_rates'].append(optimizer.param_groups[0]['lr'])
 
-        # Grokking detection
-        if config.get('grokking', False) and grok_tracker:
-            grok_event = grok_tracker.update(epoch, val_metrics['main_correlation'], val_metrics['vol_correlation'])
-            if grok_event:
-                grokking_events.append(grok_event)
-            
-            if multitask_coordinator:
-                multitask_coordinator.update(epoch, val_metrics['main_correlation'], val_metrics['vol_correlation'], grok_event)
 
         scheduler.step(combined_fitness)
 
@@ -232,14 +219,9 @@ def run_training(
         else:
             plateau_counter += 1
 
-        # Early stopping logic
-        if config.get('grokking', False) and grok_tracker:
-            if not grok_tracker.should_continue_training(epoch, plateau_counter >= config.get('patience_limit', 30)):
-                break
-        else:
-            patience = config.get('grokking_patience', 30)
-            if plateau_counter >= patience and epoch >= config.get('min_epochs', 10):
-                break
+        patience = config.get('patience', 30)
+        if plateau_counter >= patience and epoch >= config.get('min_epochs', 10):
+            break
 
     # Create final metrics
     final_metrics = TrainingMetrics(
@@ -254,13 +236,6 @@ def run_training(
         vol_precision=history['vol_precision'][-1] if history['vol_precision'] else 1.0,
     )
 
-    # Grokking data
-    grokking_data = {
-        'enabled': config.get('grokking', False),
-        'events': grokking_events,
-        'tracker_status': grok_tracker.get_status() if grok_tracker else {},
-        'coordinator_status': multitask_coordinator.get_status() if multitask_coordinator else {}
-    }
 
     # Create result
     result = TrainingResult(
@@ -269,8 +244,7 @@ def run_training(
         config=config,
         history=history,
         final_metrics=final_metrics,
-        asset_stats=train_dataset.asset_stats,
-        grokking_data=grokking_data
+        asset_stats=train_dataset.asset_stats
     )
     
     result.duration = time.time() - start_time

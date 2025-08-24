@@ -48,8 +48,7 @@ def create_training_plots(result, output_dir: str):
         print("No training history to plot")
         return
     
-    # Determine plot configuration based on grokking
-    num_rows = 3 if result.config.get('grokking', False) else 2
+    num_rows = 2
     fig, axes = plt.subplots(num_rows, 2, figsize=(16, 6 * num_rows))
     epochs_range = range(1, len(history['train_loss']) + 1)
     
@@ -82,29 +81,6 @@ def create_training_plots(result, output_dir: str):
     axes[1, 1].legend()
     axes[1, 1].grid(True)
     
-    # Grokking-specific plots
-    if num_rows == 3:
-        # Learning rate
-        axes[2, 0].semilogy(epochs_range, history['learning_rates'], label='Learning Rate')
-        axes[2, 0].set_title('Learning Rate Schedule')
-        axes[2, 0].legend()
-        axes[2, 0].grid(True)
-        
-        # Grokking events
-        axes[2, 1].plot(epochs_range, history['main_correlation'], 'g-', label='Main')
-        axes[2, 1].plot(epochs_range, history['vol_correlation'], 'orange', label='Vol')
-        
-        # Mark grokking events
-        for event in result.grokking_data.get('events', []):
-            epoch = event['epoch']
-            if event.get('main_grok', False):
-                axes[2, 1].axvline(x=epoch, color='green', linestyle='--', alpha=0.7)
-            if event.get('vol_grok', False):
-                axes[2, 1].axvline(x=epoch, color='orange', linestyle='--', alpha=0.7)
-        
-        axes[2, 1].set_title('Grokking Events')
-        axes[2, 1].legend()
-        axes[2, 1].grid(True)
 
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, 'training_plots.png'), dpi=150, bbox_inches='tight')
@@ -127,14 +103,6 @@ def print_training_summary(result, output_dir: str):
     print(f"  Train Loss:       {result.final_metrics.train_loss:.4f}")
     print(f"  Val Loss:         {result.final_metrics.val_loss:.4f}")
     
-    if result.config.get('grokking', False):
-        print(f"")
-        print(f"Grokking Analysis:")
-        print(f"  Events Detected:  {len(result.grokking_data.get('events', []))}")
-        print(f"  Final Phase:      {result.grokking_data.get('coordinator_status', {}).get('current_phase', 'N/A')}")
-        
-        for event in result.grokking_data.get('events', [])[:3]:  # Show first 3
-            print(f"  Epoch {event['epoch']}: Main={event.get('main_grok', False)}, Vol={event.get('vol_grok', False)}")
     
     print(f"")
     print(f"Best Performance:")
@@ -167,7 +135,6 @@ def cmd_train(args):
     if args.batch_size: cli_overrides['batch_size'] = args.batch_size
     if args.learning_rate: cli_overrides['learning_rate'] = args.learning_rate
     if args.hidden_size: cli_overrides['hidden_size'] = args.hidden_size
-    if args.grokking is not None: cli_overrides['grokking'] = args.grokking
     
     config = merge_configs(config, cli_overrides)
     
@@ -184,7 +151,7 @@ def cmd_train(args):
     
     # Log configuration
     logger.info(f"Training configuration: epochs={config['epochs']}, "
-               f"hidden_size={config['hidden_size']}, grokking={config.get('grokking', False)}")
+               f"hidden_size={config['hidden_size']}")
     
     # Run training
     try:
@@ -227,7 +194,7 @@ def main():
         epilog="""
 Examples:
   %(prog)s train --assets btc.csv --epochs 100
-  %(prog)s train --assets btc.csv,eth.csv --grokking --preset research
+  %(prog)s train --assets btc.csv,eth.csv --preset research
   %(prog)s train --preset fast --assets data/btc.csv --name quick_test
   %(prog)s optimize --assets btc.csv,eth.csv --generations 50
         """
@@ -238,13 +205,12 @@ Examples:
     # Train command
     train_parser = subparsers.add_parser('train', help='Run training')
     train_parser.add_argument('--assets', required=True, help='CSV files (comma-separated)')
-    train_parser.add_argument('--preset', choices=['fast', 'research', 'grokking', 'cma_optimized'], 
+    train_parser.add_argument('--preset', choices=['fast', 'research', 'cma_optimized'], 
                              help='Configuration preset')
     train_parser.add_argument('--epochs', type=int, help='Number of epochs')
     train_parser.add_argument('--batch-size', type=int, help='Batch size')
     train_parser.add_argument('--learning-rate', type=float, help='Learning rate')
     train_parser.add_argument('--hidden-size', type=int, help='Hidden layer size')
-    train_parser.add_argument('--grokking', action='store_true', help='Enable grokking detection')
     train_parser.add_argument('--device', help='Device (mps/cpu/cuda)')
     train_parser.add_argument('--output-dir', default='results', help='Output directory')
     train_parser.add_argument('--name', help='Experiment name')
@@ -256,7 +222,6 @@ Examples:
     opt_parser.add_argument('--assets', required=True, help='CSV files (comma-separated)')
     opt_parser.add_argument('--generations', type=int, default=50, help='CMA-ES generations')
     opt_parser.add_argument('--population', type=int, default=20, help='Population size')
-    opt_parser.add_argument('--grokking', action='store_true', help='Enable grokking in optimization')
     opt_parser.add_argument('--output-dir', default='results', help='Output directory')
     opt_parser.set_defaults(func=cmd_optimize)
     

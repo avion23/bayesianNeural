@@ -22,3 +22,6 @@ class MultiTaskLossWrapper(nn.Module):
         
         total_loss = weighted_main + weighted_vol
         return total_loss, precision_main.item(), precision_vol.item()
+    
+    def scale(self, main_loss, vol_loss):
+        return self.forward(main_loss, vol_loss)

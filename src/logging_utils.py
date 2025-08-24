@@ -5,8 +5,6 @@ from types import SimpleNamespace
 
 LOGGER_NAME = "bnn_trader"
 LOG_FILE_JSON = "bnn_trader_batch_logs.jsonl"
-GROKKING_LEVEL_NUM = 25
-GROKKING_LEVEL_NAME = "GROKKING"
 
 class JsonFormatter(logging.Formatter):
     def format(self, record):
@@ -27,13 +25,6 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(log_data)
 
 def setup_logging():
-    logging.addLevelName(GROKKING_LEVEL_NUM, GROKKING_LEVEL_NAME)
-
-    def grokking(self, message, *args, **kws):
-        if self.isEnabledFor(GROKKING_LEVEL_NUM):
-            self._log(GROKKING_LEVEL_NUM, message, args, **kws)
-
-    logging.Logger.grokking = grokking
     
     logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(logging.DEBUG)
