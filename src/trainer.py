@@ -33,7 +33,7 @@ def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=Non
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.4)
         optimizer.step()
     
-    return total_loss.item(), vol_loss if isinstance(vol_loss, (int, float)) else vol_loss.item(), main_precision, vol_precision
+    return total_loss, vol_loss, main_precision, vol_precision
 
 class BNNTrainer:
     def __init__(self, model, optimizer, scheduler=None, patience=25, 

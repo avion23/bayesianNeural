@@ -29,7 +29,6 @@ class CMAOptimizer:
         self.generations = generations
         self.population = population
         
-        # Parameter bounds and initial values
         self.param_bounds = {
             'learning_rate': (0.0005, 0.005),
             'gamma': (0.994, 0.999),
@@ -38,25 +37,23 @@ class CMAOptimizer:
             'batch_size': (32, 256),
             'vol_weight': (0.05, 0.5),
             'prior_std': (0.3, 1.0),
+            'conv_base_channels': (32, 128),
+            'kernel_size': (3, 7),
         }
         
         self.param_names = list(self.param_bounds.keys())
         
-        # CMA-ES setup
         self.x0 = self._get_initial_params()
         self.sigma0 = 0.3
         
-        # Results tracking
         self.evaluation_count = 0
         self.best_fitness = -float('inf')
         self.best_params = None
         self.results_log = []
     
     def _get_initial_params(self) -> List[float]:
-        """Get initial parameter vector (normalized to [0,1])"""
         base_config = get_default_config()
         
-        # Extract current values and normalize
         x0 = []
         for param in self.param_names:
             current_val = base_config.get(param, (self.param_bounds[param][0] + self.param_bounds[param][1]) / 2)
@@ -67,30 +64,29 @@ class CMAOptimizer:
         return x0
     
     def _params_to_config(self, normalized_params: List[float]) -> Dict[str, Any]:
-        """Convert normalized parameter vector to training config"""
         config = get_default_config()
         
-        # Denormalize parameters
         for i, param_name in enumerate(self.param_names):
             low, high = self.param_bounds[param_name]
-            denormalized = low + normalized_params[i] * (high - low)
-            
-            # Apply type conversion
-            if param_name in ['horizon', 'hidden_size', 'batch_size']:
-                config[param_name] = int(round(denormalized))
+            val = low + normalized_params[i] * (high - low)
+            if param_name in ['horizon','hidden_size','batch_size','kernel_size']:
+                config[param_name] = int(round(val))
+            elif param_name == 'conv_base_channels':
+                base = int(round(val))
+                config['conv_channels_1'] = base
+                config['conv_channels_2'] = base*2
+                config['conv_channels_3'] = base*4
             else:
-                config[param_name] = float(denormalized)
+                config[param_name] = float(val)
         
         config['epochs'] = 75
         
         return config
     
     def objective(self, normalized_params: List[float]) -> float:
-        """Objective function for CMA-ES (minimization)"""
         self.evaluation_count += 1
         
         try:
-            # Convert to config
             config = self._params_to_config(normalized_params)
             config = validate_config(config)
             
@@ -101,16 +97,13 @@ class CMAOptimizer:
                   f"horizon={config['horizon']}, "
                   f"prior_std={config['prior_std']:.3f}")
             
-            # Run training
             result = run_training(config, self.asset_files)
             
-            # Extract fitness (maximize correlation)
             fitness = (
                 0.8 * result.final_metrics.main_correlation +
                 0.2 * result.final_metrics.vol_correlation
             )
             
-            # Log result
             self.results_log.append({
                 'evaluation': self.evaluation_count,
                 'params': dict(zip(self.param_names, normalized_params)),
@@ -121,7 +114,6 @@ class CMAOptimizer:
                 'duration': result.duration
             })
             
-            # Track best
             if fitness > self.best_fitness:
                 self.best_fitness = fitness
                 self.best_params = normalized_params.copy()
@@ -129,16 +121,13 @@ class CMAOptimizer:
             else:
                 print(f"    Fitness: {fitness:.4f}")
             
-            # CMA-ES minimizes, so return negative fitness
             return -fitness
             
         except Exception as e:
             print(f"    Evaluation failed: {e}")
-            # Return large positive value (bad fitness for minimization)
             return 10.0
     
     def optimize(self, output_dir: str = "results/cma_optimization"):
-        """Run CMA-ES optimization"""
         os.makedirs(output_dir, exist_ok=True)
         
         print(f"Starting CMA-ES optimization")

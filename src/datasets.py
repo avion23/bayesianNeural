@@ -41,11 +41,10 @@ class SinglePassDataset(Dataset):
             self.input_stats = input_stats
             self.target_mean, self.target_std = target_stats
         
-        self.normalized_prices = normalized_returns
-        self.normalized_volumes = normalized_volumes
-        self.targets = normalized_targets
-        self.vol_targets = normalized_vol_targets
-        
+        self.normalized_prices = torch.from_numpy(normalized_returns).float()
+        self.normalized_volumes = torch.from_numpy(normalized_volumes).float()
+        self.targets = torch.from_numpy(normalized_targets).float()
+        self.vol_targets = torch.from_numpy(normalized_vol_targets).float()
         
         max_valid_idx = len(self.targets) - 1
         if max_valid_idx < 0:
@@ -57,12 +56,10 @@ class SinglePassDataset(Dataset):
     
     def __getitem__(self, idx):
         data_idx = self.valid_indices[idx]
-        input_start_idx = data_idx
         input_end_idx = data_idx + self.window_size
-        target_idx = data_idx
         
-        price_sequence = torch.tensor(self.normalized_prices[input_start_idx:input_end_idx], dtype=torch.float32)
-        volume_sequence = torch.tensor(self.normalized_volumes[input_start_idx:input_end_idx], dtype=torch.float32)
-        target = torch.tensor(self.targets[target_idx], dtype=torch.float32)
-        vol_target = torch.tensor(self.vol_targets[target_idx], dtype=torch.float32)
+        price_sequence = self.normalized_prices[data_idx:input_end_idx]
+        volume_sequence = self.normalized_volumes[data_idx:input_end_idx]
+        target = self.targets[data_idx]
+        vol_target = self.vol_targets[data_idx]
         return price_sequence, volume_sequence, target, vol_target

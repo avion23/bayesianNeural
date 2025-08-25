@@ -6,102 +6,91 @@ class VariationalLayer(nn.Module):
     def __init__(self, in_features, out_features, prior_std=1.0):
         super().__init__()
         self.weight_mu = nn.Parameter(torch.randn(out_features, in_features) * 0.02)
-        self.weight_logvar = nn.Parameter(torch.zeros(out_features, in_features) - 2.0)
+        self.weight_logvar = nn.Parameter(torch.full((out_features, in_features), -2.0))
         self.bias_mu = nn.Parameter(torch.zeros(out_features))
-        self.bias_logvar = nn.Parameter(torch.zeros(out_features) - 2.0)
-        self.register_buffer('prior_std', torch.tensor(prior_std))
-        
+        self.bias_logvar = nn.Parameter(torch.full((out_features,), -2.0))
+        self.register_buffer("prior_var", torch.tensor(prior_std ** 2))
+
     def forward(self, x, sample=True):
-        if sample:
-            weight_sigma = torch.exp(0.5 * self.weight_logvar)
-            bias_sigma = torch.exp(0.5 * self.bias_logvar)
-            weight_eps = torch.randn_like(weight_sigma)
-            bias_eps = torch.randn_like(bias_sigma)
-            weight = self.weight_mu + weight_eps * weight_sigma
-            bias = self.bias_mu + bias_eps * bias_sigma
-            
-            prior_std_sq = self.prior_std.to(self.weight_mu.device) ** 2
-            weight_kl = 0.5 * (weight_sigma**2 / prior_std_sq + self.weight_mu**2 / prior_std_sq - 1 - torch.log(weight_sigma**2 / prior_std_sq)).sum()
-            bias_kl = 0.5 * (bias_sigma**2 / prior_std_sq + self.bias_mu**2 / prior_std_sq - 1 - torch.log(bias_sigma**2 / prior_std_sq)).sum()
-            kl_loss = weight_kl + bias_kl
-        else:
-            weight = self.weight_mu
-            bias = self.bias_mu
-            kl_loss = torch.zeros(1, device=x.device)
-        output = F.linear(x, weight, bias)
-        return output, kl_loss
+        if not sample: 
+            return F.linear(x, self.weight_mu, self.bias_mu), 0.0
+        
+        ws, bs = torch.exp(0.5 * self.weight_logvar), torch.exp(0.5 * self.bias_logvar)
+        we, be = torch.randn_like(ws), torch.randn_like(bs)
+        w, b = self.weight_mu.addcmul(we, ws), self.bias_mu.addcmul(be, bs)
+        
+        w2, b2 = self.weight_mu.square(), self.bias_mu.square()
+        ws2, bs2 = ws.square(), bs.square()
+        wkl = 0.5 * ((ws2 / self.prior_var) + (w2 / self.prior_var) - 1 - (ws2 / self.prior_var).log()).sum()
+        bkl = 0.5 * ((bs2 / self.prior_var) + (b2 / self.prior_var) - 1 - (bs2 / self.prior_var).log()).sum()
+        
+        return F.linear(x, w, b), wkl + bkl
 class BNN(nn.Module):
-    def __init__(self, window_size=512, feature_sizes=None, bnn_sizes=None, prior_std=0.5, likelihood="gaussian", predict_volatility=True):
-        if window_size <= 0:
-            raise ValueError(f"Window size must be positive: {window_size}")
-        if feature_sizes is None:
+    def __init__(self, window_size=512, feature_sizes=None, bnn_sizes=None,
+                 prior_std=0.5, likelihood="gaussian", predict_volatility=True,
+                 conv_channels=None, kernel_size=3):
+        super().__init__()
+        if feature_sizes is None: 
             feature_sizes = [1024, 512]
         if bnn_sizes is None:
-            if likelihood == "student-t":
-                bnn_sizes = [512, 256, 3]  
-            elif likelihood == "gaussian":
-                bnn_sizes = [512, 256, 2]
-            else:
-                bnn_sizes = [512, 256, 1]
-            
-        super().__init__()
-        self.window_size = window_size
-        self.likelihood = likelihood
-        self.predict_volatility = predict_volatility
-        input_size = window_size * 2
-        
-        
-        self.feature_layers = nn.ModuleList()
-        in_dim = input_size
+            bnn_sizes = [512, 256, 2 if likelihood == "gaussian" 
+                         else 3 if likelihood == "student-t" 
+                         else 1]
+        if conv_channels is None: 
+            conv_channels = [64, 128, 256]
+
+        self.window_size, self.likelihood, self.predict_volatility = window_size, likelihood, predict_volatility
+
+        layers, in_ch = [], 2
+        for i, out_ch in enumerate(conv_channels):
+            stride = 2 if i > 0 else 1
+            layers += [
+                nn.Conv1d(in_ch, out_ch, kernel_size=kernel_size,
+                          stride=stride, padding=kernel_size//2),
+                nn.LeakyReLU(0.01)
+            ]
+            in_ch = out_ch
+        self.conv = nn.Sequential(*layers)
+
+        test = torch.zeros(1, 2, window_size)
+        conv_out = self.conv(test)
+        conv_out_dim = conv_out.numel()
+
+        feats, in_dim = [], conv_out_dim
         for out_dim in feature_sizes:
-            self.feature_layers.extend([
-                nn.Linear(in_dim, out_dim), 
-                nn.LeakyReLU(negative_slope=0.01)
-            ])
+            feats += [nn.Linear(in_dim, out_dim), nn.LeakyReLU(0.01)]
             in_dim = out_dim
-        
-        
-        self.main_bnn_layers = nn.ModuleList()
-        main_in_dim = in_dim
-        for out_dim in bnn_sizes:
-            self.main_bnn_layers.append(VariationalLayer(main_in_dim, out_dim, prior_std))
-            main_in_dim = out_dim
-        
-        
+        self.feature_layers = nn.Sequential(*feats)
+
+        self.main_bnn_layers = nn.ModuleList(
+            [VariationalLayer(in_dim if i==0 else bnn_sizes[i-1], out, prior_std)
+             for i, out in enumerate(bnn_sizes)]
+        )
         if predict_volatility:
-            self.vol_bnn_layers = nn.ModuleList()
-            vol_in_dim = in_dim
-            
-            vol_sizes = [256, 128, 1]  
-            for out_dim in vol_sizes:
-                self.vol_bnn_layers.append(VariationalLayer(vol_in_dim, out_dim, prior_std))
-                vol_in_dim = out_dim
+            vol_sizes = [256, 128, 1]
+            self.vol_bnn_layers = nn.ModuleList(
+                [VariationalLayer(in_dim if i==0 else vol_sizes[i-1], out, prior_std)
+                 for i, out in enumerate(vol_sizes)]
+            )
     
     def forward(self, x_price, x_volume, sample=True):
-        if x_price.shape[1] != self.window_size:
-            raise ValueError(f"Price input {x_price.shape[1]} != window_size {self.window_size}")
-        if x_volume.shape[1] != self.window_size:
-            raise ValueError(f"Volume input {x_volume.shape[1]} != window_size {self.window_size}")
+        if x_price.shape[1] != self.window_size or x_volume.shape[1] != self.window_size:
+            raise ValueError(f"Input dimensions don't match window_size {self.window_size}")
             
-        x = torch.cat([x_price, x_volume], dim=1)
-        
-        
-        h = x
-        for layer in self.feature_layers:
-            h = layer(h)
-        
+        x = torch.stack([x_price, x_volume], 1)
+        h = self.conv(x)
+        h = h.reshape(h.size(0), -1).contiguous()
+        h = self.feature_layers(h)
         
         main_h = h
-        main_kl = torch.zeros(1, device=x.device)
+        main_kl = 0.0
         for i, layer in enumerate(self.main_bnn_layers):
             main_h, kl = layer(main_h, sample=sample)
             main_kl += kl
             if i < len(self.main_bnn_layers) - 1:
                 main_h = F.leaky_relu(main_h, negative_slope=0.01)
-        
-        
         vol_pred = None
-        vol_kl = torch.zeros(1, device=x.device)
+        vol_kl = 0.0
         if self.predict_volatility:
             vol_h = h
             for i, layer in enumerate(self.vol_bnn_layers):
@@ -111,10 +100,7 @@ class BNN(nn.Module):
                     vol_h = F.leaky_relu(vol_h, negative_slope=0.01)
             vol_pred = vol_h.squeeze(-1)
         
-        total_kl = main_kl + vol_kl
-        
-        
-        result = {"kl": total_kl}
+        result = {"kl": main_kl + vol_kl}
         
         if self.likelihood == "student-t":
             if main_h.shape[-1] != 3:

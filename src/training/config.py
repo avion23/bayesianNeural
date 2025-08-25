@@ -4,7 +4,7 @@ def get_default_config() -> Dict[str, Any]:
     """Returns default training configuration"""
     return {
         'window_size': 256,
-        'batch_size': 179, 
+        'batch_size': 256, 
         'learning_rate': 0.0008,
         'epochs': 100,
         'gamma': 0.9956,

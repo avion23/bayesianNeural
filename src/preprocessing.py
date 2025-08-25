@@ -31,21 +31,19 @@ class BitcoinPreprocessor:
         if n_samples <= 0:
             return np.array([])
         
-        targets = np.zeros(n_samples)
-        gamma_powers = self.gamma ** np.arange(self.horizon)
+        import torch
+        import torch.nn.functional as F
         
-        for i in range(n_samples):
-            
-            
-            future_start = int(i + window_size)
-            future_end = int(min(future_start + self.horizon, len(returns)))
-            future_length = future_end - future_start
-            
-            if future_length > 0:
-                future_returns = returns[future_start:future_end]
-                targets[i] = np.dot(future_returns, gamma_powers[:future_length])
+        device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+        future_returns = torch.from_numpy(returns[window_size:]).float().to(device)
+        gamma_powers = (self.gamma ** torch.arange(self.horizon, device=device).float()).flip(0)
+
+        future_returns = future_returns.view(1, 1, -1)
+        kernel = gamma_powers.view(1, 1, -1)
         
-        return targets
+        targets_tensor = F.conv1d(future_returns, kernel, padding=0).squeeze()
+        
+        return targets_tensor[:n_samples].cpu().numpy()
     
     def compute_volatility_targets(self, returns: np.ndarray, window_size: int, vol_horizon: int = 60) -> np.ndarray:
         """Compute realized volatility over next vol_horizon minutes as auxiliary target"""
@@ -54,17 +52,25 @@ class BitcoinPreprocessor:
         if n_samples <= 0:
             return np.array([])
         
-        vol_targets = np.zeros(n_samples)
+        if vol_horizon <= 0:
+            return np.zeros(n_samples)
         
-        for i in range(n_samples):
-            
-            
-            future_start = int(i + window_size)
-            future_end = int(min(future_start + vol_horizon, len(returns)))
-            
-            if future_end - future_start > 1:
-                future_returns = returns[future_start:future_end]
-                vol_targets[i] = np.std(future_returns)
+        start_idx = window_size
+        end_idx = min(len(returns), start_idx + n_samples + vol_horizon)
+        
+        if end_idx - start_idx < vol_horizon:
+            return np.zeros(n_samples)
+        
+        future_returns = returns[start_idx:end_idx]
+        
+        from scipy.ndimage import uniform_filter1d
+        mean_window = uniform_filter1d(future_returns.astype(np.float64), size=vol_horizon, mode='constant')
+        sq_window = uniform_filter1d(future_returns.astype(np.float64)**2, size=vol_horizon, mode='constant')
+        
+        var_window = sq_window - mean_window**2
+        std_window = np.sqrt(np.maximum(var_window, 0))
+        
+        vol_targets = std_window[:n_samples]
         
         return vol_targets
     

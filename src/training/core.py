@@ -1,7 +1,9 @@
 import time
 import torch
 import pandas as pd
+import polars as pl
 import numpy as np
+import bisect
 from torch.utils.data import DataLoader
 from typing import Dict, Any, List, Optional
 
@@ -19,6 +21,7 @@ class MultiAssetDataset(torch.utils.data.Dataset):
     def __init__(self, asset_data, window, stride=1):
         self.samples = []
         self.asset_stats = {}
+        
         for asset, (data, _, preprocessor) in asset_data.items():
             if data is None or len(data) < window + preprocessor.horizon + 100:
                 continue
@@ -36,6 +39,7 @@ class MultiAssetDataset(torch.utils.data.Dataset):
                 'target_stats': preprocessor.target_stats, 
                 'vol_stats': getattr(preprocessor, 'volatility_stats', None)
             }
+            
             for i in range(len(ds)):
                 self.samples.append(ds[i])
 
@@ -52,9 +56,9 @@ def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
     for i, asset_file in enumerate(asset_files):
         asset_name = f"asset_{i}"  # Simple naming
         
-        df = pd.read_csv(asset_file)
-        df = df.iloc[-150000:] if 'btc' in asset_file.lower() else df.iloc[-200000:]
-        df = df.reset_index(drop=True)
+        df_pl = pl.read_csv(asset_file)
+        slice_len = 150000 if 'btc' in asset_file.lower() else 200000
+        df = df_pl.tail(slice_len).to_pandas().reset_index(drop=True)
         
         split_point = int(len(df) * 0.8)
         gap = config['horizon'] + config['window_size'] + 100
@@ -77,10 +81,13 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
     model.eval()
     multitask_wrapper.eval()
     
-    predictions, actuals = {'main': [], 'vol': []}, {'main': [], 'vol': []}
     losses = {'total': [], 'vol': []}
+    predictions_main = []
+    predictions_vol = []
+    actuals_main = []
+    actuals_vol = []
     
-    with torch.no_grad():
+    with torch.no_grad(), torch.autocast(device_type='cpu', enabled=False):
         for x_price, x_volume, target, vol_target in loader:
             x_price, x_volume = x_price.to(device), x_volume.to(device)
             target, vol_target = target.to(device), vol_target.to(device)
@@ -89,19 +96,35 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
             main_loss, vol_loss = compute_loss(outputs, target, vol_target, model.likelihood, len(loader.dataset), beta, 0.0)
             total_loss, _, _ = multitask_wrapper(main_loss, vol_loss)
             
-            losses['total'].append(total_loss.item())
-            losses['vol'].append(vol_loss.item())
-            predictions['main'].extend(outputs["mean"].cpu().numpy())
-            predictions['vol'].extend(outputs["volatility"].cpu().numpy())
-            actuals['main'].extend(target.cpu().numpy())
-            actuals['vol'].extend(vol_target.cpu().numpy())
+            losses['total'].append(total_loss)
+            losses['vol'].append(vol_loss if torch.is_tensor(vol_loss) else torch.tensor(vol_loss))
+            predictions_main.append(outputs["mean"])
+            predictions_vol.append(outputs["volatility"])
+            actuals_main.append(target)
+            actuals_vol.append(vol_target)
 
-    main_corr = np.corrcoef(predictions['main'], actuals['main'])[0, 1] if len(predictions['main']) > 1 else 0.0
-    vol_corr = np.corrcoef(predictions['vol'], actuals['vol'])[0, 1] if len(predictions['vol']) > 1 else 0.0
+    predictions_main = torch.cat(predictions_main)
+    predictions_vol = torch.cat(predictions_vol)
+    actuals_main = torch.cat(actuals_main)
+    actuals_vol = torch.cat(actuals_vol)
+    
+    def torch_corrcoef(x, y):
+        if len(x) <= 1:
+            return 0.0
+        x_mean = x.mean()
+        y_mean = y.mean()
+        x_centered = x - x_mean
+        y_centered = y - y_mean
+        numerator = (x_centered * y_centered).sum()
+        denominator = (x_centered.square().sum() * y_centered.square().sum()).sqrt()
+        return (numerator / (denominator + 1e-8)).item()
+    
+    main_corr = torch_corrcoef(predictions_main, actuals_main)
+    vol_corr = torch_corrcoef(predictions_vol, actuals_vol)
     
     return {
-        'val_loss': np.nan_to_num(np.mean(losses['total'])),
-        'val_vol_loss': np.nan_to_num(np.mean(losses['vol'])),
+        'val_loss': torch.stack(losses['total']).mean().item(),
+        'val_vol_loss': torch.stack(losses['vol']).mean().item(),
         'main_correlation': np.nan_to_num(main_corr),
         'vol_correlation': np.nan_to_num(vol_corr),
     }
@@ -127,24 +150,33 @@ def run_training(
     # Validate and normalize config
     config = validate_config(config)
     
-    # Device selection
+    # Device selection with smart MPS handling
     if device is None:
-        device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+        if torch.backends.mps.is_available():
+            device = 'mps'
+        else:
+            device = 'cpu'
     
     # Load data
     train_dataset, val_dataset = load_asset_data(asset_files, config)
     train_loader = DataLoader(train_dataset, batch_size=config['batch_size'], shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=config['batch_size'], shuffle=False)
     
-    # Create model
+    base_channels = min(config.get('conv_base_channels', 64), 128 if device == 'mps' else 64)
+    conv_channels = [base_channels, base_channels * 2, min(base_channels * 4, 256)]
+    kernel_size = min(config.get('kernel_size', 3), 5)
+    
     model = BNN(
         window_size=config['window_size'],
         feature_sizes=[config['hidden_size'] * 2, config['hidden_size']],
         bnn_sizes=[config['hidden_size'], config['hidden_size']//2, 3],
         likelihood="student-t", 
         predict_volatility=True, 
-        prior_std=config['prior_std']
+        prior_std=config['prior_std'],
+        conv_channels=conv_channels,
+        kernel_size=kernel_size
     ).to(device)
+    
 
     multitask_wrapper = MultiTaskLossWrapper().to(device)
     optimizer = torch.optim.Adam(
@@ -152,7 +184,7 @@ def run_training(
         lr=config['learning_rate'], weight_decay=1e-5
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.8, patience=10)
-
+    scaler = None  # MPS does not support GradScaler
 
     # Training history
     history = {k: [] for k in ['train_loss', 'val_loss', 'train_vol_loss', 'val_vol_loss', 
@@ -177,13 +209,14 @@ def run_training(
         # Training epoch
         epoch_train_losses, epoch_train_vol_losses, epoch_main_prec, epoch_vol_prec = [], [], [], []
         for x_price, x_volume, target, vol_target in train_loader:
-            loss, vol_loss, main_prec, vol_prec = batch_train_step(
-                model, optimizer, x_price, x_volume, target, vol_target,
-                len(train_loader.dataset), beta, scaler=None, vol_weight=config['vol_weight'],
-                multitask_wrapper=multitask_wrapper
-            )
-            epoch_train_losses.append(loss)
-            epoch_train_vol_losses.append(vol_loss)
+            with torch.autocast(device_type='cpu', enabled=False):
+                loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
+                    model, optimizer, x_price, x_volume, target, vol_target,
+                    len(train_loader.dataset), beta, scaler=scaler, vol_weight=config['vol_weight'],
+                    multitask_wrapper=multitask_wrapper
+                )
+            epoch_train_losses.append(loss_tensor)
+            epoch_train_vol_losses.append(vol_loss_tensor if torch.is_tensor(vol_loss_tensor) else torch.tensor(vol_loss_tensor))
             epoch_main_prec.append(main_prec)
             epoch_vol_prec.append(vol_prec)
 
@@ -195,10 +228,11 @@ def run_training(
             0.2 * val_metrics['vol_correlation']
         )
         
-        # Update history
-        avg_train_loss = np.mean(epoch_train_losses)
+        # Update history - aggregate tensors and call .item() once
+        avg_train_loss = torch.stack(epoch_train_losses).mean().item()
+        avg_train_vol_loss = torch.stack(epoch_train_vol_losses).mean().item()
         history['train_loss'].append(avg_train_loss)
-        history['train_vol_loss'].append(np.mean(epoch_train_vol_losses))
+        history['train_vol_loss'].append(avg_train_vol_loss)
         history['val_loss'].append(val_metrics['val_loss'])
         history['val_vol_loss'].append(val_metrics['val_vol_loss'])
         history['main_correlation'].append(val_metrics['main_correlation'])
