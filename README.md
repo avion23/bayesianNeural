@@ -99,8 +99,8 @@ python scripts/cma_optimize.py --assets data/processed/btc_training.csv,data/pro
 
 | Mode | Epochs | Learning Rate | Hidden Size | Special Features |
 |------|--------|---------------|-------------|------------------|
-| **default** | 100 | 0.001 | 128 | Basic training |
-| **cma-es** | 500 | 0.00069 | 176 | CMA-optimized hyperparams |
+| **default** | 100 | 0.0008 | 349 | Deeper 3-layer BNN |
+| **cma-es** | 75 | 0.00078 | 349 | CMA-optimized deeper network |
 
 ## 🧠 Multi-Task System
 
@@ -119,6 +119,22 @@ Dynamic weighting system for multi-task optimization:
 | **ETH** | 15-25% | 45-55% | 0.25-0.35 |
 | **Combined** | 20-30% | 42-52% | 0.32-0.45 |
 
+
+## 🏗️ Architecture Design
+
+### **Deeper Network Architecture (Current)**
+**3-Layer BNN**: Optimized depth for better pattern learning
+- **Main BNN**: 512 → 256 → 3 (mean, log_scale, log_df)
+- **Vol BNN**: 256 → 128 → 1 (volatility prediction)
+- **Performance**: 0.2711 fitness (+26% vs shallow 2-layer)
+- **Parameters**: CMA-ES optimized (lr=0.0008, hidden=349, vol_weight=0.29)
+
+### **Multi-Task Architecture**
+**Shared Feature Learning**: Both tasks benefit from common representation
+- **Feature layers**: Deterministic MLP (shared between tasks)
+- **Prediction heads**: Separate Bayesian branches for main + volatility
+- **Multi-task learning**: Volatility acts as auxiliary supervision
+- **Advantage**: Improved feature quality through dual objectives
 
 ## 🔍 Advanced Features
 

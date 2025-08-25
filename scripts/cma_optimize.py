@@ -37,6 +37,7 @@ class CMAOptimizer:
             'hidden_size': (64, 512),
             'batch_size': (32, 256),
             'vol_weight': (0.05, 0.5),
+            'prior_std': (0.3, 1.0),
         }
         
         self.param_names = list(self.param_bounds.keys())
@@ -80,7 +81,7 @@ class CMAOptimizer:
             else:
                 config[param_name] = float(denormalized)
         
-        config['epochs'] = 50
+        config['epochs'] = 75
         
         return config
     
@@ -97,7 +98,8 @@ class CMAOptimizer:
                   f"lr={config['learning_rate']:.5f}, "
                   f"gamma={config['gamma']:.4f}, "
                   f"hidden={config['hidden_size']}, "
-                  f"horizon={config['horizon']}")
+                  f"horizon={config['horizon']}, "
+                  f"prior_std={config['prior_std']:.3f}")
             
             # Run training
             result = run_training(config, self.asset_files)

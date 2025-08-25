@@ -38,11 +38,11 @@ class BNN(nn.Module):
             feature_sizes = [1024, 512]
         if bnn_sizes is None:
             if likelihood == "student-t":
-                bnn_sizes = [512, 3]  
+                bnn_sizes = [512, 256, 3]  
             elif likelihood == "gaussian":
-                bnn_sizes = [512, 2]
+                bnn_sizes = [512, 256, 2]
             else:
-                bnn_sizes = [512, 1]
+                bnn_sizes = [512, 256, 1]
             
         super().__init__()
         self.window_size = window_size
@@ -72,7 +72,7 @@ class BNN(nn.Module):
             self.vol_bnn_layers = nn.ModuleList()
             vol_in_dim = in_dim
             
-            vol_sizes = [256, 1]  
+            vol_sizes = [256, 128, 1]  
             for out_dim in vol_sizes:
                 self.vol_bnn_layers.append(VariationalLayer(vol_in_dim, out_dim, prior_std))
                 vol_in_dim = out_dim

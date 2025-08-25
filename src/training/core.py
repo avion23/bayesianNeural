@@ -140,7 +140,7 @@ def run_training(
     model = BNN(
         window_size=config['window_size'],
         feature_sizes=[config['hidden_size'] * 2, config['hidden_size']],
-        bnn_sizes=[config['hidden_size'], 3],
+        bnn_sizes=[config['hidden_size'], config['hidden_size']//2, 3],
         likelihood="student-t", 
         predict_volatility=True, 
         prior_std=config['prior_std']
