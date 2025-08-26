@@ -13,16 +13,16 @@ class VariationalLayer(nn.Module):
 
     def forward(self, x, sample=True):
         if not sample: 
-            return F.linear(x, self.weight_mu, self.bias_mu), 0.0
+            return F.linear(x, self.weight_mu, self.bias_mu), torch.tensor(0.0, device=x.device)
         
         ws, bs = torch.exp(0.5 * self.weight_logvar), torch.exp(0.5 * self.bias_logvar)
         we, be = torch.randn_like(ws), torch.randn_like(bs)
         w, b = self.weight_mu.addcmul(we, ws), self.bias_mu.addcmul(be, bs)
         
         w2, b2 = self.weight_mu.square(), self.bias_mu.square()
-        ws2, bs2 = ws.square(), bs.square()
-        wkl = 0.5 * ((ws2 / self.prior_var) + (w2 / self.prior_var) - 1 - (ws2 / self.prior_var).log()).sum()
-        bkl = 0.5 * ((bs2 / self.prior_var) + (b2 / self.prior_var) - 1 - (bs2 / self.prior_var).log()).sum()
+        log_prior_var = self.prior_var.log()
+        wkl = 0.5 * ((self.weight_logvar.exp() / self.prior_var) + (w2 / self.prior_var) - 1 - (self.weight_logvar - log_prior_var)).sum()
+        bkl = 0.5 * ((self.bias_logvar.exp() / self.prior_var) + (b2 / self.prior_var) - 1 - (self.bias_logvar - log_prior_var)).sum()
         
         return F.linear(x, w, b), wkl + bkl
 class BNN(nn.Module):
@@ -36,9 +36,9 @@ class BNN(nn.Module):
 
         self.window_size, self.likelihood, self.predict_volatility = window_size, likelihood, predict_volatility
         
+        self.price_proj = nn.Linear(window_size, 512)
+        self.volume_proj = nn.Linear(window_size, 512)
         self.feature_layer = nn.Sequential(
-            nn.Linear(window_size * 2, 1024),
-            nn.LeakyReLU(0.01),
             nn.Linear(1024, 512),
             nn.LeakyReLU(0.01)
         )
@@ -58,8 +58,10 @@ class BNN(nn.Module):
         if x_price.shape[1] != self.window_size or x_volume.shape[1] != self.window_size:
             raise ValueError(f"Input dimensions don't match window_size {self.window_size}")
             
-        x = torch.cat([x_price, x_volume], dim=1)
-        h = self.feature_layer(x)
+        price_features = self.price_proj(x_price)
+        volume_features = self.volume_proj(x_volume)
+        combined = torch.cat([price_features, volume_features], dim=1)
+        h = self.feature_layer(combined)
         
         main_h = h
         main_kl = 0.0
