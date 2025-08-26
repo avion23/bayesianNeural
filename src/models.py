@@ -26,50 +26,31 @@ class VariationalLayer(nn.Module):
         
         return F.linear(x, w, b), wkl + bkl
 class BNN(nn.Module):
-    def __init__(self, window_size=512, feature_sizes=None, bnn_sizes=None,
-                 prior_std=0.5, likelihood="gaussian", predict_volatility=True,
-                 conv_channels=None, kernel_size=3):
+    def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, 
+                 likelihood="gaussian", predict_volatility=True):
         super().__init__()
-        if feature_sizes is None: 
-            feature_sizes = [1024, 512]
         if bnn_sizes is None:
-            bnn_sizes = [512, 256, 2 if likelihood == "gaussian" 
-                         else 3 if likelihood == "student-t" 
+            bnn_sizes = [512, 256, 2 if likelihood == "gaussian"
+                         else 3 if likelihood == "student-t"
                          else 1]
-        if conv_channels is None: 
-            conv_channels = [64, 128, 256]
 
         self.window_size, self.likelihood, self.predict_volatility = window_size, likelihood, predict_volatility
-
-        layers, in_ch = [], 2
-        for i, out_ch in enumerate(conv_channels):
-            stride = 2 if i > 0 else 1
-            layers += [
-                nn.Conv1d(in_ch, out_ch, kernel_size=kernel_size,
-                          stride=stride, padding=kernel_size//2),
-                nn.LeakyReLU(0.01)
-            ]
-            in_ch = out_ch
-        self.conv = nn.Sequential(*layers)
-
-        test = torch.zeros(1, 2, window_size)
-        conv_out = self.conv(test)
-        conv_out_dim = conv_out.numel()
-
-        feats, in_dim = [], conv_out_dim
-        for out_dim in feature_sizes:
-            feats += [nn.Linear(in_dim, out_dim), nn.LeakyReLU(0.01)]
-            in_dim = out_dim
-        self.feature_layers = nn.Sequential(*feats)
+        
+        self.feature_layer = nn.Sequential(
+            nn.Linear(window_size * 2, 1024),
+            nn.LeakyReLU(0.01),
+            nn.Linear(1024, 512),
+            nn.LeakyReLU(0.01)
+        )
 
         self.main_bnn_layers = nn.ModuleList(
-            [VariationalLayer(in_dim if i==0 else bnn_sizes[i-1], out, prior_std)
+            [VariationalLayer(512 if i==0 else bnn_sizes[i-1], out, prior_std)
              for i, out in enumerate(bnn_sizes)]
         )
         if predict_volatility:
             vol_sizes = [256, 128, 1]
             self.vol_bnn_layers = nn.ModuleList(
-                [VariationalLayer(in_dim if i==0 else vol_sizes[i-1], out, prior_std)
+                [VariationalLayer(512 if i==0 else vol_sizes[i-1], out, prior_std)
                  for i, out in enumerate(vol_sizes)]
             )
     
@@ -77,10 +58,8 @@ class BNN(nn.Module):
         if x_price.shape[1] != self.window_size or x_volume.shape[1] != self.window_size:
             raise ValueError(f"Input dimensions don't match window_size {self.window_size}")
             
-        x = torch.stack([x_price, x_volume], 1)
-        h = self.conv(x)
-        h = h.reshape(h.size(0), -1).contiguous()
-        h = self.feature_layers(h)
+        x = torch.cat([x_price, x_volume], dim=1)
+        h = self.feature_layer(x)
         
         main_h = h
         main_kl = 0.0

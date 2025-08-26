@@ -5,6 +5,8 @@ import json
 import logging
 from datetime import datetime
 
+PI = torch.pi
+
 def set_seed(seed=42):
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -24,35 +26,38 @@ def add_kl_term(loss, kl_div, dataset_size, beta):
 def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", dataset_size=1, beta=1.0, vol_weight=0.2):
     kl_div = outputs["kl"]
     pred_mean = outputs["mean"]
-    
+
     if likelihood == "mse":
-        main_loss = torch.nn.functional.mse_loss(pred_mean, target, reduction='mean')
+        main_loss = torch.nn.functional.mse_loss(pred_mean, target)
     elif likelihood == "gaussian":
-        pred_log_var = torch.clamp(outputs["log_var"], -5, 5)
-        pred_var = torch.clamp(torch.exp(pred_log_var), min=1e-4, max=100.0)
-        main_loss = 0.5 * (torch.log(pred_var) + (target - pred_mean)**2 / pred_var).mean()
+        log_var = outputs["log_var"].clamp(-5, 5)
+        var = log_var.exp().clamp(1e-4, 100.0)
+        diff2 = (target - pred_mean).pow(2)
+        main_loss = 0.5 * (log_var + diff2 / var).mean()
     elif likelihood == "student-t":
-        pred_scale = torch.clamp(torch.nn.functional.softplus(outputs["log_scale"]) + 1e-4, min=1e-4, max=100.0).float()
-        pred_df = torch.clamp(torch.nn.functional.softplus(outputs["log_df"]) + 2.1, min=2.1, max=100.0).float()
-        diff = (target - pred_mean).float()
-        pi_tensor = torch.tensor(torch.pi, dtype=torch.float32, device=pred_df.device)
-        log_norm = (torch.lgamma((pred_df + 1) / 2).float() - torch.lgamma(pred_df / 2).float() - 
-                   0.5 * torch.log(pi_tensor * pred_df) - torch.log(pred_scale))
-        nll = (-log_norm + 0.5 * (pred_df + 1) * torch.log1p(diff**2 / (pred_df * pred_scale**2))).float()
+        log_scale = torch.nn.functional.softplus(outputs["log_scale"]) + 1e-4
+        scale = log_scale.clamp(1e-4, 100.0)
+        df = (torch.nn.functional.softplus(outputs["log_df"]) + 2.1).clamp(2.1,100.0)
+        diff2 = (target - pred_mean).pow(2)
+        log_norm = (
+            torch.lgamma((df+1)/2) - torch.lgamma(df/2)
+            - 0.5*(torch.log(df*PI)) - torch.log(scale)
+        )
+        nll = -(log_norm - 0.5*(df+1)*torch.log1p(diff2/(df*scale.pow(2))))
         main_loss = nll.mean()
         if torch.isnan(main_loss) or torch.isinf(main_loss):
             main_loss = torch.nn.functional.mse_loss(pred_mean, target)
     else:
         raise ValueError(f"Unknown likelihood: {likelihood}")
-    
-    total_loss = add_kl_term(main_loss, kl_div, dataset_size, beta)
-    
-    if "volatility" in outputs and vol_target is not None:
+
+    total_loss = main_loss + beta * kl_div / dataset_size
+
+    if vol_target is not None and "volatility" in outputs:
         vol_loss = torch.nn.functional.mse_loss(outputs["volatility"], vol_target)
-        total_loss += vol_weight * vol_loss
+        total_loss = total_loss + vol_weight * vol_loss
         return total_loss, vol_loss
-    
-    return total_loss, 0.0
+
+    return total_loss, torch.tensor(0.0, device=pred_mean.device)
 
 def log_config(config, log_file='progress.json'):
     try:

@@ -1,27 +1,25 @@
 #!/usr/bin/env python3.11
-"""
-CMA-ES optimization orchestration - uses core training functions
-Pure orchestration layer that calls run_training() for each evaluation
-"""
 
 import argparse
 import os
 import json
 import time
+import gc
 from datetime import datetime
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 import cma
 import numpy as np
+import torch
 
 import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.training import run_training
+from src.training.core import load_asset_data
 from src.training.config import get_default_config, validate_config
 
 class CMAOptimizer:
-    """CMA-ES optimizer for BNN hyperparameters"""
     
     def __init__(self, asset_files: List[str], generations: int = 50, 
                  population: int = 20):
@@ -37,8 +35,6 @@ class CMAOptimizer:
             'batch_size': (32, 256),
             'vol_weight': (0.05, 0.5),
             'prior_std': (0.3, 1.0),
-            'conv_base_channels': (32, 128),
-            'kernel_size': (3, 7),
         }
         
         self.param_names = list(self.param_bounds.keys())
@@ -50,6 +46,11 @@ class CMAOptimizer:
         self.best_fitness = -float('inf')
         self.best_params = None
         self.results_log = []
+        
+        self.device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+        self.train_dataset = None
+        self.val_dataset = None
+        self.asset_stats = None
     
     def _get_initial_params(self) -> List[float]:
         base_config = get_default_config()
@@ -69,19 +70,22 @@ class CMAOptimizer:
         for i, param_name in enumerate(self.param_names):
             low, high = self.param_bounds[param_name]
             val = low + normalized_params[i] * (high - low)
-            if param_name in ['horizon','hidden_size','batch_size','kernel_size']:
+            if param_name in ['horizon','hidden_size','batch_size']:
                 config[param_name] = int(round(val))
-            elif param_name == 'conv_base_channels':
-                base = int(round(val))
-                config['conv_channels_1'] = base
-                config['conv_channels_2'] = base*2
-                config['conv_channels_3'] = base*4
             else:
                 config[param_name] = float(val)
         
-        config['epochs'] = 75
+        config['epochs'] = 50
+        config['patience'] = 15
+        config['min_epochs'] = 20
         
         return config
+    
+    def _preload_data(self, config: Dict[str, Any]):
+        print("Loading datasets (once)...")
+        self.train_dataset, self.val_dataset = load_asset_data(self.asset_files, config)
+        self.asset_stats = self.train_dataset.asset_stats
+        print(f"Cached datasets: train={len(self.train_dataset)}, val={len(self.val_dataset)}")
     
     def objective(self, normalized_params: List[float]) -> float:
         self.evaluation_count += 1
@@ -97,7 +101,11 @@ class CMAOptimizer:
                   f"horizon={config['horizon']}, "
                   f"prior_std={config['prior_std']:.3f}")
             
-            result = run_training(config, self.asset_files)
+            result = run_training(
+                config, 
+                device=self.device,
+                preloaded_data=(self.train_dataset, self.val_dataset, self.asset_stats)
+            )
             
             fitness = (
                 0.8 * result.final_metrics.main_correlation +
@@ -121,10 +129,18 @@ class CMAOptimizer:
             else:
                 print(f"    Fitness: {fitness:.4f}")
             
+            del result
+            if torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+            elif torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
+            
             return -fitness
             
         except Exception as e:
             print(f"    Evaluation failed: {e}")
+            gc.collect()
             return 10.0
     
     def optimize(self, output_dir: str = "results/cma_optimization"):
@@ -137,43 +153,39 @@ class CMAOptimizer:
         print(f"Parameter space: {self.param_names}")
         print("-" * 60)
         
-        # Initialize CMA-ES
+        init_config = validate_config(self._params_to_config(self.x0))
+        self._preload_data(init_config)
+        
         es = cma.CMAEvolutionStrategy(self.x0, self.sigma0, {
             'popsize': self.population,
             'maxiter': self.generations,
-            'bounds': [0, 1],  # Normalized bounds
+            'bounds': [0, 1],
             'verbose': 1
         })
         
         start_time = time.time()
         generation = 0
         
-        # Optimization loop
         while not es.stop():
             generation += 1
             print(f"\nGeneration {generation}/{self.generations}")
             
-            # Get candidate solutions
             solutions = es.ask()
             
-            # Evaluate all solutions
             fitnesses = []
             for solution in solutions:
                 fitness = self.objective(solution)
                 fitnesses.append(fitness)
             
-            # Update CMA-ES
             es.tell(solutions, fitnesses)
             
-            # Log generation summary
-            gen_best = min(fitnesses)  # CMA minimizes
+            gen_best = min(fitnesses)
             gen_mean = np.mean(fitnesses)
             print(f"Generation {generation} summary: best={-gen_best:.4f}, mean={-gen_mean:.4f}")
             
-            # Save intermediate results
             self._save_results(output_dir, generation)
         
-        # Final results
+        
         total_time = time.time() - start_time
         
         print(f"\n{'='*60}")
@@ -183,14 +195,14 @@ class CMAOptimizer:
         print(f"Evaluations: {self.evaluation_count}")
         print(f"Best fitness: {self.best_fitness:.4f}")
         
-        # Convert best params back to config
+        
         best_config = self._params_to_config(self.best_params)
         print(f"\nBest parameters:")
         for param, value in best_config.items():
             if param in self.param_names:
                 print(f"  {param}: {value}")
         
-        # Save final results
+        
         final_results = {
             'best_fitness': self.best_fitness,
             'best_params': dict(zip(self.param_names, self.best_params)),
@@ -211,11 +223,10 @@ class CMAOptimizer:
         return final_results
     
     def _save_results(self, output_dir: str, generation: int):
-        """Save intermediate results"""
         if not self.results_log:
             return
             
-        # Save current log
+        
         log_file = os.path.join(output_dir, f'generation_{generation:03d}.json')
         with open(log_file, 'w') as f:
             json.dump({
@@ -226,42 +237,28 @@ class CMAOptimizer:
             }, f, indent=2)
 
 def main():
-    """CLI interface for CMA-ES optimization"""
-    parser = argparse.ArgumentParser(
-        description="CMA-ES Hyperparameter Optimization for BNN",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  %(prog)s --assets btc.csv --generations 30
-  %(prog)s --assets btc.csv,eth.csv --generations 50
-  %(prog)s --assets data/btc.csv --population 15 --output results/opt1
-        """
-    )
+    parser = argparse.ArgumentParser()
     
-    parser.add_argument('--assets', required=True, 
-                       help='CSV files (comma-separated)')
-    parser.add_argument('--generations', type=int, default=50,
-                       help='Number of CMA-ES generations')
-    parser.add_argument('--population', type=int, default=20,
-                       help='Population size per generation')
-    parser.add_argument('--output', default=None,
-                       help='Output directory')
+    parser.add_argument('--assets', required=True)
+    parser.add_argument('--generations', type=int, default=50)
+    parser.add_argument('--population', type=int, default=20)
+    parser.add_argument('--output', default=None)
     
     args = parser.parse_args()
     
-    # Parse asset files
+    
     asset_files = [f.strip() for f in args.assets.split(',')]
     missing_files = [f for f in asset_files if not os.path.exists(f)]
     if missing_files:
         print(f"Error: Asset files not found: {missing_files}")
         return 1
     
-    # Setup output directory
+    
     if args.output is None:
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         args.output = f"results/cma_opt_{timestamp}"
     
-    # Create optimizer and run
+    
     optimizer = CMAOptimizer(
         asset_files=asset_files,
         generations=args.generations,

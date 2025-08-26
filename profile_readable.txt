@@ -1,0 +1,60 @@
+Tue Aug 26 08:33:06 2025    profile_output.prof
+
+         2355600 function calls (2298258 primitive calls) in 5.963 seconds
+
+   Ordered by: cumulative time
+   List reduced from 5693 to 50 due to restriction <50>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+   2012/1    0.038    0.000    5.965    5.965 {built-in method builtins.exec}
+        1    0.029    0.029    5.965    5.965 <string>:12(profile_training)
+        1    0.013    0.013    5.936    5.936 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/training/core.py:132(run_training)
+      135    0.004    0.000    3.862    0.029 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/trainer.py:9(batch_train_step)
+     5359    1.091    0.000    1.091    0.000 {method 'to' of 'torch._C.TensorBase' objects}
+        1    0.005    0.005    0.980    0.980 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/training/core.py:52(load_asset_data)
+   3838/5    0.004    0.000    0.893    0.179 <frozen importlib._bootstrap>:1165(_find_and_load)
+   1097/5    0.003    0.000    0.893    0.179 <frozen importlib._bootstrap>:1120(_find_and_load_unlocked)
+   1052/6    0.002    0.000    0.892    0.149 <frozen importlib._bootstrap>:666(_load_unlocked)
+   1016/6    0.001    0.000    0.892    0.149 <frozen importlib._bootstrap_external>:934(exec_module)
+  2422/10    0.001    0.000    0.892    0.089 <frozen importlib._bootstrap>:233(_call_with_frames_removed)
+      146    0.117    0.001    0.876    0.006 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/utils/general.py:24(compute_loss)
+   257/29    0.000    0.000    0.871    0.030 {built-in method builtins.__import__}
+  1104/59    0.001    0.000    0.831    0.014 <frozen importlib._bootstrap>:1207(_handle_fromlist)
+ 2927/293    0.002    0.000    0.713    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/nn/modules/module.py:1769(_wrapped_call_impl)
+ 2927/293    0.007    0.000    0.713    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/nn/modules/module.py:1777(_call_impl)
+      188    0.649    0.003    0.649    0.003 {built-in method torch.tensor}
+      136    0.000    0.000    0.643    0.005 /opt/homebrew/lib/python3.11/site-packages/torch/_compile.py:41(inner)
+        1    0.000    0.000    0.633    0.633 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:35(__init__)
+        1    0.000    0.000    0.633    0.633 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:372(__init__)
+        1    0.000    0.000    0.632    0.632 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/__init__.py:1(<module>)
+      146    0.009    0.000    0.626    0.004 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/models.py:76(forward)
+      135    0.000    0.000    0.605    0.004 /opt/homebrew/lib/python3.11/site-packages/torch/_tensor.py:592(backward)
+      135    0.001    0.000    0.605    0.004 /opt/homebrew/lib/python3.11/site-packages/torch/autograd/__init__.py:243(backward)
+      135    0.001    0.000    0.594    0.004 /opt/homebrew/lib/python3.11/site-packages/torch/autograd/graph.py:820(_engine_run_backward)
+      135    0.593    0.004    0.593    0.004 {method 'run_backward' of 'torch._C._EngineBase' objects}
+      876    0.074    0.000    0.499    0.001 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/models.py:14(forward)
+      135    0.002    0.000    0.495    0.004 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:496(wrapper)
+        1    0.000    0.000    0.491    0.491 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/convert_frame.py:1(<module>)
+        1    0.000    0.000    0.486    0.486 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/symbolic_convert.py:1(<module>)
+      135    0.001    0.000    0.484    0.004 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:61(_use_grad)
+      135    0.001    0.000    0.483    0.004 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:213(step)
+      135    0.000    0.000    0.471    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:132(maybe_fallback)
+      135    0.001    0.000    0.470    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:881(adam)
+      135    0.060    0.000    0.467    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:345(_single_tensor_adam)
+        6    0.000    0.000    0.434    0.072 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/preprocessing.py:143(preprocess_for_training)
+        2    0.010    0.005    0.276    0.138 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/training/core.py:21(__init__)
+      6/2    0.000    0.000    0.276    0.138 /opt/homebrew/lib/python3.11/site-packages/polars/_utils/deprecation.py:123(wrapper)
+        2    0.000    0.000    0.276    0.138 /opt/homebrew/lib/python3.11/site-packages/polars/io/csv/functions.py:46(read_csv)
+  405/135    0.003    0.000    0.262    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/nn/utils/clip_grad.py:34(_no_grad_wrapper)
+      135    0.001    0.000    0.259    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/nn/utils/clip_grad.py:175(clip_grad_norm_)
+        1    0.000    0.000    0.255    0.255 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/trace_rules.py:1(<module>)
+  2763/15    0.001    0.000    0.244    0.016 /opt/homebrew/Cellar/python@3.11/3.11.13/Frameworks/Python.framework/Versions/3.11/lib/python3.11/importlib/__init__.py:108(import_module)
+  2763/15    0.001    0.000    0.244    0.016 <frozen importlib._bootstrap>:1192(_gcd_import)
+        2    0.000    0.000    0.225    0.112 /opt/homebrew/lib/python3.11/site-packages/polars/io/csv/functions.py:586(_read_csv_impl)
+        2    0.225    0.112    0.225    0.112 {built-in method read_csv}
+        1    0.000    0.000    0.220    0.220 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/exc.py:1(<module>)
+        1    0.000    0.000    0.218    0.218 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/utils.py:1(<module>)
+        8    0.002    0.000    0.218    0.027 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/preprocessing.py:48(compute_volatility_targets)
+      135    0.001    0.000    0.213    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/nn/utils/clip_grad.py:42(_get_total_norm)
+
+

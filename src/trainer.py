@@ -9,18 +9,24 @@ logger = logging.getLogger(__name__)
 def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=None, dataset_size=1, beta=1.0, scaler=None, vol_weight=0.2, multitask_wrapper=None):
     model.train()
     device = next(model.parameters()).device
-    x_price, x_volume, target = x_price.to(device), x_volume.to(device), target.to(device)
-    vol_target = vol_target.to(device) if vol_target is not None else None
+    
     
     optimizer.zero_grad()
     
     outputs = model(x_price, x_volume)
-    total_loss, vol_loss = compute_loss(outputs, target, vol_target, model.likelihood, dataset_size, beta, vol_weight)
+    
+    main_loss, vol_loss_component = compute_loss(outputs, target, vol_target, model.likelihood, dataset_size, beta, 0.0)
+    
+    if vol_target is not None and "volatility" in outputs:
+        vol_loss = torch.nn.functional.mse_loss(outputs["volatility"], vol_target)
+    else:
+        vol_loss = torch.tensor(0.0, device=target.device)
     
     main_precision, vol_precision = 1.0, vol_weight
     if multitask_wrapper is not None:
-        main_loss = total_loss - vol_weight * vol_loss
         total_loss, main_precision, vol_precision = multitask_wrapper(main_loss, vol_loss)
+    else:
+        total_loss = main_loss + vol_weight * vol_loss
     
     if scaler is not None:
         scaler.scale(total_loss).backward()

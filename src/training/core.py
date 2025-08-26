@@ -5,6 +5,7 @@ import polars as pl
 import numpy as np
 import bisect
 from torch.utils.data import DataLoader
+import torch
 from typing import Dict, Any, List, Optional
 
 from ..models import BNN
@@ -89,8 +90,6 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
     
     with torch.no_grad(), torch.autocast(device_type='cpu', enabled=False):
         for x_price, x_volume, target, vol_target in loader:
-            x_price, x_volume = x_price.to(device), x_volume.to(device)
-            target, vol_target = target.to(device), vol_target.to(device)
             
             outputs = model(x_price, x_volume)
             main_loss, vol_loss = compute_loss(outputs, target, vol_target, model.likelihood, len(loader.dataset), beta, 0.0)
@@ -131,8 +130,9 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
 
 def run_training(
     config: Dict[str, Any],
-    asset_files: List[str],
-    device: Optional[str] = None
+    asset_files: List[str] = None,
+    device: Optional[str] = None,
+    preloaded_data: Optional[tuple] = None
 ) -> TrainingResult:
     """
     Pure training function - no side effects, returns complete result
@@ -157,25 +157,50 @@ def run_training(
         else:
             device = 'cpu'
     
-    # Load data
-    train_dataset, val_dataset = load_asset_data(asset_files, config)
-    train_loader = DataLoader(train_dataset, batch_size=config['batch_size'], shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=config['batch_size'], shuffle=False)
+    # Load or use preloaded data
+    if preloaded_data:
+        train_dataset, val_dataset, asset_stats = preloaded_data
+    else:
+        train_dataset, val_dataset = load_asset_data(asset_files, config)
+        asset_stats = train_dataset.asset_stats
     
-    base_channels = min(config.get('conv_base_channels', 64), 128 if device == 'mps' else 64)
-    conv_channels = [base_channels, base_channels * 2, min(base_channels * 4, 256)]
-    kernel_size = min(config.get('kernel_size', 3), 5)
+    def make_collate_fn(device):
+        def collate(batch):
+            prices, volumes, targets, vol_targets = zip(*batch)
+            return (
+                torch.stack(prices).to(device),
+                torch.stack(volumes).to(device),
+                torch.stack(targets).to(device),
+                torch.stack(vol_targets).to(device)
+            )
+        return collate
+
+    pin_mem = device not in ['mps', 'cpu']
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=config['batch_size'],
+        shuffle=True,
+        collate_fn=make_collate_fn(device),
+        pin_memory=pin_mem
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=config['batch_size'],
+        shuffle=False,
+        collate_fn=make_collate_fn(device),
+        pin_memory=pin_mem
+    )
     
     model = BNN(
         window_size=config['window_size'],
-        feature_sizes=[config['hidden_size'] * 2, config['hidden_size']],
         bnn_sizes=[config['hidden_size'], config['hidden_size']//2, 3],
         likelihood="student-t", 
         predict_volatility=True, 
-        prior_std=config['prior_std'],
-        conv_channels=conv_channels,
-        kernel_size=kernel_size
+        prior_std=config['prior_std']
     ).to(device)
+    
+    if torch.__version__ >= "2" and device != "mps":
+        model = torch.compile(model, mode="reduce-overhead")
     
 
     multitask_wrapper = MultiTaskLossWrapper().to(device)
@@ -278,8 +303,16 @@ def run_training(
         config=config,
         history=history,
         final_metrics=final_metrics,
-        asset_stats=train_dataset.asset_stats
+        asset_stats=asset_stats
     )
+    
+    
+    del model, multitask_wrapper, train_loader, val_loader
+    if device == 'mps' and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    elif device == 'cuda' and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    import gc; gc.collect()
     
     result.duration = time.time() - start_time
     
