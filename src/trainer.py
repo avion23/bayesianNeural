@@ -22,21 +22,18 @@ def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=Non
     else:
         vol_loss = torch.tensor(0.0, device=target.device)
     
+    total_loss = main_loss + vol_weight * vol_loss
     main_precision, vol_precision = 1.0, vol_weight
-    if multitask_wrapper is not None:
-        total_loss, main_precision, vol_precision = multitask_wrapper(main_loss, vol_loss)
-    else:
-        total_loss = main_loss + vol_weight * vol_loss
     
     if scaler is not None:
         scaler.scale(total_loss).backward()
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.4)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         scaler.step(optimizer)
         scaler.update()
     else:
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.4)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
     
     return total_loss, vol_loss, main_precision, vol_precision

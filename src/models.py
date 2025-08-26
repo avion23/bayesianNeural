@@ -12,19 +12,31 @@ class VariationalLayer(nn.Module):
         self.register_buffer("prior_var", torch.tensor(prior_std ** 2))
 
     def forward(self, x, sample=True):
-        if not sample: 
+        if not sample:
             return F.linear(x, self.weight_mu, self.bias_mu), torch.tensor(0.0, device=x.device)
-        
-        ws, bs = (0.5 * self.weight_logvar).exp_(), (0.5 * self.bias_logvar).exp_()
-        we, be = torch.randn_like(ws), torch.randn_like(bs)
-        we.mul_(ws)
-        be.mul_(bs)
-        w, b = self.weight_mu + we, self.bias_mu + be
-        
-        log_prior_var = self.prior_var.log()
-        wkl = 0.5 * ((self.weight_logvar.exp() + self.weight_mu.square()) / self.prior_var - 1 - self.weight_logvar + log_prior_var).sum()
-        bkl = 0.5 * ((self.bias_logvar.exp() + self.bias_mu.square()) / self.prior_var - 1 - self.bias_logvar + log_prior_var).sum()
-        
+
+        # Posterior stds
+        w_logvar = self.weight_logvar.clamp(-10, 10)
+        b_logvar = self.bias_logvar.clamp(-10, 10)
+        w_std, b_std = (0.5 * w_logvar).exp(), (0.5 * b_logvar).exp()
+
+        # Reparameterized sample
+        w_eps = torch.randn_like(w_std)
+        b_eps = torch.randn_like(b_std)
+        w = self.weight_mu + w_eps * w_std
+        b = self.bias_mu + b_eps * b_std
+
+        # Correct KL (q||p) for Gaussian
+        w_var = w_logvar.exp()
+        b_var = b_logvar.exp()
+        prior_var = self.prior_var
+
+        wkl = 0.5 * (((w_var + self.weight_mu.pow(2)) / prior_var)
+                     - 1.0 + (prior_var.log() - w_logvar)).sum()
+
+        bkl = 0.5 * (((b_var + self.bias_mu.pow(2)) / prior_var)
+                     - 1.0 + (prior_var.log() - b_logvar)).sum()
+
         return F.linear(x, w, b), wkl + bkl
 class BNN(nn.Module):
     def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, 

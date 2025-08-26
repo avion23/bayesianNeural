@@ -1,0 +1,60 @@
+Tue Aug 26 23:52:37 2025    optimized_profile.prof
+
+         7803181 function calls (7611545 primitive calls) in 11.641 seconds
+
+   Ordered by: cumulative time
+   List reduced from 14493 to 50 due to restriction <50>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+   4549/1    0.081    0.000   11.647   11.647 {built-in method builtins.exec}
+        1    0.000    0.000   11.647   11.647 cli.py:1(<module>)
+        1    0.000    0.000   10.147   10.147 cli.py:189(main)
+        1    0.013    0.013   10.146   10.146 cli.py:113(cmd_train)
+        1    0.038    0.038    9.220    9.220 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/training/core.py:131(run_training)
+      580    0.018    0.000    7.138    0.012 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/trainer.py:9(batch_train_step)
+  5557/15    0.008    0.000    2.351    0.157 <frozen importlib._bootstrap>:1165(_find_and_load)
+  2812/15    0.007    0.000    2.351    0.157 <frozen importlib._bootstrap>:1120(_find_and_load_unlocked)
+  2726/18    0.005    0.000    2.349    0.131 <frozen importlib._bootstrap>:666(_load_unlocked)
+  2579/18    0.003    0.000    2.349    0.130 <frozen importlib._bootstrap_external>:934(exec_module)
+  6313/28    0.002    0.000    2.348    0.084 <frozen importlib._bootstrap>:233(_call_with_frames_removed)
+   995/48    0.001    0.000    2.278    0.047 {built-in method builtins.__import__}
+8190/1260    0.007    0.000    2.147    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/nn/modules/module.py:1769(_wrapped_call_impl)
+8190/1260    0.023    0.000    2.146    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/nn/modules/module.py:1777(_call_impl)
+ 2947/695    0.003    0.000    1.827    0.003 <frozen importlib._bootstrap>:1207(_handle_fromlist)
+      630    0.035    0.000    1.700    0.003 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/models.py:58(forward)
+      580    0.007    0.000    1.686    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:496(wrapper)
+      580    0.004    0.000    1.646    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:61(_use_grad)
+      580    0.003    0.000    1.641    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:213(step)
+      580    0.001    0.000    1.597    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:132(maybe_fallback)
+      580    0.003    0.000    1.595    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:881(adam)
+      580    0.219    0.000    1.584    0.003 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:345(_single_tensor_adam)
+     3780    0.312    0.000    1.438    0.000 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/models.py:14(forward)
+      580    0.002    0.000    1.338    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/_tensor.py:592(backward)
+      580    0.005    0.000    1.336    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/autograd/__init__.py:243(backward)
+      580    0.002    0.000    1.294    0.002 /opt/homebrew/lib/python3.11/site-packages/torch/autograd/graph.py:820(_engine_run_backward)
+      580    1.291    0.002    1.291    0.002 {method 'run_backward' of 'torch._C._EngineBase' objects}
+      630    0.976    0.002    1.270    0.002 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/utils/general.py:26(compute_loss)
+        1    0.000    0.000    1.029    1.029 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/__init__.py:1(<module>)
+        1    0.000    0.000    0.886    0.886 cli.py:43(create_training_plots)
+ 1740/580    0.011    0.000    0.809    0.001 /opt/homebrew/lib/python3.11/site-packages/torch/nn/utils/clip_grad.py:34(_no_grad_wrapper)
+      580    0.004    0.000    0.800    0.001 /opt/homebrew/lib/python3.11/site-packages/torch/nn/utils/clip_grad.py:175(clip_grad_norm_)
+        1    0.000    0.000    0.753    0.753 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/models.py:1(<module>)
+        1    0.001    0.001    0.752    0.752 /opt/homebrew/lib/python3.11/site-packages/torch/__init__.py:1(<module>)
+      580    0.005    0.000    0.649    0.001 /opt/homebrew/lib/python3.11/site-packages/torch/nn/utils/clip_grad.py:42(_get_total_norm)
+      581    0.001    0.000    0.637    0.001 /opt/homebrew/lib/python3.11/site-packages/torch/_compile.py:41(inner)
+        1    0.003    0.003    0.624    0.624 /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/src/training/core.py:53(load_asset_data)
+        1    0.000    0.000    0.604    0.604 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adamw.py:22(__init__)
+        1    0.000    0.000    0.604    0.604 /opt/homebrew/lib/python3.11/site-packages/torch/optim/adam.py:35(__init__)
+        1    0.000    0.000    0.604    0.604 /opt/homebrew/lib/python3.11/site-packages/torch/optim/optimizer.py:372(__init__)
+        1    0.000    0.000    0.603    0.603 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/__init__.py:1(<module>)
+        1    0.000    0.000    0.531    0.531 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/convert_frame.py:1(<module>)
+        1    0.000    0.000    0.527    0.527 /opt/homebrew/lib/python3.11/site-packages/torch/_dynamo/symbolic_convert.py:1(<module>)
+    17980    0.524    0.000    0.524    0.000 {built-in method torch._C._linalg.linalg_vector_norm}
+    18560    0.522    0.000    0.522    0.000 {method 'addcmul_' of 'torch._C.TensorBase' objects}
+    18560    0.520    0.000    0.520    0.000 {method 'addcdiv_' of 'torch._C.TensorBase' objects}
+      580    0.007    0.000    0.511    0.001 /opt/homebrew/lib/python3.11/site-packages/torch/nn/utils/clip_grad.py:96(<listcomp>)
+        1    0.000    0.000    0.457    0.457 /opt/homebrew/lib/python3.11/site-packages/matplotlib/pyplot.py:1246(savefig)
+        1    0.000    0.000    0.457    0.457 /opt/homebrew/lib/python3.11/site-packages/matplotlib/figure.py:3334(savefig)
+        1    0.000    0.000    0.456    0.456 /opt/homebrew/lib/python3.11/site-packages/matplotlib/backend_bases.py:2049(print_figure)
+
+

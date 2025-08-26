@@ -14,11 +14,14 @@ class MultiTaskLossWrapper(nn.Module):
         Based on: "Multi-Task Learning Using Uncertainty to Weigh Losses for Scene Geometry and Semantics"
         """
         
-        precision_main = torch.exp(-self.log_sigma_main)
-        precision_vol = torch.exp(-self.log_sigma_vol)
+        log_sigma_main_clamped = self.log_sigma_main.clamp(-5, 5)
+        log_sigma_vol_clamped = self.log_sigma_vol.clamp(-5, 5)
         
-        weighted_main = precision_main * main_loss + self.log_sigma_main
-        weighted_vol = precision_vol * vol_loss + self.log_sigma_vol
+        precision_main = torch.exp(-log_sigma_main_clamped)
+        precision_vol = torch.exp(-log_sigma_vol_clamped)
+        
+        weighted_main = precision_main * main_loss + log_sigma_main_clamped
+        weighted_vol = precision_vol * vol_loss + log_sigma_vol_clamped
         
         total_loss = weighted_main + weighted_vol
         return total_loss, precision_main.item(), precision_vol.item()
