@@ -168,10 +168,10 @@ def run_training(
         def collate(batch):
             prices, volumes, targets, vol_targets = zip(*batch)
             return (
-                torch.stack(prices).to(device),
-                torch.stack(volumes).to(device),
-                torch.stack(targets).to(device),
-                torch.stack(vol_targets).to(device)
+                torch.stack(prices).to(device, non_blocking=True),
+                torch.stack(volumes).to(device, non_blocking=True),
+                torch.stack(targets).to(device, non_blocking=True),
+                torch.stack(vol_targets).to(device, non_blocking=True)
             )
         return collate
 

@@ -35,13 +35,12 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", datase
         diff2 = (target - pred_mean).pow(2)
         main_loss = 0.5 * (log_var + diff2 / var).mean()
     elif likelihood == "student-t":
-        log_scale = torch.nn.functional.softplus(outputs["log_scale"]) + 1e-4
-        scale = log_scale.clamp(1e-4, 100.0)
-        df = (torch.nn.functional.softplus(outputs["log_df"]) + 2.1).clamp(2.1,100.0)
+        scale = torch.nn.functional.softplus(outputs["log_scale"]).clamp_min(1e-4).clamp_max(100.0)
+        df = torch.nn.functional.softplus(outputs["log_df"]).add_(2.1).clamp_max(100.0)
         diff2 = (target - pred_mean).pow(2)
         log_norm = (
-            torch.lgamma((df+1)/2) - torch.lgamma(df/2)
-            - 0.5*(torch.log(df*PI)) - torch.log(scale)
+            torch.lgamma((df+1)*0.5) - torch.lgamma(df*0.5)
+            - 0.5*torch.log(df*PI) - torch.log(scale)
         )
         nll = -(log_norm - 0.5*(df+1)*torch.log1p(diff2/(df*scale.pow(2))))
         main_loss = nll.mean()

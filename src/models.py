@@ -15,14 +15,15 @@ class VariationalLayer(nn.Module):
         if not sample: 
             return F.linear(x, self.weight_mu, self.bias_mu), torch.tensor(0.0, device=x.device)
         
-        ws, bs = torch.exp(0.5 * self.weight_logvar), torch.exp(0.5 * self.bias_logvar)
+        ws, bs = (0.5 * self.weight_logvar).exp_(), (0.5 * self.bias_logvar).exp_()
         we, be = torch.randn_like(ws), torch.randn_like(bs)
-        w, b = self.weight_mu.addcmul(we, ws), self.bias_mu.addcmul(be, bs)
+        we.mul_(ws)
+        be.mul_(bs)
+        w, b = self.weight_mu + we, self.bias_mu + be
         
-        w2, b2 = self.weight_mu.square(), self.bias_mu.square()
         log_prior_var = self.prior_var.log()
-        wkl = 0.5 * ((self.weight_logvar.exp() / self.prior_var) + (w2 / self.prior_var) - 1 - (self.weight_logvar - log_prior_var)).sum()
-        bkl = 0.5 * ((self.bias_logvar.exp() / self.prior_var) + (b2 / self.prior_var) - 1 - (self.bias_logvar - log_prior_var)).sum()
+        wkl = 0.5 * ((self.weight_logvar.exp() + self.weight_mu.square()) / self.prior_var - 1 - self.weight_logvar + log_prior_var).sum()
+        bkl = 0.5 * ((self.bias_logvar.exp() + self.bias_mu.square()) / self.prior_var - 1 - self.bias_logvar + log_prior_var).sum()
         
         return F.linear(x, w, b), wkl + bkl
 class BNN(nn.Module):
