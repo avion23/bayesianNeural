@@ -88,7 +88,7 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
     actuals_main = []
     actuals_vol = []
     
-    with torch.no_grad():
+    with torch.no_grad(), torch.autocast(device_type='cpu', enabled=False):
         for x_price, x_volume, target, vol_target in loader:
             
             outputs = model(x_price, x_volume)
@@ -204,9 +204,9 @@ def run_training(
     
 
     multitask_wrapper = MultiTaskLossWrapper().to(device)
-    optimizer = torch.optim.RMSprop(
+    optimizer = torch.optim.AdamW(
         list(model.parameters()) + list(multitask_wrapper.parameters()),
-        lr=config['learning_rate'], weight_decay=1e-5, alpha=0.9
+        lr=config['learning_rate'], weight_decay=1e-5
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.8, patience=10)
     scaler = None  # MPS does not support GradScaler
@@ -234,11 +234,12 @@ def run_training(
         # Training epoch
         epoch_train_losses, epoch_train_vol_losses, epoch_main_prec, epoch_vol_prec = [], [], [], []
         for x_price, x_volume, target, vol_target in train_loader:
-            loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
-                model, optimizer, x_price, x_volume, target, vol_target,
-                len(train_loader.dataset), beta, scaler=scaler, vol_weight=config['vol_weight'],
-                multitask_wrapper=multitask_wrapper
-            )
+            with torch.autocast(device_type='cpu', enabled=False):
+                loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
+                    model, optimizer, x_price, x_volume, target, vol_target,
+                    len(train_loader.dataset), beta, scaler=scaler, vol_weight=config['vol_weight'],
+                    multitask_wrapper=multitask_wrapper
+                )
             epoch_train_losses.append(loss_tensor)
             epoch_train_vol_losses.append(vol_loss_tensor if torch.is_tensor(vol_loss_tensor) else torch.tensor(vol_loss_tensor))
             epoch_main_prec.append(main_prec)
