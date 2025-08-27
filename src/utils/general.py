@@ -38,11 +38,18 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", datase
         scale = torch.nn.functional.softplus(outputs["log_scale"]).clamp(1e-3, 10.0)
         df = (torch.nn.functional.softplus(outputs["log_df"]) + 2.1).clamp(3.0, 30.0)
         diff2 = (target - pred_mean).pow(2)
+        
+        # Numerical stability for Student-t likelihood
+        scale_sq = scale.pow(2).clamp(1e-6, 100.0)
+        denominator = (df * scale_sq).clamp(1e-6, 1e6)
+        ratio = diff2 / denominator
+        ratio_clamped = ratio.clamp(0.0, 1e4)  # Prevent extreme values in log1p
+        
         log_norm = (
             torch.lgamma((df+1)*0.5) - torch.lgamma(df*0.5)
             - 0.5*torch.log(df*PI) - torch.log(scale)
         )
-        nll = -(log_norm - 0.5*(df+1)*torch.log1p(diff2/(df*scale.pow(2))))
+        nll = -(log_norm - 0.5*(df+1)*torch.log1p(ratio_clamped))
         main_loss = nll.mean()
         if torch.isnan(main_loss) or torch.isinf(main_loss):
             main_loss = torch.nn.functional.mse_loss(pred_mean, target)

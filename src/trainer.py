@@ -15,15 +15,14 @@ def batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=Non
     
     outputs = model(x_price, x_volume)
     
-    main_loss, vol_loss_component = compute_loss(outputs, target, vol_target, model.likelihood, dataset_size, beta, 0.0)
+    main_loss, vol_loss = compute_loss(outputs, target, vol_target, model.likelihood, dataset_size, beta, vol_weight)
     
-    if vol_target is not None and "volatility" in outputs:
-        vol_loss = torch.nn.functional.mse_loss(outputs["volatility"], vol_target)
+    # Use multitask wrapper if provided, otherwise simple addition
+    if multitask_wrapper is not None:
+        total_loss, main_precision, vol_precision = multitask_wrapper(main_loss, vol_loss)
     else:
-        vol_loss = torch.tensor(0.0, device=target.device)
-    
-    total_loss = main_loss + vol_weight * vol_loss
-    main_precision, vol_precision = 1.0, vol_weight
+        total_loss = main_loss + vol_weight * vol_loss
+        main_precision, vol_precision = 1.0, vol_weight
     
     if scaler is not None:
         scaler.scale(total_loss).backward()
