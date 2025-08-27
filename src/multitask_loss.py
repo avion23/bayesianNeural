@@ -7,6 +7,15 @@ class MultiTaskLossWrapper(nn.Module):
         
         self.log_sigma_main = nn.Parameter(torch.zeros(1))
         self.log_sigma_vol = nn.Parameter(torch.zeros(1))
+        
+        # Register hooks to clamp multitask parameters
+        self.log_sigma_main.register_hook(lambda grad: self._clamp_param(self.log_sigma_main, -5, 5))
+        self.log_sigma_vol.register_hook(lambda grad: self._clamp_param(self.log_sigma_vol, -5, 5))
+    
+    def _clamp_param(self, param, min_val, max_val):
+        with torch.no_grad():
+            param.clamp_(min_val, max_val)
+        return None
     
     def forward(self, main_loss, vol_loss):
         """

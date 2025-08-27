@@ -56,7 +56,9 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", datase
     else:
         raise ValueError(f"Unknown likelihood: {likelihood}")
 
-    total_loss = main_loss + beta * kl_div / dataset_size
+    # Fix KL scaling: use batch size instead of dataset size to prevent explosion
+    batch_size = target.shape[0] if hasattr(target, 'shape') else 1
+    total_loss = main_loss + beta * kl_div / batch_size
 
     if vol_target is not None and "volatility" in outputs:
         vol_loss = torch.nn.functional.mse_loss(outputs["volatility"], vol_target)
