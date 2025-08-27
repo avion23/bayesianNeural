@@ -47,7 +47,8 @@ class CMAOptimizer:
         self.best_params = None
         self.results_log = []
         
-        self.device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+        # Use CPU due to confirmed MPS matmul bugs with BNNs
+        self.device = 'cpu'
         self.train_dataset = None
         self.val_dataset = None
         self.asset_stats = None

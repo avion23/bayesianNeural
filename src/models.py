@@ -76,18 +76,18 @@ class BNN(nn.Module):
         self.price_proj = nn.Linear(window_size, 512)
         self.volume_proj = nn.Linear(window_size, 512)
         
-        # Initialize projection layers conservatively  
-        nn.init.xavier_uniform_(self.price_proj.weight, gain=0.1)
+        # GPT-5 fix: Use normal gain - tiny weights may underflow in FP16  
+        nn.init.xavier_uniform_(self.price_proj.weight, gain=1.0)
         nn.init.zeros_(self.price_proj.bias)
-        nn.init.xavier_uniform_(self.volume_proj.weight, gain=0.1)
+        nn.init.xavier_uniform_(self.volume_proj.weight, gain=1.0)
         nn.init.zeros_(self.volume_proj.bias)
         self.feature_layer = nn.Sequential(
             nn.Linear(1024, 512),
             nn.LeakyReLU(0.01)
         )
         
-        # Initialize feature layer conservatively
-        nn.init.xavier_uniform_(self.feature_layer[0].weight, gain=0.1)
+        # Initialize feature layer with normal gain
+        nn.init.xavier_uniform_(self.feature_layer[0].weight, gain=1.0)
         nn.init.zeros_(self.feature_layer[0].bias)
         
         # Add weight clamping hooks to standard layers too
