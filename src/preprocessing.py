@@ -2,8 +2,6 @@ import numpy as np
 import pandas as pd
 import torch
 from typing import Tuple, Optional
-import logging
-logger = logging.getLogger(__name__)
 class BitcoinPreprocessor:
     
     def __init__(self, gamma: float = 0.997, horizon: int = 1710):
@@ -31,23 +29,20 @@ class BitcoinPreprocessor:
         if n_samples <= 0:
             return np.array([])
         
-        import torch
-        import torch.nn.functional as F
+        targets = []
+        gamma_powers = np.array([self.gamma ** i for i in range(self.horizon)])[::-1]
         
-        device = 'mps' if torch.backends.mps.is_available() else 'cpu'
-        future_returns = torch.from_numpy(returns[window_size:]).float().to(device)
-        gamma_powers = (self.gamma ** torch.arange(self.horizon, device=device).float()).flip(0)
-
-        future_returns = future_returns.view(1, 1, -1)
-        kernel = gamma_powers.view(1, 1, -1)
+        for i in range(n_samples):
+            start_idx = window_size + i
+            end_idx = start_idx + self.horizon
+            future_returns = returns[start_idx:end_idx]
+            discounted_reward = np.sum(future_returns * gamma_powers)
+            targets.append(discounted_reward)
         
-        targets_tensor = F.conv1d(future_returns, kernel, padding=0).squeeze()
-        
-        return targets_tensor[:n_samples].cpu().numpy()
+        return np.array(targets)
     
     def compute_volatility_targets(self, returns: np.ndarray, window_size: int, vol_horizon: int = 60) -> np.ndarray:
-        """Compute realized volatility over next vol_horizon minutes as auxiliary target"""
-        
+        """Compute realized volatility over a specified horizon as auxiliary target"""
         n_samples = int(len(returns) - window_size - self.horizon)
         if n_samples <= 0:
             return np.array([])
@@ -55,24 +50,20 @@ class BitcoinPreprocessor:
         if vol_horizon <= 0:
             return np.zeros(n_samples)
         
-        start_idx = window_size
-        end_idx = min(len(returns), start_idx + n_samples + vol_horizon)
+        vol_targets = []
         
-        if end_idx - start_idx < vol_horizon:
-            return np.zeros(n_samples)
+        for i in range(n_samples):
+            start_idx = window_size + i
+            end_idx = min(start_idx + vol_horizon, len(returns))
+            
+            if end_idx - start_idx < vol_horizon:
+                vol_targets.append(0.0)
+            else:
+                vol_window = returns[start_idx:end_idx]
+                vol_std = np.std(vol_window)
+                vol_targets.append(vol_std)
         
-        future_returns = returns[start_idx:end_idx]
-        
-        from scipy.ndimage import uniform_filter1d
-        mean_window = uniform_filter1d(future_returns.astype(np.float64), size=vol_horizon, mode='constant')
-        sq_window = uniform_filter1d(future_returns.astype(np.float64)**2, size=vol_horizon, mode='constant')
-        
-        var_window = sq_window - mean_window**2
-        std_window = np.sqrt(np.maximum(var_window, 0))
-        
-        vol_targets = std_window[:n_samples]
-        
-        return vol_targets
+        return np.array(vol_targets)
     
     def fit_normalization_stats(self, data: pd.DataFrame, window_size: int) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
         if 'open' not in data.columns or 'volume' not in data.columns:

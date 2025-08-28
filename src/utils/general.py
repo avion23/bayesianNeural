@@ -1,5 +1,5 @@
 import torch
-import random
+
 import numpy as np
 import json
 import logging
@@ -10,12 +10,10 @@ PI = torch.pi
 def set_seed(seed=42):
     torch.manual_seed(seed)
     np.random.seed(seed)
-    random.seed(seed)
 
 def setup_mps_device():
     if torch.backends.mps.is_available():
         device = torch.device('mps')
-        print("MPS enabled")
         return device
     else:
         raise RuntimeError("MPS not available. This system requires Apple Silicon.")
@@ -23,9 +21,9 @@ def setup_mps_device():
 def add_kl_term(loss, kl_div, dataset_size, beta):
     return loss + beta * kl_div / dataset_size
 
-def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", dataset_size=1, beta=1.0, vol_weight=0.2):
-    kl_div = outputs["kl"]
+def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", **kwargs):
     pred_mean = outputs["mean"]
+    kl_div = outputs["kl"]
 
     if likelihood == "mse":
         main_loss = torch.nn.functional.mse_loss(pred_mean, target)
@@ -58,14 +56,11 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", datase
     else:
         raise ValueError(f"Unknown likelihood: {likelihood}")
 
-    total_loss = main_loss + beta * kl_div / dataset_size
-
+    vol_loss = torch.tensor(0.0, device=pred_mean.device)
     if vol_target is not None and "volatility" in outputs:
         vol_loss = torch.nn.functional.mse_loss(outputs["volatility"], vol_target)
-        total_loss = total_loss + vol_weight * vol_loss
-        return total_loss, vol_loss
 
-    return total_loss, torch.tensor(0.0, device=pred_mean.device)
+    return main_loss, vol_loss, kl_div
 
 def log_config(config, log_file='progress.json'):
     try:

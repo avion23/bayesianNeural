@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import math
+
 class VariationalLayer(nn.Module):
     def __init__(self, in_features, out_features, prior_std=1.0):
         super().__init__()
@@ -21,18 +21,21 @@ class VariationalLayer(nn.Module):
         if not sample:
             return F.linear(x, self.weight_mu, self.bias_mu), torch.tensor(0.0, device=x.device)
 
-        w_std = (0.5 * self.weight_logvar).exp()
-        b_std = (0.5 * self.bias_logvar).exp()
+        weight_logvar_clamped = self.weight_logvar.clamp(-10, 2)
+        bias_logvar_clamped = self.bias_logvar.clamp(-10, 2)
+
+        w_std = (0.5 * weight_logvar_clamped).exp()
+        b_std = (0.5 * bias_logvar_clamped).exp()
         
         w = self.weight_mu + torch.randn_like(w_std) * w_std
         b = self.bias_mu + torch.randn_like(b_std) * b_std
 
-        kl = self._stable_kl_divergence()
+        kl = self._stable_kl_divergence(weight_logvar_clamped, bias_logvar_clamped)
         return F.linear(x, w, b), kl
     
-    def _stable_kl_divergence(self):
-        w_var = self.weight_logvar.exp()
-        b_var = self.bias_logvar.exp()
+    def _stable_kl_divergence(self, weight_logvar, bias_logvar):
+        w_var = weight_logvar.exp()
+        b_var = bias_logvar.exp()
         prior_var = self.prior_var
         
         w_kl = 0.5 * (
@@ -46,34 +49,30 @@ class VariationalLayer(nn.Module):
         ).sum()
         
         return w_kl + b_kl
+
 class BNN(nn.Module):
-    def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, 
-                 likelihood="gaussian", predict_volatility=True):
+    def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, likelihood="gaussian", predict_volatility=True):
         super().__init__()
         if bnn_sizes is None:
-            bnn_sizes = [512, 256, 2 if likelihood == "gaussian"
-                         else 3 if likelihood == "student-t"
-                         else 1]
+            bnn_sizes = [512, 256, 2 if likelihood == "gaussian" else 3 if likelihood == "student-t" else 1]
 
         self.window_size, self.likelihood, self.predict_volatility = window_size, likelihood, predict_volatility
         
         self.price_proj = nn.Linear(window_size, 512)
         self.volume_proj = nn.Linear(window_size, 512)
         
-        # GPT-5 fix: Use normal gain - tiny weights may underflow in FP16  
         nn.init.xavier_uniform_(self.price_proj.weight, gain=1.0)
         nn.init.zeros_(self.price_proj.bias)
         nn.init.xavier_uniform_(self.volume_proj.weight, gain=1.0)
         nn.init.zeros_(self.volume_proj.bias)
+        
         self.feature_layer = nn.Sequential(
             nn.Linear(1024, 512),
             nn.LeakyReLU(0.01)
         )
         
-        # Initialize feature layer with normal gain
         nn.init.xavier_uniform_(self.feature_layer[0].weight, gain=1.0)
         nn.init.zeros_(self.feature_layer[0].bias)
-        
 
         self.main_bnn_layers = nn.ModuleList(
             [VariationalLayer(512 if i==0 else bnn_sizes[i-1], out, prior_std)
@@ -85,7 +84,6 @@ class BNN(nn.Module):
                 [VariationalLayer(512 if i==0 else vol_sizes[i-1], out, prior_std)
                  for i, out in enumerate(vol_sizes)]
             )
-    
     
     def forward(self, x_price, x_volume, sample=True):
         if x_price.shape[1] != self.window_size or x_volume.shape[1] != self.window_size:
@@ -103,6 +101,7 @@ class BNN(nn.Module):
             main_kl += kl
             if i < len(self.main_bnn_layers) - 1:
                 main_h = F.leaky_relu(main_h, negative_slope=0.01)
+        
         vol_pred = None
         vol_kl = 0.0
         if self.predict_volatility:
@@ -144,5 +143,6 @@ class BNN(nn.Module):
 def PytorchBNN(window_size=512, hidden_size=256, likelihood="gaussian"):
     return BNN(window_size, feature_sizes=[hidden_size * 2, hidden_size], 
                bnn_sizes=[hidden_size, 2 if likelihood == "gaussian" else (3 if likelihood == "student-t" else 1)], likelihood=likelihood)
+
 def FlexibleBNN(window_size=256, feature_sizes=None, bnn_sizes=None, prior_std=0.5, likelihood="gaussian"):
     return BNN(window_size, feature_sizes, bnn_sizes, prior_std, likelihood)

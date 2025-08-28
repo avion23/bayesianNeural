@@ -1,9 +1,6 @@
 import time
 import torch
 import pandas as pd
-import polars as pl
-import numpy as np
-import bisect
 from torch.utils.data import DataLoader
 from typing import Dict, Any, List, Optional
 
@@ -16,6 +13,7 @@ from ..utils import beta_schedule, compute_loss
 
 from .results import TrainingResult, TrainingMetrics
 from .config import validate_config
+
 
 class MultiAssetDataset(torch.utils.data.Dataset):
     def __init__(self, asset_data, window, stride=1):
@@ -49,16 +47,16 @@ class MultiAssetDataset(torch.utils.data.Dataset):
     def __getitem__(self, idx):
         return self.samples[idx]
 
+
 def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
-    """Load and preprocess asset data from CSV files"""
     asset_splits = {}
     
     for i, asset_file in enumerate(asset_files):
-        asset_name = f"asset_{i}"  # Simple naming
+        asset_name = f"asset_{i}"
         
-        df_pl = pl.read_csv(asset_file)
+        df = pd.read_csv(asset_file)
         slice_len = 150000 if 'btc' in asset_file.lower() else 200000
-        df = df_pl.tail(slice_len).to_pandas().reset_index(drop=True)
+        df = df.tail(slice_len).reset_index(drop=True)
         
         split_point = int(len(df) * 0.8)
         gap = config['horizon'] + config['window_size'] + 100
@@ -76,8 +74,8 @@ def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
     
     return train_dataset, val_dataset
 
+
 def evaluate_model(model, loader, multitask_wrapper, beta, device):
-    """Pure evaluation function - returns metrics only"""
     model.eval()
     multitask_wrapper.eval()
     
@@ -92,7 +90,7 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
             x_price, x_volume, target, vol_target = x_price.to(device), x_volume.to(device), target.to(device), vol_target.to(device)
             
             outputs = model(x_price, x_volume)
-            main_loss, vol_loss = compute_loss(outputs, target, vol_target, model.likelihood, len(loader.dataset), beta, 0.0)
+            main_loss, vol_loss, kl_div = compute_loss(outputs, target, vol_target, model.likelihood)
             total_loss, _, _ = multitask_wrapper(main_loss, vol_loss)
             
             losses['total'].append(total_loss)
@@ -128,30 +126,17 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
         'vol_correlation': np.nan_to_num(vol_corr),
     }
 
+
 def run_training(
     config: Dict[str, Any],
     asset_files: List[str] = None,
     device: Optional[str] = None,
     preloaded_data: Optional[tuple] = None
 ) -> TrainingResult:
-    """
-    Pure training function - no side effects, returns complete result
-    
-    Args:
-        config: Training configuration (validated)
-        asset_files: List of CSV file paths
-        device: Optional device specification
-    
-    Returns:
-        TrainingResult with model, metrics, history
-    """
     start_time = time.time()
     
-    # Validate and normalize config
     config = validate_config(config)
-    
-    # Device selection with numerical stability fixes  
-    import torch as torch_module  # Use alias to avoid any shadowing issues
+    import torch as torch_module
     
     if device is None:
         if torch_module.backends.mps.is_available():
@@ -162,40 +147,22 @@ def run_training(
             device = 'cpu'
     
     torch_module.set_float32_matmul_precision('high')
-    print(f"Using device: {device} with float32 high precision")
     
-    # Load or use preloaded data
     if preloaded_data:
         train_dataset, val_dataset, asset_stats = preloaded_data
     else:
         train_dataset, val_dataset = load_asset_data(asset_files, config)
         asset_stats = train_dataset.asset_stats
     
-    def make_collate_fn(device):
-        def collate(batch):
-            prices, volumes, targets, vol_targets = zip(*batch)
-            return (
-                torch_module.stack(prices).to(device, non_blocking=True),
-                torch_module.stack(volumes).to(device, non_blocking=True),
-                torch_module.stack(targets).to(device, non_blocking=True),
-                torch_module.stack(vol_targets).to(device, non_blocking=True)
-            )
-        return collate
-
-    pin_mem = device not in ['mps', 'cpu']
     train_loader = DataLoader(
         train_dataset,
         batch_size=config['batch_size'],
-        shuffle=True,
-        collate_fn=make_collate_fn(device),
-        pin_memory=pin_mem
+        shuffle=True
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=config['batch_size'],
-        shuffle=False,
-        collate_fn=make_collate_fn(device),
-        pin_memory=pin_mem
+        shuffle=False
     )
     
     model = BNN(
@@ -206,18 +173,6 @@ def run_training(
         prior_std=config['prior_std']
     ).to(device)
     
-    
-    # Apply torch compilation for performance (avoid on MPS due to known issues)
-    if hasattr(torch_module, '__version__') and torch_module.__version__ >= "2.0" and device != "mps":
-        try:
-            import torch._dynamo
-            torch._dynamo.config.recompile_limit = 128
-            model = torch_module.compile(model, mode="reduce-overhead", dynamic=True)
-        except Exception as e:
-            print(f"Torch compilation failed: {e}")
-            pass
-    
-
     multitask_wrapper = MultiTaskLossWrapper().to(device)
     optimizer = torch_module.optim.AdamW(
         list(model.parameters()) + list(multitask_wrapper.parameters()),
@@ -226,7 +181,6 @@ def run_training(
     scheduler = torch_module.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.8, patience=10)
     scaler = torch_module.cuda.amp.GradScaler() if device == 'cuda' else None
 
-    # Training history
     history = {k: [] for k in ['train_loss', 'val_loss', 'train_vol_loss', 'val_vol_loss', 
                                'main_correlation', 'vol_correlation', 'main_precision', 'vol_precision',
                                'combined_fitness', 'beta_values', 'learning_rates']}
@@ -234,19 +188,16 @@ def run_training(
     best_fitness = -float('inf')
     plateau_counter = 0
 
-    # Training loop
     for epoch in range(config['epochs']):
         model.train()
         multitask_wrapper.train()
         
-        # Beta schedule
         beta_warmup = config.get('beta_warmup_epochs', 10)
         beta = 0.0 if epoch < beta_warmup else beta_schedule(
             epoch - beta_warmup, config['epochs'] - beta_warmup, len(train_loader.dataset),
             "epoch", config['beta_schedule'], max_beta=0.1
         )
 
-        # Training epoch
         epoch_train_losses, epoch_train_vol_losses, epoch_main_prec, epoch_vol_prec = [], [], [], []
         for x_price, x_volume, target, vol_target in train_loader:
             loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
@@ -259,7 +210,6 @@ def run_training(
             epoch_main_prec.append(main_prec)
             epoch_vol_prec.append(vol_prec)
 
-        # Validation
         val_metrics = evaluate_model(model, val_loader, multitask_wrapper, beta, device)
 
         combined_fitness = (
@@ -267,7 +217,6 @@ def run_training(
             0.2 * val_metrics['vol_correlation']
         )
         
-        # Update history - aggregate tensors and call .item() once
         avg_train_loss = torch_module.stack(epoch_train_losses).mean().item()
         avg_train_vol_loss = torch_module.stack(epoch_train_vol_losses).mean().item()
         history['train_loss'].append(avg_train_loss)
@@ -282,10 +231,8 @@ def run_training(
         history['beta_values'].append(beta)
         history['learning_rates'].append(optimizer.param_groups[0]['lr'])
 
-
         scheduler.step(combined_fitness)
 
-        # Simple early stopping
         if combined_fitness > best_fitness:
             best_fitness = combined_fitness
             plateau_counter = 0
@@ -296,7 +243,6 @@ def run_training(
         if plateau_counter >= patience and epoch >= config.get('min_epochs', 10):
             break
 
-    # Create final metrics
     final_metrics = TrainingMetrics(
         train_loss=history['train_loss'][-1] if history['train_loss'] else 0.0,
         val_loss=history['val_loss'][-1] if history['val_loss'] else 0.0,
@@ -308,11 +254,9 @@ def run_training(
         main_precision=history['main_precision'][-1] if history['main_precision'] else 1.0,
         vol_precision=history['vol_precision'][-1] if history['vol_precision'] else 1.0,
         kl_divergence=history['beta_values'][-1] if history['beta_values'] else 0.0,
-        loss=history['train_loss'][-1] if history['train_loss'] else 0.0,
+        loss=history['train_loss'][-1] if history['train_loss'] else 0.0
     )
 
-
-    # Create result
     result = TrainingResult(
         model=model,
         multitask_wrapper=multitask_wrapper,
@@ -322,13 +266,12 @@ def run_training(
         asset_stats=asset_stats
     )
     
-    
     del model, multitask_wrapper, train_loader, val_loader
     if device == 'mps' and torch_module.backends.mps.is_available():
         torch_module.mps.empty_cache()
     elif device == 'cuda' and torch_module.cuda.is_available():
         torch_module.cuda.empty_cache()
-    import gc; gc.collect()
+    __import__('gc').collect()
     
     result.duration = time.time() - start_time
     
