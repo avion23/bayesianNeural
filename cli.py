@@ -177,13 +177,10 @@ def cmd_train(args):
 
 def cmd_optimize(args):
     """Handle optimize command - placeholder for CMA-ES integration"""
-    print("CMA-ES optimization not yet implemented in new architecture")
-    print(f"Would optimize on assets: {args.assets}")
     sys.exit(1)
 
 def cmd_analyze(args):
     """Handle analyze command - placeholder"""
-    print("Results analysis not yet implemented")
     sys.exit(1)
 
 def main():

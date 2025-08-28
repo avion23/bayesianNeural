@@ -83,10 +83,8 @@ class CMAOptimizer:
         return config
     
     def _preload_data(self, config: Dict[str, Any]):
-        print("Loading datasets (once)...")
         self.train_dataset, self.val_dataset = load_asset_data(self.asset_files, config)
         self.asset_stats = self.train_dataset.asset_stats
-        print(f"Cached datasets: train={len(self.train_dataset)}, val={len(self.val_dataset)}")
     
     def objective(self, normalized_params: List[float]) -> float:
         self.evaluation_count += 1
@@ -94,13 +92,6 @@ class CMAOptimizer:
         try:
             config = self._params_to_config(normalized_params)
             config = validate_config(config)
-            
-            print(f"Evaluation {self.evaluation_count}: "
-                  f"lr={config['learning_rate']:.5f}, "
-                  f"gamma={config['gamma']:.4f}, "
-                  f"hidden={config['hidden_size']}, "
-                  f"horizon={config['horizon']}, "
-                  f"prior_std={config['prior_std']:.3f}")
             
             result = run_training(
                 config, 
@@ -126,9 +117,6 @@ class CMAOptimizer:
             if fitness > self.best_fitness:
                 self.best_fitness = fitness
                 self.best_params = normalized_params.copy()
-                print(f"    New best fitness: {fitness:.4f}")
-            else:
-                print(f"    Fitness: {fitness:.4f}")
             
             del result
             if torch.backends.mps.is_available():
@@ -139,20 +127,12 @@ class CMAOptimizer:
             
             return -fitness
             
-        except Exception as e:
-            print(f"    Evaluation failed: {e}")
+        except Exception as _:
             gc.collect()
             return 10.0
     
     def optimize(self, output_dir: str = "results/cma_optimization"):
         os.makedirs(output_dir, exist_ok=True)
-        
-        print(f"Starting CMA-ES optimization")
-        print(f"Assets: {self.asset_files}")
-        print(f"Generations: {self.generations}, Population: {self.population}")
-        print(f"Output: {output_dir}")
-        print(f"Parameter space: {self.param_names}")
-        print("-" * 60)
         
         init_config = validate_config(self._params_to_config(self.x0))
         self._preload_data(init_config)
@@ -169,7 +149,6 @@ class CMAOptimizer:
         
         while not es.stop():
             generation += 1
-            print(f"\nGeneration {generation}/{self.generations}")
             
             solutions = es.ask()
             
@@ -180,29 +159,11 @@ class CMAOptimizer:
             
             es.tell(solutions, fitnesses)
             
-            gen_best = min(fitnesses)
-            gen_mean = np.mean(fitnesses)
-            print(f"Generation {generation} summary: best={-gen_best:.4f}, mean={-gen_mean:.4f}")
-            
             self._save_results(output_dir, generation)
-        
         
         total_time = time.time() - start_time
         
-        print(f"\n{'='*60}")
-        print(f"OPTIMIZATION COMPLETE")
-        print(f"{'='*60}")
-        print(f"Total time: {total_time:.1f}s")
-        print(f"Evaluations: {self.evaluation_count}")
-        print(f"Best fitness: {self.best_fitness:.4f}")
-        
-        
         best_config = self._params_to_config(self.best_params)
-        print(f"\nBest parameters:")
-        for param, value in best_config.items():
-            if param in self.param_names:
-                print(f"  {param}: {value}")
-        
         
         final_results = {
             'best_fitness': self.best_fitness,
@@ -217,9 +178,6 @@ class CMAOptimizer:
         results_file = os.path.join(output_dir, 'optimization_results.json')
         with open(results_file, 'w') as f:
             json.dump(final_results, f, indent=2)
-        
-        print(f"Results saved: {results_file}")
-        print(f"{'='*60}")
         
         return final_results
     

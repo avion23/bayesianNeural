@@ -23,8 +23,6 @@ def download_binance_data(symbol, start_date="2018-01-01", end_date=None):
     current_start = start_ts
     interval = "1m"
     
-    print(f"Downloading {symbol} data from {start_date} to {end_date}")
-    
     while current_start < end_ts:
         # Calculate end time for this batch (max 1000 records per request)
         batch_end = min(current_start + (1000 * 60 * 1000), end_ts)  # 1000 minutes in milliseconds
@@ -48,11 +46,9 @@ def download_binance_data(symbol, start_date="2018-01-01", end_date=None):
             all_data.extend(data)
             current_start = int(data[-1][0]) + 60000  # Move to next minute
             
-            print(f"Downloaded {len(data)} records, total: {len(all_data)}")
             time.sleep(0.1)  # Rate limiting
             
         except requests.RequestException as e:
-            print(f"Error downloading data: {e}")
             time.sleep(5)
             continue
     
@@ -108,8 +104,7 @@ def get_symbol_info(symbol):
                 return s
         return None
     except Exception as e:
-        print(f"Error getting symbol info: {e}")
-        return None
+            return None
 
 def main():
     # Check DOGE symbol availability
@@ -117,35 +112,19 @@ def main():
     doge_info = get_symbol_info(doge_symbol)
     
     if doge_info and doge_info['status'] == 'TRADING':
-        print(f"Downloading DOGE data using {doge_symbol}...")
-        # Try from 2021 when DOGE was more popular
         doge_data = download_binance_data(doge_symbol, start_date="2021-01-01")
         doge_formatted = format_for_training(doge_data, "DOGE")
         
         doge_output = "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/doge_training_data.csv"
         doge_formatted.to_csv(doge_output, index=False)
-        print(f"DOGE data saved to {doge_output} - {len(doge_formatted)} records")
     else:
         # Try DOGEBTC if DOGEUSDT not available
         doge_symbol = "DOGEBTC"
-        print(f"DOGEUSDT not available, trying {doge_symbol}...")
         doge_data = download_binance_data(doge_symbol, start_date="2018-01-01")
         doge_formatted = format_for_training(doge_data, "DOGE")
         
         doge_output = "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/doge_training_data.csv"
         doge_formatted.to_csv(doge_output, index=False)
-        print(f"DOGE data saved to {doge_output} - {len(doge_formatted)} records")
-    
-    # Display sample data
-    print("\nDOGE data sample:")
-    print(doge_formatted.head())
-    
-    print("\nBNB data sample:")
-    # Load BNB data that was already downloaded
-    bnb_output = "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/bnb_training_data.csv"
-    if os.path.exists(bnb_output):
-        bnb_df = pd.read_csv(bnb_output)
-        print(bnb_df.head())
 
 if __name__ == "__main__":
     main()
