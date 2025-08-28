@@ -30,27 +30,29 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", datase
     if likelihood == "mse":
         main_loss = torch.nn.functional.mse_loss(pred_mean, target)
     elif likelihood == "gaussian":
-        log_var = outputs["log_var"].clamp(-5, 5)
-        var = log_var.exp().clamp(1e-4, 100.0)
-        diff2 = (target - pred_mean).pow(2)
-        main_loss = 0.5 * (log_var + diff2 / var).mean()
+        log_var = outputs["log_var"]
+        var = log_var.exp().clamp_min(1e-6)
+        main_loss = 0.5 * (log_var + (target - pred_mean).pow(2) / var).mean()
     elif likelihood == "student-t":
-        scale = torch.nn.functional.softplus(outputs["log_scale"]).clamp(1e-3, 10.0)
-        df = (torch.nn.functional.softplus(outputs["log_df"]) + 2.1).clamp(3.0, 30.0)
-        diff2 = (target - pred_mean).pow(2)
+        log_scale = outputs["log_scale"]
+        log_df = outputs["log_df"]
         
-        # Numerical stability for Student-t likelihood
-        scale_sq = scale.pow(2).clamp(1e-6, 100.0)
-        denominator = (df * scale_sq).clamp(1e-6, 1e6)
-        ratio = diff2 / denominator
-        ratio_clamped = ratio.clamp(0.0, 1e4)  # Prevent extreme values in log1p
+        scale = torch.nn.functional.softplus(log_scale) + 1e-4
+        df = torch.nn.functional.softplus(log_df) + 2.1
         
-        log_norm = (
-            torch.lgamma((df+1)*0.5) - torch.lgamma(df*0.5)
-            - 0.5*torch.log(df*PI) - torch.log(scale)
+        diff_sq = (target - pred_mean).pow(2)
+        scale_sq = scale.pow(2)
+        
+        log_normalizer = (
+            torch.lgamma(0.5 * (df + 1)) - torch.lgamma(0.5 * df) - 
+            0.5 * torch.log(df * PI) - torch.log(scale)
         )
-        nll = -(log_norm - 0.5*(df+1)*torch.log1p(ratio_clamped))
-        main_loss = nll.mean()
+        
+        ratio = diff_sq / (df * scale_sq + 1e-8)
+        log_likelihood = log_normalizer - 0.5 * (df + 1) * torch.log1p(ratio)
+        
+        main_loss = -log_likelihood.mean()
+        
         if torch.isnan(main_loss) or torch.isinf(main_loss):
             main_loss = torch.nn.functional.mse_loss(pred_mean, target)
     else:
@@ -114,11 +116,15 @@ def sample_predictions(model, x_price, x_volume, n_samples=10, return_samples=Fa
             pred_mean = outputs["mean"]
             
             if model.likelihood == "student-t":
-                pred_scale = torch.clamp(torch.nn.functional.softplus(outputs["log_scale"]) + 1e-4, min=1e-4, max=2.0)
-                pred_df = torch.clamp(torch.nn.functional.softplus(outputs["log_df"]) + 3.0, min=3.0, max=30.0)
-                aleatoric_var = torch.where(pred_df > 2, pred_scale**2 * pred_df / (pred_df - 2), pred_scale**2 * 2.0)
+                pred_scale = torch.nn.functional.softplus(outputs["log_scale"]) + 1e-4
+                pred_df = torch.nn.functional.softplus(outputs["log_df"]) + 2.1
+                aleatoric_var = torch.where(
+                    pred_df > 2, 
+                    pred_scale.pow(2) * pred_df / (pred_df - 2), 
+                    pred_scale.pow(2) * 2.0
+                )
             elif model.likelihood == "gaussian":
-                aleatoric_var = torch.exp(torch.clamp(outputs["log_var"], -5, 5))
+                aleatoric_var = outputs["log_var"].exp().clamp_min(1e-8)
             else:
                 aleatoric_var = torch.zeros_like(pred_mean)
                 

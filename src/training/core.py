@@ -5,7 +5,6 @@ import polars as pl
 import numpy as np
 import bisect
 from torch.utils.data import DataLoader
-import torch
 from typing import Dict, Any, List, Optional
 
 from ..models import BNN
@@ -88,13 +87,9 @@ def evaluate_model(model, loader, multitask_wrapper, beta, device):
     actuals_main = []
     actuals_vol = []
     
-    with torch.no_grad(), torch.autocast("cpu", enabled=False), torch.autocast("mps", enabled=False):
+    with torch.no_grad():
         for x_price, x_volume, target, vol_target in loader:
-            # Ensure float32
-            x_price = x_price.float()
-            x_volume = x_volume.float()
-            target = target.float()
-            vol_target = vol_target.float()
+            x_price, x_volume, target, vol_target = x_price.to(device), x_volume.to(device), target.to(device), vol_target.to(device)
             
             outputs = model(x_price, x_volume)
             main_loss, vol_loss = compute_loss(outputs, target, vol_target, model.likelihood, len(loader.dataset), beta, 0.0)
@@ -155,16 +150,18 @@ def run_training(
     # Validate and normalize config
     config = validate_config(config)
     
-    # Device selection - avoid MPS due to matmul NaN bugs with BNNs
+    # Device selection with numerical stability fixes  
+    import torch as torch_module  # Use alias to avoid any shadowing issues
+    
     if device is None:
-        if torch.backends.mps.is_available():
-            device = 'cpu'  # Force CPU due to confirmed MPS bugs
-            print("WARNING: Using CPU instead of MPS due to known PyTorch MPS matmul NaN bugs with BNNs")
+        if torch_module.backends.mps.is_available():
+            device = 'mps'
+        elif torch_module.cuda.is_available():
+            device = 'cuda'
         else:
             device = 'cpu'
     
-    # GPT-5 fix: Force float32 precision to avoid MPS numerical issues
-    torch.set_float32_matmul_precision('high')
+    torch_module.set_float32_matmul_precision('high')
     print(f"Using device: {device} with float32 high precision")
     
     # Load or use preloaded data
@@ -178,10 +175,10 @@ def run_training(
         def collate(batch):
             prices, volumes, targets, vol_targets = zip(*batch)
             return (
-                torch.stack(prices).to(device, non_blocking=True),
-                torch.stack(volumes).to(device, non_blocking=True),
-                torch.stack(targets).to(device, non_blocking=True),
-                torch.stack(vol_targets).to(device, non_blocking=True)
+                torch_module.stack(prices).to(device, non_blocking=True),
+                torch_module.stack(volumes).to(device, non_blocking=True),
+                torch_module.stack(targets).to(device, non_blocking=True),
+                torch_module.stack(vol_targets).to(device, non_blocking=True)
             )
         return collate
 
@@ -209,20 +206,25 @@ def run_training(
         prior_std=config['prior_std']
     ).to(device)
     
-    # GPT-5 fix: Ensure model is in float32
-    model = model.float()
     
-    if torch.__version__ >= "2" and device != "mps":
-        model = torch.compile(model, mode="reduce-overhead")
+    # Apply torch compilation for performance (avoid on MPS due to known issues)
+    if hasattr(torch_module, '__version__') and torch_module.__version__ >= "2.0" and device != "mps":
+        try:
+            import torch._dynamo
+            torch._dynamo.config.recompile_limit = 128
+            model = torch_module.compile(model, mode="reduce-overhead", dynamic=True)
+        except Exception as e:
+            print(f"Torch compilation failed: {e}")
+            pass
     
 
     multitask_wrapper = MultiTaskLossWrapper().to(device)
-    optimizer = torch.optim.AdamW(
+    optimizer = torch_module.optim.AdamW(
         list(model.parameters()) + list(multitask_wrapper.parameters()),
         lr=config['learning_rate'], weight_decay=1e-5
     )
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.8, patience=10)
-    scaler = None  # MPS does not support GradScaler
+    scheduler = torch_module.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.8, patience=10)
+    scaler = torch_module.cuda.amp.GradScaler() if device == 'cuda' else None
 
     # Training history
     history = {k: [] for k in ['train_loss', 'val_loss', 'train_vol_loss', 'val_vol_loss', 
@@ -247,20 +249,13 @@ def run_training(
         # Training epoch
         epoch_train_losses, epoch_train_vol_losses, epoch_main_prec, epoch_vol_prec = [], [], [], []
         for x_price, x_volume, target, vol_target in train_loader:
-            # GPT-5 fix: Force float32 and disable all autocast
-            x_price = x_price.float()
-            x_volume = x_volume.float()
-            target = target.float()
-            vol_target = vol_target.float()
-            
-            with torch.autocast("cpu", enabled=False), torch.autocast("mps", enabled=False):
-                loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
-                    model, optimizer, x_price, x_volume, target, vol_target,
-                    len(train_loader.dataset), beta, scaler=scaler, vol_weight=config['vol_weight'],
-                    multitask_wrapper=multitask_wrapper
-                )
+            loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
+                model, optimizer, x_price, x_volume, target, vol_target,
+                len(train_loader.dataset), beta, scaler=scaler, vol_weight=config['vol_weight'],
+                multitask_wrapper=multitask_wrapper
+            )
             epoch_train_losses.append(loss_tensor)
-            epoch_train_vol_losses.append(vol_loss_tensor if torch.is_tensor(vol_loss_tensor) else torch.tensor(vol_loss_tensor))
+            epoch_train_vol_losses.append(vol_loss_tensor if torch_module.is_tensor(vol_loss_tensor) else torch_module.tensor(vol_loss_tensor))
             epoch_main_prec.append(main_prec)
             epoch_vol_prec.append(vol_prec)
 
@@ -273,8 +268,8 @@ def run_training(
         )
         
         # Update history - aggregate tensors and call .item() once
-        avg_train_loss = torch.stack(epoch_train_losses).mean().item()
-        avg_train_vol_loss = torch.stack(epoch_train_vol_losses).mean().item()
+        avg_train_loss = torch_module.stack(epoch_train_losses).mean().item()
+        avg_train_vol_loss = torch_module.stack(epoch_train_vol_losses).mean().item()
         history['train_loss'].append(avg_train_loss)
         history['train_vol_loss'].append(avg_train_vol_loss)
         history['val_loss'].append(val_metrics['val_loss'])
@@ -312,6 +307,8 @@ def run_training(
         combined_fitness=history['combined_fitness'][-1] if history['combined_fitness'] else 0.0,
         main_precision=history['main_precision'][-1] if history['main_precision'] else 1.0,
         vol_precision=history['vol_precision'][-1] if history['vol_precision'] else 1.0,
+        kl_divergence=history['beta_values'][-1] if history['beta_values'] else 0.0,
+        loss=history['train_loss'][-1] if history['train_loss'] else 0.0,
     )
 
 
@@ -327,10 +324,10 @@ def run_training(
     
     
     del model, multitask_wrapper, train_loader, val_loader
-    if device == 'mps' and torch.backends.mps.is_available():
-        torch.mps.empty_cache()
-    elif device == 'cuda' and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if device == 'mps' and torch_module.backends.mps.is_available():
+        torch_module.mps.empty_cache()
+    elif device == 'cuda' and torch_module.cuda.is_available():
+        torch_module.cuda.empty_cache()
     import gc; gc.collect()
     
     result.duration = time.time() - start_time

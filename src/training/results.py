@@ -16,6 +16,8 @@ class TrainingMetrics:
     combined_fitness: float
     main_precision: float
     vol_precision: float
+    kl_divergence: float = 0.0
+    loss: float = 0.0
     
     def to_dict(self) -> Dict[str, float]:
         return asdict(self)

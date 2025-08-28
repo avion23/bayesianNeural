@@ -5,63 +5,47 @@ import math
 class VariationalLayer(nn.Module):
     def __init__(self, in_features, out_features, prior_std=1.0):
         super().__init__()
-        # More conservative initialization
-        self.weight_mu = nn.Parameter(torch.randn(out_features, in_features) * 0.01)
-        self.weight_logvar = nn.Parameter(torch.full((out_features, in_features), -3.0))  # Smaller variance
+        self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
+        self.weight_logvar = nn.Parameter(torch.empty(out_features, in_features))
         self.bias_mu = nn.Parameter(torch.zeros(out_features))
-        self.bias_logvar = nn.Parameter(torch.full((out_features,), -3.0))
+        self.bias_logvar = nn.Parameter(torch.empty(out_features))
         self.register_buffer("prior_var", torch.tensor(prior_std ** 2))
-        
-        # Register hooks to clamp parameters during training
-        self.weight_logvar.register_hook(lambda grad: self._clamp_param(self.weight_logvar, -10, 10))
-        self.bias_logvar.register_hook(lambda grad: self._clamp_param(self.bias_logvar, -10, 10))
+        self._init_parameters()
     
-    def _clamp_param(self, param, min_val, max_val):
-        with torch.no_grad():
-            param.clamp_(min_val, max_val)
-        return None
+    def _init_parameters(self):
+        nn.init.kaiming_normal_(self.weight_mu, nonlinearity='leaky_relu')
+        nn.init.constant_(self.weight_logvar, -7.0)
+        nn.init.constant_(self.bias_logvar, -7.0)
 
     def forward(self, x, sample=True):
         if not sample:
             return F.linear(x, self.weight_mu, self.bias_mu), torch.tensor(0.0, device=x.device)
 
-        # Posterior stds with aggressive clamping
-        w_logvar = self.weight_logvar.clamp(-8, 2)  # Tighter bounds
-        b_logvar = self.bias_logvar.clamp(-8, 2)
+        w_std = (0.5 * self.weight_logvar).exp()
+        b_std = (0.5 * self.bias_logvar).exp()
         
-        # Clamp mu parameters too
-        weight_mu = self.weight_mu.clamp(-3, 3)
-        bias_mu = self.bias_mu.clamp(-3, 3)
-        
-        w_std, b_std = (0.5 * w_logvar).exp(), (0.5 * b_logvar).exp()
+        w = self.weight_mu + torch.randn_like(w_std) * w_std
+        b = self.bias_mu + torch.randn_like(b_std) * b_std
 
-        # Reparameterized sample
-        w_eps = torch.randn_like(w_std)
-        b_eps = torch.randn_like(b_std)
-        w = weight_mu + w_eps * w_std
-        b = bias_mu + b_eps * b_std
-        
-        # Final safety clamp on sampled weights
-        w = w.clamp(-5, 5)
-        b = b.clamp(-5, 5)
-
-        # Correct KL (q||p) for Gaussian with numerical stability
-        w_var = w_logvar.exp()
-        b_var = b_logvar.exp() 
+        kl = self._stable_kl_divergence()
+        return F.linear(x, w, b), kl
+    
+    def _stable_kl_divergence(self):
+        w_var = self.weight_logvar.exp()
+        b_var = self.bias_logvar.exp()
         prior_var = self.prior_var
         
-        # Use clamped values for KL computation
-        w_term1 = (w_var + weight_mu.pow(2)) / prior_var
-        w_term2 = prior_var.log() - w_logvar
-        wkl = 0.5 * (w_term1 - 1.0 + w_term2).sum()
+        w_kl = 0.5 * (
+            (prior_var / w_var).log() + 
+            (w_var + self.weight_mu.pow(2)) / prior_var - 1
+        ).sum()
         
-        b_term1 = (b_var + bias_mu.pow(2)) / prior_var
-        b_term2 = prior_var.log() - b_logvar
-        bkl = 0.5 * (b_term1 - 1.0 + b_term2).sum()
+        b_kl = 0.5 * (
+            (prior_var / b_var).log() + 
+            (b_var + self.bias_mu.pow(2)) / prior_var - 1
+        ).sum()
         
-        total_kl = wkl + bkl
-
-        return F.linear(x, w, b), total_kl
+        return w_kl + b_kl
 class BNN(nn.Module):
     def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, 
                  likelihood="gaussian", predict_volatility=True):
@@ -90,10 +74,6 @@ class BNN(nn.Module):
         nn.init.xavier_uniform_(self.feature_layer[0].weight, gain=1.0)
         nn.init.zeros_(self.feature_layer[0].bias)
         
-        # Add weight clamping hooks to standard layers too
-        self.price_proj.weight.register_hook(lambda grad: self._clamp_standard_weights(self.price_proj.weight))
-        self.volume_proj.weight.register_hook(lambda grad: self._clamp_standard_weights(self.volume_proj.weight))
-        self.feature_layer[0].weight.register_hook(lambda grad: self._clamp_standard_weights(self.feature_layer[0].weight))
 
         self.main_bnn_layers = nn.ModuleList(
             [VariationalLayer(512 if i==0 else bnn_sizes[i-1], out, prior_std)
@@ -106,10 +86,6 @@ class BNN(nn.Module):
                  for i, out in enumerate(vol_sizes)]
             )
     
-    def _clamp_standard_weights(self, weight):
-        with torch.no_grad():
-            weight.clamp_(-1.0, 1.0)  # Very conservative
-        return None
     
     def forward(self, x_price, x_volume, sample=True):
         if x_price.shape[1] != self.window_size or x_volume.shape[1] != self.window_size:

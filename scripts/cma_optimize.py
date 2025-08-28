@@ -5,6 +5,7 @@ import os
 import json
 import time
 import gc
+import logging
 from datetime import datetime
 from typing import List, Dict, Any, Tuple, Optional
 import cma
@@ -27,6 +28,9 @@ class CMAOptimizer:
         self.generations = generations
         self.population = population
         
+        self.logger = logging.getLogger(__name__)
+        self.logger.setLevel(logging.INFO)
+        
         self.param_bounds = {
             'learning_rate': (0.0005, 0.005),
             'gamma': (0.994, 0.999),
@@ -47,8 +51,8 @@ class CMAOptimizer:
         self.best_params = None
         self.results_log = []
         
-        # Use CPU due to confirmed MPS matmul bugs with BNNs
-        self.device = 'cpu'
+        # Allow GPU acceleration with stable numerical implementation
+        self.device = None
         self.train_dataset = None
         self.val_dataset = None
         self.asset_stats = None
@@ -95,14 +99,20 @@ class CMAOptimizer:
             
             result = run_training(
                 config, 
+                asset_files=self.asset_files,
                 device=self.device,
                 preloaded_data=(self.train_dataset, self.val_dataset, self.asset_stats)
             )
             
-            fitness = (
-                0.8 * result.final_metrics.main_correlation +
-                0.2 * result.final_metrics.vol_correlation
-            )
+            if result is None or result.final_metrics is None:
+                raise ValueError("Training failed - no result returned")
+            
+            # Linear fitness prioritizing main correlation
+            fitness = result.final_metrics.main_correlation + 0.15 * result.final_metrics.vol_correlation
+            
+            # Extract KL divergence and other metrics
+            kl_div = getattr(result.final_metrics, 'kl_divergence', 'N/A')
+            final_loss = getattr(result.final_metrics, 'loss', 'N/A')
             
             self.results_log.append({
                 'evaluation': self.evaluation_count,
@@ -111,12 +121,28 @@ class CMAOptimizer:
                 'fitness': fitness,
                 'main_correlation': result.final_metrics.main_correlation,
                 'vol_correlation': result.final_metrics.vol_correlation,
+                'kl_divergence': kl_div,
+                'final_loss': final_loss,
                 'duration': result.duration
             })
+            
+            # Log current evaluation details
+            self.logger.info(f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} | "
+                           f"main_corr={result.final_metrics.main_correlation:.4f} | "
+                           f"vol_corr={result.final_metrics.vol_correlation:.4f} | "
+                           f"kl_div={kl_div} | loss={final_loss} | "
+                           f"lr={config['learning_rate']:.4f} | "
+                           f"gamma={config['gamma']:.4f} | "
+                           f"horizon={config['horizon']:4d} | "
+                           f"hidden={config['hidden_size']:3d} | "
+                           f"batch={config['batch_size']:3d} | "
+                           f"vol_w={config['vol_weight']:.3f} | "
+                           f"prior={config['prior_std']:.3f}")
             
             if fitness > self.best_fitness:
                 self.best_fitness = fitness
                 self.best_params = normalized_params.copy()
+                self.logger.info(f"*** NEW BEST: fitness={fitness:.4f} ***")
             
             del result
             if torch.backends.mps.is_available():
@@ -127,7 +153,8 @@ class CMAOptimizer:
             
             return -fitness
             
-        except Exception as _:
+        except Exception as e:
+            self.logger.warning(f"Eval {self.evaluation_count} failed: {str(e)[:100]}")
             gc.collect()
             return 10.0
     
@@ -146,9 +173,14 @@ class CMAOptimizer:
         
         start_time = time.time()
         generation = 0
+        no_improvement_count = 0
+        last_best_fitness = -float('inf')
         
         while not es.stop():
             generation += 1
+            gen_start = time.time()
+            
+            self.logger.info(f"\n=== Generation {generation}/{self.generations} ===")
             
             solutions = es.ask()
             
@@ -158,6 +190,23 @@ class CMAOptimizer:
                 fitnesses.append(fitness)
             
             es.tell(solutions, fitnesses)
+            
+            gen_time = time.time() - gen_start
+            best_gen_fitness = -min(fitnesses)
+            self.logger.info(f"Generation {generation} complete: "
+                           f"best_fitness={best_gen_fitness:.4f} | "
+                           f"time={gen_time:.1f}s")
+            
+            # Early stopping check
+            if best_gen_fitness > last_best_fitness + 1e-4:
+                last_best_fitness = best_gen_fitness
+                no_improvement_count = 0
+            else:
+                no_improvement_count += 1
+                
+            if no_improvement_count >= 3:
+                self.logger.info(f"Early stopping: no improvement for {no_improvement_count} generations")
+                break
             
             self._save_results(output_dir, generation)
         
@@ -196,6 +245,12 @@ class CMAOptimizer:
             }, f, indent=2)
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s [%(levelname)s] %(message)s',
+        datefmt='%H:%M:%S'
+    )
+    
     parser = argparse.ArgumentParser()
     
     parser.add_argument('--assets', required=True)
@@ -209,7 +264,7 @@ def main():
     asset_files = [f.strip() for f in args.assets.split(',')]
     missing_files = [f for f in asset_files if not os.path.exists(f)]
     if missing_files:
-        print(f"Error: Asset files not found: {missing_files}")
+        logging.error(f"Asset files not found: {missing_files}")
         return 1
     
     
@@ -225,13 +280,18 @@ def main():
     )
     
     try:
-        optimizer.optimize(args.output)
+        results = optimizer.optimize(args.output)
+        logging.info(f"\n=== OPTIMIZATION COMPLETE ===")
+        logging.info(f"Best fitness: {results['best_fitness']:.4f}")
+        logging.info(f"Total evaluations: {results['total_evaluations']}")
+        logging.info(f"Total time: {results['total_time']:.1f}s")
+        logging.info(f"Results saved to: {args.output}")
         return 0
     except KeyboardInterrupt:
-        print("\nOptimization interrupted by user")
+        logging.warning("\nOptimization interrupted by user")
         return 1
     except Exception as e:
-        print(f"Optimization failed: {e}")
+        logging.error(f"Optimization failed: {e}")
         return 1
 
 if __name__ == '__main__':
