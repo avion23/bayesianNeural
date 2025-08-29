@@ -7,16 +7,12 @@ Handles argument parsing, logging setup, output management
 import argparse
 import os
 import sys
-import time
 from datetime import datetime
-from pathlib import Path
-from typing import List, Dict, Any
-import matplotlib.pyplot as plt
 
 from src.training import run_training, get_default_config, get_preset_config, validate_config, merge_configs
-from src.logging_utils import setup_logging
+from src.logging_utils import setup_logging, get_logger
 
-def parse_asset_files(assets_arg: str) -> List[str]:
+def parse_asset_files(assets_arg: str):
     """Parse and validate asset file arguments"""
     if not assets_arg:
         raise ValueError("No asset files specified")
@@ -29,7 +25,7 @@ def parse_asset_files(assets_arg: str) -> List[str]:
     
     return files
 
-def setup_output_dir(output_dir: str, experiment_name: str = None) -> str:
+def setup_output_dir(output_dir: str, experiment_name: str = None):
     """Setup output directory with timestamp"""
     if experiment_name:
         dir_name = f"{experiment_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -40,81 +36,31 @@ def setup_output_dir(output_dir: str, experiment_name: str = None) -> str:
     os.makedirs(full_path, exist_ok=True)
     return full_path
 
-def create_training_plots(result, output_dir: str):
-    """Create training plots from result"""
-    history = result.history
-    
-    if not history.get('train_loss'):
-        print("No training history to plot")
-        return
-    
-    num_rows = 2
-    fig, axes = plt.subplots(num_rows, 2, figsize=(16, 6 * num_rows))
-    epochs_range = range(1, len(history['train_loss']) + 1)
-    
-    # Loss plots
-    axes[0, 0].plot(epochs_range, history['train_loss'], label='Train Loss')
-    axes[0, 0].plot(epochs_range, history['val_loss'], label='Val Loss')
-    axes[0, 0].set_title('Total Loss')
-    axes[0, 0].legend()
-    axes[0, 0].grid(True)
-
-    # Correlation plots
-    axes[0, 1].plot(epochs_range, history['main_correlation'], label='Main Corr')
-    axes[0, 1].plot(epochs_range, history['vol_correlation'], label='Vol Corr')
-    axes[0, 1].plot(epochs_range, history['combined_fitness'], label='Fitness', lw=2)
-    axes[0, 1].set_title('Validation Correlations & Fitness')
-    axes[0, 1].axhline(0, color='k', linestyle='--', alpha=0.5)
-    axes[0, 1].legend()
-    axes[0, 1].grid(True)
-
-    # Precision plots
-    axes[1, 0].semilogy(epochs_range, history['main_precision'], label='Main Precision')
-    axes[1, 0].semilogy(epochs_range, history['vol_precision'], label='Vol Precision')
-    axes[1, 0].set_title('Learned Task Precisions')
-    axes[1, 0].legend()
-    axes[1, 0].grid(True)
-
-    # Beta schedule
-    axes[1, 1].plot(epochs_range, history['beta_values'], label='Beta Value')
-    axes[1, 1].set_title('Beta Annealing Schedule')
-    axes[1, 1].legend()
-    axes[1, 1].grid(True)
-    
-
-    plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, 'training_plots.png'), dpi=150, bbox_inches='tight')
-    plt.close()
-
 def print_training_summary(result, output_dir: str):
     """Print training summary"""
     summary = result.summary()
     
-    print(f"\n{'='*60}")
-    print(f"TRAINING COMPLETE")
-    print(f"{'='*60}")
-    print(f"Duration: {result.duration:.1f}s ({summary['epochs']} epochs)")
-    print(f"Output: {output_dir}")
-    print(f"")
-    print(f"Final Metrics:")
-    print(f"  Main Correlation: {result.final_metrics.main_correlation:.4f}")
-    print(f"  Vol Correlation:  {result.final_metrics.vol_correlation:.4f}")
-    print(f"  Combined Fitness: {result.final_metrics.combined_fitness:.4f}")
-    print(f"  Train Loss:       {result.final_metrics.train_loss:.4f}")
-    print(f"  Val Loss:         {result.final_metrics.val_loss:.4f}")
-    
-    
-    print(f"")
-    print(f"Best Performance:")
-    print(f"  Best Correlation: {summary['best_correlation']:.4f}")
-    print(f"  Best Fitness:     {summary['best_fitness']:.4f}")
-    print(f"{'='*60}")
+    metrics = {
+        'duration': f"{result.duration:.1f}s ({summary['epochs']} epochs)",
+        'output_dir': output_dir,
+        'final_metrics': {
+            'main_correlation': result.final_metrics.main_correlation,
+            'vol_correlation': result.final_metrics.vol_correlation,
+            'combined_fitness': result.final_metrics.combined_fitness,
+            'train_loss': result.final_metrics.train_loss,
+            'val_loss': result.final_metrics.val_loss
+        },
+        'best_performance': {
+            'best_correlation': summary['best_correlation'],
+            'best_fitness': summary['best_fitness']
+        }
+    }
+    return metrics
 
 def cmd_train(args):
     """Handle train command"""
     logger = setup_logging()
     
-    # Parse asset files
     try:
         asset_files = parse_asset_files(args.assets)
         logger.info(f"Training on assets: {asset_files}")
@@ -122,14 +68,12 @@ def cmd_train(args):
         logger.error(f"Asset file error: {e}")
         sys.exit(1)
     
-    # Build configuration
     if args.preset:
         config = get_preset_config(args.preset)
         logger.info(f"Using preset: {args.preset}")
     else:
         config = get_default_config()
     
-    # Override with CLI arguments
     cli_overrides = {}
     if args.epochs: cli_overrides['epochs'] = args.epochs
     if args.batch_size: cli_overrides['batch_size'] = args.batch_size
@@ -138,46 +82,64 @@ def cmd_train(args):
     
     config = merge_configs(config, cli_overrides)
     
-    # Validate configuration
     try:
         config = validate_config(config)
     except ValueError as e:
         logger.error(f"Configuration error: {e}")
         sys.exit(1)
     
-    # Setup output directory
     output_dir = setup_output_dir(args.output_dir, args.name)
     logger.info(f"Output directory: {output_dir}")
     
-    # Log configuration
     logger.info(f"Training configuration: epochs={config['epochs']}, "
                f"hidden_size={config['hidden_size']}")
     
-    # Run training
     try:
         result = run_training(config, asset_files, device=args.device)
         logger.info("Training completed successfully")
         
-        # Save results
         model_path = os.path.join(output_dir, 'model.pth')
         result.save(model_path)
         logger.info(f"Model saved: {model_path}")
         
-        # Create plots if requested
-        if not args.no_plots:
-            create_training_plots(result, output_dir)
-            logger.info("Training plots created")
+        # Plots generation removed
         
-        # Print summary
-        print_training_summary(result, output_dir)
+        metrics = print_training_summary(result, output_dir)
+        logger.info(f"Training metrics: {metrics}")
         
     except Exception as e:
         logger.error(f"Training failed: {e}")
         sys.exit(1)
 
 def cmd_optimize(args):
-    """Handle optimize command - placeholder for CMA-ES integration"""
-    sys.exit(1)
+    """Handle optimize command using CMA-ES"""
+    import subprocess
+    
+    logger = get_logger()
+    
+    cmd = [
+        'python', 'scripts/cma_optimize.py',
+        '--assets', args.assets
+    ]
+    
+    if hasattr(args, 'generations') and args.generations:
+        cmd.extend(['--generations', str(args.generations)])
+    if hasattr(args, 'population') and args.population:
+        cmd.extend(['--population', str(args.population)])
+    if hasattr(args, 'output_dir') and args.output_dir:
+        cmd.extend(['--output-dir', args.output_dir])
+    
+    try:
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        logger.info("Optimization completed successfully")
+        logger.debug(f"Optimization stdout: {result.stdout}")
+    except subprocess.CalledProcessError as e:
+        logger.error(f"Optimization failed: {e}")
+        logger.error(f"Stderr: {e.stderr}")
+        sys.exit(1)
+    except FileNotFoundError:
+        logger.error("CMA optimization script not found. Please check scripts/cma_optimize.py exists.")
+        sys.exit(1)
 
 def cmd_analyze(args):
     """Handle analyze command - placeholder"""
@@ -199,7 +161,6 @@ Examples:
     
     subparsers = parser.add_subparsers(dest='command', help='Commands')
     
-    # Train command
     train_parser = subparsers.add_parser('train', help='Run training')
     train_parser.add_argument('--assets', required=True, help='CSV files (comma-separated)')
     train_parser.add_argument('--preset', choices=['fast', 'research', 'cma_optimized'], 
@@ -211,10 +172,8 @@ Examples:
     train_parser.add_argument('--device', help='Device (mps/cpu/cuda)')
     train_parser.add_argument('--output-dir', default='results', help='Output directory')
     train_parser.add_argument('--name', help='Experiment name')
-    train_parser.add_argument('--no-plots', action='store_true', help='Skip plot generation')
     train_parser.set_defaults(func=cmd_train)
     
-    # Optimize command
     opt_parser = subparsers.add_parser('optimize', help='CMA-ES optimization')
     opt_parser.add_argument('--assets', required=True, help='CSV files (comma-separated)')
     opt_parser.add_argument('--generations', type=int, default=50, help='CMA-ES generations')
@@ -222,12 +181,10 @@ Examples:
     opt_parser.add_argument('--output-dir', default='results', help='Output directory')
     opt_parser.set_defaults(func=cmd_optimize)
     
-    # Analyze command  
     analyze_parser = subparsers.add_parser('analyze', help='Analyze results')
     analyze_parser.add_argument('results_dir', help='Results directory to analyze')
     analyze_parser.set_defaults(func=cmd_analyze)
     
-    # Parse and execute
     args = parser.parse_args()
     
     if not args.command:

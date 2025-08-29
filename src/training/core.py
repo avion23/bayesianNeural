@@ -1,6 +1,6 @@
-import time
 import torch
 import pandas as pd
+import numpy as np
 from torch.utils.data import DataLoader
 from typing import Dict, Any, List, Optional
 
@@ -133,10 +133,9 @@ def run_training(
     device: Optional[str] = None,
     preloaded_data: Optional[tuple] = None
 ) -> TrainingResult:
-    start_time = time.time()
+    import torch as torch_module
     
     config = validate_config(config)
-    import torch as torch_module
     
     if device is None:
         if torch_module.backends.mps.is_available():
@@ -200,6 +199,7 @@ def run_training(
 
         epoch_train_losses, epoch_train_vol_losses, epoch_main_prec, epoch_vol_prec = [], [], [], []
         for x_price, x_volume, target, vol_target in train_loader:
+            x_price, x_volume, target, vol_target = x_price.to(device), x_volume.to(device), target.to(device), vol_target.to(device)
             loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
                 model, optimizer, x_price, x_volume, target, vol_target,
                 len(train_loader.dataset), beta, scaler=scaler, vol_weight=config['vol_weight'],
@@ -217,8 +217,8 @@ def run_training(
             0.2 * val_metrics['vol_correlation']
         )
         
-        avg_train_loss = torch_module.stack(epoch_train_losses).mean().item()
-        avg_train_vol_loss = torch_module.stack(epoch_train_vol_losses).mean().item()
+        avg_train_loss = np.mean(epoch_train_losses)
+        avg_train_vol_loss = np.mean([x.item() if torch_module.is_tensor(x) else x for x in epoch_train_vol_losses])
         history['train_loss'].append(avg_train_loss)
         history['train_vol_loss'].append(avg_train_vol_loss)
         history['val_loss'].append(val_metrics['val_loss'])
@@ -272,7 +272,5 @@ def run_training(
     elif device == 'cuda' and torch_module.cuda.is_available():
         torch_module.cuda.empty_cache()
     __import__('gc').collect()
-    
-    result.duration = time.time() - start_time
     
     return result

@@ -32,13 +32,13 @@ class CMAOptimizer:
         self.logger.setLevel(logging.INFO)
         
         self.param_bounds = {
-            'learning_rate': (0.0005, 0.005),
+            'learning_rate': (0.0008, 0.004),
             'gamma': (0.994, 0.999),
             'horizon': (500, 2000),
-            'hidden_size': (64, 512),
-            'batch_size': (32, 256),
-            'vol_weight': (0.05, 0.5),
-            'prior_std': (0.3, 1.0),
+            'hidden_size': (200, 400),
+            'batch_size': (150, 256),
+            'vol_weight': (0.1, 0.5),
+            'prior_std': (0.3, 2.0),
         }
         
         self.param_names = list(self.param_bounds.keys())
@@ -107,8 +107,8 @@ class CMAOptimizer:
             if result is None or result.final_metrics is None:
                 raise ValueError("Training failed - no result returned")
             
-            # Linear fitness prioritizing main correlation
-            fitness = result.final_metrics.main_correlation + 0.15 * result.final_metrics.vol_correlation
+            # Proper fitness weighting: prioritize main task with auxiliary vol task
+            fitness = 0.8 * result.final_metrics.main_correlation + 0.2 * result.final_metrics.vol_correlation
             
             # Extract KL divergence and other metrics
             kl_div = getattr(result.final_metrics, 'kl_divergence', 'N/A')

@@ -1,25 +1,23 @@
 from typing import Dict, Any
 
 def get_default_config() -> Dict[str, Any]:
-    """Returns default training configuration"""
     return {
         'window_size': 256,
-        'batch_size': 256, 
-        'learning_rate': 0.0008,
+        'batch_size': 249,
+        'learning_rate': 0.0031,
         'epochs': 100,
-        'gamma': 0.9956,
-        'horizon': 824,
-        'hidden_size': 349,
+        'gamma': 0.9952,
+        'horizon': 1822,
+        'hidden_size': 347,
         'patience': 30,
         'beta_warmup_epochs': 20,
-        'vol_weight': 0.29,
-        'prior_std': 0.88,
+        'vol_weight': 0.491,
+        'prior_std': 1.0,
         'beta_schedule': 'linear',
         'min_epochs': 10
     }
 
 def get_preset_config(preset: str) -> Dict[str, Any]:
-    """Returns preset configurations"""
     base = get_default_config()
     
     presets = {
@@ -61,7 +59,6 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
     return config
 
 def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Validates and normalizes configuration"""
     required_keys = [
         'window_size', 'batch_size', 'learning_rate', 'epochs', 
         'gamma', 'horizon', 'hidden_size', 'vol_weight'
@@ -71,14 +68,12 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
         if key not in config:
             raise ValueError(f"Missing required config key: {key}")
     
-    # Normalize values
     config = config.copy()
     config['window_size'] = int(config['window_size'])
     config['batch_size'] = int(config['batch_size']) 
     config['epochs'] = int(config['epochs'])
     config['hidden_size'] = int(config['hidden_size'])
     
-    # Validation
     if config['epochs'] <= 0:
         raise ValueError("epochs must be positive")
     if config['batch_size'] <= 0:
@@ -91,7 +86,6 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return config
 
 def merge_configs(*configs: Dict[str, Any]) -> Dict[str, Any]:
-    """Merges multiple configurations, later ones override earlier ones"""
     result = {}
     for config in configs:
         result.update(config)
