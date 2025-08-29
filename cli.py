@@ -7,10 +7,13 @@ Handles argument parsing, logging setup, output management
 import argparse
 import os
 import sys
-from datetime import datetime
+import time
+import json
+from typing import List, Dict, Any
 
 from src.training import run_training, get_default_config, get_preset_config, validate_config, merge_configs
 from src.logging_utils import setup_logging, get_logger
+
 
 def parse_asset_files(assets_arg: str):
     """Parse and validate asset file arguments"""
@@ -102,9 +105,7 @@ def cmd_train(args):
         result.save(model_path)
         logger.info(f"Model saved: {model_path}")
         
-        # Plots generation removed
-        
-        metrics = print_training_summary(result, output_dir)
+                metrics = print_training_summary(result, output_dir)
         logger.info(f"Training metrics: {metrics}")
         
     except Exception as e:
@@ -112,34 +113,23 @@ def cmd_train(args):
         sys.exit(1)
 
 def cmd_optimize(args):
-    """Handle optimize command using CMA-ES"""
-    import subprocess
-    
-    logger = get_logger()
-    
-    cmd = [
-        'python', 'scripts/cma_optimize.py',
-        '--assets', args.assets
-    ]
-    
-    if hasattr(args, 'generations') and args.generations:
-        cmd.extend(['--generations', str(args.generations)])
-    if hasattr(args, 'population') and args.population:
-        cmd.extend(['--population', str(args.population)])
-    if hasattr(args, 'output_dir') and args.output_dir:
-        cmd.extend(['--output-dir', args.output_dir])
+    """Handle optimize command - call separate CMA optimization script"""
+    logger = setup_logging()
     
     try:
-        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        logger.info("Optimization completed successfully")
-        logger.debug(f"Optimization stdout: {result.stdout}")
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Optimization failed: {e}")
-        logger.error(f"Stderr: {e.stderr}")
+        asset_files = parse_asset_files(args.assets)
+    except (ValueError, FileNotFoundError) as e:
+        logger.error(f"Asset file error: {e}")
         sys.exit(1)
-    except FileNotFoundError:
-        logger.error("CMA optimization script not found. Please check scripts/cma_optimize.py exists.")
-        sys.exit(1)
+    
+    from scripts.cma_optimize import run_cma_optimization
+
+    result = run_cma_optimization(
+        asset_files=args.assets,
+        generations=args.generations,
+        population=args.population,
+        output_dir=args.output_dir
+    )
 
 def cmd_analyze(args):
     """Handle analyze command - placeholder"""

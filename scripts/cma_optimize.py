@@ -1,24 +1,21 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
+"""
+CMA-ES optimization for BNN hyperparameters
+Separated from CLI for clean separation of concerns
+"""
 
-import argparse
 import os
-import json
 import time
-import gc
-import logging
-from datetime import datetime
-from typing import List, Dict, Any, Tuple, Optional
+import json
+from typing import List, Dict, Any
+
 import cma
 import numpy as np
 import torch
 
-import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.training import run_training
+from src.training import run_training, get_default_config, validate_config, get_preset_config
 from src.training.core import load_asset_data
-from src.training.config import get_default_config, validate_config
 
 class CMAOptimizer:
     
@@ -28,8 +25,7 @@ class CMAOptimizer:
         self.generations = generations
         self.population = population
         
-        self.logger = logging.getLogger(__name__)
-        self.logger.setLevel(logging.INFO)
+        self.logger = print  # Use print directly instead of logger
         
         self.param_bounds = {
             'learning_rate': (0.0008, 0.004),
@@ -51,7 +47,6 @@ class CMAOptimizer:
         self.best_params = None
         self.results_log = []
         
-        # Allow GPU acceleration with stable numerical implementation
         self.device = None
         self.train_dataset = None
         self.val_dataset = None
@@ -107,10 +102,8 @@ class CMAOptimizer:
             if result is None or result.final_metrics is None:
                 raise ValueError("Training failed - no result returned")
             
-            # Proper fitness weighting: prioritize main task with auxiliary vol task
             fitness = 0.8 * result.final_metrics.main_correlation + 0.2 * result.final_metrics.vol_correlation
             
-            # Extract KL divergence and other metrics
             kl_div = getattr(result.final_metrics, 'kl_divergence', 'N/A')
             final_loss = getattr(result.final_metrics, 'loss', 'N/A')
             
@@ -126,11 +119,9 @@ class CMAOptimizer:
                 'duration': result.duration
             })
             
-            # Log current evaluation details
             self.logger.info(f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} | "
                            f"main_corr={result.final_metrics.main_correlation:.4f} | "
                            f"vol_corr={result.final_metrics.vol_correlation:.4f} | "
-                           f"kl_div={kl_div} | loss={final_loss} | "
                            f"lr={config['learning_rate']:.4f} | "
                            f"gamma={config['gamma']:.4f} | "
                            f"horizon={config['horizon']:4d} | "
@@ -145,11 +136,8 @@ class CMAOptimizer:
                 self.logger.info(f"*** NEW BEST: fitness={fitness:.4f} ***")
             
             del result
-            if torch.backends.mps.is_available():
-                torch.mps.empty_cache()
-            elif torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            gc.collect()
+            torch.cuda.empty_cache() if torch.cuda.is_available() else None
+            torch.mps.empty_cache() if torch.backends.mps.is_available() else None
             
             return -fitness
             
@@ -158,7 +146,24 @@ class CMAOptimizer:
             gc.collect()
             return 10.0
     
-    def optimize(self, output_dir: str = "results/cma_optimization"):
+    def run_cma_optimization(
+    asset_files: List[str], 
+    generations: int = 50, 
+    population: int = 20,
+    output_dir: str = "results/cma_optimization"
+):
+    """
+    Run CMA-ES optimization as a standalone function 
+    to support direct library call from CLI
+    """
+    optimizer = CMAOptimizer(
+        asset_files=asset_files,
+        generations=generations,
+        population=population
+    )
+    return optimizer.optimize(output_dir)
+
+def optimize(self, output_dir: str = "results/cma_optimization"):
         os.makedirs(output_dir, exist_ok=True)
         
         init_config = validate_config(self._params_to_config(self.x0))
@@ -197,7 +202,6 @@ class CMAOptimizer:
                            f"best_fitness={best_gen_fitness:.4f} | "
                            f"time={gen_time:.1f}s")
             
-            # Early stopping check
             if best_gen_fitness > last_best_fitness + 1e-4:
                 last_best_fitness = best_gen_fitness
                 no_improvement_count = 0
@@ -207,8 +211,6 @@ class CMAOptimizer:
             if no_improvement_count >= 3:
                 self.logger.info(f"Early stopping: no improvement for {no_improvement_count} generations")
                 break
-            
-            self._save_results(output_dir, generation)
         
         total_time = time.time() - start_time
         
@@ -229,70 +231,3 @@ class CMAOptimizer:
             json.dump(final_results, f, indent=2)
         
         return final_results
-    
-    def _save_results(self, output_dir: str, generation: int):
-        if not self.results_log:
-            return
-            
-        
-        log_file = os.path.join(output_dir, f'generation_{generation:03d}.json')
-        with open(log_file, 'w') as f:
-            json.dump({
-                'generation': generation,
-                'evaluations': len(self.results_log),
-                'best_fitness': self.best_fitness,
-                'results': self.results_log
-            }, f, indent=2)
-
-def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s [%(levelname)s] %(message)s',
-        datefmt='%H:%M:%S'
-    )
-    
-    parser = argparse.ArgumentParser()
-    
-    parser.add_argument('--assets', required=True)
-    parser.add_argument('--generations', type=int, default=50)
-    parser.add_argument('--population', type=int, default=20)
-    parser.add_argument('--output', default=None)
-    
-    args = parser.parse_args()
-    
-    
-    asset_files = [f.strip() for f in args.assets.split(',')]
-    missing_files = [f for f in asset_files if not os.path.exists(f)]
-    if missing_files:
-        logging.error(f"Asset files not found: {missing_files}")
-        return 1
-    
-    
-    if args.output is None:
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        args.output = f"results/cma_opt_{timestamp}"
-    
-    
-    optimizer = CMAOptimizer(
-        asset_files=asset_files,
-        generations=args.generations,
-        population=args.population
-    )
-    
-    try:
-        results = optimizer.optimize(args.output)
-        logging.info(f"\n=== OPTIMIZATION COMPLETE ===")
-        logging.info(f"Best fitness: {results['best_fitness']:.4f}")
-        logging.info(f"Total evaluations: {results['total_evaluations']}")
-        logging.info(f"Total time: {results['total_time']:.1f}s")
-        logging.info(f"Results saved to: {args.output}")
-        return 0
-    except KeyboardInterrupt:
-        logging.warning("\nOptimization interrupted by user")
-        return 1
-    except Exception as e:
-        logging.error(f"Optimization failed: {e}")
-        return 1
-
-if __name__ == '__main__':
-    exit(main())
