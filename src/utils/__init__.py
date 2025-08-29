@@ -7,12 +7,7 @@ from .general import (
     beta_schedule,
     sample_predictions,
     validate_data_schema,
-    crps_gaussian,
-    nlpd_gaussian,
-    coverage_probability,
-    pit_values,
     compute_metrics,
-    compute_uncertainty_metrics,
 )
 
 __all__ = [
@@ -24,10 +19,5 @@ __all__ = [
     "beta_schedule",
     "sample_predictions",
     "validate_data_schema",
-    "crps_gaussian",
-    "nlpd_gaussian",
-    "coverage_probability",
-    "pit_values",
     "compute_metrics",
-    "compute_uncertainty_metrics",
 ]

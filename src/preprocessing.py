@@ -29,20 +29,21 @@ class BitcoinPreprocessor:
         if n_samples <= 0:
             return np.array([])
         
-        targets = []
-        gamma_powers = np.array([self.gamma ** i for i in range(self.horizon)])[::-1]
+        # Fixed: Remove [::-1] reversal to properly discount future returns
+        gamma_powers = self.gamma ** np.arange(self.horizon)
         
-        for i in range(n_samples):
-            start_idx = window_size + i
-            end_idx = start_idx + self.horizon
-            future_returns = returns[start_idx:end_idx]
-            discounted_reward = np.sum(future_returns * gamma_powers)
-            targets.append(discounted_reward)
-        
-        return np.array(targets)
+        # Vectorized implementation for performance
+        future_returns_matrix = np.lib.stride_tricks.as_strided(
+            returns[window_size:],
+            shape=(n_samples, self.horizon),
+            strides=(returns.strides[0], returns.strides[0])
+        )
+        targets = np.dot(future_returns_matrix, gamma_powers)
+        return targets
     
     def compute_volatility_targets(self, returns: np.ndarray, window_size: int, vol_horizon: int = 60) -> np.ndarray:
         """Compute realized volatility over a specified horizon as auxiliary target"""
+        # Use same n_samples as main task to ensure alignment
         n_samples = int(len(returns) - window_size - self.horizon)
         if n_samples <= 0:
             return np.array([])
@@ -50,20 +51,17 @@ class BitcoinPreprocessor:
         if vol_horizon <= 0:
             return np.zeros(n_samples)
         
-        vol_targets = []
+        # Vectorized implementation that avoids boundary bias
+        future_vol_windows = np.lib.stride_tricks.as_strided(
+            returns[window_size:],
+            shape=(n_samples, vol_horizon),
+            strides=(returns.strides[0], returns.strides[0])
+        )
         
-        for i in range(n_samples):
-            start_idx = window_size + i
-            end_idx = min(start_idx + vol_horizon, len(returns))
-            
-            if end_idx - start_idx < vol_horizon:
-                vol_targets.append(0.0)
-            else:
-                vol_window = returns[start_idx:end_idx]
-                vol_std = np.std(vol_window)
-                vol_targets.append(vol_std)
+        # Calculate std dev across the correct axis
+        vol_targets = np.std(future_vol_windows, axis=1)
         
-        return np.array(vol_targets)
+        return vol_targets
     
     def fit_normalization_stats(self, data: pd.DataFrame, window_size: int) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
         if 'open' not in data.columns or 'volume' not in data.columns:

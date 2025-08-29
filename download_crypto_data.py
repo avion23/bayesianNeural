@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timedelta
 import time
 import os
+import argparse
 
 def download_binance_data(symbol, start_date="2018-01-01", end_date=None):
     """Download OHLCV data from Binance API"""
@@ -107,24 +108,38 @@ def get_symbol_info(symbol):
             return None
 
 def main():
-    # Check DOGE symbol availability
-    doge_symbol = "DOGEUSDT"
-    doge_info = get_symbol_info(doge_symbol)
+    parser = argparse.ArgumentParser(description="Download crypto data from Binance")
+    parser.add_argument("--symbol", default="DOGEUSDT", help="Trading symbol (default: DOGEUSDT)")
+    parser.add_argument("--output", default="data/raw", help="Output directory (default: data/raw)")
+    parser.add_argument("--start-date", default="2021-01-01", help="Start date (default: 2021-01-01)")
+    parser.add_argument("--end-date", help="End date (default: today)")
     
-    if doge_info and doge_info['status'] == 'TRADING':
-        doge_data = download_binance_data(doge_symbol, start_date="2021-01-01")
-        doge_formatted = format_for_training(doge_data, "DOGE")
+    args = parser.parse_args()
+    
+    symbol = args.symbol
+    output_dir = args.output
+    
+    os.makedirs(output_dir, exist_ok=True)
+    
+    symbol_info = get_symbol_info(symbol)
+    
+    if symbol_info and symbol_info['status'] == 'TRADING':
+        data = download_binance_data(symbol, start_date=args.start_date, end_date=args.end_date)
+        formatted = format_for_training(data, symbol.replace("USDT", "").replace("BTC", ""))
         
-        doge_output = "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/doge_training_data.csv"
-        doge_formatted.to_csv(doge_output, index=False)
+        output_file = os.path.join(output_dir, f"{symbol.lower()}_training_data.csv")
+        formatted.to_csv(output_file, index=False)
+        print(f"Data saved to: {output_file}")
     else:
-        # Try DOGEBTC if DOGEUSDT not available
-        doge_symbol = "DOGEBTC"
-        doge_data = download_binance_data(doge_symbol, start_date="2018-01-01")
-        doge_formatted = format_for_training(doge_data, "DOGE")
+        fallback_symbol = symbol.replace("USDT", "BTC") if "USDT" in symbol else symbol.replace("BTC", "USDT")
+        print(f"Symbol {symbol} not available, trying {fallback_symbol}")
         
-        doge_output = "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/doge_training_data.csv"
-        doge_formatted.to_csv(doge_output, index=False)
+        data = download_binance_data(fallback_symbol, start_date=args.start_date, end_date=args.end_date)
+        formatted = format_for_training(data, fallback_symbol.replace("USDT", "").replace("BTC", ""))
+        
+        output_file = os.path.join(output_dir, f"{fallback_symbol.lower()}_training_data.csv")
+        formatted.to_csv(output_file, index=False)
+        print(f"Data saved to: {output_file}")
 
 if __name__ == "__main__":
     main()

@@ -38,13 +38,15 @@ class VariationalLayer(nn.Module):
         b_var = bias_logvar.exp()
         prior_var = self.prior_var
         
+        # Use log-space arithmetic for numerical stability
+        # (prior_var / w_var).log() = prior_var.log() - weight_logvar
         w_kl = 0.5 * (
-            (prior_var / w_var).log() + 
+            prior_var.log() - weight_logvar +
             (w_var + self.weight_mu.pow(2)) / prior_var - 1
         ).sum()
         
         b_kl = 0.5 * (
-            (prior_var / b_var).log() + 
+            prior_var.log() - bias_logvar +
             (b_var + self.bias_mu.pow(2)) / prior_var - 1
         ).sum()
         

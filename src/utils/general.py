@@ -164,27 +164,9 @@ def validate_data_schema(data):
     if (data['volume'] < 0).any():
         raise ValueError("Volume contains negative values")
 
-def crps_gaussian(predictions, targets, variances):
-    import torch, math
-    std = torch.sqrt(variances + 1e-8)
-    normalized = (targets - predictions) / std
-    crps = std * (normalized * (2 * torch.distributions.Normal(0, 1).cdf(normalized) - 1) + 
-                  2 * torch.distributions.Normal(0, 1).log_prob(normalized).exp() - 1 / math.sqrt(math.pi))
-    return crps.mean().item()
 
-def nlpd_gaussian(predictions, targets, variances):
-    import torch, math
-    log_prob = -0.5 * (torch.log(2 * math.pi * variances + 1e-8) + (targets - predictions)**2 / (variances + 1e-8))
-    return -log_prob.mean().item()
 
-def coverage_probability(predictions, targets, intervals_lower, intervals_upper):
-    return torch.logical_and(targets >= intervals_lower, targets <= intervals_upper).float().mean().item()
 
-def pit_values(predictions, targets, variances):
-    import torch
-    std = torch.sqrt(variances + 1e-8)
-    normalized = (targets - predictions) / std
-    return torch.distributions.Normal(0, 1).cdf(normalized).cpu().numpy()
 
 def compute_metrics(predictions, targets, target_stats=None, include_uncertainty=False, predictions_dict=None):
     if isinstance(predictions, np.ndarray):
@@ -228,78 +210,6 @@ def compute_metrics(predictions, targets, target_stats=None, include_uncertainty
         'mae': mae
     }
     
-    if include_uncertainty and predictions_dict:
-        uncertainty_metrics = compute_uncertainty_metrics(predictions_dict, targets, target_stats)
-        result.update(uncertainty_metrics)
     
     return result
 
-def compute_uncertainty_metrics(predictions_dict, targets, target_stats=None):
-    import torch, numpy as np
-    
-    if isinstance(predictions_dict['mean'], np.ndarray):
-        predictions_dict = {k: torch.from_numpy(v) if isinstance(v, np.ndarray) else v for k, v in predictions_dict.items()}
-    if isinstance(targets, np.ndarray): targets = torch.from_numpy(targets)
-    
-    device = predictions_dict['mean'].device
-    targets = targets.to(device)
-    mean_pred = predictions_dict['mean']
-    total_var = predictions_dict['total_var']
-    
-    if target_stats:
-        target_mean, target_std = target_stats
-        if hasattr(target_mean, 'item'): target_mean, target_std = target_mean.item(), target_std.item()
-        mean_pred = mean_pred * target_std + target_mean
-        targets = targets * target_std + target_mean
-        total_var = total_var * (target_std ** 2)
-    
-    mae = torch.mean(torch.abs(targets - mean_pred)).item()
-    mse = torch.mean((targets - mean_pred) ** 2).item()
-    rmse = np.sqrt(mse)
-    
-    if torch.std(targets) > 1e-8 and torch.std(mean_pred) > 1e-8:
-        try:
-            correlation = np.corrcoef(mean_pred.cpu().numpy(), targets.cpu().numpy())[0,1]
-            correlation = 0.0 if np.isnan(correlation) else correlation
-        except Exception as e:
-            logging.warning(f"Correlation computation failed in uncertainty metrics: {e}")
-            correlation = 0.0
-    else:
-        correlation = 0.0
-    
-    crps = crps_gaussian(mean_pred, targets, total_var)
-    nlpd = nlpd_gaussian(mean_pred, targets, total_var)
-    
-    if target_stats:
-        intervals_95_lower = predictions_dict['pred_interval_95']['lower'] * target_std + target_mean
-        intervals_95_upper = predictions_dict['pred_interval_95']['upper'] * target_std + target_mean
-        intervals_80_lower = predictions_dict['pred_interval_80']['lower'] * target_std + target_mean
-        intervals_80_upper = predictions_dict['pred_interval_80']['upper'] * target_std + target_mean
-    else:
-        intervals_95_lower = predictions_dict['pred_interval_95']['lower']
-        intervals_95_upper = predictions_dict['pred_interval_95']['upper'] 
-        intervals_80_lower = predictions_dict['pred_interval_80']['lower']
-        intervals_80_upper = predictions_dict['pred_interval_80']['upper']
-    
-    coverage_95 = coverage_probability(mean_pred, targets, intervals_95_lower, intervals_95_upper)
-    coverage_80 = coverage_probability(mean_pred, targets, intervals_80_lower, intervals_80_upper)
-    pit = pit_values(mean_pred, targets, total_var)
-    
-    epistemic_var = predictions_dict['epistemic_var']
-    aleatoric_var = predictions_dict['aleatoric_var']
-    
-    if target_stats:
-        epistemic_var = epistemic_var * (target_std ** 2)
-        aleatoric_var = aleatoric_var * (target_std ** 2)
-    
-    epistemic_frac = (epistemic_var / (total_var + 1e-8)).mean().item()
-    aleatoric_frac = (aleatoric_var / (total_var + 1e-8)).mean().item()
-    
-    return {
-        'mae': mae, 'mse': mse, 'rmse': rmse, 'correlation': correlation,
-        'crps': crps, 'nlpd': nlpd, 'coverage_95': coverage_95, 'coverage_80': coverage_80, 'pit_values': pit,
-        'epistemic_fraction': epistemic_frac, 'aleatoric_fraction': aleatoric_frac,
-        'total_uncertainty': torch.mean(torch.sqrt(total_var + 1e-8)).item(),
-        'epistemic_uncertainty': torch.mean(torch.sqrt(epistemic_var + 1e-8)).item(),
-        'aleatoric_uncertainty': torch.mean(torch.sqrt(aleatoric_var + 1e-8)).item()
-    }

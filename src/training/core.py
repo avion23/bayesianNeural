@@ -6,13 +6,41 @@ from typing import Dict, Any, List, Optional
 
 from ..models import BNN
 from ..datasets import SinglePassDataset
-from ..trainer import batch_train_step
 from ..multitask_loss import MultiTaskLossWrapper
 from ..preprocessing import BitcoinPreprocessor
 from ..utils import beta_schedule, compute_loss
 
 from .results import TrainingResult, TrainingMetrics
 from .config import validate_config
+
+
+def _batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=None, dataset_size=1, beta=1.0, scaler=None, vol_weight=0.2, multitask_wrapper=None):
+    model.train()
+    optimizer.zero_grad()
+    outputs = model(x_price, x_volume)
+
+    main_nll, vol_loss, kl_div = compute_loss(outputs, target, vol_target, model.likelihood)
+
+    if multitask_wrapper is not None:
+        combined_nll, main_precision, vol_precision = multitask_wrapper(main_nll, vol_loss)
+    else:
+        combined_nll = main_nll + vol_weight * vol_loss
+        main_precision, vol_precision = 1.0, vol_weight
+
+    total_loss = combined_nll + beta * kl_div / dataset_size
+    
+    if scaler is not None:
+        scaler.scale(total_loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+    
+    return total_loss.item(), vol_loss.item(), main_precision, vol_precision
 
 
 class MultiAssetDataset(torch.utils.data.Dataset):
@@ -200,7 +228,7 @@ def run_training(
         epoch_train_losses, epoch_train_vol_losses, epoch_main_prec, epoch_vol_prec = [], [], [], []
         for x_price, x_volume, target, vol_target in train_loader:
             x_price, x_volume, target, vol_target = x_price.to(device), x_volume.to(device), target.to(device), vol_target.to(device)
-            loss_tensor, vol_loss_tensor, main_prec, vol_prec = batch_train_step(
+            loss_tensor, vol_loss_tensor, main_prec, vol_prec = _batch_train_step(
                 model, optimizer, x_price, x_volume, target, vol_target,
                 len(train_loader.dataset), beta, scaler=scaler, vol_weight=config['vol_weight'],
                 multitask_wrapper=multitask_wrapper
