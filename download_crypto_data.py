@@ -129,17 +129,15 @@ def main():
         
         output_file = os.path.join(output_dir, f"{symbol.lower()}_training_data.csv")
         formatted.to_csv(output_file, index=False)
-        print(f"Data saved to: {output_file}")
+        formatted.to_csv(output_file, index=False)
     else:
         fallback_symbol = symbol.replace("USDT", "BTC") if "USDT" in symbol else symbol.replace("BTC", "USDT")
-        print(f"Symbol {symbol} not available, trying {fallback_symbol}")
         
         data = download_binance_data(fallback_symbol, start_date=args.start_date, end_date=args.end_date)
         formatted = format_for_training(data, fallback_symbol.replace("USDT", "").replace("BTC", ""))
         
         output_file = os.path.join(output_dir, f"{fallback_symbol.lower()}_training_data.csv")
         formatted.to_csv(output_file, index=False)
-        print(f"Data saved to: {output_file}")
 
 if __name__ == "__main__":
     main()

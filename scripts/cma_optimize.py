@@ -5,14 +5,18 @@ Separated from CLI for clean separation of concerns
 """
 
 import os
+import sys
 import time
 import json
+import gc
 from typing import List, Dict, Any
 
 import cma
 import numpy as np
 import torch
 
+# Add parent directory to path for direct script execution
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.training import run_training, get_default_config, validate_config, get_preset_config
 from src.training.core import load_asset_data
@@ -25,7 +29,9 @@ class CMAOptimizer:
         self.generations = generations
         self.population = population
         
-        self.logger = print  # Use print directly instead of logger
+        import logging
+        self.logger = logging.getLogger(__name__)
+        logging.basicConfig(level=logging.INFO, format='%(message)s')
         
         self.param_bounds = {
             'learning_rate': (0.0008, 0.004),
@@ -146,24 +152,7 @@ class CMAOptimizer:
             gc.collect()
             return 10.0
     
-    def run_cma_optimization(
-    asset_files: List[str], 
-    generations: int = 50, 
-    population: int = 20,
-    output_dir: str = "results/cma_optimization"
-):
-    """
-    Run CMA-ES optimization as a standalone function 
-    to support direct library call from CLI
-    """
-    optimizer = CMAOptimizer(
-        asset_files=asset_files,
-        generations=generations,
-        population=population
-    )
-    return optimizer.optimize(output_dir)
-
-def optimize(self, output_dir: str = "results/cma_optimization"):
+    def optimize(self, output_dir: str = "results/cma_optimization"):
         os.makedirs(output_dir, exist_ok=True)
         
         init_config = validate_config(self._params_to_config(self.x0))
@@ -231,3 +220,49 @@ def optimize(self, output_dir: str = "results/cma_optimization"):
             json.dump(final_results, f, indent=2)
         
         return final_results
+
+
+def run_cma_optimization(
+    asset_files: List[str], 
+    generations: int = 50, 
+    population: int = 20,
+    output_dir: str = "results/cma_optimization"
+):
+    """
+    Run CMA-ES optimization as a standalone function 
+    to support direct library call from CLI
+    """
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    full_output_dir = f"{output_dir}_{timestamp}" if not output_dir.endswith(timestamp) else output_dir
+    
+    optimizer = CMAOptimizer(
+        asset_files=asset_files,
+        generations=generations,
+        population=population
+    )
+    return optimizer.optimize(full_output_dir)
+
+
+def main():
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="CMA-ES optimization for BNN hyperparameters")
+    parser.add_argument("--assets", required=True, help="Comma-separated asset file paths")
+    parser.add_argument("--generations", type=int, default=50, help="Number of generations (default: 50)")
+    parser.add_argument("--population", type=int, default=20, help="Population size (default: 20)")
+    parser.add_argument("--output-dir", default="results/cma_optimization", help="Output directory")
+    
+    args = parser.parse_args()
+    
+    asset_files = [f.strip() for f in args.assets.split(',')]
+    
+    result = run_cma_optimization(
+        asset_files=asset_files,
+        generations=args.generations,
+        population=args.population,
+        output_dir=args.output_dir
+    )
+
+
+if __name__ == "__main__":
+    main()
