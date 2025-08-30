@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import json
+from datetime import datetime
 from typing import List, Dict, Any
 
 from src.training import run_training, get_default_config, get_preset_config, validate_config, merge_configs
@@ -105,7 +106,7 @@ def cmd_train(args):
         result.save(model_path)
         logger.info(f"Model saved: {model_path}")
         
-                metrics = print_training_summary(result, output_dir)
+        metrics = print_training_summary(result, output_dir)
         logger.info(f"Training metrics: {metrics}")
         
     except Exception as e:
@@ -113,23 +114,34 @@ def cmd_train(args):
         sys.exit(1)
 
 def cmd_optimize(args):
-    """Handle optimize command - call separate CMA optimization script"""
+    """Handle optimize command - call CMA optimization library function"""
     logger = setup_logging()
     
     try:
         asset_files = parse_asset_files(args.assets)
+        logger.info(f"Starting CMA-ES optimization with assets: {asset_files}")
     except (ValueError, FileNotFoundError) as e:
         logger.error(f"Asset file error: {e}")
         sys.exit(1)
     
     from scripts.cma_optimize import run_cma_optimization
 
-    result = run_cma_optimization(
-        asset_files=args.assets,
-        generations=args.generations,
-        population=args.population,
-        output_dir=args.output_dir
-    )
+    try:
+        result = run_cma_optimization(
+            asset_files=asset_files,
+            generations=args.generations,
+            population=args.population,
+            output_dir=args.output_dir
+        )
+        
+        logger.info("CMA-ES optimization completed successfully")
+        logger.info(f"Best fitness: {result['best_fitness']:.4f}")
+        logger.info(f"Total evaluations: {result['total_evaluations']}")
+        logger.info(f"Results saved to: {args.output_dir}")
+        
+    except Exception as e:
+        logger.error(f"Optimization failed: {e}")
+        sys.exit(1)
 
 def cmd_analyze(args):
     """Handle analyze command - placeholder"""

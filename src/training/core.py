@@ -1,7 +1,7 @@
 import torch
 import pandas as pd
 import numpy as np
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, ConcatDataset
 from typing import Dict, Any, List, Optional
 
 from ..models import BNN
@@ -45,7 +45,7 @@ def _batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=No
 
 class MultiAssetDataset(torch.utils.data.Dataset):
     def __init__(self, asset_data, window, stride=1):
-        self.samples = []
+        datasets = []
         self.asset_stats = {}
         
         for asset, (data, _, preprocessor) in asset_data.items():
@@ -65,15 +65,15 @@ class MultiAssetDataset(torch.utils.data.Dataset):
                 'target_stats': preprocessor.target_stats, 
                 'vol_stats': getattr(preprocessor, 'volatility_stats', None)
             }
-            
-            for i in range(len(ds)):
-                self.samples.append(ds[i])
+            datasets.append(ds)
+        
+        self.dataset = ConcatDataset(datasets) if datasets else torch.utils.data.Dataset()
 
     def __len__(self):
-        return len(self.samples)
+        return len(self.dataset)
 
     def __getitem__(self, idx):
-        return self.samples[idx]
+        return self.dataset[idx]
 
 
 def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
