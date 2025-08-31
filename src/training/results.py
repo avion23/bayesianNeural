@@ -51,7 +51,7 @@ class TrainingResult:
         """Save complete training result"""
         checkpoint = {
             'model_state_dict': self.model.state_dict(),
-            'multitask_wrapper_state_dict': self.multitask_wrapper.state_dict(),
+            'multitask_wrapper_state_dict': self.multitask_wrapper.state_dict() if self.multitask_wrapper else None,
             'config': self.config,
             'final_metrics': self.final_metrics.to_dict(),
             'asset_stats': self.asset_stats,
@@ -63,7 +63,6 @@ class TrainingResult:
             'feature_sizes': [self.config['hidden_size'] * 2, self.config['hidden_size']],
             'bnn_sizes': [self.config['hidden_size'], 3],
             'use_student_t': True,
-            'predict_volatility': True,
             'gamma': self.config['gamma'],
             'horizon': self.config['horizon'],
         }
@@ -97,7 +96,7 @@ class TrainingResult:
             'epochs': len(self.history.get('train_loss', [])),
             'final_metrics': self.final_metrics.to_dict(),
             'best_correlation': max(self.history.get('main_correlation', [0])),
-            'best_fitness': max(self.history.get('combined_fitness', [0])),
+            'best_fitness': max(self.history.get('main_correlation', [0])),
             'config_summary': {
                 'preset': self.config.get('preset', 'custom'),
                 'epochs': self.config['epochs'],

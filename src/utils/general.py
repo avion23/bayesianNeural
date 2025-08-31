@@ -56,11 +56,7 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", **kwar
     else:
         raise ValueError(f"Unknown likelihood: {likelihood}")
 
-    vol_loss = torch.tensor(0.0, device=pred_mean.device)
-    if vol_target is not None and "volatility" in outputs:
-        vol_loss = torch.nn.functional.mse_loss(outputs["volatility"], vol_target)
-
-    return main_loss, vol_loss, kl_div
+    return main_loss, torch.tensor(0.0, device=pred_mean.device), kl_div
 
 def log_config(config, log_file='progress.json'):
     try:

@@ -3,16 +3,15 @@ from typing import Dict, Any
 def get_default_config() -> Dict[str, Any]:
     return {
         'window_size': 256,
-        'batch_size': 249,
-        'learning_rate': 0.0031,
+        'batch_size': 222,
+        'learning_rate': 0.0027,
         'epochs': 100,
-        'gamma': 0.9952,
-        'horizon': 1822,
-        'hidden_size': 347,
+        'gamma': 0.9949,
+        'horizon': 1380,
+        'hidden_size': 369,
         'patience': 30,
         'beta_warmup_epochs': 20,
-        'vol_weight': 0.491,
-        'prior_std': 1.0,
+        'prior_std': 0.823,
         'beta_schedule': 'linear',
         'min_epochs': 10
     }
@@ -45,7 +44,6 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'horizon': 992,
             'patience': 75,
             'beta_warmup_epochs': 100,
-            'vol_weight': 0.15275435149669647,
             'prior_std': 0.9929341673851013,
             'beta_schedule': 'cosine'
         }
@@ -61,7 +59,7 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
 def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     required_keys = [
         'window_size', 'batch_size', 'learning_rate', 'epochs', 
-        'gamma', 'horizon', 'hidden_size', 'vol_weight'
+        'gamma', 'horizon', 'hidden_size'
     ]
     
     for key in required_keys:
@@ -80,8 +78,6 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("batch_size must be positive")
     if not 0 < config['gamma'] < 1:
         raise ValueError("gamma must be between 0 and 1")
-    if config['vol_weight'] < 0:
-        raise ValueError("vol_weight must be non-negative")
         
     return config
 

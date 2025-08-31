@@ -39,7 +39,6 @@ class CMAOptimizer:
             'horizon': (500, 2000),
             'hidden_size': (200, 400),
             'batch_size': (150, 256),
-            'vol_weight': (0.1, 0.5),
             'prior_std': (0.3, 2.0),
         }
         
@@ -108,7 +107,7 @@ class CMAOptimizer:
             if result is None or result.final_metrics is None:
                 raise ValueError("Training failed - no result returned")
             
-            fitness = 0.8 * result.final_metrics.main_correlation + 0.2 * result.final_metrics.vol_correlation
+            fitness = result.final_metrics.main_correlation
             
             kl_div = getattr(result.final_metrics, 'kl_divergence', 'N/A')
             final_loss = getattr(result.final_metrics, 'loss', 'N/A')
@@ -119,7 +118,6 @@ class CMAOptimizer:
                 'config': config,
                 'fitness': fitness,
                 'main_correlation': result.final_metrics.main_correlation,
-                'vol_correlation': result.final_metrics.vol_correlation,
                 'kl_divergence': kl_div,
                 'final_loss': final_loss,
                 'duration': result.duration
@@ -127,13 +125,11 @@ class CMAOptimizer:
             
             self.logger.info(f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} | "
                            f"main_corr={result.final_metrics.main_correlation:.4f} | "
-                           f"vol_corr={result.final_metrics.vol_correlation:.4f} | "
                            f"lr={config['learning_rate']:.4f} | "
                            f"gamma={config['gamma']:.4f} | "
                            f"horizon={config['horizon']:4d} | "
                            f"hidden={config['hidden_size']:3d} | "
                            f"batch={config['batch_size']:3d} | "
-                           f"vol_w={config['vol_weight']:.3f} | "
                            f"prior={config['prior_std']:.3f}")
             
             if fitness > self.best_fitness:

@@ -53,12 +53,12 @@ class VariationalLayer(nn.Module):
         return w_kl + b_kl
 
 class BNN(nn.Module):
-    def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, likelihood="gaussian", predict_volatility=True):
+    def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, likelihood="gaussian"):
         super().__init__()
         if bnn_sizes is None:
             bnn_sizes = [512, 256, 2 if likelihood == "gaussian" else 3 if likelihood == "student-t" else 1]
 
-        self.window_size, self.likelihood, self.predict_volatility = window_size, likelihood, predict_volatility
+        self.window_size, self.likelihood = window_size, likelihood
         
         self.price_proj = nn.Linear(window_size, 512)
         self.volume_proj = nn.Linear(window_size, 512)
@@ -80,12 +80,6 @@ class BNN(nn.Module):
             [VariationalLayer(512 if i==0 else bnn_sizes[i-1], out, prior_std)
              for i, out in enumerate(bnn_sizes)]
         )
-        if predict_volatility:
-            vol_sizes = [256, 128, 1]
-            self.vol_bnn_layers = nn.ModuleList(
-                [VariationalLayer(512 if i==0 else vol_sizes[i-1], out, prior_std)
-                 for i, out in enumerate(vol_sizes)]
-            )
     
     def forward(self, x_price, x_volume, sample=True):
         if x_price.shape[1] != self.window_size or x_volume.shape[1] != self.window_size:
@@ -104,18 +98,7 @@ class BNN(nn.Module):
             if i < len(self.main_bnn_layers) - 1:
                 main_h = F.leaky_relu(main_h, negative_slope=0.01)
         
-        vol_pred = None
-        vol_kl = 0.0
-        if self.predict_volatility:
-            vol_h = h
-            for i, layer in enumerate(self.vol_bnn_layers):
-                vol_h, kl = layer(vol_h, sample=sample)
-                vol_kl += kl
-                if i < len(self.vol_bnn_layers) - 1:
-                    vol_h = F.leaky_relu(vol_h, negative_slope=0.01)
-            vol_pred = vol_h.squeeze(-1)
-        
-        result = {"kl": main_kl + vol_kl}
+        result = {"kl": main_kl}
         
         if self.likelihood == "student-t":
             if main_h.shape[-1] != 3:
@@ -133,9 +116,6 @@ class BNN(nn.Module):
             result.update({"mean": mean.squeeze(-1), "log_var": log_var.squeeze(-1)})
         else:
             result["mean"] = main_h.squeeze(-1)
-        
-        if self.predict_volatility:
-            result["volatility"] = vol_pred
             
         return result
     
