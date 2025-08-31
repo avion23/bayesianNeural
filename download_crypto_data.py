@@ -128,7 +128,6 @@ def main():
         
         output_file = os.path.join(output_dir, f"{symbol.lower()}_training_data.csv")
         formatted.to_csv(output_file, index=False)
-        formatted.to_csv(output_file, index=False)
     else:
         fallback_symbol = symbol.replace("USDT", "BTC") if "USDT" in symbol else symbol.replace("BTC", "USDT")
         

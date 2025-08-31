@@ -129,8 +129,7 @@ class BitcoinPreprocessor:
     
     def preprocess_for_inference(self, prices: np.ndarray, 
                                 window_size: int, 
-                                input_stats: Tuple[float, float, float, float],
-                                volumes: Optional[np.ndarray] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+                                input_stats: Tuple[float, float, float, float]) -> Tuple[torch.Tensor, torch.Tensor]:
         returns = self.compute_log_returns(prices)
         input_vols = self.compute_input_volatility(returns)
         

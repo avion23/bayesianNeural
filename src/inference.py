@@ -62,7 +62,7 @@ class BNNInference:
         input_stats = (price_stats[0], price_stats[1], volatility_stats[0], volatility_stats[1]) 
         
         x_price, x_volatility = preprocessor.preprocess_for_inference(
-            price_data, self.model.window_size, input_stats, volatility_data
+            price_data, self.model.window_size, input_stats
         )
         
         return x_price.to(self.device), x_volatility.to(self.device)
