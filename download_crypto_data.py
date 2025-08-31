@@ -2,8 +2,7 @@
 
 import pandas as pd
 import requests
-import json
-from datetime import datetime, timedelta
+from datetime import datetime
 import time
 import os
 import argparse

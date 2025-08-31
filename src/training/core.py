@@ -7,20 +7,20 @@ from typing import Dict, Any, List, Optional
 from ..models import BNN
 from ..datasets import SinglePassDataset
 from ..preprocessing import BitcoinPreprocessor
-from ..utils import beta_schedule, compute_loss
+from ..utils import beta_schedule, compute_loss, compute_metrics
 
 from .results import TrainingResult, TrainingMetrics
 from .config import validate_config
 
 
-def _batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=None, dataset_size=1, beta=1.0, scaler=None):
+def _batch_train_step(model, optimizer, x_price, x_volatility, target, dataset_size, beta, scaler=None):
     model.train()
     optimizer.zero_grad()
-    outputs = model(x_price, x_volume)
-
-    main_nll, vol_loss, kl_div = compute_loss(outputs, target, vol_target, model.likelihood)
     
-    total_loss = main_nll + beta * kl_div / dataset_size
+    with torch.autocast(device_type=x_price.device.type, enabled=(scaler is not None)): 
+        outputs = model(x_price, x_volatility)
+        main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
+        total_loss = main_loss + beta * kl_div / dataset_size
     
     if scaler is not None:
         scaler.scale(total_loss).backward()
@@ -37,12 +37,12 @@ def _batch_train_step(model, optimizer, x_price, x_volume, target, vol_target=No
 
 
 class MultiAssetDataset(torch.utils.data.Dataset):
-    def __init__(self, asset_data, window, stride=1):
+    def __init__(self, asset_data, window, stride=1, config: Optional[Dict[str, Any]] = None):
         datasets = []
         self.asset_stats = {}
         
         for asset, (data, _, preprocessor) in asset_data.items():
-            if data is None or len(data) < window + preprocessor.horizon + 100:
+            if data is None:
                 continue
             
             ds = SinglePassDataset(
@@ -51,14 +51,18 @@ class MultiAssetDataset(torch.utils.data.Dataset):
                 horizon=preprocessor.horizon,
                 preprocessor=preprocessor,
                 input_stats=preprocessor.input_stats,
-                target_stats=preprocessor.target_stats
+                target_stats=preprocessor.target_stats,
+                config=config
             )
-            self.asset_stats[asset] = {
-                'input_stats': preprocessor.input_stats, 
-                'target_stats': preprocessor.target_stats, 
-                'vol_stats': getattr(preprocessor, 'volatility_stats', None)
+            self_asset_stats = {
+                'input_stats': ds.input_stats, 
+                'target_stats': (ds.target_median, ds.target_iqr),
             }
-            datasets.append(ds)
+            if len(ds) > 0:
+                self.asset_stats[asset] = self_asset_stats
+                datasets.append(ds)
+            else:
+                print(f"Warning: Asset {asset} has no valid samples after preprocessing for window={window}, horizon={preprocessor.horizon}, vol_window={preprocessor.volatility_window}. Skipping.")
         
         self.dataset = ConcatDataset(datasets) if datasets else torch.utils.data.Dataset()
 
@@ -83,20 +87,24 @@ def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
         gap = config['horizon'] + config['window_size'] + 100
         train_df, val_df = df.iloc[:split_point-gap], df.iloc[split_point:]
         
-        preprocessor = BitcoinPreprocessor(gamma=config['gamma'], horizon=config['horizon'])
+        preprocessor = BitcoinPreprocessor(
+            gamma=config['gamma'], 
+            horizon=config['horizon'], 
+            volatility_window=config.get('volatility_window', 60)
+        )
         preprocessor.preprocess_for_training(train_df, config['window_size'], fit_stats=True)
         asset_splits[asset_name] = (train_df, val_df, preprocessor)
 
     train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
     val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
     
-    train_dataset = MultiAssetDataset(train_data, config['window_size'], stride=8)
-    val_dataset = MultiAssetDataset(val_data, config['window_size'], stride=25)
+    train_dataset = MultiAssetDataset(train_data, config['window_size'], stride=8, config=config)
+    val_dataset = MultiAssetDataset(val_data, config['window_size'], stride=25, config=config)
     
     return train_dataset, val_dataset
 
 
-def evaluate_model(model, loader, beta, device):
+def evaluate_model(model, loader, device):
     model.eval()
     
     losses = []
@@ -104,11 +112,11 @@ def evaluate_model(model, loader, beta, device):
     actuals_main = []
     
     with torch.no_grad():
-        for x_price, x_volume, target, vol_target in loader:
-            x_price, x_volume, target, vol_target = x_price.to(device), x_volume.to(device), target.to(device), vol_target.to(device)
+        for x_price, x_volatility, target in loader:
+            x_price, x_volatility, target = x_price.to(device), x_volatility.to(device), target.to(device)
             
-            outputs = model(x_price, x_volume)
-            main_loss, vol_loss, kl_div = compute_loss(outputs, target, vol_target, model.likelihood)
+            outputs = model(x_price, x_volatility)
+            main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
             
             losses.append(main_loss)
             predictions_main.append(outputs["mean"])
@@ -117,22 +125,11 @@ def evaluate_model(model, loader, beta, device):
     predictions_main = torch.cat(predictions_main)
     actuals_main = torch.cat(actuals_main)
     
-    def torch_corrcoef(x, y):
-        if len(x) <= 1:
-            return 0.0
-        x_mean = x.mean()
-        y_mean = y.mean()
-        x_centered = x - x_mean
-        y_centered = y - y_mean
-        numerator = (x_centered * y_centered).sum()
-        denominator = (x_centered.square().sum() * y_centered.square().sum()).sqrt()
-        return (numerator / (denominator + 1e-8)).item()
-    
-    main_corr = torch_corrcoef(predictions_main, actuals_main)
+    val_metrics_dict = compute_metrics(predictions_main, actuals_main)
     
     return {
         'val_loss': torch.stack(losses).mean().item(),
-        'main_correlation': np.nan_to_num(main_corr),
+        'main_correlation': np.nan_to_num(val_metrics_dict['correlation']),
     }
 
 
@@ -142,8 +139,10 @@ def run_training(
     device: Optional[str] = None,
     preloaded_data: Optional[tuple] = None
 ) -> TrainingResult:
+    import time
     import torch as torch_module
-    
+
+    config['likelihood'] = config.get('likelihood', 'gaussian')
     config = validate_config(config)
     
     if device is None:
@@ -165,19 +164,26 @@ def run_training(
     train_loader = DataLoader(
         train_dataset,
         batch_size=config['batch_size'],
-        shuffle=True
+        shuffle=True,
+        num_workers=2 if device == 'cpu' else 4,
+        pin_memory=device == 'cuda',
+        persistent_workers=True,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=config['batch_size'],
-        shuffle=False
+        shuffle=False,
+        num_workers=2 if device == 'cpu' else 4,
+        pin_memory=device == 'cuda',
+        persistent_workers=True,
     )
     
     model = BNN(
         window_size=config['window_size'],
-        bnn_sizes=[config['hidden_size'], config['hidden_size']//2, 3],
-        likelihood="student-t", 
-        prior_std=config['prior_std']
+        bnn_sizes=[config['hidden_size'], config['hidden_size']//2, 
+                   (2 if config['likelihood'] == 'gaussian' else 1)],
+        prior_std=config['prior_std'],
+        likelihood=config['likelihood']
     ).to(device)
     
     optimizer = torch_module.optim.AdamW(
@@ -191,6 +197,7 @@ def run_training(
     
     best_fitness = -float('inf')
     plateau_counter = 0
+    start_time = time.time()
 
     for epoch in range(config['epochs']):
         model.train()
@@ -202,15 +209,15 @@ def run_training(
         )
 
         epoch_train_losses = []
-        for x_price, x_volume, target, vol_target in train_loader:
-            x_price, x_volume, target, vol_target = x_price.to(device), x_volume.to(device), target.to(device), vol_target.to(device)
+        for x_price, x_volatility, target in train_loader:
+            x_price, x_volatility, target = x_price.to(device), x_volatility.to(device), target.to(device)
             loss_tensor = _batch_train_step(
-                model, optimizer, x_price, x_volume, target, vol_target,
+                model, optimizer, x_price, x_volatility, target,
                 len(train_loader.dataset), beta, scaler=scaler
             )
             epoch_train_losses.append(loss_tensor)
 
-        val_metrics = evaluate_model(model, val_loader, beta, device)
+        val_metrics = evaluate_model(model, val_loader, device)
 
         main_correlation = val_metrics['main_correlation']
         
@@ -236,15 +243,9 @@ def run_training(
     final_metrics = TrainingMetrics(
         train_loss=history['train_loss'][-1] if history['train_loss'] else 0.0,
         val_loss=history['val_loss'][-1] if history['val_loss'] else 0.0,
-        train_vol_loss=0.0,
-        val_vol_loss=0.0,
         main_correlation=history['main_correlation'][-1] if history['main_correlation'] else 0.0,
-        vol_correlation=0.0,
         combined_fitness=history['main_correlation'][-1] if history['main_correlation'] else 0.0,
-        main_precision=1.0,
-        vol_precision=0.0,
         kl_divergence=history['beta_values'][-1] if history['beta_values'] else 0.0,
-        loss=history['train_loss'][-1] if history['train_loss'] else 0.0
     )
 
     result = TrainingResult(
@@ -253,10 +254,11 @@ def run_training(
         config=config,
         history=history,
         final_metrics=final_metrics,
-        asset_stats=asset_stats
+        asset_stats=asset_stats,
+        duration = time.time() - start_time
     )
     
-    del model, train_loader, val_loader
+    del train_loader, val_loader
     if device == 'mps' and torch_module.backends.mps.is_available():
         torch_module.mps.empty_cache()
     elif device == 'cuda' and torch_module.cuda.is_available():

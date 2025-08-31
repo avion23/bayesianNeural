@@ -1,7 +1,6 @@
 import json
 import logging
 import sys
-from types import SimpleNamespace
 
 LOGGER_NAME = "bnn_trader"
 LOG_FILE_JSON = "bnn_trader_batch_logs.jsonl"

@@ -1,7 +1,7 @@
 import json
 import time
 import torch
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 from dataclasses import dataclass, asdict
 
 @dataclass
@@ -9,15 +9,9 @@ class TrainingMetrics:
     """Training metrics container"""
     train_loss: float
     val_loss: float
-    train_vol_loss: float
-    val_vol_loss: float
     main_correlation: float
-    vol_correlation: float
     combined_fitness: float
-    main_precision: float
-    vol_precision: float
     kl_divergence: float = 0.0
-    loss: float = 0.0
     
     def to_dict(self) -> Dict[str, float]:
         return asdict(self)
@@ -27,7 +21,7 @@ class TrainingResult:
     
     def __init__(self, model, multitask_wrapper, config: Dict[str, Any], 
                  history: Dict[str, list], final_metrics: TrainingMetrics,
-                 asset_stats: Dict[str, Any]):
+                 asset_stats: Dict[str, Any], duration: float = 0.0):
         self.model = model
         self.multitask_wrapper = multitask_wrapper
         self.config = config
@@ -35,7 +29,7 @@ class TrainingResult:
         self.final_metrics = final_metrics
         self.asset_stats = asset_stats
         self.timestamp = time.time()
-        self.duration = 0  # Set by training function
+        self.duration = duration
         
     @property
     def fitness(self) -> float:
@@ -51,20 +45,22 @@ class TrainingResult:
         """Save complete training result"""
         checkpoint = {
             'model_state_dict': self.model.state_dict(),
-            'multitask_wrapper_state_dict': self.multitask_wrapper.state_dict() if self.multitask_wrapper else None,
+            'multitask_wrapper_state_dict': None,
             'config': self.config,
             'final_metrics': self.final_metrics.to_dict(),
             'asset_stats': self.asset_stats,
             'timestamp': self.timestamp,
             'duration': self.duration,
             
-            # Model architecture info
+            # Model architecture info (updated for new BNN init)
             'window_size': self.config['window_size'],
-            'feature_sizes': [self.config['hidden_size'] * 2, self.config['hidden_size']],
-            'bnn_sizes': [self.config['hidden_size'], 3],
-            'use_student_t': True,
+            'bnn_sizes': [self.config['hidden_size'], self.config['hidden_size']//2, 
+                          (2 if self.config['likelihood'] == 'gaussian' else 1)],
+            'likelihood': self.config['likelihood'],
+            'prior_std': self.config['prior_std'],
             'gamma': self.config['gamma'],
             'horizon': self.config['horizon'],
+            'volatility_window': self.config.get('volatility_window', 60),
         }
         
         torch.save(checkpoint, path)
@@ -101,5 +97,7 @@ class TrainingResult:
                 'preset': self.config.get('preset', 'custom'),
                 'epochs': self.config['epochs'],
                 'hidden_size': self.config['hidden_size'],
+                'likelihood': self.config['likelihood'],
+                'volatility_window': self.config.get('volatility_window', 60),
             }
         }

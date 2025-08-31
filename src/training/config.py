@@ -13,7 +13,9 @@ def get_default_config() -> Dict[str, Any]:
         'beta_warmup_epochs': 20,
         'prior_std': 0.823,
         'beta_schedule': 'linear',
-        'min_epochs': 10
+        'min_epochs': 10,
+        'likelihood': 'gaussian',
+        'volatility_window': 60,
     }
 
 def get_preset_config(preset: str) -> Dict[str, Any]:
@@ -25,7 +27,8 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'hidden_size': 64,
             'batch_size': 128,
             'window_size': 128,
-            'horizon': 500
+            'horizon': 500,
+            'volatility_window': 30,
         },
         'research': {
             'epochs': 500,
@@ -33,19 +36,22 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'batch_size': 128,
             'window_size': 512,
             'horizon': 2000,
-            'learning_rate': 0.0005
+            'learning_rate': 0.0005,
+            'volatility_window': 120,
         },
         'cma_optimized': {
-            'epochs': 500,
-            'hidden_size': 176,
-            'batch_size': 256,
-            'learning_rate': 0.0006903557223267853,
-            'gamma': 0.995710015296936,
-            'horizon': 992,
-            'patience': 75,
-            'beta_warmup_epochs': 100,
-            'prior_std': 0.9929341673851013,
-            'beta_schedule': 'cosine'
+            'epochs': 50,
+            'hidden_size': 350,
+            'batch_size': 200,
+            'learning_rate': 0.001,
+            'gamma': 0.995,
+            'horizon': 1000,
+            'patience': 15,
+            'beta_warmup_epochs': 10,
+            'prior_std': 1.0,
+            'beta_schedule': 'cosine',
+            'likelihood': 'gaussian',
+            'volatility_window': 60,
         }
     }
     
@@ -59,7 +65,7 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
 def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     required_keys = [
         'window_size', 'batch_size', 'learning_rate', 'epochs', 
-        'gamma', 'horizon', 'hidden_size'
+        'gamma', 'horizon', 'hidden_size', 'likelihood', 'volatility_window'
     ]
     
     for key in required_keys:
@@ -71,6 +77,7 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     config['batch_size'] = int(config['batch_size']) 
     config['epochs'] = int(config['epochs'])
     config['hidden_size'] = int(config['hidden_size'])
+    config['volatility_window'] = int(config['volatility_window'])
     
     if config['epochs'] <= 0:
         raise ValueError("epochs must be positive")
@@ -78,6 +85,10 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("batch_size must be positive")
     if not 0 < config['gamma'] < 1:
         raise ValueError("gamma must be between 0 and 1")
+    if config['likelihood'] not in ['mse', 'gaussian']:
+        raise ValueError("likelihood must be 'mse' or 'gaussian'")
+    if config['volatility_window'] <= 0:
+        raise ValueError("volatility_window must be positive")
         
     return config
 

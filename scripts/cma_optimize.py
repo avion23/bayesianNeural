@@ -15,10 +15,9 @@ import cma
 import numpy as np
 import torch
 
-# Add parent directory to path for direct script execution
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.training import run_training, get_default_config, validate_config, get_preset_config
+from src.training import run_training, get_default_config, validate_config
 from src.training.core import load_asset_data
 
 class CMAOptimizer:
@@ -34,12 +33,13 @@ class CMAOptimizer:
         logging.basicConfig(level=logging.INFO, format='%(message)s')
         
         self.param_bounds = {
-            'learning_rate': (0.0008, 0.004),
-            'gamma': (0.994, 0.999),
+            'learning_rate': (0.0005, 0.005),
+            'gamma': (0.990, 0.999),
             'horizon': (500, 2000),
-            'hidden_size': (200, 400),
-            'batch_size': (150, 256),
-            'prior_std': (0.3, 2.0),
+            'hidden_size': (200, 600),
+            'batch_size': (64, 256),
+            'prior_std': (0.5, 2.0),
+            'volatility_window': (30, 120),
         }
         
         self.param_names = list(self.param_bounds.keys())
@@ -52,7 +52,7 @@ class CMAOptimizer:
         self.best_params = None
         self.results_log = []
         
-        self.device = None
+        self.device = None 
         self.train_dataset = None
         self.val_dataset = None
         self.asset_stats = None
@@ -70,19 +70,20 @@ class CMAOptimizer:
         return x0
     
     def _params_to_config(self, normalized_params: List[float]) -> Dict[str, Any]:
-        config = get_default_config()
+        config = get_default_config() 
         
         for i, param_name in enumerate(self.param_names):
             low, high = self.param_bounds[param_name]
             val = low + normalized_params[i] * (high - low)
-            if param_name in ['horizon','hidden_size','batch_size']:
+            if param_name in ['horizon','hidden_size','batch_size', 'volatility_window']: 
                 config[param_name] = int(round(val))
             else:
                 config[param_name] = float(val)
         
-        config['epochs'] = 50
-        config['patience'] = 15
-        config['min_epochs'] = 20
+        config['epochs'] = 50 
+        config['patience'] = 15 
+        config['min_epochs'] = 10 
+        config['likelihood'] = 'gaussian'
         
         return config
     
@@ -99,8 +100,8 @@ class CMAOptimizer:
             
             result = run_training(
                 config, 
-                asset_files=self.asset_files,
-                device=self.device,
+                asset_files=self.asset_files, 
+                device=self.device, 
                 preloaded_data=(self.train_dataset, self.val_dataset, self.asset_stats)
             )
             
@@ -110,7 +111,7 @@ class CMAOptimizer:
             fitness = result.final_metrics.main_correlation
             
             kl_div = getattr(result.final_metrics, 'kl_divergence', 'N/A')
-            final_loss = getattr(result.final_metrics, 'loss', 'N/A')
+            final_loss = getattr(result.final_metrics, 'train_loss', 'N/A') 
             
             self.results_log.append({
                 'evaluation': self.evaluation_count,
@@ -130,7 +131,8 @@ class CMAOptimizer:
                            f"horizon={config['horizon']:4d} | "
                            f"hidden={config['hidden_size']:3d} | "
                            f"batch={config['batch_size']:3d} | "
-                           f"prior={config['prior_std']:.3f}")
+                           f"prior={config['prior_std']:.3f} | "
+                           f"vol_win={config['volatility_window']:3d}") 
             
             if fitness > self.best_fitness:
                 self.best_fitness = fitness
@@ -140,6 +142,7 @@ class CMAOptimizer:
             del result
             torch.cuda.empty_cache() if torch.cuda.is_available() else None
             torch.mps.empty_cache() if torch.backends.mps.is_available() else None
+            gc.collect()
             
             return -fitness
             
@@ -151,8 +154,15 @@ class CMAOptimizer:
     def optimize(self, output_dir: str = "results/cma_optimization"):
         os.makedirs(output_dir, exist_ok=True)
         
-        init_config = validate_config(self._params_to_config(self.x0))
-        self._preload_data(init_config)
+        if torch.backends.mps.is_available():
+            self.device = 'mps'
+        elif torch.cuda.is_available():
+            self.device = 'cuda'
+        else:
+            self.device = 'cpu'
+
+        self._preload_data(get_default_config()) 
+        self.logger.info(f"Data preloaded for {len(self.train_dataset)} training samples and {len(self.val_dataset)} validation samples.")
         
         es = cma.CMAEvolutionStrategy(self.x0, self.sigma0, {
             'popsize': self.population,
@@ -176,8 +186,7 @@ class CMAOptimizer:
             
             fitnesses = []
             for solution in solutions:
-                fitness = self.objective(solution)
-                fitnesses.append(fitness)
+                fitnesses.append(self.objective(solution))
             
             es.tell(solutions, fitnesses)
             
@@ -224,12 +233,8 @@ def run_cma_optimization(
     population: int = 20,
     output_dir: str = "results/cma_optimization"
 ):
-    """
-    Run CMA-ES optimization as a standalone function 
-    to support direct library call from CLI
-    """
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    full_output_dir = f"{output_dir}_{timestamp}" if not output_dir.endswith(timestamp) else output_dir
+    full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
     
     optimizer = CMAOptimizer(
         asset_files=asset_files,
@@ -246,7 +251,7 @@ def main():
     parser.add_argument("--assets", required=True, help="Comma-separated asset file paths")
     parser.add_argument("--generations", type=int, default=50, help="Number of generations (default: 50)")
     parser.add_argument("--population", type=int, default=20, help="Population size (default: 20)")
-    parser.add_argument("--output-dir", default="results/cma_optimization", help="Output directory")
+    parser.add_argument("--output-dir", default="results/cma_optimization", help="Base output directory") 
     
     args = parser.parse_args()
     

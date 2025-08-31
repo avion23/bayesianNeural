@@ -21,7 +21,7 @@ def setup_mps_device():
 def add_kl_term(loss, kl_div, dataset_size, beta):
     return loss + beta * kl_div / dataset_size
 
-def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", **kwargs):
+def compute_loss(outputs, target, likelihood="gaussian"):
     pred_mean = outputs["mean"]
     kl_div = outputs["kl"]
 
@@ -29,34 +29,13 @@ def compute_loss(outputs, target, vol_target=None, likelihood="gaussian", **kwar
         main_loss = torch.nn.functional.mse_loss(pred_mean, target)
     elif likelihood == "gaussian":
         log_var = outputs["log_var"]
-        var = log_var.exp().clamp_min(1e-6)
-        main_loss = 0.5 * (log_var + (target - pred_mean).pow(2) / var).mean()
-    elif likelihood == "student-t":
-        log_scale = outputs["log_scale"]
-        log_df = outputs["log_df"]
-        
-        scale = torch.nn.functional.softplus(log_scale) + 1e-4
-        df = torch.nn.functional.softplus(log_df) + 2.1
-        
-        diff_sq = (target - pred_mean).pow(2)
-        scale_sq = scale.pow(2)
-        
-        log_normalizer = (
-            torch.lgamma(0.5 * (df + 1)) - torch.lgamma(0.5 * df) - 
-            0.5 * torch.log(df * PI) - torch.log(scale)
-        )
-        
-        ratio = diff_sq / (df * scale_sq + 1e-8)
-        log_likelihood = log_normalizer - 0.5 * (df + 1) * torch.log1p(ratio)
-        
-        main_loss = -log_likelihood.mean()
-        
-        if torch.isnan(main_loss) or torch.isinf(main_loss):
-            main_loss = torch.nn.functional.mse_loss(pred_mean, target)
+        log_var_clamped = log_var.clamp(-10.0, 5.0)
+        var = log_var_clamped.exp()
+        main_loss = 0.5 * (log_var_clamped + (target - pred_mean).pow(2) / var).mean()
     else:
-        raise ValueError(f"Unknown likelihood: {likelihood}")
+        raise ValueError(f"Unsupported likelihood: {likelihood}. Use 'mse' or 'gaussian'.")
 
-    return main_loss, torch.tensor(0.0, device=pred_mean.device), kl_div
+    return main_loss, kl_div
 
 def log_config(config, log_file='progress.json'):
     try:
@@ -97,24 +76,16 @@ def beta_schedule(step_or_epoch, total_steps_or_epochs, dataset_size, by="step",
     base_beta = 0.001 if by == "step" else 0.01
     return min(max_beta, base_beta + (max_beta - base_beta) * beta_factor)
 
-def sample_predictions(model, x_price, x_volume, n_samples=10, return_samples=False):
+def sample_predictions(model, x_price, x_volatility, n_samples=10, return_samples=False):
     model.eval()
     samples, aleatoric_vars = [], []
     
     with torch.no_grad():
         for _ in range(n_samples):
-            outputs = model(x_price, x_volume, sample=True)
+            outputs = model(x_price, x_volatility, sample=True)
             pred_mean = outputs["mean"]
             
-            if model.likelihood == "student-t":
-                pred_scale = torch.nn.functional.softplus(outputs["log_scale"]) + 1e-4
-                pred_df = torch.nn.functional.softplus(outputs["log_df"]) + 2.1
-                aleatoric_var = torch.where(
-                    pred_df > 2, 
-                    pred_scale.pow(2) * pred_df / (pred_df - 2), 
-                    pred_scale.pow(2) * 2.0
-                )
-            elif model.likelihood == "gaussian":
+            if model.likelihood == "gaussian":
                 aleatoric_var = outputs["log_var"].exp().clamp_min(1e-8)
             else:
                 aleatoric_var = torch.zeros_like(pred_mean)
@@ -146,19 +117,15 @@ def sample_predictions(model, x_price, x_volume, n_samples=10, return_samples=Fa
     return result
 
 def validate_data_schema(data):
-    required_cols = ['open', 'volume']
+    required_cols = ['open']
     missing_cols = [col for col in required_cols if col not in data.columns]
     if missing_cols:
         raise ValueError(f"Missing required columns: {missing_cols}")
     
     if data['open'].isna().any():
         raise ValueError("Open price contains NaN values")
-    if data['volume'].isna().any():
-        raise ValueError("Volume contains NaN values")
     if (data['open'] <= 0).any():
         raise ValueError("Open price contains non-positive values")
-    if (data['volume'] < 0).any():
-        raise ValueError("Volume contains negative values")
 
 
 
@@ -175,11 +142,11 @@ def compute_metrics(predictions, targets, target_stats=None, include_uncertainty
     targets = targets.to(device)
     
     if target_stats:
-        target_mean, target_std = target_stats
-        if hasattr(target_mean, 'item'):
-            target_mean, target_std = target_mean.item(), target_std.item()
-        predictions = predictions * target_std + target_mean
-        targets = targets * target_std + target_mean
+        target_median, target_iqr = target_stats
+        if hasattr(target_median, 'item'):
+            target_median, target_iqr = target_median.item(), target_iqr.item()
+        predictions = predictions * target_iqr + target_median
+        targets = targets * target_iqr + target_median
     
     if torch.std(targets) > 1e-8 and torch.std(predictions) > 1e-8:
         p_np, t_np = predictions.cpu().numpy(), targets.cpu().numpy()

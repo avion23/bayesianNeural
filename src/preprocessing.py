@@ -2,104 +2,88 @@ import numpy as np
 import pandas as pd
 import torch
 from typing import Tuple, Optional
+
 class BitcoinPreprocessor:
     
-    def __init__(self, gamma: float = 0.997, horizon: int = 1710):
+    def __init__(self, gamma: float = 0.997, horizon: int = 1710, volatility_window: int = 60):
         self.gamma = gamma
         self.horizon = horizon
+        self.volatility_window = volatility_window
         self.input_stats = None
         self.target_stats = None
         
     def compute_log_returns(self, prices: np.ndarray) -> np.ndarray:
         if len(prices) < 2:
-            raise ValueError("Need at least 2 price points")
+            return np.zeros_like(prices[:-1], dtype=np.float32) if len(prices) > 0 else np.array([], dtype=np.float32)
         if np.any(prices <= 0):
-            raise ValueError("All prices must be positive")
+            raise ValueError("All prices must be positive for log returns")
             
         return np.diff(np.log(prices))
     
-    def compute_log_volumes(self, volumes: np.ndarray) -> np.ndarray:
-        if np.any(volumes < 0):
-            raise ValueError("All volumes must be non-negative")
-            
-        return np.log1p(volumes)
+    def compute_input_volatility(self, returns: np.ndarray) -> np.ndarray:
+        if len(returns) < self.volatility_window:
+            return np.zeros_like(returns, dtype=np.float32)
+        
+        shape = (len(returns) - self.volatility_window + 1, self.volatility_window)
+        strides = (returns.strides[0], returns.strides[0])
+        rolling_windows = np.lib.stride_tricks.as_strided(returns, shape=shape, strides=strides)
+        
+        volatilities = np.std(rolling_windows, axis=1)
+        
+        padded_volatilities = np.pad(volatilities, (self.volatility_window - 1, 0), mode='edge')
+        return padded_volatilities.astype(np.float32)
     
     def compute_delayed_rewards(self, returns: np.ndarray, window_size: int) -> np.ndarray:
-        n_samples = int(len(returns) - window_size - self.horizon)
-        if n_samples <= 0:
-            return np.array([])
+        min_returns_len = window_size + 1 + self.horizon 
+
+        if len(returns) < min_returns_len:
+            return np.array([], dtype=np.float32)
+
+        n_samples = len(returns) - window_size - self.horizon
         
-        # Fixed: Remove [::-1] reversal to properly discount future returns
+        if n_samples <= 0:
+            return np.array([], dtype=np.float32)
+        
         gamma_powers = self.gamma ** np.arange(self.horizon)
         
-        # Vectorized implementation for performance
         future_returns_matrix = np.lib.stride_tricks.as_strided(
             returns[window_size:],
             shape=(n_samples, self.horizon),
             strides=(returns.strides[0], returns.strides[0])
         )
         targets = np.dot(future_returns_matrix, gamma_powers)
-        return targets
+        return targets.astype(np.float32)
     
-    def compute_volatility_targets(self, returns: np.ndarray, window_size: int, vol_horizon: int = 60) -> np.ndarray:
-        """Compute realized volatility over a specified horizon as auxiliary target"""
-        # Use same n_samples as main task to ensure alignment
-        n_samples = int(len(returns) - window_size - self.horizon)
-        if n_samples <= 0:
-            return np.array([])
-        
-        if vol_horizon <= 0:
-            return np.zeros(n_samples)
-        
-        # Vectorized implementation that avoids boundary bias
-        future_vol_windows = np.lib.stride_tricks.as_strided(
-            returns[window_size:],
-            shape=(n_samples, vol_horizon),
-            strides=(returns.strides[0], returns.strides[0])
-        )
-        
-        # Calculate std dev across the correct axis
-        vol_targets = np.std(future_vol_windows, axis=1)
-        
-        return vol_targets
-    
-    def fit_normalization_stats(self, data: pd.DataFrame, window_size: int) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
-        if 'open' not in data.columns or 'volume' not in data.columns:
-            raise ValueError("Data must contain 'open' and 'volume' columns")
+    def fit_normalization_stats(self, data: pd.DataFrame, window_size: int) -> Tuple[Tuple[float, float, float, float], Tuple[float, float]]:
+        if 'open' not in data.columns:
+            raise ValueError("Data must contain 'open' column")
             
         returns = self.compute_log_returns(data['open'].values)
-        log_volumes = self.compute_log_volumes(data['volume'].values[1:])
+        input_vols = self.compute_input_volatility(returns)
         targets = self.compute_delayed_rewards(returns, window_size)
         
-        
-        volatility_targets = self.compute_volatility_targets(returns, window_size)
-        
-        
         price_median, price_iqr = np.median(returns), np.percentile(returns, 75) - np.percentile(returns, 25)
-        volume_median, volume_iqr = np.median(log_volumes), np.percentile(log_volumes, 75) - np.percentile(log_volumes, 25)
+        vol_median, vol_iqr = np.median(input_vols), np.percentile(input_vols, 75) - np.percentile(input_vols, 25)
         target_median, target_iqr = np.median(targets), np.percentile(targets, 75) - np.percentile(targets, 25)
-        vol_median, vol_iqr = np.median(volatility_targets), np.percentile(volatility_targets, 75) - np.percentile(volatility_targets, 25)
         
-        self.input_stats = (price_median, price_iqr, volume_median, volume_iqr)
+        self.input_stats = (price_median, price_iqr, vol_median, vol_iqr)
         self.target_stats = (target_median, target_iqr)
-        self.volatility_stats = (vol_median, vol_iqr)
         
         return self.input_stats, self.target_stats
     
-    def normalize_features(self, returns: np.ndarray, log_volumes: np.ndarray,
+    def normalize_features(self, returns: np.ndarray, input_vols: np.ndarray,
                           input_stats: Optional[Tuple[float, float, float, float]] = None) -> Tuple[np.ndarray, np.ndarray]:
         if input_stats is None:
             if self.input_stats is None:
                 raise ValueError("Must fit statistics first or provide input_stats")
             input_stats = self.input_stats
             
-        price_mean, price_std, volume_mean, volume_std = input_stats
+        price_median, price_iqr, vol_median, vol_iqr = input_stats
         
+        normalized_returns = (returns - price_median) / (price_iqr + 1e-8)
+        normalized_vols = (input_vols - vol_median) / (vol_iqr + 1e-8)
         
-        normalized_returns = (returns - price_mean) / (price_std + 1e-8)
-        normalized_volumes = (log_volumes - volume_mean) / (volume_std + 1e-8)
-        
-        return normalized_returns, normalized_volumes
+        return normalized_returns, normalized_vols
     
     def normalize_targets(self, targets: np.ndarray,
                          target_stats: Optional[Tuple[float, float]] = None) -> np.ndarray:
@@ -108,8 +92,8 @@ class BitcoinPreprocessor:
                 raise ValueError("Must fit statistics first or provide target_stats")
             target_stats = self.target_stats
             
-        target_mean, target_std = target_stats
-        return (targets - target_mean) / (target_std + 1e-8)
+        target_median, target_iqr = target_stats
+        return (targets - target_median) / (target_iqr + 1e-8)
     
     def denormalize_prediction(self, normalized_pred: float,
                               target_stats: Optional[Tuple[float, float]] = None) -> float:
@@ -118,70 +102,48 @@ class BitcoinPreprocessor:
                 raise ValueError("Must fit statistics first or provide target_stats")
             target_stats = self.target_stats
             
-        target_mean, target_std = target_stats
-        return normalized_pred * target_std + target_mean
-    
-    def normalize_volatility_targets(self, vol_targets: np.ndarray) -> np.ndarray:
-        """Normalize volatility targets using robust scaling"""
-        if not hasattr(self, 'volatility_stats') or self.volatility_stats is None:
-            raise ValueError("Must fit volatility statistics first")
-        
-        vol_median, vol_iqr = self.volatility_stats
-        return (vol_targets - vol_median) / (vol_iqr + 1e-8)
+        target_median, target_iqr = target_stats
+        return normalized_pred * target_iqr + target_median
     
     def preprocess_for_training(self, data: pd.DataFrame, window_size: int,
-                               fit_stats: bool = True) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        min_required = window_size + max(self.horizon, 60) + 1  
+                               fit_stats: bool = True) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        min_required = window_size + self.horizon + self.volatility_window + 1 
         if len(data) < min_required:
-            raise ValueError(f"Need at least {min_required} data points")
+            raise ValueError(f"Need at least {min_required} data points for training (window_size + horizon + volatility_window + 1), got {len(data)}")
         
         returns = self.compute_log_returns(data['open'].values)
-        
-        log_volumes = self.compute_log_volumes(data['volume'].values[:-1])  
-        
-        
-        min_len = min(len(returns), len(log_volumes))
-        returns = returns[:min_len]
-        log_volumes = log_volumes[:min_len]
-        
+        input_vols = self.compute_input_volatility(returns) 
         targets = self.compute_delayed_rewards(returns, window_size)
-        vol_targets = self.compute_volatility_targets(returns, window_size)
         
-        
-        input_len = len(targets)
-        returns = returns[:input_len + window_size]
-        log_volumes = log_volumes[:input_len + window_size]
+        required_feature_len = len(targets) + window_size
+        returns = returns[:required_feature_len]
+        input_vols = input_vols[:required_feature_len]
         
         if fit_stats:
             self.fit_normalization_stats(data, window_size)
         
-        normalized_returns, normalized_volumes = self.normalize_features(returns, log_volumes)
+        normalized_returns, normalized_input_vols = self.normalize_features(returns, input_vols)
         normalized_targets = self.normalize_targets(targets)
-        normalized_vol_targets = self.normalize_volatility_targets(vol_targets)
         
-        
-        normalized_returns = normalized_returns[:input_len + window_size]
-        normalized_volumes = normalized_volumes[:input_len + window_size]
-        
-        return normalized_returns, normalized_volumes, normalized_targets, normalized_vol_targets
+        return normalized_returns, normalized_input_vols, normalized_targets
     
-    def preprocess_for_inference(self, prices: np.ndarray, volumes: np.ndarray,
-                                window_size: int, input_stats: Tuple[float, float, float, float]) -> Tuple[torch.Tensor, torch.Tensor]:
+    def preprocess_for_inference(self, prices: np.ndarray, 
+                                window_size: int, 
+                                input_stats: Tuple[float, float, float, float],
+                                volumes: Optional[np.ndarray] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         returns = self.compute_log_returns(prices)
+        input_vols = self.compute_input_volatility(returns)
         
-        log_volumes = self.compute_log_volumes(volumes[:-1])  
-        
-        
-        min_len = min(len(returns), len(log_volumes))
+        min_len = min(len(returns), len(input_vols))
         returns = returns[:min_len]
-        log_volumes = log_volumes[:min_len]
+        input_vols = input_vols[:min_len]
         
-        normalized_returns, normalized_volumes = self.normalize_features(returns, log_volumes, input_stats)
+        normalized_returns, normalized_input_vols = self.normalize_features(returns, input_vols, input_stats)
         
         if len(normalized_returns) < window_size:
             raise ValueError(f"Need at least {window_size} data points for inference")
             
         x_price = torch.tensor(normalized_returns[-window_size:], dtype=torch.float32).unsqueeze(0)
-        x_volume = torch.tensor(normalized_volumes[-window_size:], dtype=torch.float32).unsqueeze(0)
+        x_volatility = torch.tensor(normalized_input_vols[-window_size:], dtype=torch.float32).unsqueeze(0)
         
-        return x_price, x_volume
+        return x_price, x_volatility
