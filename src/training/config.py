@@ -3,19 +3,19 @@ from typing import Dict, Any
 def get_default_config() -> Dict[str, Any]:
     return {
         'window_size': 256,
-        'batch_size': 222,
-        'learning_rate': 0.0027,
+        'batch_size': 248,
+        'learning_rate': 0.0034,
         'epochs': 100,
-        'gamma': 0.9949,
-        'horizon': 1380,
-        'hidden_size': 369,
+        'gamma': 0.9954,
+        'horizon': 1106,
+        'hidden_size': 307,
         'patience': 30,
         'beta_warmup_epochs': 20,
-        'prior_std': 0.823,
+        'prior_std': 1.945,
         'beta_schedule': 'linear',
         'min_epochs': 10,
         'likelihood': 'gaussian',
-        'volatility_window': 60,
+        'volatility_window': 41,
     }
 
 def get_preset_config(preset: str) -> Dict[str, Any]:

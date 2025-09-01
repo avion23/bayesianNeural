@@ -4,6 +4,7 @@ Clean CLI interface for BNN crypto trading system
 """
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime
