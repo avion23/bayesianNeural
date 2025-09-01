@@ -37,9 +37,9 @@ class CMAOptimizer:
             'gamma': (0.990, 0.999),
             'horizon': (500, 2000),
             'hidden_size': (200, 600),
-            'batch_size': (64, 256),
-            'prior_std': (0.5, 2.0),
+            'prior_std': (0.1, 5.0),
             'volatility_window': (30, 120),
+            'window_size': (64, 768),
         }
         
         self.param_names = list(self.param_bounds.keys())
@@ -52,10 +52,7 @@ class CMAOptimizer:
         self.best_params = None
         self.results_log = []
         
-        self.device = None 
-        self.train_dataset = None
-        self.val_dataset = None
-        self.asset_stats = None
+        self.device = None
     
     def _get_initial_params(self) -> List[float]:
         base_config = get_default_config()
@@ -75,7 +72,7 @@ class CMAOptimizer:
         for i, param_name in enumerate(self.param_names):
             low, high = self.param_bounds[param_name]
             val = low + normalized_params[i] * (high - low)
-            if param_name in ['horizon','hidden_size','batch_size', 'volatility_window']: 
+            if param_name in ['horizon','hidden_size', 'volatility_window', 'window_size']: 
                 config[param_name] = int(round(val))
             else:
                 config[param_name] = float(val)
@@ -87,9 +84,6 @@ class CMAOptimizer:
         
         return config
     
-    def _preload_data(self, config: Dict[str, Any]):
-        self.train_dataset, self.val_dataset = load_asset_data(self.asset_files, config)
-        self.asset_stats = self.train_dataset.asset_stats
     
     def objective(self, normalized_params: List[float]) -> float:
         self.evaluation_count += 1
@@ -98,11 +92,16 @@ class CMAOptimizer:
             config = self._params_to_config(normalized_params)
             config = validate_config(config)
             
+            train_dataset, val_dataset = load_asset_data(self.asset_files, config)
+            if len(train_dataset) == 0 or len(val_dataset) == 0:
+                self.logger.warning("No data for this config, returning poor fitness.")
+                return 10.0
+            asset_stats = train_dataset.asset_stats
+            
             result = run_training(
                 config, 
-                asset_files=self.asset_files, 
                 device=self.device, 
-                preloaded_data=(self.train_dataset, self.val_dataset, self.asset_stats)
+                preloaded_data=(train_dataset, val_dataset, asset_stats)
             )
             
             if result is None or result.final_metrics is None:
@@ -130,9 +129,9 @@ class CMAOptimizer:
                            f"gamma={config['gamma']:.4f} | "
                            f"horizon={config['horizon']:4d} | "
                            f"hidden={config['hidden_size']:3d} | "
-                           f"batch={config['batch_size']:3d} | "
                            f"prior={config['prior_std']:.3f} | "
-                           f"vol_win={config['volatility_window']:3d}") 
+                           f"vol_win={config['volatility_window']:3d} | "
+                           f"window={config['window_size']:3d}") 
             
             if fitness > self.best_fitness:
                 self.best_fitness = fitness
@@ -161,8 +160,7 @@ class CMAOptimizer:
         else:
             self.device = 'cpu'
 
-        self._preload_data(get_default_config()) 
-        self.logger.info(f"Data preloaded for {len(self.train_dataset)} training samples and {len(self.val_dataset)} validation samples.")
+        self.logger.info("CMA-ES optimization starting with dynamic data loading per evaluation.")
         
         es = cma.CMAEvolutionStrategy(self.x0, self.sigma0, {
             'popsize': self.population,
@@ -180,7 +178,7 @@ class CMAOptimizer:
             generation += 1
             gen_start = time.time()
             
-            self.logger.info(f"\n=== Generation {generation}/{self.generations} ===")
+            self.logger.info(f"\nGeneration {generation}/{self.generations}")
             
             solutions = es.ask()
             

@@ -3,7 +3,7 @@ from typing import Dict, Any
 def get_default_config() -> Dict[str, Any]:
     return {
         'window_size': 256,
-        'batch_size': 248,
+        'batch_size': 256,
         'learning_rate': 0.0034,
         'epochs': 100,
         'gamma': 0.9954,
