@@ -35,6 +35,9 @@ class SinglePassDataset(Dataset):
         normalized_returns, normalized_targets = self.preprocessor.preprocess_for_training(
             data, window_size, fit_stats= (input_stats is None and target_stats is None)
         )
+        
+        if len(normalized_returns) == 0 or len(normalized_targets) == 0:
+            raise ValueError("No valid samples after preprocessing - insufficient data")
 
         if input_stats is None and target_stats is None:
             self.input_stats = self.preprocessor.input_stats

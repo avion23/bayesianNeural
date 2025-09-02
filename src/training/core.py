@@ -20,7 +20,7 @@ def _batch_train_step(model, optimizer, x_price, target, dataset_size, beta, sca
     with torch.autocast(device_type=x_price.device.type, enabled=(scaler is not None)): 
         outputs = model(x_price)
         main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
-        total_loss = main_loss + beta * kl_div / dataset_size
+        total_loss = main_loss + beta * kl_div / x_price.size(0)
     
     if scaler is not None:
         scaler.scale(total_loss).backward()

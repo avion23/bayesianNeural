@@ -85,7 +85,7 @@ class BNN(nn.Module):
         x = x_price
         
         h = x
-        total_kl = torch.tensor(0.0, device=x.device)
+        total_kl = x.new_tensor(0.0)
         for i, layer in enumerate(self.bnn_layers):
             h, kl = layer(h, sample=sample)
             total_kl += kl
@@ -98,11 +98,11 @@ class BNN(nn.Module):
             if h.shape[-1] != 2:
                 raise ValueError(f"Gaussian likelihood requires exactly 2 outputs, got {h.shape[-1]}")
             mean, log_var = h.chunk(2, dim=-1)
-            result.update({"mean": mean.squeeze(-1), "log_var": log_var.squeeze(-1)})
+            result.update({"mean": mean, "log_var": log_var})
         elif self.likelihood == "mse":
             if h.shape[-1] != 1:
                 raise ValueError(f"MSE likelihood requires exactly 1 output, got {h.shape[-1]}")
-            result["mean"] = h.squeeze(-1)
+            result["mean"] = h
         else:
             raise ValueError(f"Unsupported likelihood: {self.likelihood}")
             

@@ -31,7 +31,7 @@ def compute_loss(outputs, target, likelihood="gaussian"):
         log_var = outputs["log_var"]
         log_var_clamped = log_var.clamp(-10.0, 5.0)
         var = log_var_clamped.exp()
-        main_loss = 0.5 * (log_var_clamped + (target - pred_mean).pow(2) / var).mean()
+        main_loss = 0.5 * (log_var_clamped + (target - pred_mean).pow(2) / var + torch.log(torch.tensor(2 * PI))).mean()
     else:
         raise ValueError(f"Unsupported likelihood: {likelihood}. Use 'mse' or 'gaussian'.")
 
@@ -133,6 +133,10 @@ def compute_metrics(predictions, targets, target_stats=None, include_uncertainty
     device = predictions.device if hasattr(predictions, 'device') else torch.device('cpu')
     predictions = predictions.to(device)
     targets = targets.to(device)
+    
+    # Flatten to 1D for metrics computation
+    predictions = predictions.flatten()
+    targets = targets.flatten()
     
     if target_stats:
         target_median, target_iqr = target_stats
