@@ -9,77 +9,91 @@ import os
 import sys
 from datetime import datetime
 
-from src.training import run_training, get_default_config, get_preset_config, validate_config, merge_configs
+from src.training import (
+    run_training,
+    get_default_config,
+    get_preset_config,
+    validate_config,
+    merge_configs,
+)
 from src.logging_utils import setup_logging
 
 
-def parse_asset_files(assets_arg: str):
+def parse_asset_files(assets_arg: str) -> list[str]:
     if not assets_arg:
         raise ValueError("No asset files specified")
-    
-    files = [f.strip() for f in assets_arg.split(',')]
+
+    files = [f.strip() for f in assets_arg.split(",")]
     missing_files = [f for f in files if not os.path.exists(f)]
-    
+
     if missing_files:
         raise FileNotFoundError(f"Asset files not found: {missing_files}")
-    
-    return files
 
-def setup_output_dir(output_dir: str, experiment_name: str = None):
+    return [f for f in files if f]  # Filter out empty strings
+
+
+def setup_output_dir(output_dir: str, experiment_name: str | None = None) -> str:
     if experiment_name:
         dir_name = f"{experiment_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     else:
         dir_name = f"training_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    
+
     full_path = os.path.join(output_dir, dir_name)
     os.makedirs(full_path, exist_ok=True)
     return full_path
 
-def cmd_train(args):
+
+def cmd_train(args: argparse.Namespace) -> None:
     logger = setup_logging()
-    
+
     try:
         asset_files = parse_asset_files(args.assets)
         logger.info(f"Training on assets: {asset_files}")
     except (ValueError, FileNotFoundError) as e:
         logger.error(f"Asset file error: {e}")
         sys.exit(1)
-    
+
     if args.preset:
         config = get_preset_config(args.preset)
         logger.info(f"Using preset: {args.preset}")
     else:
         config = get_default_config()
-    
+
     cli_overrides = {}
-    if args.epochs: cli_overrides['epochs'] = args.epochs
-    if args.batch_size: cli_overrides['batch_size'] = args.batch_size
-    if args.learning_rate: cli_overrides['learning_rate'] = args.learning_rate
-    if args.hidden_size: cli_overrides['hidden_size'] = args.hidden_size
-    if args.likelihood: cli_overrides['likelihood'] = args.likelihood
-    if args.volatility_window: cli_overrides['volatility_window'] = args.volatility_window
-    
+    if args.epochs:
+        cli_overrides["epochs"] = args.epochs
+    if args.batch_size:
+        cli_overrides["batch_size"] = args.batch_size
+    if args.learning_rate:
+        cli_overrides["learning_rate"] = args.learning_rate
+    if args.hidden_size:
+        cli_overrides["hidden_size"] = args.hidden_size
+    if args.likelihood:
+        cli_overrides["likelihood"] = args.likelihood
+    if args.volatility_window:
+        cli_overrides["volatility_window"] = args.volatility_window
+
     config = merge_configs(config, cli_overrides)
-    
+
     try:
         config = validate_config(config)
     except ValueError as e:
         logger.error(f"Configuration error: {e}")
         sys.exit(1)
-    
+
     output_dir = setup_output_dir(args.output_dir, args.name)
     logger.info(f"Output directory: {output_dir}")
-    
+
     logger.info(f"Training configuration: {json.dumps(config, indent=2)}")
-    
+
     try:
         result = run_training(config, asset_files, device=args.device)
         logger.info("Training completed successfully")
-        
-        model_path = os.path.join(output_dir, 'model.pth')
+
+        model_path = os.path.join(output_dir, "model.pth")
         result.save(model_path)
         logger.info(f"Model saved: {model_path}")
-        
+
         summary = result.summary()
         logger.info(f"\n{'='*60}")
         logger.info(f"TRAINING COMPLETE")
@@ -98,21 +112,22 @@ def cmd_train(args):
         logger.info(f"  Best Correlation: {summary['best_correlation']:.4f}")
         logger.info(f"  Best Fitness:     {summary['best_fitness']:.4f}")
         logger.info(f"{'='*60}")
-        
+
     except Exception as e:
         logger.error(f"Training failed: {e}")
         sys.exit(1)
 
-def cmd_optimize(args):
+
+def cmd_optimize(args: argparse.Namespace) -> None:
     logger = setup_logging()
-    
+
     try:
         asset_files = parse_asset_files(args.assets)
         logger.info(f"Starting CMA-ES optimization with assets: {asset_files}")
     except (ValueError, FileNotFoundError) as e:
         logger.error(f"Asset file error: {e}")
         sys.exit(1)
-    
+
     from scripts.cma_optimize import run_cma_optimization
 
     try:
@@ -120,22 +135,24 @@ def cmd_optimize(args):
             asset_files=asset_files,
             generations=args.generations,
             population=args.population,
-            output_dir=args.output_dir
+            output_dir=args.output_dir,
         )
-        
+
         logger.info("CMA-ES optimization completed successfully")
         logger.info(f"Best fitness: {result['best_fitness']:.4f}")
         logger.info(f"Total evaluations: {result['total_evaluations']}")
-        logger.info(f"Results saved to: {os.path.abspath(args.output_dir)}") 
-        
+        logger.info(f"Results saved to: {os.path.abspath(args.output_dir)}")
+
     except Exception as e:
         logger.error(f"Optimization failed: {e}")
         sys.exit(1)
 
-def cmd_analyze(args):
+
+def cmd_analyze(args: argparse.Namespace) -> None:
     logger = setup_logging()
     logger.info("Analysis command not implemented.")
     sys.exit(1)
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -146,44 +163,68 @@ Examples:
   %(prog)s train --assets data/btc.csv --epochs 100 --likelihood gaussian
   %(prog)s train --assets data/btc.csv,data/eth.csv --preset research --volatility-window 90
   %(prog)s optimize --assets data/btc.csv --generations 50 --output results/optimized_runs
-        """
+        """,
     )
-    
-    subparsers = parser.add_subparsers(dest='command', help='Commands')
-    
-    train_parser = subparsers.add_parser('train', help='Run training')
-    train_parser.add_argument('--assets', required=True, help='CSV files (comma-separated)')
-    train_parser.add_argument('--preset', choices=['fast', 'research', 'cma_optimized'], 
-                             help='Configuration preset')
-    train_parser.add_argument('--epochs', type=int, help='Number of epochs')
-    train_parser.add_argument('--batch-size', type=int, help='Batch size')
-    train_parser.add_argument('--learning-rate', type=float, help='Learning rate')
-    train_parser.add_argument('--hidden-size', type=int, help='Hidden layer size')
-    train_parser.add_argument('--likelihood', choices=['mse', 'gaussian'], help='Likelihood type (mse or gaussian)')
-    train_parser.add_argument('--volatility-window', type=int, help='Window size for input volatility calculation')
-    train_parser.add_argument('--device', help='Device (mps/cpu/cuda)')
-    train_parser.add_argument('--output-dir', default='results', help='Output directory')
-    train_parser.add_argument('--name', help='Experiment name')
+
+    subparsers = parser.add_subparsers(dest="command", help="Commands")
+
+    train_parser = subparsers.add_parser("train", help="Run training")
+    train_parser.add_argument(
+        "--assets", required=True, help="CSV files (comma-separated)"
+    )
+    train_parser.add_argument(
+        "--preset",
+        choices=["fast", "research", "cma_optimized"],
+        help="Configuration preset",
+    )
+    train_parser.add_argument("--epochs", type=int, help="Number of epochs")
+    train_parser.add_argument("--batch-size", type=int, help="Batch size")
+    train_parser.add_argument("--learning-rate", type=float, help="Learning rate")
+    train_parser.add_argument("--hidden-size", type=int, help="Hidden layer size")
+    train_parser.add_argument(
+        "--likelihood",
+        choices=["mse", "gaussian"],
+        help="Likelihood type (mse or gaussian)",
+    )
+    train_parser.add_argument(
+        "--volatility-window",
+        type=int,
+        help="Window size for input volatility calculation",
+    )
+    train_parser.add_argument("--device", help="Device (mps/cpu/cuda)")
+    train_parser.add_argument(
+        "--output-dir", default="results", help="Output directory"
+    )
+    train_parser.add_argument("--name", help="Experiment name")
     train_parser.set_defaults(func=cmd_train)
-    
-    opt_parser = subparsers.add_parser('optimize', help='CMA-ES optimization')
-    opt_parser.add_argument('--assets', required=True, help='CSV files (comma-separated)')
-    opt_parser.add_argument('--generations', type=int, default=50, help='CMA-ES generations')
-    opt_parser.add_argument('--population', type=int, default=20, help='Population size')
-    opt_parser.add_argument('--output-dir', default='results/cma_optimization', help='Output directory')
+
+    opt_parser = subparsers.add_parser("optimize", help="CMA-ES optimization")
+    opt_parser.add_argument(
+        "--assets", required=True, help="CSV files (comma-separated)"
+    )
+    opt_parser.add_argument(
+        "--generations", type=int, default=50, help="CMA-ES generations"
+    )
+    opt_parser.add_argument(
+        "--population", type=int, default=20, help="Population size"
+    )
+    opt_parser.add_argument(
+        "--output-dir", default="results/cma_optimization", help="Output directory"
+    )
     opt_parser.set_defaults(func=cmd_optimize)
-    
-    analyze_parser = subparsers.add_parser('analyze', help='Analyze results')
-    analyze_parser.add_argument('results_dir', help='Results directory to analyze')
+
+    analyze_parser = subparsers.add_parser("analyze", help="Analyze results")
+    analyze_parser.add_argument("results_dir", help="Results directory to analyze")
     analyze_parser.set_defaults(func=cmd_analyze)
-    
+
     args = parser.parse_args()
-    
+
     if not args.command:
         parser.print_help()
         sys.exit(1)
-    
+
     args.func(args)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

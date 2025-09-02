@@ -5,6 +5,7 @@ import sys
 LOGGER_NAME = "bnn_trader"
 LOG_FILE_JSON = "bnn_trader_batch_logs.jsonl"
 
+
 class JsonFormatter(logging.Formatter):
     def format(self, record):
         log_data = {
@@ -13,9 +14,10 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
             "logger": record.name,
         }
-        
+
         extra_data = {
-            key: val for key, val in record.__dict__.items() 
+            key: val
+            for key, val in record.__dict__.items()
             if key not in logging.LogRecord.__dict__
         }
         if extra_data:
@@ -23,8 +25,9 @@ class JsonFormatter(logging.Formatter):
 
         return json.dumps(log_data)
 
+
 def setup_logging():
-    
+
     logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(logging.DEBUG)
     logger.propagate = False
@@ -34,18 +37,18 @@ def setup_logging():
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(logging.INFO)
     console_formatter = logging.Formatter(
-        "[%(asctime)s] %(message)s", 
-        datefmt="%H:%M:%S"
+        "[%(asctime)s] %(message)s", datefmt="%H:%M:%S"
     )
     console_handler.setFormatter(console_formatter)
     logger.addHandler(console_handler)
 
-    file_handler = logging.FileHandler(LOG_FILE_JSON, mode='w')
+    file_handler = logging.FileHandler(LOG_FILE_JSON, mode="w")
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(JsonFormatter())
     logger.addHandler(file_handler)
 
     return logger
+
 
 def get_logger():
     """Get the existing logger instance"""
