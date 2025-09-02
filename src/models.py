@@ -85,7 +85,7 @@ class BNN(nn.Module):
         x = x_price
         
         h = x
-        total_kl = 0.0
+        total_kl = torch.tensor(0.0, device=x.device)
         for i, layer in enumerate(self.bnn_layers):
             h, kl = layer(h, sample=sample)
             total_kl += kl

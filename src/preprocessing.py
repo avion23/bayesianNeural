@@ -48,8 +48,10 @@ class BitcoinPreprocessor:
         returns = self.compute_log_returns(data['open'].values)
         targets = self.compute_delayed_rewards(returns, window_size)
         
-        price_median, price_iqr = np.median(returns), np.percentile(returns, 75) - np.percentile(returns, 25)
-        target_median, target_iqr = np.median(targets), np.percentile(targets, 75) - np.percentile(targets, 25)
+        price_median = np.median(returns)
+        price_iqr = np.percentile(returns, 75) - np.percentile(returns, 25) + 1e-8
+        target_median = np.median(targets)
+        target_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
         
         self.input_stats = (price_median, price_iqr)
         self.target_stats = (target_median, target_iqr)
@@ -98,7 +100,10 @@ class BitcoinPreprocessor:
         returns = self.compute_log_returns(data['open'].values)
         targets = self.compute_delayed_rewards(returns, window_size)
         
-        required_feature_len = len(targets) + window_size
+        if len(targets) == 0:
+            return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+        
+        required_feature_len = len(targets) + window_size - 1
         returns = returns[:required_feature_len]
         
         if fit_stats:

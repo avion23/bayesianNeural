@@ -48,17 +48,11 @@ def log_config(config, log_file='progress.json'):
         logging.warning(f"Could not save config: {e}")
 
 def beta_schedule(step_or_epoch, total_steps_or_epochs, dataset_size, by="step", schedule_type="linear", 
-                  warmup_ratio=0.5, min_beta=1e-6, max_beta=None, smooth=False):
-    if max_beta is None:
-        if by == "step":
-            max_beta = min(0.01 if smooth else 0.1, (20000.0 if smooth else 50000.0) / dataset_size)
-        else:
-            max_beta = min(1.0, 100000.0 / dataset_size)
-    
+                  warmup_ratio=0.5, min_beta=0.0, max_beta=1.0, smooth=False):
     warmup_threshold = int(total_steps_or_epochs * warmup_ratio) if by == "step" else max(1, int(total_steps_or_epochs * warmup_ratio))
     
     if step_or_epoch < warmup_threshold:
-        return 0.001 if by == "step" else 0.01
+        return min_beta
     
     progress = (step_or_epoch - warmup_threshold) / max(1, total_steps_or_epochs - warmup_threshold)
     progress = min(1.0, progress)
@@ -67,22 +61,21 @@ def beta_schedule(step_or_epoch, total_steps_or_epochs, dataset_size, by="step",
         import math
         beta_factor = 1 / (1 + math.exp(-10.0 * (progress - 0.5)))
     elif schedule_type == "cosine":
-        beta_factor = 0.5 * (1 - np.cos(np.pi * progress * (0.8 if by == "step" else 1.0)))
+        beta_factor = 0.5 * (1 - np.cos(np.pi * progress))
     elif schedule_type == "exponential":
-        beta_factor = progress ** (3 if by == "step" else 2)
+        beta_factor = progress ** 2
     else:
         beta_factor = progress
     
-    base_beta = 0.001 if by == "step" else 0.01
-    return min(max_beta, base_beta + (max_beta - base_beta) * beta_factor)
+    return min_beta + (max_beta - min_beta) * beta_factor
 
-def sample_predictions(model, x_price, x_volatility, n_samples=10, return_samples=False):
+def sample_predictions(model, x_price, n_samples=10, return_samples=False):
     model.eval()
     samples, aleatoric_vars = [], []
     
     with torch.no_grad():
         for _ in range(n_samples):
-            outputs = model(x_price, x_volatility, sample=True)
+            outputs = model(x_price, sample=True)
             pred_mean = outputs["mean"]
             
             if model.likelihood == "gaussian":

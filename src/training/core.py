@@ -117,7 +117,7 @@ def evaluate_model(model, loader, device):
             outputs = model(x_price)
             main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
             
-            losses.append(main_loss)
+            losses.append(main_loss.item())
             predictions_main.append(outputs["mean"])
             actuals_main.append(target)
 
@@ -127,7 +127,7 @@ def evaluate_model(model, loader, device):
     val_metrics_dict = compute_metrics(predictions_main, actuals_main)
     
     return {
-        'val_loss': torch.stack(losses).mean().item(),
+        'val_loss': np.mean(losses),
         'main_correlation': np.nan_to_num(val_metrics_dict['correlation']),
     }
 
@@ -201,10 +201,15 @@ def run_training(
     for epoch in range(config['epochs']):
         model.train()
         
-        beta_warmup = config.get('beta_warmup_epochs', 10)
-        beta = 0.0 if epoch < beta_warmup else beta_schedule(
-            epoch - beta_warmup, config['epochs'] - beta_warmup, len(train_loader.dataset),
-            "epoch", config['beta_schedule'], max_beta=0.1
+        beta_warmup_epochs = config.get('beta_warmup_epochs', 10)
+        warmup_ratio = beta_warmup_epochs / config['epochs'] if config['epochs'] > 0 else 0.0
+        
+        beta = beta_schedule(
+            epoch, config['epochs'], len(train_loader.dataset),
+            by="epoch", 
+            schedule_type=config['beta_schedule'], 
+            warmup_ratio=warmup_ratio,
+            max_beta=1.0
         )
 
         epoch_train_losses = []
