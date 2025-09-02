@@ -70,7 +70,7 @@ class BNN(nn.Module):
 
         self.window_size = window_size
         self.likelihood = likelihood
-        self.input_dim = window_size * 2
+        self.input_dim = window_size
 
         self.bnn_layers = nn.ModuleList()
         in_dim = self.input_dim
@@ -78,11 +78,11 @@ class BNN(nn.Module):
             self.bnn_layers.append(VariationalLayer(in_dim, out_dim, prior_std))
             in_dim = out_dim
     
-    def forward(self, x_price, x_volatility, sample=True):
-        if x_price.shape[1] != self.window_size or x_volatility.shape[1] != self.window_size:
+    def forward(self, x_price, sample=True):
+        if x_price.shape[1] != self.window_size:
             raise ValueError(f"Input dimensions don't match window_size {self.window_size}")
         
-        x = torch.cat([x_price, x_volatility], dim=1)
+        x = x_price
         
         h = x
         total_kl = 0.0

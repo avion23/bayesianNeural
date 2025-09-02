@@ -15,7 +15,6 @@ def get_default_config() -> Dict[str, Any]:
         'beta_schedule': 'linear',
         'min_epochs': 10,
         'likelihood': 'gaussian',
-        'volatility_window': 41,
     }
 
 def get_preset_config(preset: str) -> Dict[str, Any]:
@@ -28,7 +27,6 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'batch_size': 128,
             'window_size': 128,
             'horizon': 500,
-            'volatility_window': 30,
         },
         'research': {
             'epochs': 500,
@@ -37,7 +35,6 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'window_size': 512,
             'horizon': 2000,
             'learning_rate': 0.0005,
-            'volatility_window': 120,
         },
         'cma_optimized': {
             'epochs': 50,
@@ -51,7 +48,6 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
             'prior_std': 1.0,
             'beta_schedule': 'cosine',
             'likelihood': 'gaussian',
-            'volatility_window': 60,
         }
     }
     
@@ -65,7 +61,7 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
 def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     required_keys = [
         'window_size', 'batch_size', 'learning_rate', 'epochs', 
-        'gamma', 'horizon', 'hidden_size', 'likelihood', 'volatility_window'
+        'gamma', 'horizon', 'hidden_size', 'likelihood'
     ]
     
     for key in required_keys:
@@ -77,7 +73,6 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     config['batch_size'] = int(config['batch_size']) 
     config['epochs'] = int(config['epochs'])
     config['hidden_size'] = int(config['hidden_size'])
-    config['volatility_window'] = int(config['volatility_window'])
     
     if config['epochs'] <= 0:
         raise ValueError("epochs must be positive")
@@ -87,8 +82,6 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("gamma must be between 0 and 1")
     if config['likelihood'] not in ['mse', 'gaussian']:
         raise ValueError("likelihood must be 'mse' or 'gaussian'")
-    if config['volatility_window'] <= 0:
-        raise ValueError("volatility_window must be positive")
         
     return config
 

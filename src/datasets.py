@@ -8,7 +8,7 @@ class SinglePassDataset(Dataset):
     def __init__(self, data: pd.DataFrame, window_size: int, stride: int = 1, 
                  gamma: float = 0.9983, horizon: int = 1710, 
                  target_stats: Optional[Tuple[float, float]] = None, 
-                 input_stats: Optional[Tuple[float, float, float, float]] = None, 
+                 input_stats: Optional[Tuple[float, float]] = None, 
                  preprocessor: Optional[BitcoinPreprocessor] = None,
                  config: Optional[Dict[str,Any]] = None):
         if not isinstance(data, pd.DataFrame):
@@ -23,17 +23,16 @@ class SinglePassDataset(Dataset):
         if preprocessor is None:
             self.preprocessor = BitcoinPreprocessor(
                 gamma=gamma, 
-                horizon=horizon, 
-                volatility_window=config.get('volatility_window', 60) if config else 60
+                horizon=horizon
             ) 
         else:
             self.preprocessor = preprocessor
         
-        min_required = window_size + self.preprocessor.horizon + self.preprocessor.volatility_window + 1
+        min_required = window_size + self.preprocessor.horizon + 1
         if len(data) < min_required:
             raise ValueError(f"Need at least {min_required} data points, got {len(data)}")
         
-        normalized_returns, normalized_input_vols, normalized_targets = self.preprocessor.preprocess_for_training(
+        normalized_returns, normalized_targets = self.preprocessor.preprocess_for_training(
             data, window_size, fit_stats= (input_stats is None and target_stats is None)
         )
 
@@ -45,7 +44,6 @@ class SinglePassDataset(Dataset):
             self.target_median, self.target_iqr = target_stats
         
         self.normalized_prices = torch.from_numpy(normalized_returns).float().contiguous()
-        self.normalized_input_vols = torch.from_numpy(normalized_input_vols).float().contiguous()
         self.targets = torch.from_numpy(normalized_targets).float().contiguous()
         
         max_valid_idx = len(self.targets) - 1
@@ -56,11 +54,10 @@ class SinglePassDataset(Dataset):
     def __len__(self):
         return len(self.valid_indices)
     
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         data_idx = self.valid_indices[idx]
         input_end_idx = data_idx + self.window_size
         
         price_sequence = self.normalized_prices[data_idx:input_end_idx]
-        volatility_sequence = self.normalized_input_vols[data_idx:input_end_idx]
         target = self.targets[data_idx]
-        return price_sequence, volatility_sequence, target
+        return price_sequence, target

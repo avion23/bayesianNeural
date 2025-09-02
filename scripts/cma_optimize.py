@@ -33,13 +33,12 @@ class CMAOptimizer:
         logging.basicConfig(level=logging.INFO, format='%(message)s')
         
         self.param_bounds = {
-            'learning_rate': (0.0005, 0.005),
-            'gamma': (0.990, 0.999),
-            'horizon': (500, 2000),
-            'hidden_size': (200, 600),
-            'prior_std': (0.1, 5.0),
-            'volatility_window': (30, 120),
-            'window_size': (64, 768),
+            'learning_rate': (0.0025, 0.0040),
+            'gamma': (0.994, 0.997),
+            'horizon': (900, 1300),
+            'hidden_size': (256, 384),
+            'prior_std': (1.0, 3.0),
+            'window_size': (200, 320),
         }
         
         self.param_names = list(self.param_bounds.keys())
@@ -72,7 +71,7 @@ class CMAOptimizer:
         for i, param_name in enumerate(self.param_names):
             low, high = self.param_bounds[param_name]
             val = low + normalized_params[i] * (high - low)
-            if param_name in ['horizon','hidden_size', 'volatility_window', 'window_size']: 
+            if param_name in ['horizon','hidden_size', 'window_size']: 
                 config[param_name] = int(round(val))
             else:
                 config[param_name] = float(val)
@@ -130,7 +129,6 @@ class CMAOptimizer:
                            f"horizon={config['horizon']:4d} | "
                            f"hidden={config['hidden_size']:3d} | "
                            f"prior={config['prior_std']:.3f} | "
-                           f"vol_win={config['volatility_window']:3d} | "
                            f"window={config['window_size']:3d}") 
             
             if fitness > self.best_fitness:

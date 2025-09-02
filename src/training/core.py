@@ -13,12 +13,12 @@ from .results import TrainingResult, TrainingMetrics
 from .config import validate_config
 
 
-def _batch_train_step(model, optimizer, x_price, x_volatility, target, dataset_size, beta, scaler=None):
+def _batch_train_step(model, optimizer, x_price, target, dataset_size, beta, scaler=None):
     model.train()
     optimizer.zero_grad()
     
     with torch.autocast(device_type=x_price.device.type, enabled=(scaler is not None)): 
-        outputs = model(x_price, x_volatility)
+        outputs = model(x_price)
         main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
         total_loss = main_loss + beta * kl_div / dataset_size
     
@@ -62,7 +62,7 @@ class MultiAssetDataset(torch.utils.data.Dataset):
                 self.asset_stats[asset] = self_asset_stats
                 datasets.append(ds)
             else:
-                print(f"Warning: Asset {asset} has no valid samples after preprocessing for window={window}, horizon={preprocessor.horizon}, vol_window={preprocessor.volatility_window}. Skipping.")
+                print(f"Warning: Asset {asset} has no valid samples after preprocessing for window={window}, horizon={preprocessor.horizon}. Skipping.")
         
         self.dataset = ConcatDataset(datasets) if datasets else torch.utils.data.Dataset()
 
@@ -89,8 +89,7 @@ def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
         
         preprocessor = BitcoinPreprocessor(
             gamma=config['gamma'], 
-            horizon=config['horizon'], 
-            volatility_window=config.get('volatility_window', 60)
+            horizon=config['horizon']
         )
         preprocessor.preprocess_for_training(train_df, config['window_size'], fit_stats=True)
         asset_splits[asset_name] = (train_df, val_df, preprocessor)
@@ -112,10 +111,10 @@ def evaluate_model(model, loader, device):
     actuals_main = []
     
     with torch.no_grad():
-        for x_price, x_volatility, target in loader:
-            x_price, x_volatility, target = x_price.to(device), x_volatility.to(device), target.to(device)
+        for x_price, target in loader:
+            x_price, target = x_price.to(device), target.to(device)
             
-            outputs = model(x_price, x_volatility)
+            outputs = model(x_price)
             main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
             
             losses.append(main_loss)
@@ -209,10 +208,10 @@ def run_training(
         )
 
         epoch_train_losses = []
-        for x_price, x_volatility, target in train_loader:
-            x_price, x_volatility, target = x_price.to(device), x_volatility.to(device), target.to(device)
+        for x_price, target in train_loader:
+            x_price, target = x_price.to(device), target.to(device)
             loss_tensor = _batch_train_step(
-                model, optimizer, x_price, x_volatility, target,
+                model, optimizer, x_price, target,
                 len(train_loader.dataset), beta, scaler=scaler
             )
             epoch_train_losses.append(loss_tensor)
