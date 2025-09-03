@@ -90,6 +90,10 @@ def beta_schedule(
         beta_factor = 1 / (1 + math.exp(-10.0 * (progress - 0.5)))
     elif schedule_type == "cosine":
         beta_factor = 0.5 * (1 - np.cos(np.pi * progress))
+    elif schedule_type == "cyclical":
+        # Cyclical KL annealing - 4 cycles with cosine annealing
+        cycle_progress = (progress * 4) % 1.0
+        beta_factor = 0.5 * (1 - np.cos(np.pi * cycle_progress))
     elif schedule_type == "exponential":
         beta_factor = progress**2
     else:

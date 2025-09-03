@@ -13,7 +13,7 @@ def get_default_config() -> Dict[str, Any]:
         "patience": 30,
         "beta_warmup_epochs": 20,
         "prior_std": 1.993,
-        "beta_schedule": "linear",
+        "beta_schedule": "cyclical",
         "min_epochs": 10,
         "likelihood": "gaussian",
     }

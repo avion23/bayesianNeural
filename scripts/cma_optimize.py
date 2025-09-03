@@ -26,7 +26,7 @@ from src.preprocessing import BitcoinPreprocessor
 class CMAOptimizer:
 
     def __init__(
-        self, asset_files: List[str], generations: int = 50, population: int = 20
+        self, asset_files: List[str], generations: int = 50, population: int = 40
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -283,8 +283,8 @@ class CMAOptimizer:
                 config[param_name] = float(val)
 
         config["epochs"] = 50
-        config["patience"] = 15
-        config["min_epochs"] = 10
+        config["patience"] = 5
+        config["min_epochs"] = 5
         config["likelihood"] = "gaussian"
 
         return config
@@ -371,6 +371,9 @@ class CMAOptimizer:
             self.device = "mps"
         elif torch.cuda.is_available():
             self.device = "cuda"
+            # Enable TF32 for 2x speedup on Ampere+ GPUs
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         else:
             self.device = "cpu"
 
@@ -452,7 +455,7 @@ class CMAOptimizer:
 def run_cma_optimization(
     asset_files: List[str],
     generations: int = 50,
-    population: int = 20,
+    population: int = 40,
     output_dir: str = "results/cma_optimization",
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -480,7 +483,7 @@ def main():
         help="Number of generations (default: 50)",
     )
     parser.add_argument(
-        "--population", type=int, default=20, help="Population size (default: 20)"
+        "--population", type=int, default=40, help="Population size (default: 40)"
     )
     parser.add_argument(
         "--output-dir", default="results/cma_optimization", help="Base output directory"
