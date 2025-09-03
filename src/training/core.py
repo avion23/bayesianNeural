@@ -157,14 +157,14 @@ def run_training(
     config = validate_config(config)
 
     if device is None:
-        if torch_module.backends.mps.is_available():
+        if torch.backends.mps.is_available():
             device = "mps"
-        elif torch_module.cuda.is_available():
+        elif torch.cuda.is_available():
             device = "cuda"
         else:
             device = "cpu"
 
-    torch_module.set_float32_matmul_precision("high")
+    torch.set_float32_matmul_precision("high")
 
     if preloaded_data:
         train_dataset, val_dataset, asset_stats = preloaded_data
@@ -200,13 +200,13 @@ def run_training(
         likelihood=config["likelihood"],
     ).to(device)
 
-    optimizer = torch_module.optim.AdamW(
+    optimizer = torch.optim.AdamW(
         list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
     )
-    scheduler = torch_module.optim.lr_scheduler.ReduceLROnPlateau(
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=0.8, patience=10
     )
-    scaler = torch_module.cuda.amp.GradScaler() if device == "cuda" else None
+    scaler = torch.cuda.amp.GradScaler() if device == "cuda" else None
 
     history = {
         k: []
@@ -221,6 +221,7 @@ def run_training(
 
     best_fitness = -float("inf")
     plateau_counter = 0
+    import time
     start_time = time.time()
 
     for epoch in range(config["epochs"]):
@@ -301,10 +302,10 @@ def run_training(
     )
 
     del train_loader, val_loader
-    if device == "mps" and torch_module.backends.mps.is_available():
-        torch_module.mps.empty_cache()
-    elif device == "cuda" and torch_module.cuda.is_available():
-        torch_module.cuda.empty_cache()
+    if device == "mps" and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    elif device == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
     __import__("gc").collect()
 
     return result

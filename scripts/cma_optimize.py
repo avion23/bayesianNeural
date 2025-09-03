@@ -37,12 +37,12 @@ class CMAOptimizer:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
 
         self.param_bounds = {
-            "learning_rate": (0.0025, 0.0040),
-            "gamma": (0.994, 0.997),
-            "horizon": (900, 1300),
-            "hidden_size": (256, 384),
-            "prior_std": (1.0, 3.0),
-            "window_size": (200, 320),
+            "learning_rate": (0.0030, 0.0038),
+            "gamma": (0.9950, 0.9958),
+            "horizon": (1000, 1200),
+            "hidden_size": (280, 330),
+            "prior_std": (1.5, 2.5),
+            "window_size": (240, 280),
         }
 
         self.param_names = list(self.param_bounds.keys())
@@ -57,6 +57,9 @@ class CMAOptimizer:
 
         self.device = None
         self.preloaded_data = self._preload_data()
+        self.dataset_cache = {}
+        self.model_cache = {}
+        self.optimizer_cache = {}
 
     def _get_initial_params(self) -> List[float]:
         base_config = get_default_config()
@@ -83,8 +86,15 @@ class CMAOptimizer:
         self.logger.info("Data pre-loading complete.")
         return data
 
+    def _get_dataset_cache_key(self, config: Dict[str, Any]) -> str:
+        return f"{config['gamma']:.6f}_{config['horizon']}_{config['window_size']}"
+    
     def _create_datasets_from_preloaded(self, config: Dict[str, Any]):
         """Creates train/val datasets from preloaded data for a given config."""
+        cache_key = self._get_dataset_cache_key(config)
+        if cache_key in self.dataset_cache:
+            return self.dataset_cache[cache_key]
+            
         from src.training.core import MultiAssetDataset
 
         asset_splits = {}
@@ -111,7 +121,155 @@ class CMAOptimizer:
             val_data, config["window_size"], stride=25, config=config
         )
 
-        return train_dataset, val_dataset
+        result = (train_dataset, val_dataset)
+        self.dataset_cache[cache_key] = result
+        return result
+    
+    def _get_model_key(self, config: Dict[str, Any]) -> str:
+        return f"{config['window_size']}_{config['hidden_size']}_{config['likelihood']}"
+    
+    def _get_or_create_model(self, config: Dict[str, Any]):
+        """Get cached model and optimizer or create new ones"""
+        model_key = self._get_model_key(config)
+        
+        if model_key not in self.model_cache:
+            from src.models import BNN
+            import copy
+            
+            model = BNN(
+                window_size=config["window_size"],
+                bnn_sizes=[
+                    config["hidden_size"],
+                    config["hidden_size"] // 2,
+                    (2 if config["likelihood"] == "gaussian" else 1),
+                ],
+                prior_std=config["prior_std"],
+                likelihood=config["likelihood"],
+            ).to(self.device)
+            
+            # Store initial state for resetting
+            initial_state = copy.deepcopy(model.state_dict())
+            
+            self.model_cache[model_key] = (model, initial_state)
+        
+        model, initial_state = self.model_cache[model_key]
+        
+        # Reset model to initial state
+        import copy
+        model.load_state_dict(copy.deepcopy(initial_state))
+        
+        # Update prior_std if it changed
+        if hasattr(model, 'prior_std'):
+            model.prior_std = config["prior_std"]
+        
+        # Create fresh optimizer for this evaluation
+        optimizer = torch.optim.AdamW(
+            list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
+        )
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="max", factor=0.8, patience=10
+        )
+        scaler = torch.cuda.amp.GradScaler() if self.device == "cuda" else None
+        
+        return model, optimizer, scheduler, scaler
+    
+    def _run_lightweight_training(self, config: Dict[str, Any], train_dataset, val_dataset, asset_stats):
+        """Lightweight training that reuses cached components"""
+        from src.training.core import _batch_train_step, evaluate_model
+        from src.utils import beta_schedule
+        from torch.utils.data import DataLoader
+        
+        model, optimizer, scheduler, scaler = self._get_or_create_model(config)
+        
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=config["batch_size"],
+            shuffle=True,
+            num_workers=0,
+            pin_memory=self.device == "cuda",
+            persistent_workers=False,
+        )
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=config["batch_size"],
+            shuffle=False,
+            num_workers=0,
+            pin_memory=self.device == "cuda",
+            persistent_workers=False,
+        )
+        
+        best_fitness = -float("inf")
+        plateau_counter = 0
+        
+        for epoch in range(config["epochs"]):
+            model.train()
+            
+            beta_warmup_epochs = config.get("beta_warmup_epochs", 20)
+            warmup_ratio = (
+                beta_warmup_epochs / config["epochs"] if config["epochs"] > 0 else 0.0
+            )
+            
+            beta = beta_schedule(
+                epoch,
+                config["epochs"],
+                len(train_loader.dataset),
+                by="epoch",
+                schedule_type=config["beta_schedule"],
+                warmup_ratio=warmup_ratio,
+                max_beta=1.0,
+            )
+            
+            epoch_train_losses = []
+            for x_price, target in train_loader:
+                x_price, target = x_price.to(self.device), target.to(self.device)
+                loss_tensor = _batch_train_step(
+                    model,
+                    optimizer,
+                    x_price,
+                    target,
+                    len(train_loader.dataset),
+                    beta,
+                    scaler=scaler,
+                )
+                epoch_train_losses.append(loss_tensor)
+            
+            val_metrics = evaluate_model(model, val_loader, self.device)
+            main_correlation = val_metrics["main_correlation"]
+            
+            scheduler.step(main_correlation)
+            
+            if main_correlation > best_fitness:
+                best_fitness = main_correlation
+                plateau_counter = 0
+            else:
+                plateau_counter += 1
+                
+            patience = config.get("patience", 30)
+            if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
+                break
+        
+        # Create result object compatible with original interface
+        from src.training.results import TrainingResult, TrainingMetrics
+        
+        final_metrics = TrainingMetrics(
+            train_loss=torch.stack(epoch_train_losses).mean().item() if epoch_train_losses else 0.0,
+            val_loss=val_metrics["val_loss"],
+            main_correlation=main_correlation,
+            combined_fitness=main_correlation,
+            kl_divergence=0.0,
+        )
+        
+        result = TrainingResult(
+            model=model,
+            multitask_wrapper=None,
+            config=config,
+            history={},
+            final_metrics=final_metrics,
+            asset_stats=asset_stats,
+            duration=0.0,
+        )
+        
+        return result
 
     def _params_to_config(self, normalized_params: List[float]) -> Dict[str, Any]:
         config = get_default_config()
@@ -144,11 +302,7 @@ class CMAOptimizer:
                 return 10.0
             asset_stats = train_dataset.asset_stats
 
-            result = run_training(
-                config,
-                device=self.device,
-                preloaded_data=(train_dataset, val_dataset, asset_stats),
-            )
+            result = self._run_lightweight_training(config, train_dataset, val_dataset, asset_stats)
 
             if result is None or result.final_metrics is None:
                 raise ValueError("Training failed - no result returned")
