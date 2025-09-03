@@ -1,5 +1,6 @@
 import torch
 import pandas as pd
+import polars as pl
 import numpy as np
 from torch.utils.data import DataLoader, ConcatDataset
 from typing import Dict, Any, List, Optional
@@ -35,7 +36,7 @@ def _batch_train_step(
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-    return total_loss.item()
+    return total_loss
 
 
 class MultiAssetDataset(torch.utils.data.Dataset):
@@ -68,9 +69,7 @@ class MultiAssetDataset(torch.utils.data.Dataset):
                 self.asset_stats[asset] = self_asset_stats
                 datasets.append(ds)
             else:
-                print(
-                    f"Warning: Asset {asset} has no valid samples after preprocessing for window={window}, horizon={preprocessor.horizon}. Skipping."
-                )
+                pass
 
         self.dataset = (
             ConcatDataset(datasets) if datasets else torch.utils.data.Dataset()
@@ -89,9 +88,8 @@ def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
     for i, asset_file in enumerate(asset_files):
         asset_name = f"asset_{i}"
 
-        df = pd.read_csv(asset_file)
-        slice_len = 150000 if "btc" in asset_file.lower() else 200000
-        df = df.tail(slice_len).reset_index(drop=True)
+        df = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_pandas()
+        df = df.reset_index(drop=True)
 
         split_point = int(len(df) * 0.8)
         gap = config["horizon"] + config["window_size"] + 100
@@ -134,7 +132,7 @@ def evaluate_model(model, loader, device):
                 outputs, target, likelihood=model.likelihood
             )
 
-            losses.append(main_loss.item())
+            losses.append(main_loss)
             predictions_main.append(outputs["mean"])
             actuals_main.append(target)
 
@@ -144,7 +142,7 @@ def evaluate_model(model, loader, device):
     val_metrics_dict = compute_metrics(predictions_main, actuals_main)
 
     return {
-        "val_loss": np.mean(losses),
+        "val_loss": torch.stack(losses).mean().item(),
         "main_correlation": np.nan_to_num(val_metrics_dict["correlation"]),
     }
 
@@ -155,9 +153,6 @@ def run_training(
     device: Optional[str] = None,
     preloaded_data: Optional[tuple] = None,
 ) -> TrainingResult:
-    import time
-    import torch as torch_module
-
     config["likelihood"] = config.get("likelihood", "gaussian")
     config = validate_config(config)
 
@@ -181,17 +176,17 @@ def run_training(
         train_dataset,
         batch_size=config["batch_size"],
         shuffle=True,
-        num_workers=2 if device == "cpu" else 4,
+        num_workers=0,
         pin_memory=device == "cuda",
-        persistent_workers=True,
+        persistent_workers=False,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=config["batch_size"],
         shuffle=False,
-        num_workers=2 if device == "cpu" else 4,
+        num_workers=0,
         pin_memory=device == "cuda",
-        persistent_workers=True,
+        persistent_workers=False,
     )
 
     model = BNN(
@@ -264,7 +259,7 @@ def run_training(
 
         main_correlation = val_metrics["main_correlation"]
 
-        avg_train_loss = np.mean(epoch_train_losses)
+        avg_train_loss = torch.stack(epoch_train_losses).mean().item()
         history["train_loss"].append(avg_train_loss)
         history["val_loss"].append(val_metrics["val_loss"])
         history["main_correlation"].append(main_correlation)

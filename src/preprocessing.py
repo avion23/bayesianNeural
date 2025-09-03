@@ -1,6 +1,9 @@
 import numpy as np
 import pandas as pd
 import torch
+import hashlib
+import pickle
+import os
 from typing import Tuple, Optional
 
 
@@ -24,9 +27,25 @@ class BitcoinPreprocessor:
 
         return np.diff(np.log(prices))
 
+    def _get_cache_key(self, returns: np.ndarray, window_size: int) -> str:
+        data_hash = hashlib.md5(returns.tobytes()).hexdigest()[:8]
+        return f"rewards_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}"
+    
     def compute_delayed_rewards(
         self, returns: np.ndarray, window_size: int
     ) -> np.ndarray:
+        cache_dir = ".preprocessing_cache"
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_key = self._get_cache_key(returns, window_size)
+        cache_file = os.path.join(cache_dir, f"{cache_key}.pkl")
+        
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file, 'rb') as f:
+                    return pickle.load(f)
+            except:
+                pass
+        
         min_returns_len = window_size + 1 + self.horizon
 
         if len(returns) < min_returns_len:
@@ -37,15 +56,23 @@ class BitcoinPreprocessor:
         if n_samples <= 0:
             return np.array([], dtype=np.float32)
 
-        gamma_powers = self.gamma ** np.arange(self.horizon)
-
+        gamma_powers = self.gamma ** np.arange(self.horizon, dtype=np.float32)
+        
         future_returns_matrix = np.lib.stride_tricks.as_strided(
             returns[window_size:],
             shape=(n_samples, self.horizon),
             strides=(returns.strides[0], returns.strides[0]),
+            writeable=False
         )
-        targets = np.dot(future_returns_matrix, gamma_powers)
-        return targets.astype(np.float32)
+        result = np.dot(future_returns_matrix, gamma_powers).astype(np.float32)
+        
+        try:
+            with open(cache_file, 'wb') as f:
+                pickle.dump(result, f)
+        except IOError:
+            pass
+            
+        return result
 
     def fit_normalization_stats(
         self, data: pd.DataFrame, window_size: int
