@@ -3,16 +3,16 @@ from typing import Dict, Any
 
 def get_default_config() -> Dict[str, Any]:
     return {
-        "window_size": 256,
+        "window_size": 248,
         "batch_size": 256,
-        "learning_rate": 0.0034,
+        "learning_rate": 0.0031,
         "epochs": 100,
-        "gamma": 0.9954,
-        "horizon": 1106,
-        "hidden_size": 307,
+        "gamma": 0.9957,
+        "horizon": 1198,
+        "hidden_size": 308,
         "patience": 30,
         "beta_warmup_epochs": 20,
-        "prior_std": 1.945,
+        "prior_std": 1.993,
         "beta_schedule": "linear",
         "min_epochs": 10,
         "likelihood": "gaussian",

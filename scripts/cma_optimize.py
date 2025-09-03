@@ -37,12 +37,12 @@ class CMAOptimizer:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
 
         self.param_bounds = {
-            "learning_rate": (0.0030, 0.0038),
-            "gamma": (0.9950, 0.9958),
-            "horizon": (1000, 1200),
-            "hidden_size": (280, 330),
-            "prior_std": (1.5, 2.5),
-            "window_size": (240, 280),
+            "learning_rate": (0.0028, 0.0034),
+            "gamma": (0.9954, 0.9960),
+            "horizon": (1150, 1250),
+            "hidden_size": (295, 320),
+            "prior_std": (1.7, 2.3),
+            "window_size": (235, 265),
         }
 
         self.param_names = list(self.param_bounds.keys())
@@ -422,7 +422,7 @@ class CMAOptimizer:
             else:
                 no_improvement_count += 1
 
-            if no_improvement_count >= 3:
+            if no_improvement_count >= 5:
                 self.logger.info(
                     f"Early stopping: no improvement for {no_improvement_count} generations"
                 )
