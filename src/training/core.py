@@ -17,8 +17,7 @@ from .config import validate_config
 def _batch_train_step(
     model, optimizer, x_price, target, dataset_size, beta, scaler=None
 ):
-    model.train()
-    optimizer.zero_grad()
+    optimizer.zero_grad(set_to_none=True)
 
     with torch.autocast(device_type=x_price.device.type, enabled=(scaler is not None)):
         outputs = model(x_price)
@@ -36,7 +35,7 @@ def _batch_train_step(
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-    return total_loss
+    return total_loss.detach()
 
 
 class MultiAssetDataset(torch.utils.data.Dataset):

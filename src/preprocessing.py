@@ -37,12 +37,11 @@ class BitcoinPreprocessor:
         cache_dir = ".preprocessing_cache"
         os.makedirs(cache_dir, exist_ok=True)
         cache_key = self._get_cache_key(returns, window_size)
-        cache_file = os.path.join(cache_dir, f"{cache_key}.pkl")
+        cache_file = os.path.join(cache_dir, f"{cache_key}.npy")
         
         if os.path.exists(cache_file):
             try:
-                with open(cache_file, 'rb') as f:
-                    return pickle.load(f)
+                return np.load(cache_file)
             except:
                 pass
         
@@ -67,8 +66,7 @@ class BitcoinPreprocessor:
         result = np.dot(future_returns_matrix, gamma_powers).astype(np.float32)
         
         try:
-            with open(cache_file, 'wb') as f:
-                pickle.dump(result, f)
+            np.save(cache_file, result)
         except IOError:
             pass
             
@@ -129,9 +127,28 @@ class BitcoinPreprocessor:
         target_median, target_iqr = target_stats
         return normalized_pred * target_iqr + target_median
 
+    def _get_preprocessing_cache_key(self, data: pd.DataFrame, window_size: int, fit_stats: bool) -> str:
+        data_hash = hashlib.md5(data["open"].values.tobytes()).hexdigest()[:8]
+        return f"preproc_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+
     def preprocess_for_training(
         self, data: pd.DataFrame, window_size: int, fit_stats: bool = True
     ) -> Tuple[np.ndarray, np.ndarray]:
+        # Check high-level cache first
+        cache_dir = ".preprocessing_cache"
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_key = self._get_preprocessing_cache_key(data, window_size, fit_stats)
+        cache_file = os.path.join(cache_dir, f"{cache_key}.npz")
+        
+        if os.path.exists(cache_file):
+            try:
+                cached = np.load(cache_file)
+                if fit_stats and 'input_median' in cached:
+                    self.input_stats = (float(cached['input_median']), float(cached['input_iqr']))
+                    self.target_stats = (float(cached['target_median']), float(cached['target_iqr']))
+                return cached['returns'], cached['targets']
+            except:
+                pass
         min_required = window_size + self.horizon + 1
         if len(data) < min_required:
             raise ValueError(
@@ -152,6 +169,21 @@ class BitcoinPreprocessor:
 
         normalized_returns = self.normalize_features(returns)
         normalized_targets = self.normalize_targets(targets)
+
+        # Cache the complete preprocessing result
+        try:
+            if fit_stats:
+                np.savez(cache_file, 
+                        returns=normalized_returns, 
+                        targets=normalized_targets,
+                        input_median=self.input_stats[0],
+                        input_iqr=self.input_stats[1],
+                        target_median=self.target_stats[0],
+                        target_iqr=self.target_stats[1])
+            else:
+                np.savez(cache_file, returns=normalized_returns, targets=normalized_targets)
+        except IOError:
+            pass
 
         return normalized_returns, normalized_targets
 
