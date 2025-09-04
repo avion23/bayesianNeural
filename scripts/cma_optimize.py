@@ -55,7 +55,12 @@ class CMAOptimizer:
         self.best_params = None
         self.results_log = []
 
-        self.device = None
+        if torch.backends.mps.is_available():
+            self.device = torch.device("mps")
+        elif torch.cuda.is_available():
+            self.device = torch.device("cuda")
+        else:
+            self.device = torch.device("cpu")
         self.preloaded_data = self._preload_data()
         self.dataset_cache = {}
         self.model_cache = {}
@@ -115,10 +120,10 @@ class CMAOptimizer:
         val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
 
         train_dataset = MultiAssetDataset(
-            train_data, config["window_size"], stride=8, config=config
+            train_data, config["window_size"], stride=8, config=config, device=self.device
         )
         val_dataset = MultiAssetDataset(
-            val_data, config["window_size"], stride=25, config=config
+            val_data, config["window_size"], stride=25, config=config, device=self.device
         )
 
         result = (train_dataset, val_dataset)
@@ -186,7 +191,7 @@ class CMAOptimizer:
             batch_size=config["batch_size"],
             shuffle=True,
             num_workers=0,
-            pin_memory=self.device == "cuda",
+            pin_memory=False,
             persistent_workers=False,
         )
         val_loader = DataLoader(
@@ -194,7 +199,7 @@ class CMAOptimizer:
             batch_size=config["batch_size"],
             shuffle=False,
             num_workers=0,
-            pin_memory=self.device == "cuda",
+            pin_memory=False,
             persistent_workers=False,
         )
         
@@ -221,7 +226,6 @@ class CMAOptimizer:
             
             epoch_train_losses = []
             for x_price, target in train_loader:
-                x_price, target = x_price.to(self.device), target.to(self.device)
                 loss_tensor = _batch_train_step(
                     model,
                     optimizer,
@@ -282,9 +286,10 @@ class CMAOptimizer:
             else:
                 config[param_name] = float(val)
 
-        config["epochs"] = 50
+        config["epochs"] = 20
         config["patience"] = 5
-        config["min_epochs"] = 5
+        config["min_epochs"] = 10
+        config["batch_size"] = 512
         config["likelihood"] = "gaussian"
 
         return config
