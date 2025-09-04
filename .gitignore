@@ -65,3 +65,5 @@ training_*/
 .DS_Store
 Thumbs.db
 .preprocessing_cache/
+*.preprocessing_cache/
+docs/
