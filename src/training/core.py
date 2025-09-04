@@ -40,7 +40,7 @@ def _batch_train_step(
 
 class MultiAssetDataset(torch.utils.data.Dataset):
     def __init__(
-        self, asset_data, window, stride=1, config: Optional[Dict[str, Any]] = None, device: Optional[torch.device] = None
+        self, asset_data, window, stride=1, config: Optional[Dict[str, Any]] = None
     ):
         datasets = []
         self.asset_stats = {}
@@ -59,7 +59,6 @@ class MultiAssetDataset(torch.utils.data.Dataset):
                 input_stats=preprocessor.input_stats,
                 target_stats=preprocessor.target_stats,
                 config=config,
-                device=device,
             )
             self_asset_stats = {
                 "input_stats": ds.input_stats,
@@ -82,7 +81,7 @@ class MultiAssetDataset(torch.utils.data.Dataset):
         return self.dataset[idx]
 
 
-def load_asset_data(asset_files: List[str], config: Dict[str, Any], device: Optional[torch.device] = None) -> tuple:
+def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
     asset_splits = {}
 
     for i, asset_file in enumerate(asset_files):
@@ -107,10 +106,10 @@ def load_asset_data(asset_files: List[str], config: Dict[str, Any], device: Opti
     val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
 
     train_dataset = MultiAssetDataset(
-        train_data, config["window_size"], stride=8, config=config, device=device
+        train_data, config["window_size"], stride=8, config=config
     )
     val_dataset = MultiAssetDataset(
-        val_data, config["window_size"], stride=25, config=config, device=device
+        val_data, config["window_size"], stride=25, config=config
     )
 
     return train_dataset, val_dataset
@@ -125,6 +124,7 @@ def evaluate_model(model, loader, device):
 
     with torch.no_grad():
         for x_price, target in loader:
+            x_price, target = x_price.to(device), target.to(device)
 
             outputs = model(x_price)
             main_loss, kl_div = compute_loss(
@@ -170,7 +170,7 @@ def run_training(
     if preloaded_data:
         train_dataset, val_dataset, asset_stats = preloaded_data
     else:
-        train_dataset, val_dataset = load_asset_data(asset_files, config, device_obj)
+        train_dataset, val_dataset = load_asset_data(asset_files, config)
         asset_stats = train_dataset.asset_stats
 
     train_loader = DataLoader(
@@ -245,6 +245,7 @@ def run_training(
 
         epoch_train_losses = []
         for x_price, target in train_loader:
+            x_price, target = x_price.to(device), target.to(device)
             loss_tensor = _batch_train_step(
                 model,
                 optimizer,

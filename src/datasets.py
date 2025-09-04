@@ -17,7 +17,6 @@ class SinglePassDataset(Dataset):
         input_stats: Optional[Tuple[float, float]] = None,
         preprocessor: Optional[BitcoinPreprocessor] = None,
         config: Optional[Dict[str, Any]] = None,
-        device: Optional[torch.device] = None,
     ):
         if not isinstance(data, pd.DataFrame):
             raise ValueError("Data must be a pandas DataFrame")
@@ -57,11 +56,10 @@ class SinglePassDataset(Dataset):
             self.input_stats = input_stats
             self.target_median, self.target_iqr = target_stats
 
-        self.device = device or torch.device("cpu")
         self.normalized_prices = (
-            torch.from_numpy(normalized_returns).float().contiguous().to(self.device)
+            torch.from_numpy(normalized_returns).float().contiguous()
         )
-        self.targets = torch.from_numpy(normalized_targets).float().contiguous().to(self.device)
+        self.targets = torch.from_numpy(normalized_targets).float().contiguous()
 
         max_valid_idx = len(self.targets) - 1
         if max_valid_idx < 0:

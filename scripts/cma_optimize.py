@@ -63,8 +63,9 @@ class CMAOptimizer:
             self.device = torch.device("cpu")
         self.preloaded_data = self._preload_data()
         self.dataset_cache = {}
+        self.loader_cache = {}
         self.model_cache = {}
-        self.optimizer_cache = {}
+        self.scaler = torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
 
     def _get_initial_params(self) -> List[float]:
         base_config = get_default_config()
@@ -120,15 +121,45 @@ class CMAOptimizer:
         val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
 
         train_dataset = MultiAssetDataset(
-            train_data, config["window_size"], stride=8, config=config, device=self.device
+            train_data, config["window_size"], stride=8, config=config
         )
         val_dataset = MultiAssetDataset(
-            val_data, config["window_size"], stride=25, config=config, device=self.device
+            val_data, config["window_size"], stride=25, config=config
         )
 
         result = (train_dataset, val_dataset)
         self.dataset_cache[cache_key] = result
         return result
+    
+    def _get_or_create_loaders(self, config: Dict[str, Any], train_dataset, val_dataset):
+        """Cache DataLoaders to avoid object creation overhead"""
+        from torch.utils.data import DataLoader
+        
+        cache_key = self._get_dataset_cache_key(config)
+        
+        if cache_key in self.loader_cache:
+            return self.loader_cache[cache_key]
+            
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=config["batch_size"],
+            shuffle=True,
+            num_workers=0,
+            pin_memory=False,
+            persistent_workers=False,
+        )
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=config["batch_size"],
+            shuffle=False,
+            num_workers=0,
+            pin_memory=False,
+            persistent_workers=False,
+        )
+        
+        loaders = (train_loader, val_loader)
+        self.loader_cache[cache_key] = loaders
+        return loaders
     
     def _get_model_key(self, config: Dict[str, Any]) -> str:
         return f"{config['window_size']}_{config['hidden_size']}_{config['likelihood']}"
@@ -171,37 +202,16 @@ class CMAOptimizer:
         optimizer = torch.optim.AdamW(
             list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
         )
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="max", factor=0.8, patience=10
-        )
-        scaler = torch.cuda.amp.GradScaler() if self.device == "cuda" else None
         
-        return model, optimizer, scheduler, scaler
+        return model, optimizer, self.scaler
     
     def _run_lightweight_training(self, config: Dict[str, Any], train_dataset, val_dataset, asset_stats):
         """Lightweight training that reuses cached components"""
         from src.training.core import _batch_train_step, evaluate_model
         from src.utils import beta_schedule
-        from torch.utils.data import DataLoader
         
-        model, optimizer, scheduler, scaler = self._get_or_create_model(config)
-        
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=config["batch_size"],
-            shuffle=True,
-            num_workers=0,
-            pin_memory=False,
-            persistent_workers=False,
-        )
-        val_loader = DataLoader(
-            val_dataset,
-            batch_size=config["batch_size"],
-            shuffle=False,
-            num_workers=0,
-            pin_memory=False,
-            persistent_workers=False,
-        )
+        model, optimizer, scaler = self._get_or_create_model(config)
+        train_loader, val_loader = self._get_or_create_loaders(config, train_dataset, val_dataset)
         
         best_fitness = -float("inf")
         plateau_counter = 0
@@ -226,6 +236,7 @@ class CMAOptimizer:
             
             epoch_train_losses = []
             for x_price, target in train_loader:
+                x_price, target = x_price.to(self.device), target.to(self.device)
                 loss_tensor = _batch_train_step(
                     model,
                     optimizer,
@@ -239,8 +250,6 @@ class CMAOptimizer:
             
             val_metrics = evaluate_model(model, val_loader, self.device)
             main_correlation = val_metrics["main_correlation"]
-            
-            scheduler.step(main_correlation)
             
             if main_correlation > best_fitness:
                 best_fitness = main_correlation
@@ -278,13 +287,14 @@ class CMAOptimizer:
     def _params_to_config(self, normalized_params: List[float]) -> Dict[str, Any]:
         config = get_default_config()
 
-        for i, param_name in enumerate(self.param_names):
-            low, high = self.param_bounds[param_name]
-            val = low + normalized_params[i] * (high - low)
-            if param_name in ["horizon", "hidden_size", "window_size"]:
-                config[param_name] = int(round(val))
-            else:
-                config[param_name] = float(val)
+        if normalized_params is not None:
+            for i, param_name in enumerate(self.param_names):
+                low, high = self.param_bounds[param_name]
+                val = low + normalized_params[i] * (high - low)
+                if param_name in ["horizon", "hidden_size", "window_size"]:
+                    config[param_name] = int(round(val))
+                else:
+                    config[param_name] = float(val)
 
         config["epochs"] = 20
         config["patience"] = 5
