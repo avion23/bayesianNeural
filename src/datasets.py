@@ -1,5 +1,5 @@
 import torch
-import pandas as pd
+import numpy as np
 from torch.utils.data import Dataset
 from .preprocessing import BitcoinPreprocessor
 
@@ -7,7 +7,7 @@ from .preprocessing import BitcoinPreprocessor
 class SinglePassDataset(Dataset):
     def __init__(
         self,
-        data: pd.DataFrame,
+        data,
         window_size,
         stride = 1,
         gamma = 0.9983,
@@ -17,12 +17,14 @@ class SinglePassDataset(Dataset):
         preprocessor = None,
         config = None,
     ):
-        if not isinstance(data, pd.DataFrame):
-            raise ValueError("Data must be a pandas DataFrame")
-        if "open" not in data.columns:
-            raise ValueError("Data must contain 'open' column")
+        if isinstance(data, np.ndarray):
+            prices = data
+        else:
+            if "open" not in data.columns:
+                raise ValueError("Data must contain 'open' column")
+            prices = data["open"].values
 
-        self.data = data.copy()
+        self.prices = prices
         self.window_size = window_size
         self.stride = stride
 
@@ -32,14 +34,14 @@ class SinglePassDataset(Dataset):
             self.preprocessor = preprocessor
 
         min_required = window_size + self.preprocessor.horizon + 1
-        if len(data) < min_required:
+        if len(prices) < min_required:
             raise ValueError(
-                f"Need at least {min_required} data points, got {len(data)}"
+                f"Need at least {min_required} data points, got {len(prices)}"
             )
 
         normalized_returns, normalized_targets = (
-            self.preprocessor.preprocess_for_training(
-                data,
+            self.preprocessor.preprocess_for_training_from_prices(
+                prices,
                 window_size,
                 fit_stats=(input_stats is None and target_stats is None),
             )

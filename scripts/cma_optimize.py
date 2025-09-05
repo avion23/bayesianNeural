@@ -11,7 +11,6 @@ import json
 import cma
 import numpy as np
 import torch
-import pandas as pd
 import polars as pl
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -85,7 +84,7 @@ class CMAOptimizer:
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
             arr = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_numpy().flatten()
-            data[asset_name] = pd.DataFrame({"open": arr})
+            data[asset_name] = arr
         self.logger.info("Data pre-loading complete.")
         return data
 
@@ -101,18 +100,18 @@ class CMAOptimizer:
         from src.training.core import MultiAssetDataset
 
         asset_splits = {}
-        for asset_name, df in self.preloaded_data.items():
-            split_point = int(len(df) * 0.8)
+        for asset_name, arr in self.preloaded_data.items():
+            split_point = int(len(arr) * 0.8)
             gap = config["horizon"] + config["window_size"] + 100
-            train_df, val_df = df.iloc[: split_point - gap], df.iloc[split_point:]
+            train_prices, val_prices = arr[: split_point - gap], arr[split_point:]
 
             preprocessor = BitcoinPreprocessor(
                 gamma=config["gamma"], horizon=config["horizon"]
             )
-            preprocessor.preprocess_for_training(
-                train_df, config["window_size"], fit_stats=True
+            preprocessor.preprocess_for_training_from_prices(
+                train_prices, config["window_size"], fit_stats=True
             )
-            asset_splits[asset_name] = (train_df, val_df, preprocessor)
+            asset_splits[asset_name] = (train_prices, val_prices, preprocessor)
 
         train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
         val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}

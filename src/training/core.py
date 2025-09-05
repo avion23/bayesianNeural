@@ -1,5 +1,4 @@
 import torch
-import pandas as pd
 import polars as pl
 import numpy as np
 from torch.utils.data import DataLoader, ConcatDataset
@@ -66,8 +65,6 @@ class MultiAssetDataset(torch.utils.data.Dataset):
             if len(ds) > 0:
                 self.asset_stats[asset] = self_asset_stats
                 datasets.append(ds)
-            else:
-                pass
 
         self.dataset = (
             ConcatDataset(datasets) if datasets else torch.utils.data.Dataset()
@@ -87,19 +84,18 @@ def load_asset_data(asset_files, config):
         asset_name = f"asset_{i}"
 
         arr = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_numpy().flatten()
-        df = pd.DataFrame({"open": arr})
 
-        split_point = int(len(df) * 0.8)
+        split_point = int(len(arr) * 0.8)
         gap = config["horizon"] + config["window_size"] + 100
-        train_df, val_df = df.iloc[: split_point - gap], df.iloc[split_point:]
+        train_prices, val_prices = arr[: split_point - gap], arr[split_point:]
 
         preprocessor = BitcoinPreprocessor(
             gamma=config["gamma"], horizon=config["horizon"]
         )
-        preprocessor.preprocess_for_training(
-            train_df, config["window_size"], fit_stats=True
+        preprocessor.preprocess_for_training_from_prices(
+            train_prices, config["window_size"], fit_stats=True
         )
-        asset_splits[asset_name] = (train_df, val_df, preprocessor)
+        asset_splits[asset_name] = (train_prices, val_prices, preprocessor)
 
     train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
     val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}

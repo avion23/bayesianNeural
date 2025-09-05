@@ -1,5 +1,4 @@
 import numpy as np
-import pandas as pd
 import torch
 import hashlib
 import os
@@ -71,12 +70,13 @@ class BitcoinPreprocessor:
         return result
 
     def fit_normalization_stats(
-        self, data: pd.DataFrame, window_size
+        self, data, window_size
     ):
-        if "open" not in data.columns:
+        if hasattr(data, 'columns') and "open" not in data.columns:
             raise ValueError("Data must contain 'open' column")
 
-        returns = self.compute_log_returns(data["open"].values)
+        prices = data["open"].values if hasattr(data, 'columns') else data
+        returns = self.compute_log_returns(prices)
         targets = self.compute_delayed_rewards(returns, window_size)
 
         price_median = np.median(returns)
@@ -125,12 +125,75 @@ class BitcoinPreprocessor:
         target_median, target_iqr = target_stats
         return normalized_pred * target_iqr + target_median
 
-    def _get_preprocessing_cache_key(self, data: pd.DataFrame, window_size, fit_stats: bool):
-        data_hash = hashlib.md5(data["open"].values.tobytes()).hexdigest()[:8]
+    def _get_preprocessing_cache_key(self, data, window_size, fit_stats: bool):
+        prices = data["open"].values if hasattr(data, 'columns') else data
+        data_hash = hashlib.md5(prices.tobytes()).hexdigest()[:8]
         return f"preproc_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
 
+    def preprocess_for_training_from_prices(
+        self, prices, window_size, fit_stats: bool = True
+    ):
+        cache_dir = ".preprocessing_cache"
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_key = f"preproc_{hashlib.md5(prices.tobytes()).hexdigest()[:8]}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        cache_file = os.path.join(cache_dir, f"{cache_key}.npz")
+        
+        if os.path.exists(cache_file):
+            try:
+                cached = np.load(cache_file)
+                if fit_stats and 'input_median' in cached:
+                    self.input_stats = (float(cached['input_median']), float(cached['input_iqr']))
+                    self.target_stats = (float(cached['target_median']), float(cached['target_iqr']))
+                return cached['returns'], cached['targets']
+            except:
+                pass
+        
+        min_required = window_size + self.horizon + 1
+        if len(prices) < min_required:
+            raise ValueError(
+                f"Need at least {min_required} data points for training (window_size + horizon + 1), got {len(prices)}"
+            )
+
+        returns = self.compute_log_returns(prices)
+        targets = self.compute_delayed_rewards(returns, window_size)
+
+        if len(targets) == 0:
+            return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+
+        required_feature_len = len(targets) + window_size - 1
+        returns = returns[:required_feature_len]
+
+        if fit_stats:
+            returns = self.compute_log_returns(prices)
+            targets = self.compute_delayed_rewards(returns, window_size)
+            price_median = np.median(returns)
+            price_iqr = np.percentile(returns, 75) - np.percentile(returns, 25) + 1e-8
+            target_median = np.median(targets)
+            target_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+            self.input_stats = (price_median, price_iqr)
+            self.target_stats = (target_median, target_iqr)
+
+        normalized_returns = self.normalize_features(returns)
+        normalized_targets = self.normalize_targets(targets)
+
+        try:
+            if fit_stats:
+                np.savez(cache_file, 
+                        returns=normalized_returns, 
+                        targets=normalized_targets,
+                        input_median=self.input_stats[0],
+                        input_iqr=self.input_stats[1],
+                        target_median=self.target_stats[0],
+                        target_iqr=self.target_stats[1])
+            else:
+                np.savez(cache_file, returns=normalized_returns, targets=normalized_targets)
+        except IOError:
+            pass
+
+        return normalized_returns, normalized_targets
+
     def preprocess_for_training(
-        self, data: pd.DataFrame, window_size, fit_stats: bool = True
+        self, data, window_size, fit_stats: bool = True
     ):
         # Check high-level cache first
         cache_dir = ".preprocessing_cache"

@@ -72,7 +72,6 @@ class TrainingResult:
             "prior_std": self.config["prior_std"],
             "gamma": self.config["gamma"],
             "horizon": self.config["horizon"],
-            "volatility_window": self.config.get("volatility_window", 60),
         }
 
         torch.save(checkpoint, path)
@@ -114,6 +113,5 @@ class TrainingResult:
                 "epochs": self.config["epochs"],
                 "hidden_size": self.config["hidden_size"],
                 "likelihood": self.config["likelihood"],
-                "volatility_window": self.config.get("volatility_window", 60),
             },
         }
