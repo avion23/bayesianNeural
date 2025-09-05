@@ -15,7 +15,7 @@ class TrainingMetrics:
     combined_fitness: float
     kl_divergence: float = 0.0
 
-    def to_dict(self) -> Dict[str, float]:
+    def to_dict(self):
         return asdict(self)
 
 
@@ -26,11 +26,11 @@ class TrainingResult:
         self,
         model,
         multitask_wrapper,
-        config: Dict[str, Any],
-        history: Dict[str, list],
+        config,
+        history,
         final_metrics: TrainingMetrics,
-        asset_stats: Dict[str, Any],
-        duration: float = 0.0,
+        asset_stats,
+        duration = 0.0,
     ):
         self.model = model
         self.multitask_wrapper = multitask_wrapper
@@ -42,16 +42,16 @@ class TrainingResult:
         self.duration = duration
 
     @property
-    def fitness(self) -> float:
+    def fitness(self):
         """Primary fitness metric for optimization"""
         return self.final_metrics.combined_fitness
 
     @property
-    def correlation(self) -> float:
+    def correlation(self):
         """Primary correlation metric"""
         return self.final_metrics.main_correlation
 
-    def save(self, path: str):
+    def save(self, path):
         """Save complete training result"""
         checkpoint = {
             "model_state_dict": self.model.state_dict(),
@@ -93,7 +93,7 @@ class TrainingResult:
             )
 
     @classmethod
-    def load(cls, path: str):
+    def load(cls, path):
         """Load training result from checkpoint"""
         checkpoint = torch.load(path, map_location="cpu")
 
@@ -101,7 +101,7 @@ class TrainingResult:
         # This is simplified - in real implementation would need proper model loading
         raise NotImplementedError("Model loading requires proper model reconstruction")
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self):
         """Get summary statistics"""
         return {
             "duration": self.duration,

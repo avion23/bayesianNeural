@@ -1,7 +1,4 @@
-from typing import Dict, Any
-
-
-def get_default_config() -> Dict[str, Any]:
+def get_default_config():
     return {
         "window_size": 245,
         "batch_size": 256,
@@ -19,7 +16,7 @@ def get_default_config() -> Dict[str, Any]:
     }
 
 
-def get_preset_config(preset: str) -> Dict[str, Any]:
+def get_preset_config(preset):
     base = get_default_config()
 
     presets = {
@@ -61,7 +58,7 @@ def get_preset_config(preset: str) -> Dict[str, Any]:
     return config
 
 
-def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
+def validate_config(config):
     required_keys = [
         "window_size",
         "batch_size",
@@ -95,7 +92,7 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return config
 
 
-def merge_configs(*configs: Dict[str, Any]) -> Dict[str, Any]:
+def merge_configs(*configs):
     result = {}
     for config in configs:
         result.update(config)

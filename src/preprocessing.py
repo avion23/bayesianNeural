@@ -2,20 +2,18 @@ import numpy as np
 import pandas as pd
 import torch
 import hashlib
-import pickle
 import os
-from typing import Tuple, Optional
 
 
 class BitcoinPreprocessor:
 
-    def __init__(self, gamma: float = 0.997, horizon: int = 1710):
+    def __init__(self, gamma = 0.997, horizon = 1710):
         self.gamma = gamma
         self.horizon = horizon
         self.input_stats = None
         self.target_stats = None
 
-    def compute_log_returns(self, prices: np.ndarray) -> np.ndarray:
+    def compute_log_returns(self, prices: np.ndarray):
         if len(prices) < 2:
             return (
                 np.zeros_like(prices[:-1], dtype=np.float32)
@@ -27,13 +25,13 @@ class BitcoinPreprocessor:
 
         return np.diff(np.log(prices))
 
-    def _get_cache_key(self, returns: np.ndarray, window_size: int) -> str:
+    def _get_cache_key(self, returns: np.ndarray, window_size):
         data_hash = hashlib.md5(returns.tobytes()).hexdigest()[:8]
         return f"rewards_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}"
     
     def compute_delayed_rewards(
-        self, returns: np.ndarray, window_size: int
-    ) -> np.ndarray:
+        self, returns: np.ndarray, window_size
+    ):
         cache_dir = ".preprocessing_cache"
         os.makedirs(cache_dir, exist_ok=True)
         cache_key = self._get_cache_key(returns, window_size)
@@ -73,8 +71,8 @@ class BitcoinPreprocessor:
         return result
 
     def fit_normalization_stats(
-        self, data: pd.DataFrame, window_size: int
-    ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+        self, data: pd.DataFrame, window_size
+    ):
         if "open" not in data.columns:
             raise ValueError("Data must contain 'open' column")
 
@@ -92,8 +90,8 @@ class BitcoinPreprocessor:
         return self.input_stats, self.target_stats
 
     def normalize_features(
-        self, returns: np.ndarray, input_stats: Optional[Tuple[float, float]] = None
-    ) -> np.ndarray:
+        self, returns: np.ndarray, input_stats = None
+    ):
         if input_stats is None:
             if self.input_stats is None:
                 raise ValueError("Must fit statistics first or provide input_stats")
@@ -106,8 +104,8 @@ class BitcoinPreprocessor:
         return normalized_returns
 
     def normalize_targets(
-        self, targets: np.ndarray, target_stats: Optional[Tuple[float, float]] = None
-    ) -> np.ndarray:
+        self, targets: np.ndarray, target_stats = None
+    ):
         if target_stats is None:
             if self.target_stats is None:
                 raise ValueError("Must fit statistics first or provide target_stats")
@@ -117,8 +115,8 @@ class BitcoinPreprocessor:
         return (targets - target_median) / (target_iqr + 1e-8)
 
     def denormalize_prediction(
-        self, normalized_pred: float, target_stats: Optional[Tuple[float, float]] = None
-    ) -> float:
+        self, normalized_pred, target_stats = None
+    ):
         if target_stats is None:
             if self.target_stats is None:
                 raise ValueError("Must fit statistics first or provide target_stats")
@@ -127,13 +125,13 @@ class BitcoinPreprocessor:
         target_median, target_iqr = target_stats
         return normalized_pred * target_iqr + target_median
 
-    def _get_preprocessing_cache_key(self, data: pd.DataFrame, window_size: int, fit_stats: bool) -> str:
+    def _get_preprocessing_cache_key(self, data: pd.DataFrame, window_size, fit_stats: bool):
         data_hash = hashlib.md5(data["open"].values.tobytes()).hexdigest()[:8]
         return f"preproc_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
 
     def preprocess_for_training(
-        self, data: pd.DataFrame, window_size: int, fit_stats: bool = True
-    ) -> Tuple[np.ndarray, np.ndarray]:
+        self, data: pd.DataFrame, window_size, fit_stats: bool = True
+    ):
         # Check high-level cache first
         cache_dir = ".preprocessing_cache"
         os.makedirs(cache_dir, exist_ok=True)
@@ -188,8 +186,8 @@ class BitcoinPreprocessor:
         return normalized_returns, normalized_targets
 
     def preprocess_for_inference(
-        self, prices: np.ndarray, window_size: int, input_stats: Tuple[float, float]
-    ) -> torch.Tensor:
+        self, prices: np.ndarray, window_size, input_stats
+    ):
         returns = self.compute_log_returns(prices)
 
         normalized_returns = self.normalize_features(returns, input_stats)

@@ -20,9 +20,7 @@ class VariationalLayer(nn.Module):
 
     def forward(self, x, sample=True):
         if not sample:
-            return F.linear(x, self.weight_mu, self.bias_mu), torch.tensor(
-                0.0, device=x.device
-            )
+            return F.linear(x, self.weight_mu, self.bias_mu), x.new_tensor(0.0)
 
         weight_logvar_clamped = self.weight_logvar.clamp(-10.0, 2.5)
         bias_logvar_clamped = self.bias_logvar.clamp(-10.0, 2.5)
@@ -133,6 +131,11 @@ class BNN(nn.Module):
             raise ValueError(f"Unsupported likelihood: {self.likelihood}")
 
         return result
+
+    def reset_parameters(self):
+        for m in self.modules():
+            if hasattr(m, '_init_parameters'):
+                m._init_parameters()
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)

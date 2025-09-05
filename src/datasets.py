@@ -1,7 +1,6 @@
 import torch
 import pandas as pd
 from torch.utils.data import Dataset
-from typing import Tuple, Optional, Dict, Any
 from .preprocessing import BitcoinPreprocessor
 
 
@@ -9,14 +8,14 @@ class SinglePassDataset(Dataset):
     def __init__(
         self,
         data: pd.DataFrame,
-        window_size: int,
-        stride: int = 1,
-        gamma: float = 0.9983,
-        horizon: int = 1710,
-        target_stats: Optional[Tuple[float, float]] = None,
-        input_stats: Optional[Tuple[float, float]] = None,
-        preprocessor: Optional[BitcoinPreprocessor] = None,
-        config: Optional[Dict[str, Any]] = None,
+        window_size,
+        stride = 1,
+        gamma = 0.9983,
+        horizon = 1710,
+        target_stats = None,
+        input_stats = None,
+        preprocessor = None,
+        config = None,
     ):
         if not isinstance(data, pd.DataFrame):
             raise ValueError("Data must be a pandas DataFrame")
@@ -69,7 +68,7 @@ class SinglePassDataset(Dataset):
     def __len__(self):
         return len(self.valid_indices)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx):
         data_idx = self.valid_indices[idx]
         input_end_idx = data_idx + self.window_size
 

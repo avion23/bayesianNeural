@@ -1,9 +1,7 @@
 import torch
 import pandas as pd
-import polars as pl
 import numpy as np
 from torch.utils.data import DataLoader, ConcatDataset
-from typing import Dict, Any, List, Optional
 
 from ..models import BNN
 from ..datasets import SinglePassDataset
@@ -40,7 +38,7 @@ def _batch_train_step(
 
 class MultiAssetDataset(torch.utils.data.Dataset):
     def __init__(
-        self, asset_data, window, stride=1, config: Optional[Dict[str, Any]] = None
+        self, asset_data, window, stride=1, config = None
     ):
         datasets = []
         self.asset_stats = {}
@@ -81,14 +79,13 @@ class MultiAssetDataset(torch.utils.data.Dataset):
         return self.dataset[idx]
 
 
-def load_asset_data(asset_files: List[str], config: Dict[str, Any]) -> tuple:
+def load_asset_data(asset_files, config):
     asset_splits = {}
 
     for i, asset_file in enumerate(asset_files):
         asset_name = f"asset_{i}"
 
-        df = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_pandas()
-        df = df.reset_index(drop=True)
+        df = pd.read_csv(asset_file, usecols=["open"]).tail(150000 if "btc" in asset_file.lower() else 200000).reset_index(drop=True)
 
         split_point = int(len(df) * 0.8)
         gap = config["horizon"] + config["window_size"] + 100
@@ -147,11 +144,11 @@ def evaluate_model(model, loader, device):
 
 
 def run_training(
-    config: Dict[str, Any],
-    asset_files: List[str] = None,
-    device: Optional[str] = None,
-    preloaded_data: Optional[tuple] = None,
-) -> TrainingResult:
+    config,
+    asset_files = None,
+    device = None,
+    preloaded_data = None,
+):
     config["likelihood"] = config.get("likelihood", "gaussian")
     config = validate_config(config)
 
@@ -307,6 +304,5 @@ def run_training(
         torch.mps.empty_cache()
     elif device == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
-    __import__("gc").collect()
 
     return result

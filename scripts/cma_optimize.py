@@ -8,14 +8,10 @@ import os
 import sys
 import time
 import json
-import gc
-from typing import List, Dict, Any
-
 import cma
 import numpy as np
 import torch
 import pandas as pd
-import polars as pl
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -26,7 +22,7 @@ from src.preprocessing import BitcoinPreprocessor
 class CMAOptimizer:
 
     def __init__(
-        self, asset_files: List[str], generations: int = 50, population: int = 40
+        self, asset_files, generations = 50, population = 40
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -67,7 +63,7 @@ class CMAOptimizer:
         self.model_cache = {}
         self.scaler = torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
 
-    def _get_initial_params(self) -> List[float]:
+    def _get_initial_params(self):
         base_config = get_default_config()
 
         x0 = []
@@ -81,21 +77,21 @@ class CMAOptimizer:
 
         return x0
 
-    def _preload_data(self) -> Dict[str, Any]:
+    def _preload_data(self):
         """Loads all asset data into memory once."""
         data = {}
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
-            df = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_pandas()
-            data[asset_name] = df.reset_index(drop=True)
+            df = pd.read_csv(asset_file, usecols=["open"]).tail(150000 if "btc" in asset_file.lower() else 200000).reset_index(drop=True)
+            data[asset_name] = df
         self.logger.info("Data pre-loading complete.")
         return data
 
-    def _get_dataset_cache_key(self, config: Dict[str, Any]) -> str:
+    def _get_dataset_cache_key(self, config):
         return f"{config['gamma']:.6f}_{config['horizon']}_{config['window_size']}"
     
-    def _create_datasets_from_preloaded(self, config: Dict[str, Any]):
+    def _create_datasets_from_preloaded(self, config):
         """Creates train/val datasets from preloaded data for a given config."""
         cache_key = self._get_dataset_cache_key(config)
         if cache_key in self.dataset_cache:
@@ -131,7 +127,7 @@ class CMAOptimizer:
         self.dataset_cache[cache_key] = result
         return result
     
-    def _get_or_create_loaders(self, config: Dict[str, Any], train_dataset, val_dataset):
+    def _get_or_create_loaders(self, config, train_dataset, val_dataset):
         """Cache DataLoaders to avoid object creation overhead"""
         from torch.utils.data import DataLoader
         
@@ -161,10 +157,10 @@ class CMAOptimizer:
         self.loader_cache[cache_key] = loaders
         return loaders
     
-    def _get_model_key(self, config: Dict[str, Any]) -> str:
+    def _get_model_key(self, config):
         return f"{config['window_size']}_{config['hidden_size']}_{config['likelihood']}"
     
-    def _get_or_create_model(self, config: Dict[str, Any]):
+    def _get_or_create_model(self, config):
         """Get cached model and optimizer or create new ones"""
         model_key = self._get_model_key(config)
         
@@ -205,7 +201,7 @@ class CMAOptimizer:
         
         return model, optimizer, self.scaler
     
-    def _run_lightweight_training(self, config: Dict[str, Any], train_dataset, val_dataset, asset_stats):
+    def _run_lightweight_training(self, config, train_dataset, val_dataset, asset_stats):
         """Lightweight training that reuses cached components"""
         from src.training.core import _batch_train_step, evaluate_model
         from src.utils import beta_schedule
@@ -284,7 +280,7 @@ class CMAOptimizer:
         
         return result
 
-    def _params_to_config(self, normalized_params: List[float]) -> Dict[str, Any]:
+    def _params_to_config(self, normalized_params):
         config = get_default_config()
 
         if normalized_params is not None:
@@ -304,7 +300,7 @@ class CMAOptimizer:
 
         return config
 
-    def objective(self, normalized_params: List[float]) -> float:
+    def objective(self, normalized_params):
         self.evaluation_count += 1
 
         try:
@@ -368,18 +364,18 @@ class CMAOptimizer:
                 self.logger.info(f"*** NEW BEST: fitness={fitness:.4f} ***")
 
             del result
-            torch.cuda.empty_cache() if torch.cuda.is_available() else None
-            torch.mps.empty_cache() if torch.backends.mps.is_available() else None
-            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            elif torch.backends.mps.is_available():
+                torch.mps.empty_cache()
 
             return -fitness
 
         except Exception as e:
             self.logger.warning(f"Eval {self.evaluation_count} failed: {str(e)[:100]}")
-            gc.collect()
             return 10.0
 
-    def optimize(self, output_dir: str = "results/cma_optimization"):
+    def optimize(self, output_dir = "results/cma_optimization"):
         os.makedirs(output_dir, exist_ok=True)
 
         if torch.backends.mps.is_available():
@@ -468,10 +464,10 @@ class CMAOptimizer:
 
 
 def run_cma_optimization(
-    asset_files: List[str],
-    generations: int = 50,
-    population: int = 40,
-    output_dir: str = "results/cma_optimization",
+    asset_files,
+    generations = 50,
+    population = 40,
+    output_dir = "results/cma_optimization",
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
