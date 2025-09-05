@@ -75,16 +75,9 @@ def cmd_train(args: argparse.Namespace) -> None:
 
     config = merge_configs(config, cli_overrides)
 
-    try:
-        config = validate_config(config)
-    except ValueError as e:
-        logger.error(f"Configuration error: {e}")
-        sys.exit(1)
-
+    config = validate_config(config)
     output_dir = setup_output_dir(args.output_dir, args.name)
     logger.info(f"Output directory: {output_dir}")
-
-    logger.info(f"Training configuration: {json.dumps(config, indent=2)}")
 
     try:
         result = run_training(config, asset_files, device=args.device)
@@ -149,9 +142,7 @@ def cmd_optimize(args: argparse.Namespace) -> None:
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
-    logger = setup_logging()
-    logger.info("Analysis command not implemented.")
-    sys.exit(1)
+    raise NotImplementedError("Analysis command not yet implemented.")
 
 
 def main():
