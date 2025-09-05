@@ -1,5 +1,6 @@
 import torch
 import pandas as pd
+import polars as pl
 import numpy as np
 from torch.utils.data import DataLoader, ConcatDataset
 
@@ -85,7 +86,8 @@ def load_asset_data(asset_files, config):
     for i, asset_file in enumerate(asset_files):
         asset_name = f"asset_{i}"
 
-        df = pd.read_csv(asset_file, usecols=["open"]).tail(150000 if "btc" in asset_file.lower() else 200000).reset_index(drop=True)
+        arr = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_numpy().flatten()
+        df = pd.DataFrame({"open": arr})
 
         split_point = int(len(df) * 0.8)
         gap = config["horizon"] + config["window_size"] + 100

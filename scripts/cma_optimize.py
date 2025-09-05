@@ -12,6 +12,7 @@ import cma
 import numpy as np
 import torch
 import pandas as pd
+import polars as pl
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -83,8 +84,8 @@ class CMAOptimizer:
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
-            df = pd.read_csv(asset_file, usecols=["open"]).tail(150000 if "btc" in asset_file.lower() else 200000).reset_index(drop=True)
-            data[asset_name] = df
+            arr = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_numpy().flatten()
+            data[asset_name] = pd.DataFrame({"open": arr})
         self.logger.info("Data pre-loading complete.")
         return data
 
