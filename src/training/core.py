@@ -83,19 +83,19 @@ def load_asset_data(asset_files, config):
     for i, asset_file in enumerate(asset_files):
         asset_name = f"asset_{i}"
 
-        arr = pl.read_csv(asset_file).select("open").tail(150000 if "btc" in asset_file.lower() else 200000).to_numpy().flatten()
+        df = pl.read_csv(asset_file).tail(150000 if "btc" in asset_file.lower() else 200000)
 
-        split_point = int(len(arr) * 0.8)
+        split_point = int(len(df) * 0.8)
         gap = config["horizon"] + config["window_size"] + 100
-        train_prices, val_prices = arr[: split_point - gap], arr[split_point:]
+        train_data, val_data = df[: split_point - gap], df[split_point:]
 
         preprocessor = BitcoinPreprocessor(
             gamma=config["gamma"], horizon=config["horizon"]
         )
-        preprocessor.preprocess_for_training_from_prices(
-            train_prices, config["window_size"], fit_stats=True
+        preprocessor.preprocess_for_training(
+            train_data, config["window_size"], fit_stats=True
         )
-        asset_splits[asset_name] = (train_prices, val_prices, preprocessor)
+        asset_splits[asset_name] = (train_data, val_data, preprocessor)
 
     train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
     val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
@@ -197,6 +197,7 @@ def run_training(
         ],
         prior_std=config["prior_std"],
         likelihood=config["likelihood"],
+        num_features=5,
     ).to(device)
 
     optimizer = torch.optim.AdamW(

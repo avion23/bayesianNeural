@@ -64,7 +64,7 @@ class VariationalLayer(nn.Module):
 
 class BNN(nn.Module):
     def __init__(
-        self, window_size=512, bnn_sizes=None, prior_std=0.5, likelihood="gaussian"
+        self, window_size=512, bnn_sizes=None, prior_std=0.5, likelihood="gaussian", num_features=5
     ):
         super().__init__()
 
@@ -87,8 +87,9 @@ class BNN(nn.Module):
                 )
 
         self.window_size = window_size
+        self.num_features = num_features
         self.likelihood = likelihood
-        self.input_dim = window_size
+        self.input_dim = window_size * num_features
 
         self.bnn_layers = nn.ModuleList()
         in_dim = self.input_dim
@@ -96,13 +97,14 @@ class BNN(nn.Module):
             self.bnn_layers.append(VariationalLayer(in_dim, out_dim, prior_std))
             in_dim = out_dim
 
-    def forward(self, x_price, sample=True):
-        if x_price.shape[1] != self.window_size:
+    def forward(self, x_features, sample=True):
+        expected_shape = (self.window_size, self.num_features)
+        if x_features.shape[1:] != expected_shape:
             raise ValueError(
-                f"Input dimensions don't match window_size {self.window_size}"
+                f"Input shape {x_features.shape[1:]} doesn't match expected {expected_shape}"
             )
 
-        x = x_price
+        x = x_features.flatten(start_dim=1)
 
         h = x
         total_kl = x.new_tensor(0.0)

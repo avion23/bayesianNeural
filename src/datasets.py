@@ -17,14 +17,7 @@ class SinglePassDataset(Dataset):
         preprocessor = None,
         config = None,
     ):
-        if isinstance(data, np.ndarray):
-            prices = data
-        else:
-            if "open" not in data.columns:
-                raise ValueError("Data must contain 'open' column")
-            prices = data["open"].values
-
-        self.prices = prices
+        self.data = data
         self.window_size = window_size
         self.stride = stride
 
@@ -34,14 +27,14 @@ class SinglePassDataset(Dataset):
             self.preprocessor = preprocessor
 
         min_required = window_size + self.preprocessor.horizon + 1
-        if len(prices) < min_required:
+        if len(data) < min_required:
             raise ValueError(
-                f"Need at least {min_required} data points, got {len(prices)}"
+                f"Need at least {min_required} data points, got {len(data)}"
             )
 
         normalized_returns, normalized_targets = (
-            self.preprocessor.preprocess_for_training_from_prices(
-                prices,
+            self.preprocessor.preprocess_for_training(
+                data,
                 window_size,
                 fit_stats=(input_stats is None and target_stats is None),
             )
@@ -57,7 +50,7 @@ class SinglePassDataset(Dataset):
             self.input_stats = input_stats
             self.target_median, self.target_iqr = target_stats
 
-        self.normalized_prices = (
+        self.normalized_features = (
             torch.from_numpy(normalized_returns).float().contiguous()
         )
         self.targets = torch.from_numpy(normalized_targets).float().contiguous()
@@ -72,4 +65,4 @@ class SinglePassDataset(Dataset):
 
     def __getitem__(self, idx):
         d = self.valid_indices[idx]
-        return self.normalized_prices.narrow(0, d, self.window_size), self.targets[d]
+        return self.normalized_features.narrow(0, d, self.window_size), self.targets[d]
