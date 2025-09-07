@@ -35,31 +35,19 @@ class VariationalLayer(nn.Module):
         return F.linear(x, w, b), kl
 
     def _stable_kl_divergence(self, weight_logvar, bias_logvar):
-        w_var = weight_logvar.exp()
-        b_var = bias_logvar.exp()
+        mu = torch.cat([self.weight_mu.flatten(), self.bias_mu.flatten()])
+        logvar = torch.cat([weight_logvar.flatten(), bias_logvar.flatten()])
+        var = logvar.exp()
         prior_var = self.prior_var
 
-        w_kl = (
-            0.5
-            * (
-                prior_var.log()
-                - weight_logvar
-                + (w_var + self.weight_mu.pow(2)) / prior_var
-                - 1
-            ).sum()
-        )
+        kl = 0.5 * (
+            prior_var.log()
+            - logvar
+            + (var + mu.pow(2)) / prior_var
+            - 1
+        ).sum()
 
-        b_kl = (
-            0.5
-            * (
-                prior_var.log()
-                - bias_logvar
-                + (b_var + self.bias_mu.pow(2)) / prior_var
-                - 1
-            ).sum()
-        )
-
-        return w_kl + b_kl
+        return kl
 
 
 class BNN(nn.Module):
