@@ -1,28 +1,31 @@
-# High-Performance Multi-Task BNN for Crypto Trading
+# Cryptocurrency Delayed Rewards Prediction System
 
-This is a unified, production-ready system for cryptocurrency price prediction using a multi-task Bayesian Neural Network (BNN). It is heavily optimized for speed, designed for multi-asset training, and provides robust uncertainty estimates for its predictions.
+BNN-based cryptocurrency prediction system targeting delayed rewards over extended horizons. Research-focused architecture with OHLCV feature engineering and uncertainty quantification.
 
-The system's core is a clean, data-oriented architecture that prioritizes performance and clarity over heavy abstractions, making it both powerful for production and accessible for research.
+## Current Status: Limited Practical Utility
 
-## 🚀 What This System Accomplishes
+**Brutal Reality Check:**
+- Correlation ceiling: ~0.28 on delayed rewards prediction
+- 1967-timestep (~1.4 day) horizon likely predicts noise beyond signal decay
+- OHLCV features provide no advantage over price-only (fair comparison: 0.26 vs 0.28)
+- Single temporal split validation insufficient for regime robustness
 
-This system predicts future cryptocurrency price movements (delayed rewards) while simultaneously forecasting market volatility. By using a Bayesian approach, every prediction is paired with a confidence level, helping to distinguish high-conviction signals from uncertain noise.
+## Technical Architecture
 
-*   **Primary Goal**: Predict long-horizon discounted rewards for assets like BTC, ETH, and more.
-*   **Auxiliary Goal**: Forecast realized volatility to act as a crisis detection and feature enrichment mechanism.
-*   **Key Output**: Actionable price predictions and volatility forecasts, complete with uncertainty estimates (e.g., 95% confidence intervals).
+**Model:** Bayesian Neural Network (BNN) with variational inference
+- 5D OHLCV input features → log returns → normalized features  
+- Delayed rewards target: gamma-weighted cumulative future returns
+- Gaussian likelihood with mean/variance prediction
 
-## 🏆 Key Achievements & Performance
+**Data Processing:**
+- Polars-based CSV loading (150K+ samples)
+- 80/20 train/val split with gap buffer
+- Feature normalization via IQR robust scaling
+- Preprocessing cache with MD5 hashing
 
-This system was engineered for maximum performance, achieving significant speedups in both training and hyperparameter optimization.
-
-| Metric                     | Before Optimization | After Optimization  | Improvement                                       |
-| -------------------------- | ------------------- | ------------------- | ------------------------------------------------- |
-| **Training Speed** (M1 Max)  | 24.7s / epoch       | **7.2s / epoch**    | **✅ 71% Faster (3.4x)**                           |
-| **CMA-ES Optimization**    | ~50s / evaluation   | **~15s / evaluation** | **✅ 70% Faster (3.3x)**                           |
-| **Best Fitness Achieved**    | N/A                 | **0.1662**          | Reached 16.6% correlation on out-of-sample data. |
-
-These gains are the result of targeted, low-level optimizations in data processing, model training, and hyperparameter tuning logic.
+**Optimization:** CMA-ES hyperparameter search across 6 dimensions
+- Learning rate, gamma, horizon, hidden size, prior std, window size
+- Cached datasets/models for evaluation speedup
 
 ## 🔧 Quick Start: How to Use
 
@@ -83,41 +86,49 @@ print(f"95% CI: [{result['confidence_intervals']['95%']['lower']:.4f}, {result['
 print(f"Volatility Forecast: {result['volatility_prediction']:.4f}")
 ```
 
-## 🧠 How It Works: System Architecture
+## Critical Issues Identified
 
-The system is built on a multi-task architecture that improves learning efficiency and model robustness.
+**Architecture Problems:**
+- BNN computational overhead with no performance benefit over deterministic ensembles
+- Prediction horizon (1.4 days) exceeds signal decay window (30-120 minutes)
+- Raw OHLCV→log returns lacks sophisticated feature engineering
 
-1.  **Shared Feature Extractor**: A deterministic Multi-Layer Perceptron (MLP) processes the input time-series data, learning a common representation of market dynamics.
-2.  **Separate Bayesian Heads**:
-    *   **Main Head**: A BNN branch that predicts the primary target (delayed rewards). Its output includes mean, scale, and degrees-of-freedom to model a Student's-t distribution, which is robust to outliers common in financial data.
-    *   **Volatility Head**: A second BNN branch that predicts realized volatility.
-3.  **Dynamic Multi-Task Loss**: The two tasks are combined using a loss function with dynamic weights. The system can shift focus between predicting price (`main_focus`) and detecting volatility (`vol_focus`) during training, ensuring both tasks are learned effectively.
+**Methodology Failures:**  
+- Single temporal split fails to validate across market regimes
+- Missing volatility clustering, cross-asset correlations, order book features
+- No directional accuracy or PnL simulation under realistic trading constraints
 
-## ⚡ Deep Dive: Performance Optimizations
+**Performance Ceiling:**
+- 0.28 correlation insufficient for profitable trading with slippage/fees
+- Signal-to-noise ratio inadequate at current prediction horizon
+- Fair comparison proves OHLCV features add no predictive value
 
-The system's high speed is not accidental. It comes from a series of deliberate, low-level optimizations.
+## Performance Optimizations Achieved
 
-### Training Speedup (71% Faster)
+**Training Pipeline Speedups:**
+- Polars (Rust-based) CSV loading replacing pandas
+- Vectorized preprocessing with efficient tensor operations
+- Aggressive caching for datasets, models, and DataLoaders
+- MPS backend optimization for Apple Silicon
 
-The core training loop was accelerated by eliminating common data science bottlenecks.
+**CMA-ES Hyperparameter Optimization:**
+- Pre-loaded data to eliminate repeated I/O
+- Cached preprocessed datasets by configuration hash
+- Model object reuse across evaluations
+- Reduced per-evaluation overhead from object creation
 
-| Bottleneck            | Optimization Implemented                                          | Time Saved    |
-| --------------------- | ----------------------------------------------------------------- | ------------- |
-| **Slow Data I/O**       | Replaced `pandas` with `polars` (Rust-based) for CSV reading.     | **~5s/epoch** |
-| **Slow Preprocessing**  | Vectorized feature calculations with `scipy` filters.             | **~10s/epoch** |
-| **Data Type Conversion** | Converted datasets to PyTorch tensors once, upfront.              | **~3s/epoch** |
-| **GPU Synchronization**   | Removed `.item()` calls inside the training loop.                 | **~1s/epoch** |
-| **Apple Silicon (M1)**  | Optimized tensor layouts and disabled `GradScaler` for MPS device. | **~1.5s/epoch** |
+## Critical Limitations & Recommendations
 
-### CMA-ES Optimization Speedup (70% Faster)
+**Architecture Issues:**
+- BNN computational overhead without proven benefit over ensembles
+- 1967-timestep horizon likely exceeds practical signal decay
+- Raw OHLCV features lack sophisticated engineering
 
-Hyperparameter tuning involves running hundreds of short training sessions. We accelerated this by **caching aggressively and reusing objects** to minimize overhead between evaluations.
-
-*   **Pre-Loaded Data**: All raw data is loaded into memory once at the start.
-*   **Cached Datasets**: Preprocessed datasets are cached. A new dataset is only created if a parameter like `window_size` changes.
-*   **Cached Models & Loaders**: PyTorch `DataLoader` and `BNN` model objects are cached and reused across evaluations, avoiding costly re-instantiation.
-
-This data-oriented approach reduces the per-evaluation overhead from ~35 seconds (dominated by I/O and object creation) to just a few seconds (dominated by pure GPU computation).
+**Methodology Improvements Needed:**
+- Walk-forward validation across market regimes
+- Advanced features: volatility clustering, cross-correlations, order flow
+- Directional accuracy and realistic PnL simulation
+- Shorter prediction horizons (30-120 minutes) where signal exists
 
 ## 📁 Project Structure
 

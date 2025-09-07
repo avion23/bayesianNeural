@@ -180,22 +180,18 @@ class CMAOptimizer:
                 num_features=5,
             ).to(self.device)
             
-            # Store initial state for resetting
             initial_state = copy.deepcopy(model.state_dict())
             
             self.model_cache[model_key] = (model, initial_state)
         
         model, initial_state = self.model_cache[model_key]
         
-        # Reset model to initial state
         import copy
         model.load_state_dict(copy.deepcopy(initial_state))
         
-        # Update prior_std if it changed
         if hasattr(model, 'prior_std'):
             model.prior_std = config["prior_std"]
         
-        # Create fresh optimizer for this evaluation
         optimizer = torch.optim.AdamW(
             list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
         )
@@ -258,7 +254,6 @@ class CMAOptimizer:
             if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
                 break
         
-        # Create result object compatible with original interface
         from src.training.results import TrainingResult, TrainingMetrics
         
         final_metrics = TrainingMetrics(
@@ -324,12 +319,8 @@ class CMAOptimizer:
             kl_div = getattr(result.final_metrics, "kl_divergence", "N/A")
             final_loss = getattr(result.final_metrics, "train_loss", "N/A")
 
-            # Multi-objective fitness: balance correlation and uncertainty calibration
-            # Higher correlation is better, lower val_loss is better
             if val_loss != "N/A" and val_loss != float("inf"):
-                # Normalize val_loss to reasonable scale (typical range 0.1-2.0)
                 normalized_val_loss = min(val_loss / 2.0, 1.0)
-                # Fitness combines correlation (maximize) with calibration (minimize loss)
                 fitness = correlation - 0.3 * normalized_val_loss
             else:
                 fitness = correlation
@@ -383,7 +374,6 @@ class CMAOptimizer:
             self.device = "mps"
         elif torch.cuda.is_available():
             self.device = "cuda"
-            # Enable TF32 for 2x speedup on Ampere+ GPUs
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
         else:
