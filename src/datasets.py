@@ -71,9 +71,5 @@ class SinglePassDataset(Dataset):
         return len(self.valid_indices)
 
     def __getitem__(self, idx):
-        data_idx = self.valid_indices[idx]
-        input_end_idx = data_idx + self.window_size
-
-        price_sequence = self.normalized_prices[data_idx:input_end_idx]
-        target = self.targets[data_idx]
-        return price_sequence, target
+        d = self.valid_indices[idx]
+        return self.normalized_prices.narrow(0, d, self.window_size), self.targets[d]

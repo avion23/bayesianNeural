@@ -100,6 +100,9 @@ def load_asset_data(asset_files, config):
     train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
     val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
 
+    device = torch.device("mps") if torch.backends.mps.is_available() else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+    config["device"] = str(device)
+    
     train_dataset = MultiAssetDataset(
         train_data, config["window_size"], stride=8, config=config
     )
@@ -117,10 +120,10 @@ def evaluate_model(model, loader, device):
     predictions_main = []
     actuals_main = []
 
+    device_obj = torch.device(device)
     with torch.no_grad():
         for x_price, target in loader:
-            x_price, target = x_price.to(device), target.to(device)
-
+            x_price, target = x_price.to(device_obj), target.to(device_obj)
             outputs = model(x_price)
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
@@ -240,7 +243,7 @@ def run_training(
 
         epoch_train_losses = []
         for x_price, target in train_loader:
-            x_price, target = x_price.to(device), target.to(device)
+            x_price, target = x_price.to(device_obj), target.to(device_obj)
             loss_tensor = _batch_train_step(
                 model,
                 optimizer,

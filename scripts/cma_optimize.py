@@ -33,12 +33,12 @@ class CMAOptimizer:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
 
         self.param_bounds = {
-            "learning_rate": (0.0028, 0.0034),
-            "gamma": (0.9954, 0.9960),
-            "horizon": (1150, 1250),
-            "hidden_size": (295, 320),
-            "prior_std": (1.7, 2.3),
-            "window_size": (235, 265),
+            "learning_rate": (0.0001, 0.01),
+            "gamma": (0.90, 0.9999),
+            "horizon": (200, 2000),
+            "hidden_size": (64, 512),
+            "prior_std": (0.5, 3.0),
+            "window_size": (50, 500),
         }
 
         self.param_names = list(self.param_bounds.keys())
@@ -292,9 +292,9 @@ class CMAOptimizer:
                 else:
                     config[param_name] = float(val)
 
-        config["epochs"] = 20
-        config["patience"] = 5
-        config["min_epochs"] = 10
+        config["epochs"] = 8
+        config["patience"] = 3
+        config["min_epochs"] = 5
         config["batch_size"] = 512
         config["likelihood"] = "gaussian"
 
@@ -444,11 +444,16 @@ class CMAOptimizer:
 
         total_time = time.time() - start_time
 
-        best_config = self._params_to_config(self.best_params)
+        if self.best_params is not None:
+            best_config = self._params_to_config(self.best_params)
+            best_params_dict = dict(zip(self.param_names, self.best_params))
+        else:
+            best_config = None
+            best_params_dict = None
 
         final_results = {
             "best_fitness": self.best_fitness,
-            "best_params": dict(zip(self.param_names, self.best_params)),
+            "best_params": best_params_dict,
             "best_config": best_config,
             "total_evaluations": self.evaluation_count,
             "total_time": total_time,
