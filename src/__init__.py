@@ -1,5 +1,5 @@
 from .models import BNN, VariationalLayer
-from .datasets import SinglePassDataset
+# Removed SinglePassDataset - now using bulk data preparation
 from .utils import (
     set_seed,
     setup_mps_device,
@@ -15,7 +15,7 @@ from .preprocessing import BitcoinPreprocessor
 __all__ = [
     "BNN",
     "VariationalLayer",
-    "SinglePassDataset",
+    # "SinglePassDataset", # Removed - using bulk data preparation now
     "set_seed",
     "setup_mps_device",
     "compute_loss",

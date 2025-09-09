@@ -58,9 +58,6 @@ class CMAOptimizer:
         else:
             self.device = torch.device("cpu")
         self.preloaded_data = self._preload_data()
-        self.dataset_cache = {}
-        self.loader_cache = {}
-        self.model_cache = {}
         self.scaler = torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
 
     def _get_initial_params(self):
@@ -88,123 +85,50 @@ class CMAOptimizer:
         self.logger.info("Data pre-loading complete.")
         return data
 
-    def _get_dataset_cache_key(self, config):
-        return f"{config['gamma']:.6f}_{config['horizon']}_{config['window_size']}"
-    
-    def _create_datasets_from_preloaded(self, config):
-        """Creates train/val datasets from preloaded data for a given config."""
-        cache_key = self._get_dataset_cache_key(config)
-        if cache_key in self.dataset_cache:
-            return self.dataset_cache[cache_key]
-            
-        from src.training.core import MultiAssetDataset
-
-        asset_splits = {}
-        for asset_name, df in self.preloaded_data.items():
-            split_point = int(len(df) * 0.8)
-            gap = config["horizon"] + config["window_size"] + 100
-            train_data, val_data = df[: split_point - gap], df[split_point:]
-
-            preprocessor = BitcoinPreprocessor(
-                gamma=config["gamma"], horizon=config["horizon"]
-            )
-            preprocessor.preprocess_for_training(
-                train_data, config["window_size"], fit_stats=True
-            )
-            asset_splits[asset_name] = (train_data, val_data, preprocessor)
-
-        train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
-        val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
-
-        train_dataset = MultiAssetDataset(
-            train_data, config["window_size"], stride=8, config=config
+    def _prepare_tensors_from_preloaded(self, config):
+        """Fast data preparation from preloaded DataFrames - no temp files needed"""
+        from src.data_preparation import prepare_tensors
+        from torch.utils.data import TensorDataset
+        
+        train_tensors, val_tensors, asset_stats = prepare_tensors(
+            preloaded_data=self.preloaded_data, config=config
         )
-        val_dataset = MultiAssetDataset(
-            val_data, config["window_size"], stride=25, config=config
-        )
-
-        result = (train_dataset, val_dataset)
-        self.dataset_cache[cache_key] = result
-        return result
+        train_dataset = TensorDataset(train_tensors[0], train_tensors[1])
+        val_dataset = TensorDataset(val_tensors[0], val_tensors[1])
+        
+        return train_dataset, val_dataset, asset_stats
     
-    def _get_or_create_loaders(self, config, train_dataset, val_dataset):
-        """Cache DataLoaders to avoid object creation overhead"""
+    def _run_lightweight_training(self, config, train_dataset, val_dataset, asset_stats):
+        """Simple training with no caching - fast enough to run every time"""
+        from src.models import BNN
+        from src.training.core import _batch_train_step, evaluate_model
+        from src.utils import beta_schedule
         from torch.utils.data import DataLoader
         
-        cache_key = self._get_dataset_cache_key(config)
-        
-        if cache_key in self.loader_cache:
-            return self.loader_cache[cache_key]
-            
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=config["batch_size"],
-            shuffle=True,
-            num_workers=0,
-            pin_memory=False,
-            persistent_workers=False,
-        )
-        val_loader = DataLoader(
-            val_dataset,
-            batch_size=config["batch_size"],
-            shuffle=False,
-            num_workers=0,
-            pin_memory=False,
-            persistent_workers=False,
-        )
-        
-        loaders = (train_loader, val_loader)
-        self.loader_cache[cache_key] = loaders
-        return loaders
-    
-    def _get_model_key(self, config):
-        return f"{config['window_size']}_{config['hidden_size']}_{config['likelihood']}"
-    
-    def _get_or_create_model(self, config):
-        """Get cached model and optimizer or create new ones"""
-        model_key = self._get_model_key(config)
-        
-        if model_key not in self.model_cache:
-            from src.models import BNN
-            import copy
-            
-            model = BNN(
-                window_size=config["window_size"],
-                bnn_sizes=[
-                    config["hidden_size"],
-                    config["hidden_size"] // 2,
-                    (2 if config["likelihood"] == "gaussian" else 1),
-                ],
-                prior_std=config["prior_std"],
-                likelihood=config["likelihood"],
-                num_features=5,
-            ).to(self.device)
-            
-            initial_state = copy.deepcopy(model.state_dict())
-            
-            self.model_cache[model_key] = (model, initial_state)
-        
-        model, initial_state = self.model_cache[model_key]
-        
-        import copy
-        model.load_state_dict(copy.deepcopy(initial_state))
-        
-        if hasattr(model, 'prior_std'):
-            model.prior_std = config["prior_std"]
+        # Create fresh model and optimizer every time - no caching needed
+        model = BNN(
+            window_size=config["window_size"],
+            bnn_sizes=[
+                config["hidden_size"],
+                config["hidden_size"] // 2,
+                (2 if config["likelihood"] == "gaussian" else 1),
+            ],
+            prior_std=config["prior_std"],
+            likelihood=config["likelihood"],
+            num_features=5,
+        ).to(self.device)
         
         optimizer = torch.optim.AdamW(
             list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
         )
         
-        return model, optimizer, self.scaler
-    
-    def _run_lightweight_training(self, config, train_dataset, val_dataset, asset_stats):
-        """Lightweight training that reuses cached components"""
-        from src.training.core import _batch_train_step, evaluate_model
-        from src.utils import beta_schedule
-        
-        model, optimizer, scaler = self._get_or_create_model(config)
-        train_loader, val_loader = self._get_or_create_loaders(config, train_dataset, val_dataset)
+        # Create fresh DataLoaders every time - no caching needed
+        train_loader = DataLoader(
+            train_dataset, batch_size=config["batch_size"], shuffle=True, num_workers=0
+        )
+        val_loader = DataLoader(
+            val_dataset, batch_size=config["batch_size"], shuffle=False, num_workers=0
+        )
         
         best_fitness = -float("inf")
         plateau_counter = 0
@@ -237,7 +161,7 @@ class CMAOptimizer:
                     target,
                     len(train_loader.dataset),
                     beta,
-                    scaler=scaler,
+                    scaler=self.scaler,
                 )
                 epoch_train_losses.append(loss_tensor)
             
@@ -254,25 +178,22 @@ class CMAOptimizer:
             if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
                 break
         
-        from src.training.results import TrainingResult, TrainingMetrics
+        # Return simple dictionary instead of class
+        final_metrics = {
+            "train_loss": torch.stack(epoch_train_losses).mean().item() if epoch_train_losses else 0.0,
+            "val_loss": val_metrics["val_loss"],
+            "main_correlation": main_correlation,
+            "combined_fitness": main_correlation,
+            "kl_divergence": 0.0,
+        }
         
-        final_metrics = TrainingMetrics(
-            train_loss=torch.stack(epoch_train_losses).mean().item() if epoch_train_losses else 0.0,
-            val_loss=val_metrics["val_loss"],
-            main_correlation=main_correlation,
-            combined_fitness=main_correlation,
-            kl_divergence=0.0,
-        )
-        
-        result = TrainingResult(
-            model=model,
-            multitask_wrapper=None,
-            config=config,
-            history={},
-            final_metrics=final_metrics,
-            asset_stats=asset_stats,
-            duration=0.0,
-        )
+        result = {
+            "model": model,
+            "config": config,
+            "final_metrics": final_metrics,
+            "asset_stats": asset_stats,
+            "duration": 0.0,
+        }
         
         return result
 
@@ -303,21 +224,20 @@ class CMAOptimizer:
             config = self._params_to_config(normalized_params)
             config = validate_config(config)
 
-            train_dataset, val_dataset = self._create_datasets_from_preloaded(config)
+            train_dataset, val_dataset, asset_stats = self._prepare_tensors_from_preloaded(config)
             if len(train_dataset) == 0 or len(val_dataset) == 0:
                 self.logger.warning("No data for this config, returning poor fitness.")
                 return 10.0
-            asset_stats = train_dataset.asset_stats
 
             result = self._run_lightweight_training(config, train_dataset, val_dataset, asset_stats)
 
-            if result is None or result.final_metrics is None:
+            if result is None or result["final_metrics"] is None:
                 raise ValueError("Training failed - no result returned")
 
-            correlation = result.final_metrics.main_correlation
-            val_loss = getattr(result.final_metrics, "val_loss", float("inf"))
-            kl_div = getattr(result.final_metrics, "kl_divergence", "N/A")
-            final_loss = getattr(result.final_metrics, "train_loss", "N/A")
+            correlation = result["final_metrics"]["main_correlation"]
+            val_loss = result["final_metrics"].get("val_loss", float("inf"))
+            kl_div = result["final_metrics"].get("kl_divergence", "N/A")
+            final_loss = result["final_metrics"].get("train_loss", "N/A")
 
             if val_loss != "N/A" and val_loss != float("inf"):
                 normalized_val_loss = min(val_loss / 2.0, 1.0)
@@ -335,7 +255,7 @@ class CMAOptimizer:
                     "val_loss": val_loss,
                     "kl_divergence": kl_div,
                     "final_loss": final_loss,
-                    "duration": result.duration,
+                    "duration": result.get("duration", 0.0),
                 }
             )
 

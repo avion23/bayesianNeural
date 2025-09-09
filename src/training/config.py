@@ -1,15 +1,15 @@
 def get_default_config():
     return {
-        "window_size": 247,
+        "window_size": 61,
         "batch_size": 512,
-        "learning_rate": 0.003250695426438426,
+        "learning_rate": 0.0092,
         "epochs": 100,
-        "gamma": 0.9957818028258651,
-        "horizon": 1232,
-        "hidden_size": 302,
+        "gamma": 0.9998,
+        "horizon": 549,
+        "hidden_size": 210,
         "patience": 30,
         "beta_warmup_epochs": 20,
-        "prior_std": 1.7935932004775252,
+        "prior_std": 1.164,
         "beta_schedule": "cyclical",
         "min_epochs": 10,
         "likelihood": "gaussian",
@@ -37,16 +37,31 @@ def get_preset_config(preset):
         },
         "cma_optimized": {
             "epochs": 50,
-            "hidden_size": 350,
+            "hidden_size": 210,
             "batch_size": 200,
-            "learning_rate": 0.001,
-            "gamma": 0.995,
-            "horizon": 1000,
+            "learning_rate": 0.0092,
+            "gamma": 0.9998,
+            "horizon": 549,
             "patience": 15,
             "beta_warmup_epochs": 10,
-            "prior_std": 1.0,
+            "prior_std": 1.164,
             "beta_schedule": "cosine",
             "likelihood": "gaussian",
+            "window_size": 61,
+        },
+        "breakthrough": {
+            "epochs": 100,
+            "hidden_size": 67,
+            "batch_size": 256,
+            "learning_rate": 0.0039,
+            "gamma": 0.9004,
+            "horizon": 1426,
+            "patience": 20,
+            "beta_warmup_epochs": 15,
+            "prior_std": 2.590,
+            "beta_schedule": "cyclical",
+            "likelihood": "gaussian",
+            "window_size": 60,
         },
     }
 
@@ -84,8 +99,8 @@ def validate_config(config):
         raise ValueError("epochs must be positive")
     if config["batch_size"] <= 0:
         raise ValueError("batch_size must be positive")
-    if not 0 < config["gamma"] < 1:
-        raise ValueError("gamma must be between 0 and 1")
+    if not 0 < config["gamma"] <= 1:
+        raise ValueError("gamma must be between 0 and 1 (inclusive)")
     if config["likelihood"] not in ["mse", "gaussian"]:
         raise ValueError("likelihood must be 'mse' or 'gaussian'")
 

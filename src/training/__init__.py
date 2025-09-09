@@ -1,5 +1,5 @@
 from .core import run_training
-from .results import TrainingResult, TrainingMetrics
+# Removed TrainingResult, TrainingMetrics - using simple dictionaries now
 from .config import (
     get_default_config,
     get_preset_config,
@@ -9,8 +9,8 @@ from .config import (
 
 __all__ = [
     "run_training",
-    "TrainingResult",
-    "TrainingMetrics",
+    # "TrainingResult", # Removed - using dictionaries
+    # "TrainingMetrics", # Removed - using dictionaries
     "get_default_config",
     "get_preset_config",
     "validate_config",

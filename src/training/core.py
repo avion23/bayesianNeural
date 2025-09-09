@@ -4,11 +4,10 @@ import numpy as np
 from torch.utils.data import DataLoader, ConcatDataset
 
 from ..models import BNN
-from ..datasets import SinglePassDataset
-from ..preprocessing import BitcoinPreprocessor
+from ..data_preparation import prepare_tensors
+from torch.utils.data import TensorDataset
 from ..utils import beta_schedule, compute_loss, compute_metrics
 
-from .results import TrainingResult, TrainingMetrics
 from .config import validate_config
 
 
@@ -34,81 +33,6 @@ def _batch_train_step(
     return total_loss.detach()
 
 
-class MultiAssetDataset(torch.utils.data.Dataset):
-    def __init__(
-        self, asset_data, window, stride=1, config = None
-    ):
-        datasets = []
-        self.asset_stats = {}
-
-        for asset, (data, _, preprocessor) in asset_data.items():
-            if data is None:
-                continue
-
-            ds = SinglePassDataset(
-                data,
-                window,
-                stride,
-                gamma=preprocessor.gamma,
-                horizon=preprocessor.horizon,
-                preprocessor=preprocessor,
-                input_stats=preprocessor.input_stats,
-                target_stats=preprocessor.target_stats,
-                config=config,
-            )
-            self_asset_stats = {
-                "input_stats": ds.input_stats,
-                "target_stats": (ds.target_median, ds.target_iqr),
-            }
-            if len(ds) > 0:
-                self.asset_stats[asset] = self_asset_stats
-                datasets.append(ds)
-
-        self.dataset = (
-            ConcatDataset(datasets) if datasets else torch.utils.data.Dataset()
-        )
-
-    def __len__(self):
-        return len(self.dataset)
-
-    def __getitem__(self, idx):
-        return self.dataset[idx]
-
-
-def load_asset_data(asset_files, config):
-    asset_splits = {}
-
-    for i, asset_file in enumerate(asset_files):
-        asset_name = f"asset_{i}"
-
-        df = pl.read_csv(asset_file).tail(150000 if "btc" in asset_file.lower() else 200000)
-
-        split_point = int(len(df) * 0.8)
-        gap = config["horizon"] + config["window_size"] + 100
-        train_data, val_data = df[: split_point - gap], df[split_point:]
-
-        preprocessor = BitcoinPreprocessor(
-            gamma=config["gamma"], horizon=config["horizon"]
-        )
-        preprocessor.preprocess_for_training(
-            train_data, config["window_size"], fit_stats=True
-        )
-        asset_splits[asset_name] = (train_data, val_data, preprocessor)
-
-    train_data = {a: (data[0], None, data[2]) for a, data in asset_splits.items()}
-    val_data = {a: (data[1], None, data[2]) for a, data in asset_splits.items()}
-
-    device = torch.device("mps") if torch.backends.mps.is_available() else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
-    config["device"] = str(device)
-    
-    train_dataset = MultiAssetDataset(
-        train_data, config["window_size"], stride=8, config=config
-    )
-    val_dataset = MultiAssetDataset(
-        val_data, config["window_size"], stride=25, config=config
-    )
-
-    return train_dataset, val_dataset
 
 
 def evaluate_model(model, loader, device):
@@ -166,8 +90,9 @@ def run_training(
     if preloaded_data:
         train_dataset, val_dataset, asset_stats = preloaded_data
     else:
-        train_dataset, val_dataset = load_asset_data(asset_files, config)
-        asset_stats = train_dataset.asset_stats
+        train_tensors, val_tensors, asset_stats = prepare_tensors(asset_files, config)
+        train_dataset = TensorDataset(train_tensors[0], train_tensors[1])
+        val_dataset = TensorDataset(val_tensors[0], val_tensors[1])
 
     train_loader = DataLoader(
         train_dataset,
@@ -277,27 +202,22 @@ def run_training(
         if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
             break
 
-    final_metrics = TrainingMetrics(
-        train_loss=history["train_loss"][-1] if history["train_loss"] else 0.0,
-        val_loss=history["val_loss"][-1] if history["val_loss"] else 0.0,
-        main_correlation=(
-            history["main_correlation"][-1] if history["main_correlation"] else 0.0
-        ),
-        combined_fitness=(
-            history["main_correlation"][-1] if history["main_correlation"] else 0.0
-        ),
-        kl_divergence=history["beta_values"][-1] if history["beta_values"] else 0.0,
-    )
+    final_metrics = {
+        "train_loss": history["train_loss"][-1] if history["train_loss"] else 0.0,
+        "val_loss": history["val_loss"][-1] if history["val_loss"] else 0.0,
+        "main_correlation": history["main_correlation"][-1] if history["main_correlation"] else 0.0,
+        "combined_fitness": history["main_correlation"][-1] if history["main_correlation"] else 0.0,
+        "kl_divergence": history["beta_values"][-1] if history["beta_values"] else 0.0,
+    }
 
-    result = TrainingResult(
-        model=model,
-        multitask_wrapper=None,
-        config=config,
-        history=history,
-        final_metrics=final_metrics,
-        asset_stats=asset_stats,
-        duration=time.time() - start_time,
-    )
+    result = {
+        "model": model,
+        "config": config,
+        "history": history,
+        "final_metrics": final_metrics,
+        "asset_stats": asset_stats,
+        "duration": time.time() - start_time,
+    }
 
     del train_loader, val_loader
     if device == "mps" and torch.backends.mps.is_available():
