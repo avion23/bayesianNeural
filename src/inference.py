@@ -2,7 +2,7 @@ import torch
 import numpy as np
 from .models import BNN
 from .preprocessing import BitcoinPreprocessor
-from .utils import sample_predictions
+from .utils.general import sample_predictions
 
 
 class BNNInference:
@@ -26,18 +26,20 @@ class BNNInference:
 
     def predict_with_uncertainty(self, x_price, n_samples=100):
         x_price = self._prepare_inputs(x_price)
-        
-        predictions = sample_predictions(
-            self.model, x_price, num_samples=n_samples
+
+        result = sample_predictions(
+            self.model, x_price, n_samples=n_samples
         )
-        
-        mean = predictions.mean()
-        std = predictions.std()
-        
+
         return {
-            "mean": mean.item(),
-            "std": std.item(),
-            "predictions": predictions
+            "mean": result["mean"].item(),
+            "std": result["total_std"].item(),
+            "epistemic_std": result["epistemic_var"].sqrt().item(),
+            "aleatoric_std": result["aleatoric_var"].sqrt().item(),
+            "pred_interval_95": {
+                "lower": result["pred_interval_95"]["lower"].item(),
+                "upper": result["pred_interval_95"]["upper"].item()
+            }
         }
 
     def predict(self, prices, window_size, asset_stats=None, n_samples=100):
@@ -64,7 +66,8 @@ class BNNInference:
             results.append(result)
         return results
 
-    def to_torchscript(self, window_size):
-        example_input = torch.randn(1, window_size, device=self.device)
-        traced_model = torch.jit.trace(self.model, example_input)
+    def to_torchscript(self, window_size, num_features=5):
+        example_input = torch.randn(1, window_size, num_features, device=self.device)
+
+        traced_model = torch.jit.trace(self.model, example_input, strict=False)
         return traced_model

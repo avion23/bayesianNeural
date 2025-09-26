@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import sys
+import torch
 from datetime import datetime
 
 from src.training import (
@@ -17,7 +18,6 @@ from src.training import (
     merge_configs,
 )
 from src.logging_utils import setup_logging
-
 
 def parse_asset_files(assets_arg: str) -> list[str]:
     if not assets_arg:
@@ -84,26 +84,35 @@ def cmd_train(args: argparse.Namespace) -> None:
         logger.info("Training completed successfully")
 
         model_path = os.path.join(output_dir, "model.pth")
-        result.save(model_path)
+        torch.save({
+            'model_state_dict': result['model'].state_dict(),
+            'config': result['config'],
+            'asset_stats': result['asset_stats'],
+            'final_metrics': result['final_metrics']
+        }, model_path)
         logger.info(f"Model saved: {model_path}")
 
-        summary = result.summary()
+        history = result['history']
+        best_correlation = max(history['main_correlation']) if history['main_correlation'] else 0.0
+        best_fitness = best_correlation
+        epochs_completed = len(history['train_loss'])
+
         logger.info(f"\n{'='*60}")
         logger.info(f"TRAINING COMPLETE")
         logger.info(f"{'='*60}")
-        logger.info(f"Duration: {result.duration:.1f}s ({summary['epochs']} epochs)")
+        logger.info(f"Duration: {result['duration']:.1f}s ({epochs_completed} epochs)")
         logger.info(f"Output: {output_dir}")
         logger.info(f"")
         logger.info(f"Final Metrics:")
-        logger.info(f"  Main Correlation: {result.final_metrics.main_correlation:.4f}")
-        logger.info(f"  Combined Fitness: {result.final_metrics.combined_fitness:.4f}")
-        logger.info(f"  Train Loss:       {result.final_metrics.train_loss:.4f}")
-        logger.info(f"  Val Loss:         {result.final_metrics.val_loss:.4f}")
-        logger.info(f"  KL Divergence:    {result.final_metrics.kl_divergence:.4e}")
+        logger.info(f"  Main Correlation: {result['final_metrics']['main_correlation']:.4f}")
+        logger.info(f"  Combined Fitness: {result['final_metrics']['combined_fitness']:.4f}")
+        logger.info(f"  Train Loss:       {result['final_metrics']['train_loss']:.4f}")
+        logger.info(f"  Val Loss:         {result['final_metrics']['val_loss']:.4f}")
+        logger.info(f"  KL Divergence:    {result['final_metrics']['kl_divergence']:.4e}")
         logger.info(f"")
         logger.info(f"Best Performance:")
-        logger.info(f"  Best Correlation: {summary['best_correlation']:.4f}")
-        logger.info(f"  Best Fitness:     {summary['best_fitness']:.4f}")
+        logger.info(f"  Best Correlation: {best_correlation:.4f}")
+        logger.info(f"  Best Fitness:     {best_fitness:.4f}")
         logger.info(f"{'='*60}")
 
     except Exception as e:

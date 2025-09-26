@@ -2,6 +2,8 @@ import numpy as np
 import torch
 import hashlib
 import os
+import polars as pl
+from typing import Optional, Tuple
 
 
 class BitcoinPreprocessor:
@@ -27,9 +29,24 @@ class BitcoinPreprocessor:
     def compute_log_returns_ohlcv(self, data: np.ndarray):
         if data.shape[0] < 2:
             return np.zeros((0, data.shape[1]), dtype=np.float32)
-        if np.any(data <= 0):
-            raise ValueError("All OHLCV values must be positive for log returns")
-        return np.diff(np.log(data), axis=0).astype(np.float32)
+
+        data_clean = data.copy()
+        volume_col = 4
+        if data.shape[1] > volume_col:
+            volume_mask = data_clean[:, volume_col] <= 0
+            if np.any(volume_mask):
+                for i in range(len(data_clean)):
+                    if data_clean[i, volume_col] <= 0:
+                        if i > 0 and data_clean[i-1, volume_col] > 0:
+                            data_clean[i, volume_col] = data_clean[i-1, volume_col]
+                        else:
+                            data_clean[i, volume_col] = 1e-8
+
+        ohlc_data = data_clean[:, :4] if data_clean.shape[1] >= 4 else data_clean
+        if np.any(ohlc_data <= 0):
+            raise ValueError("OHLC values must be positive for log returns")
+
+        return np.diff(np.log(data_clean), axis=0).astype(np.float32)
 
     def _get_cache_key(self, returns: np.ndarray, window_size):
         data_hash = hashlib.md5(returns.tobytes()).hexdigest()[:8]
@@ -46,8 +63,13 @@ class BitcoinPreprocessor:
         if os.path.exists(cache_file):
             try:
                 return np.load(cache_file)
-            except:
-                pass
+            except (IOError, OSError, ValueError) as e:
+                print(f"Warning: Failed to load cache file {cache_file}: {e}")
+                # Remove corrupted cache file
+                try:
+                    os.remove(cache_file)
+                except OSError:
+                    pass
         
         min_returns_len = window_size + 1 + self.horizon
 
@@ -71,8 +93,8 @@ class BitcoinPreprocessor:
         
         try:
             np.save(cache_file, result)
-        except IOError:
-            pass
+        except (IOError, OSError) as e:
+            print(f"Warning: Failed to save cache file {cache_file}: {e}")
             
         return result
 
@@ -153,8 +175,12 @@ class BitcoinPreprocessor:
                     self.input_stats = (float(cached['input_median']), float(cached['input_iqr']))
                     self.target_stats = (float(cached['target_median']), float(cached['target_iqr']))
                 return cached['returns'], cached['targets']
-            except:
-                pass
+            except (IOError, OSError, ValueError, KeyError) as e:
+                print(f"Warning: Failed to load preprocessing cache {cache_file}: {e}")
+                try:
+                    os.remove(cache_file)
+                except OSError:
+                    pass
         
         min_required = window_size + self.horizon + 1
         if len(prices) < min_required:
@@ -186,8 +212,8 @@ class BitcoinPreprocessor:
 
         try:
             if fit_stats:
-                np.savez(cache_file, 
-                        returns=normalized_returns, 
+                np.savez(cache_file,
+                        returns=normalized_returns,
                         targets=normalized_targets,
                         input_median=self.input_stats[0],
                         input_iqr=self.input_stats[1],
@@ -195,8 +221,8 @@ class BitcoinPreprocessor:
                         target_iqr=self.target_stats[1])
             else:
                 np.savez(cache_file, returns=normalized_returns, targets=normalized_targets)
-        except IOError:
-            pass
+        except (IOError, OSError) as e:
+            print(f"Warning: Failed to save preprocessing cache {cache_file}: {e}")
 
         return normalized_returns, normalized_targets
 
@@ -237,4 +263,166 @@ class BitcoinPreprocessor:
         if len(norm) < window_size:
             raise ValueError(f"Need at least {window_size} samples")
         x = torch.tensor(norm[-window_size:], dtype=torch.float32).unsqueeze(0)
+        return x
+
+
+def compute_rsi(series: pl.Series, period: int = 14) -> pl.Series:
+    delta = series.diff()
+    gain = delta.clip(lower_bound=0)
+    loss = (-delta).clip(lower_bound=0)
+    
+    avg_gain = gain.ewm_mean(span=period, adjust=False)
+    avg_loss = loss.ewm_mean(span=period, adjust=False)
+    
+    rs = avg_gain / (avg_loss + 1e-8)
+    rsi = 100 - (100 / (1 + rs))
+    return rsi.fill_null(50.0)
+
+
+class MultiTimeframePreprocessor(BitcoinPreprocessor):
+    
+    def __init__(self, gamma=0.997, horizon=1710, window_size=134):
+        super().__init__(gamma, horizon)
+        self.window_size = window_size
+        self.timeframes = {"1m": 1, "15m": 15, "1h": 60}
+    
+    def _resample_ohlcv(self, df: pl.DataFrame, minutes: int) -> pl.DataFrame:
+        if minutes == 1:
+            return df
+            
+        return df.group_by_dynamic(
+            "time", 
+            every=f"{minutes}m",
+            closed="left"
+        ).agg([
+            pl.first("open").alias("open"),
+            pl.max("high").alias("high"), 
+            pl.min("low").alias("low"),
+            pl.last("close").alias("close"),
+            pl.sum("volume").alias("volume")
+        ]).drop_nulls()
+    
+    def _align_timeframes(self, df_1m: pl.DataFrame, df_higher: pl.DataFrame) -> pl.DataFrame:
+        return df_1m.join_asof(
+            df_higher,
+            on="time",
+            strategy="backward"
+        ).fill_null(strategy="forward")
+    
+    def create_features(self, df: pl.DataFrame) -> np.ndarray:
+        if "timestamp" in df.columns and "time" not in df.columns:
+            df = df.rename({"timestamp": "time"})
+        
+        if df["time"].dtype == pl.Utf8:
+            df = df.with_columns(pl.col("time").str.to_datetime())
+        
+        df_1m = df.clone()
+        df_15m = self._resample_ohlcv(df, 15)
+        df_1h = self._resample_ohlcv(df, 60)
+        
+        rsi_1m = compute_rsi(df_1m["close"])
+        rsi_15m = compute_rsi(df_15m["close"]) 
+        rsi_1h = compute_rsi(df_1h["close"])
+        
+        df_1m = df_1m.with_columns(rsi_1m.alias("rsi_1m"))
+        df_15m = df_15m.with_columns(rsi_15m.alias("rsi_15m"))
+        df_1h = df_1h.with_columns(rsi_1h.alias("rsi_1h"))
+        
+        aligned_15m = self._align_timeframes(df_1m.select("time"), df_15m)
+        aligned_1h = self._align_timeframes(df_1m.select("time"), df_1h)
+        
+        features = pl.concat([
+            df_1m.select(["open", "high", "low", "close", "volume", "rsi_1m"]),
+            aligned_15m.select(["open", "high", "low", "close", "volume", "rsi_15m"]).rename({
+                "open": "open_15m", "high": "high_15m", "low": "low_15m", 
+                "close": "close_15m", "volume": "volume_15m"
+            }),
+            aligned_1h.select(["open", "high", "low", "close", "volume", "rsi_1h"]).rename({
+                "open": "open_1h", "high": "high_1h", "low": "low_1h", 
+                "close": "close_1h", "volume": "volume_1h"
+            })
+        ], how="horizontal")
+        
+        return features.to_numpy()
+    
+    def preprocess_for_training(self, df: pl.DataFrame, fit_stats: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+        required = self.window_size + self.horizon + 1
+        if len(df) < required:
+            raise ValueError(f"Need at least {required} data points")
+
+        features = self.create_features(df)
+
+        ohlcv_data = features[:, :5]
+        returns = self.compute_log_returns_ohlcv(ohlcv_data)
+        targets = self.compute_delayed_rewards(returns[:, 0], self.window_size)
+
+        if len(targets) == 0:
+            return np.zeros((0, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+
+        needed = len(targets) + self.window_size - 1
+
+        processed_features = np.zeros((needed, features.shape[1]), dtype=np.float32)
+
+        ohlcv_indices = list(range(5)) + list(range(6, 11)) + list(range(12, 17))
+        rsi_indices = [5, 11, 17]
+
+        ohlcv_1m = features[:, :5]
+        returns_1m = self.compute_log_returns_ohlcv(ohlcv_1m)[:needed]
+        processed_features[:, :5] = returns_1m
+
+        ohlcv_15m = features[:, 6:11]
+        returns_15m = self.compute_log_returns_ohlcv(ohlcv_15m)[:needed]
+        processed_features[:, 6:11] = returns_15m
+
+        ohlcv_1h = features[:, 12:17]
+        returns_1h = self.compute_log_returns_ohlcv(ohlcv_1h)[:needed]
+        processed_features[:, 12:17] = returns_1h
+
+        raw_features_needed = features[:needed]
+        for idx in rsi_indices:
+            processed_features[:, idx] = raw_features_needed[:, idx]
+
+        if fit_stats:
+            self._fit_multi_stats(processed_features, targets)
+
+        norm_x = self.normalize_features(processed_features)
+        norm_y = self.normalize_targets(targets)
+        
+        return norm_x, norm_y
+    
+    def _fit_multi_stats(self, features: np.ndarray, targets: np.ndarray):
+        ohlcv_indices = list(range(5)) + list(range(6, 11)) + list(range(12, 17))
+        ohlcv_features = features[:, ohlcv_indices]
+
+        rsi_indices = [5, 11, 17]
+        rsi_features = features[:, rsi_indices]
+
+        ohlcv_med = np.median(ohlcv_features, axis=0)
+        ohlcv_iqr = np.percentile(ohlcv_features, 75, axis=0) - np.percentile(ohlcv_features, 25, axis=0) + 1e-8
+
+        rsi_med = np.full(len(rsi_indices), 50.0)
+        rsi_iqr = np.full(len(rsi_indices), 50.0)
+
+        combined_med = np.zeros(features.shape[1])
+        combined_iqr = np.zeros(features.shape[1])
+
+        combined_med[ohlcv_indices] = ohlcv_med
+        combined_med[rsi_indices] = rsi_med
+        combined_iqr[ohlcv_indices] = ohlcv_iqr
+        combined_iqr[rsi_indices] = rsi_iqr
+
+        t_med = np.median(targets)
+        t_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+
+        self.input_stats = (combined_med, combined_iqr)
+        self.target_stats = (t_med, t_iqr)
+    
+    def preprocess_for_inference(self, df: pl.DataFrame, input_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> torch.Tensor:
+        features = self.create_features(df)
+        norm = self.normalize_features(features, input_stats)
+        
+        if len(norm) < self.window_size:
+            raise ValueError(f"Need at least {self.window_size} samples")
+        
+        x = torch.tensor(norm[-self.window_size:], dtype=torch.float32).unsqueeze(0)
         return x

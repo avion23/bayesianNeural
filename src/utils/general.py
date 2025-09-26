@@ -25,29 +25,26 @@ def add_kl_term(loss, kl_div, dataset_size, beta):
     return loss + beta * kl_div / dataset_size
 
 
-def compute_loss(outputs, target, likelihood="gaussian"):
-    pred_mean = outputs["mean"]
-    kl_div = outputs["kl"]
+def compute_loss(outputs, targets, likelihood="gaussian"):
+    """
+    Compute loss based on likelihood type.
+    For Gaussian: use negative log likelihood
+    For MSE: use mean squared error
+    """
+    if likelihood == "gaussian":
+        mean = outputs["mean"].squeeze(-1)
+        log_var = outputs["log_var"].squeeze(-1)
 
-    if likelihood == "mse":
-        main_loss = torch.nn.functional.mse_loss(pred_mean, target)
-    elif likelihood == "gaussian":
-        log_var = outputs["log_var"]
-        log_var_clamped = log_var.clamp(-10.0, 5.0)
-        var = log_var_clamped.exp()
-        main_loss = (
-            0.5
-            * (
-                log_var_clamped
-                + (target - pred_mean).pow(2) / var
-                + torch.log(torch.tensor(2 * PI))
-            ).mean()
-        )
+            var = torch.exp(log_var)
+        nll = 0.5 * (log_var + ((targets - mean) ** 2) / var + np.log(2 * np.pi))
+        main_loss = nll.mean()
+    elif likelihood == "mse":
+        mean = outputs["mean"].squeeze(-1)
+        main_loss = torch.nn.functional.mse_loss(mean, targets)
     else:
-        raise ValueError(
-            f"Unsupported likelihood: {likelihood}. Use 'mse' or 'gaussian'."
-        )
+        raise ValueError(f"Unsupported likelihood: {likelihood}")
 
+    kl_div = outputs["kl"]
     return main_loss, kl_div
 
 
@@ -91,7 +88,6 @@ def beta_schedule(
     elif schedule_type == "cosine":
         beta_factor = 0.5 * (1 - np.cos(np.pi * progress))
     elif schedule_type == "cyclical":
-        # Cyclical KL annealing - 4 cycles with cosine annealing
         cycle_progress = (progress * 4) % 1.0
         beta_factor = 0.5 * (1 - np.cos(np.pi * cycle_progress))
     elif schedule_type == "exponential":
@@ -179,7 +175,6 @@ def compute_metrics(
     predictions = predictions.to(device)
     targets = targets.to(device)
 
-    # Flatten to 1D for metrics computation
     predictions = predictions.flatten()
     targets = targets.flatten()
 

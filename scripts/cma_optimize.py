@@ -35,8 +35,8 @@ class CMAOptimizer:
         self.param_bounds = {
             "learning_rate": (0.0001, 0.01),
             "gamma": (0.90, 0.9999),
-            "horizon": (200, 2000),
-            "hidden_size": (64, 512),
+            "horizon": (200, 3000),       # Expanded upper bound (hit 1999 before)
+            "hidden_size": (32, 512),     # Expanded lower bound (best was 65 near min)
             "prior_std": (0.5, 3.0),
             "window_size": (50, 500),
         }
@@ -61,12 +61,19 @@ class CMAOptimizer:
         self.scaler = torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
 
     def _get_initial_params(self):
-        base_config = get_default_config()
+        best_params = {
+            "learning_rate": 0.0032,
+            "gamma": 0.9994,
+            "horizon": 500,
+            "hidden_size": 65,
+            "prior_std": 1.056,
+            "window_size": 89,
+        }
 
         x0 = []
         for param in self.param_names:
-            current_val = base_config.get(
-                param, (self.param_bounds[param][0] + self.param_bounds[param][1]) / 2
+            current_val = best_params.get(param,
+                (self.param_bounds[param][0] + self.param_bounds[param][1]) / 2
             )
             low, high = self.param_bounds[param]
             normalized = (current_val - low) / (high - low)
@@ -75,7 +82,6 @@ class CMAOptimizer:
         return x0
 
     def _preload_data(self):
-        """Loads all asset data into memory once."""
         data = {}
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
@@ -86,7 +92,6 @@ class CMAOptimizer:
         return data
 
     def _prepare_tensors_from_preloaded(self, config):
-        """Fast data preparation from preloaded DataFrames - no temp files needed"""
         from src.data_preparation import prepare_tensors
         from torch.utils.data import TensorDataset
         
@@ -99,13 +104,11 @@ class CMAOptimizer:
         return train_dataset, val_dataset, asset_stats
     
     def _run_lightweight_training(self, config, train_dataset, val_dataset, asset_stats):
-        """Simple training with no caching - fast enough to run every time"""
         from src.models import BNN
         from src.training.core import _batch_train_step, evaluate_model
         from src.utils import beta_schedule
         from torch.utils.data import DataLoader
-        
-        # Create fresh model and optimizer every time - no caching needed
+
         model = BNN(
             window_size=config["window_size"],
             bnn_sizes=[
@@ -122,7 +125,6 @@ class CMAOptimizer:
             list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
         )
         
-        # Create fresh DataLoaders every time - no caching needed
         train_loader = DataLoader(
             train_dataset, batch_size=config["batch_size"], shuffle=True, num_workers=0
         )
@@ -178,7 +180,6 @@ class CMAOptimizer:
             if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
                 break
         
-        # Return simple dictionary instead of class
         final_metrics = {
             "train_loss": torch.stack(epoch_train_losses).mean().item() if epoch_train_losses else 0.0,
             "val_loss": val_metrics["val_loss"],
@@ -186,15 +187,18 @@ class CMAOptimizer:
             "combined_fitness": main_correlation,
             "kl_divergence": 0.0,
         }
-        
+
         result = {
-            "model": model,
-            "config": config,
             "final_metrics": final_metrics,
-            "asset_stats": asset_stats,
             "duration": 0.0,
         }
-        
+
+        del model, optimizer, train_loader, val_loader
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif self.device.type == "mps" and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+
         return result
 
     def _params_to_config(self, normalized_params):
@@ -245,19 +249,22 @@ class CMAOptimizer:
             else:
                 fitness = correlation
 
-            self.results_log.append(
-                {
-                    "evaluation": self.evaluation_count,
-                    "params": dict(zip(self.param_names, normalized_params)),
-                    "config": config,
-                    "fitness": fitness,
-                    "main_correlation": correlation,
-                    "val_loss": val_loss,
-                    "kl_divergence": kl_div,
-                    "final_loss": final_loss,
-                    "duration": result.get("duration", 0.0),
-                }
-            )
+            result_entry = {
+                "evaluation": self.evaluation_count,
+                "fitness": fitness,
+                "main_correlation": correlation,
+                "val_loss": val_loss,
+                "lr": config["learning_rate"],
+                "gamma": config["gamma"],
+                "horizon": config["horizon"],
+                "hidden_size": config["hidden_size"],
+                "prior_std": config["prior_std"],
+                "window_size": config["window_size"],
+            }
+
+            self.results_log.append(result_entry)
+            if len(self.results_log) > 100:
+                self.results_log.pop(0)
 
             self.logger.info(
                 f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} | "
@@ -291,13 +298,13 @@ class CMAOptimizer:
         os.makedirs(output_dir, exist_ok=True)
 
         if torch.backends.mps.is_available():
-            self.device = "mps"
+            self.device = torch.device("mps")
         elif torch.cuda.is_available():
-            self.device = "cuda"
+            self.device = torch.device("cuda")
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
         else:
-            self.device = "cpu"
+            self.device = torch.device("cpu")
 
         self.logger.info(
             "CMA-ES optimization starting with dynamic data loading per evaluation."

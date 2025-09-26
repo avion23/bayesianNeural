@@ -63,6 +63,42 @@ def get_preset_config(preset):
             "likelihood": "gaussian",
             "window_size": 60,
         },
+        "multiframe": {
+            "epochs": 80,
+            "hidden_size": 180,
+            "batch_size": 256,
+            "learning_rate": 0.003,
+            "gamma": 0.9992,
+            "horizon": 1905,
+            "patience": 25,
+            "beta_warmup_epochs": 15,
+            "prior_std": 1.5,
+            "beta_schedule": "cyclical",
+            "likelihood": "gaussian",
+            "window_size": 134,
+            "num_features": 18,
+        },
+        "multibranch": {
+            "model_type": "multibranch",
+            "branch_configs": {
+                "1m": {"input_size": 134 * 6, "sizes": [512, 256, 128]},
+                "15m": {"input_size": 9 * 6, "sizes": [256, 128, 64]},
+                "1h": {"input_size": 3 * 6, "sizes": [128, 64, 32]}
+            },
+            "fusion_sizes": [256, 128],
+            "head_sizes": [64, 2],
+            "prior_std": 0.3,
+            "gamma": 0.9996,
+            "horizon": 1710,
+            "window_size": 134,
+            "batch_size": 32,
+            "learning_rate": 0.0003,
+            "weight_decay": 1e-5,
+            "beta_schedule": "adaptive",
+            "likelihood": "gaussian",
+            "epochs": 80,
+            "patience": 25,
+        },
     }
 
     if preset not in presets:
