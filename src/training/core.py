@@ -46,7 +46,7 @@ def evaluate_model(model, loader, device):
     with torch.no_grad():
         for x_price, target in loader:
             x_price, target = x_price.to(device_obj), target.to(device_obj)
-            outputs = model(x_price)
+            outputs = model(x_price, sample=False)
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
             )
@@ -98,16 +98,16 @@ def run_training(
         train_dataset,
         batch_size=config["batch_size"],
         shuffle=True,
-        num_workers=0,
-        pin_memory=False,
+        num_workers=2,
+        pin_memory=True,
         persistent_workers=False,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=config["batch_size"],
         shuffle=False,
-        num_workers=0,
-        pin_memory=False,
+        num_workers=2,
+        pin_memory=True,
         persistent_workers=False,
     )
 
