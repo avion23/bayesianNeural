@@ -35,7 +35,7 @@ def compute_loss(outputs, targets, likelihood="gaussian"):
         mean = outputs["mean"].squeeze(-1)
         log_var = outputs["log_var"].squeeze(-1)
 
-            var = torch.exp(log_var)
+        var = torch.exp(log_var)
         nll = 0.5 * (log_var + ((targets - mean) ** 2) / var + np.log(2 * np.pi))
         main_loss = nll.mean()
     elif likelihood == "mse":

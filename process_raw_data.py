@@ -75,10 +75,10 @@ def main():
         if os.path.exists(input_file):
             try:
                 process_raw_file(input_file, output_file, symbol)
-                except Exception as e:
+            except Exception:
                 pass
         else:
-                pass
+            pass
 
 if __name__ == "__main__":
     main()
