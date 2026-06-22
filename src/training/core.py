@@ -121,6 +121,7 @@ def run_training(
         prior_std=config["prior_std"],
         likelihood=config["likelihood"],
         num_features=5,
+        activation=config.get("activation", "leaky_relu"),
     ).to(device)
 
     optimizer = torch.optim.AdamW(

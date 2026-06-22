@@ -100,6 +100,14 @@ def beta_schedule(
 
 def sample_predictions(model, x_price, n_samples=10, return_samples=False):
     model.eval()
+
+    if (
+        getattr(model, "activation_name", None) == "npn"
+        and hasattr(model, "predict_with_pfp")
+        and not return_samples
+    ):
+        return model.predict_with_pfp(x_price)
+
     samples, aleatoric_vars = [], []
 
     with torch.no_grad():

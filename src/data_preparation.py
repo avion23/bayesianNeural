@@ -5,10 +5,13 @@ from .preprocessing import BitcoinPreprocessor, MultiTimeframePreprocessor
 
 
 def create_windows_from_features(features: np.ndarray, targets: np.ndarray, window_size: int, stride: int):
-    if len(targets) < window_size:
+    if len(features) < window_size or len(targets) < 1:
         return np.zeros((0, window_size, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 
-    max_start_idx = len(targets) - window_size
+    # Target k is the reward stream beginning immediately after the feature
+    # window that starts at k. Window [k .. k + window_size - 1] predicts
+    # target[k], not target[k + window_size - 1].
+    max_start_idx = min(len(features) - window_size, len(targets) - 1)
     if max_start_idx < 0:
         return np.zeros((0, window_size, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 
@@ -26,7 +29,7 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
         features, shape=feature_shape, strides=feature_strides, writeable=False
     ).astype(np.float32)
 
-    target_indices = start_indices + window_size - 1
+    target_indices = start_indices
     windowed_targets = targets[target_indices].astype(np.float32)
 
     return windowed_features, windowed_targets
@@ -41,7 +44,7 @@ def create_multibranch_windows(features: np.ndarray, targets: np.ndarray, stride
     if features.shape[0] < 180 or targets.size == 0:
         return empty_1m, empty_15m, empty_1h, empty_targets
 
-    max_start = min(features.shape[0] - 134, targets.shape[0] - 134)
+    max_start = min(features.shape[0] - 134, targets.shape[0] - 1)
     if max_start < 46:
         return empty_1m, empty_15m, empty_1h, empty_targets
 
@@ -63,7 +66,7 @@ def create_multibranch_windows(features: np.ndarray, targets: np.ndarray, stride
     idx_1h = base_1h[:, None] + np.arange(0, 180, 60)
     windows_1h = features[idx_1h][:, :, 12:18]
 
-    target_indices = valid_starts + 133
+    target_indices = valid_starts
     window_targets = targets[target_indices]
 
     return (windows_1m.astype(np.float32), windows_15m.astype(np.float32),

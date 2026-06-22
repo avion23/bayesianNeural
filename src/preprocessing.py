@@ -49,7 +49,8 @@ class BitcoinPreprocessor:
         return np.diff(np.log(data_clean), axis=0).astype(np.float32)
 
     def _get_cache_key(self, returns: np.ndarray, window_size):
-        data_hash = hashlib.md5(returns.tobytes()).hexdigest()[:8]
+        returns_view = np.ascontiguousarray(returns)
+        data_hash = hashlib.blake2b(returns_view.view(np.uint8), digest_size=8).hexdigest()
         return f"rewards_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}"
     
     def compute_delayed_rewards(

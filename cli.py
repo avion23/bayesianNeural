@@ -70,6 +70,8 @@ def cmd_train(args: argparse.Namespace) -> None:
         cli_overrides["hidden_size"] = args.hidden_size
     if args.likelihood:
         cli_overrides["likelihood"] = args.likelihood
+    if args.activation:
+        cli_overrides["activation"] = args.activation
     if args.volatility_window:
         cli_overrides["volatility_window"] = args.volatility_window
 
@@ -185,6 +187,11 @@ Examples:
         "--likelihood",
         choices=["mse", "gaussian"],
         help="Likelihood type (mse or gaussian)",
+    )
+    train_parser.add_argument(
+        "--activation",
+        choices=["leaky_relu", "npn"],
+        help="Hidden activation function",
     )
     train_parser.add_argument(
         "--volatility-window",

@@ -6,6 +6,38 @@ from typing import Final
 _EPS: Final = 1e-6
 
 
+class NPNActivation(nn.Module):
+    """NPN activation v(x) = r - q * exp(-tau * x^2 / 2)."""
+
+    def __init__(self, r=1.0, q=2.0, tau=1.0):
+        super().__init__()
+        self.r = r
+        self.q = q
+        self.tau = tau
+
+    def forward(self, x):
+        return self.r - self.q * torch.exp(-self.tau * x.square() / 2.0)
+
+
+def npn_moments(mu, var, r=1.0, q=2.0, tau=1.0):
+    """Exact E[v(X)] and Var[v(X)] for X ~ N(mu, var), v = NPNActivation."""
+    log_q = torch.log(torch.as_tensor(q, device=mu.device, dtype=mu.dtype))
+    tau_var = tau * var
+    denom1 = 1.0 + tau_var
+    denom2 = 2.0 * denom1 - 1.0
+    tau_mu_sq = tau * mu.square()
+
+    log_eg = log_q - 0.5 * torch.log(denom1) - tau_mu_sq / (2.0 * denom1)
+    e_gauss = torch.exp(log_eg)
+    out_mean = r - e_gauss
+
+    log_egsq = 2.0 * log_q - 0.5 * torch.log(denom2) - tau_mu_sq / denom2
+    e_gauss_sq = torch.exp(log_egsq)
+    out_var = (e_gauss_sq - e_gauss.square()).clamp(min=0.0)
+
+    return out_mean, out_var
+
+
 class VariationalLayer(nn.Module):
     def __init__(self, in_features, out_features, prior_std=1.0):
         super().__init__()
@@ -23,8 +55,6 @@ class VariationalLayer(nn.Module):
         nn.init.normal_(self.bias_mu, 0.0, 0.05)
         nn.init.constant_(self.weight_rho, -5.0)
         nn.init.constant_(self.bias_rho, -5.0)
-
-
     def forward(self, x, sample=True):
         with torch.autocast(device_type=x.device.type, enabled=False):
             weight_std = F.softplus(self.weight_rho)
@@ -43,9 +73,32 @@ class VariationalLayer(nn.Module):
             activation_std = torch.sqrt(activation_var.clamp(min=0) + _EPS)
             return (mean + activation_std * torch.randn_like(mean)).to(x.dtype), kl
 
+    def forward_probabilistic(self, input_mean, input_var):
+        """Propagate independent Gaussian mean/variance through the linear layer."""
+        m = input_mean.to(torch.float32)
+        v = input_var.to(torch.float32)
+        weight_var = F.softplus(self.weight_rho).square()
+        bias_var = F.softplus(self.bias_rho).square()
+
+        out_mean = F.linear(m, self.weight_mu, self.bias_mu)
+        out_var = (
+            F.linear(v, weight_var + self.weight_mu.square(), bias_var)
+            + F.linear(m.square(), weight_var)
+        )
+        return out_mean, out_var.clamp(min=0.0)
+
 
 class BNN(nn.Module):
-    def __init__(self, window_size=512, bnn_sizes=None, prior_std=0.5, likelihood="gaussian", num_features=5, dataset_size=1):
+    def __init__(
+        self,
+        window_size=512,
+        bnn_sizes=None,
+        prior_std=0.5,
+        likelihood="gaussian",
+        num_features=5,
+        dataset_size=1,
+        activation="leaky_relu",
+    ):
         super().__init__()
         if likelihood == "mse":
             output_dim = 1
@@ -61,12 +114,24 @@ class BNN(nn.Module):
         self.num_features = num_features
         self.likelihood = likelihood
         self.dataset_size = float(dataset_size)
+        self.activation_name = activation
+        if activation == "npn":
+            self.activation = NPNActivation()
+        elif activation == "leaky_relu":
+            self.activation = nn.LeakyReLU(0.01)
+        else:
+            raise ValueError("activation must be 'leaky_relu' or 'npn'")
         in_dim = window_size * num_features
         layers = []
         for out_dim in bnn_sizes:
             layers.append(VariationalLayer(in_dim, out_dim, prior_std))
             in_dim = out_dim
         self.bnn_layers = nn.ModuleList(layers)
+        if activation == "npn":
+            with torch.no_grad():
+                for layer in self.bnn_layers[:-1]:
+                    layer.weight_mu.mul_(2.0)
+                self.bnn_layers[-1].bias_mu.fill_(0.5)
 
     def forward(self, x_features, sample=True):
         if x_features.shape[1:] != (self.window_size, self.num_features):
@@ -77,7 +142,7 @@ class BNN(nn.Module):
             h, kl = layer(h, sample)
             total_kl += kl
             if i < len(self.bnn_layers) - 1:
-                h = F.leaky_relu(h, 0.01)
+                h = self.activation(h)
         result = {"kl": total_kl}
         if self.likelihood == "gaussian":
             mean, raw_var = h.chunk(2, dim=-1)
@@ -85,6 +150,59 @@ class BNN(nn.Module):
             result.update({"mean": mean, "log_var": log_var})
         else:
             result["mean"] = h
+        return result
+
+    def predict_with_pfp(self, x_features):
+        """Single-pass analytical epistemic uncertainty for NPN models.
+
+        The prediction mean path is exact under diagonal Gaussian assumptions.
+        For gaussian likelihood, aleatoric variance uses the deterministic
+        variance head evaluated at the propagated raw variance mean.
+        """
+        if self.activation_name != "npn":
+            raise ValueError("PFP requires activation='npn'")
+        if x_features.shape[1:] != (self.window_size, self.num_features):
+            raise ValueError(f"Expected shape (_, {self.window_size}, {self.num_features})")
+
+        was_training = self.training
+        self.eval()
+        with torch.no_grad():
+            h_mean = x_features.flatten(1).to(torch.float32)
+            h_var = torch.zeros_like(h_mean)
+            act = self.activation
+
+            for i, layer in enumerate(self.bnn_layers):
+                h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
+                if i < len(self.bnn_layers) - 1:
+                    h_mean, h_var = npn_moments(h_mean, h_var, act.r, act.q, act.tau)
+
+            if self.likelihood == "gaussian":
+                mean, raw_var_mean = h_mean.chunk(2, dim=-1)
+                mean_var, _ = h_var.chunk(2, dim=-1)
+                aleatoric_var = F.softplus(raw_var_mean).add(_EPS)
+            else:
+                mean = h_mean
+                mean_var = h_var
+                aleatoric_var = torch.zeros_like(mean)
+
+            total_var = mean_var.clamp(min=0.0) + aleatoric_var.clamp(min=0.0)
+            result = {
+                "mean": mean,
+                "epistemic_var": mean_var.clamp(min=0.0),
+                "aleatoric_var": aleatoric_var.clamp(min=0.0),
+                "total_var": total_var,
+                "total_std": torch.sqrt(total_var + _EPS),
+            }
+            result["pred_interval_95"] = {
+                "lower": mean - 1.96 * result["total_std"],
+                "upper": mean + 1.96 * result["total_std"],
+            }
+            result["pred_interval_80"] = {
+                "lower": mean - 1.28 * result["total_std"],
+                "upper": mean + 1.28 * result["total_std"],
+            }
+
+        self.train(was_training)
         return result
 
     def reset_parameters(self):

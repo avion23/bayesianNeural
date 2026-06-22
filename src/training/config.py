@@ -13,6 +13,7 @@ def get_default_config():
         "beta_schedule": "cyclical",
         "min_epochs": 10,
         "likelihood": "gaussian",
+        "activation": "leaky_relu",
     }
 
 
@@ -128,6 +129,9 @@ def validate_config(config):
     config = config.copy()
     config["window_size"] = int(config["window_size"])
     config["batch_size"] = int(config["batch_size"])
+    config["activation"] = config.get("activation", "leaky_relu")
+    if config["activation"] not in {"leaky_relu", "npn"}:
+        raise ValueError("activation must be 'leaky_relu' or 'npn'")
     config["epochs"] = int(config["epochs"])
     config["hidden_size"] = int(config["hidden_size"])
 
