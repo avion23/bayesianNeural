@@ -8,11 +8,14 @@ from typing import Optional, Tuple
 
 class BitcoinPreprocessor:
 
-    def __init__(self, gamma = 0.997, horizon = 1710):
+    def __init__(self, gamma = 0.997, horizon = 1710, target_mode = "delayed_reward"):
         self.gamma = gamma
         self.horizon = horizon
+        self.target_mode = target_mode
         self.input_stats = None
         self.target_stats = None
+        if target_mode not in {"delayed_reward", "forward_return"}:
+            raise ValueError("target_mode must be 'delayed_reward' or 'forward_return'")
 
     def compute_log_returns(self, prices: np.ndarray):
         if len(prices) < 2:
@@ -51,7 +54,7 @@ class BitcoinPreprocessor:
     def _get_cache_key(self, returns: np.ndarray, window_size):
         returns_view = np.ascontiguousarray(returns)
         data_hash = hashlib.blake2b(returns_view.view(np.uint8), digest_size=8).hexdigest()
-        return f"rewards_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}"
+        return f"rewards_{self.target_mode}_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}"
     
     def compute_delayed_rewards(
         self, returns: np.ndarray, window_size
@@ -99,6 +102,28 @@ class BitcoinPreprocessor:
             
         return result
 
+    def compute_forward_returns(self, returns: np.ndarray, window_size):
+        min_returns_len = window_size + self.horizon
+        if len(returns) < min_returns_len:
+            return np.array([], dtype=np.float32)
+
+        n_samples = len(returns) - window_size - self.horizon + 1
+        if n_samples <= 0:
+            return np.array([], dtype=np.float32)
+
+        future_returns_matrix = np.lib.stride_tricks.as_strided(
+            returns[window_size:],
+            shape=(n_samples, self.horizon),
+            strides=(returns.strides[0], returns.strides[0]),
+            writeable=False,
+        )
+        return future_returns_matrix.sum(axis=1).astype(np.float32)
+
+    def compute_targets(self, returns: np.ndarray, window_size):
+        if self.target_mode == "forward_return":
+            return self.compute_forward_returns(returns, window_size)
+        return self.compute_delayed_rewards(returns, window_size)
+
     def fit_normalization_stats(
         self, data, window_size
     ):
@@ -111,11 +136,11 @@ class BitcoinPreprocessor:
             features = data
         
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_delayed_rewards(returns[:,0], window_size)
+        targets = self.compute_targets(returns[:,0], window_size)
 
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
-        t_med = np.median(targets)
+        t_med = 0.0 if self.target_mode == "forward_return" else np.median(targets)
         t_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
 
         self.input_stats = (med, iqr)
@@ -166,7 +191,7 @@ class BitcoinPreprocessor:
     ):
         cache_dir = ".preprocessing_cache"
         os.makedirs(cache_dir, exist_ok=True)
-        cache_key = f"preproc_{hashlib.md5(prices.tobytes()).hexdigest()[:8]}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        cache_key = f"preproc_{hashlib.md5(prices.tobytes()).hexdigest()[:8]}_{self.target_mode}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
         cache_file = os.path.join(cache_dir, f"{cache_key}.npz")
         
         if os.path.exists(cache_file):
@@ -190,7 +215,7 @@ class BitcoinPreprocessor:
             )
 
         returns = self.compute_log_returns(prices)
-        targets = self.compute_delayed_rewards(returns, window_size)
+        targets = self.compute_targets(returns, window_size)
 
         if len(targets) == 0:
             return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
@@ -200,10 +225,10 @@ class BitcoinPreprocessor:
 
         if fit_stats:
             returns = self.compute_log_returns(prices)
-            targets = self.compute_delayed_rewards(returns, window_size)
+            targets = self.compute_targets(returns, window_size)
             price_median = np.median(returns)
             price_iqr = np.percentile(returns, 75) - np.percentile(returns, 25) + 1e-8
-            target_median = np.median(targets)
+            target_median = 0.0 if self.target_mode == "forward_return" else np.median(targets)
             target_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
             self.input_stats = (price_median, price_iqr)
             self.target_stats = (target_median, target_iqr)
@@ -240,7 +265,7 @@ class BitcoinPreprocessor:
             features = data
 
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_delayed_rewards(returns[:,0], window_size)
+        targets = self.compute_targets(returns[:,0], window_size)
 
         if len(targets) == 0:
             return np.zeros((0,5),dtype=np.float32), np.zeros((0,),dtype=np.float32)
@@ -282,8 +307,8 @@ def compute_rsi(series: pl.Series, period: int = 14) -> pl.Series:
 
 class MultiTimeframePreprocessor(BitcoinPreprocessor):
     
-    def __init__(self, gamma=0.997, horizon=1710, window_size=134):
-        super().__init__(gamma, horizon)
+    def __init__(self, gamma=0.997, horizon=1710, window_size=134, target_mode="delayed_reward"):
+        super().__init__(gamma, horizon, target_mode)
         self.window_size = window_size
         self.timeframes = {"1m": 1, "15m": 15, "1h": 60}
     
@@ -355,7 +380,7 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
 
         ohlcv_data = features[:, :5]
         returns = self.compute_log_returns_ohlcv(ohlcv_data)
-        targets = self.compute_delayed_rewards(returns[:, 0], self.window_size)
+        targets = self.compute_targets(returns[:, 0], self.window_size)
 
         if len(targets) == 0:
             return np.zeros((0, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
@@ -412,7 +437,7 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         combined_iqr[ohlcv_indices] = ohlcv_iqr
         combined_iqr[rsi_indices] = rsi_iqr
 
-        t_med = np.median(targets)
+        t_med = 0.0 if self.target_mode == "forward_return" else np.median(targets)
         t_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
 
         self.input_stats = (combined_med, combined_iqr)

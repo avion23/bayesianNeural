@@ -68,10 +68,16 @@ def cmd_train(args: argparse.Namespace) -> None:
         cli_overrides["learning_rate"] = args.learning_rate
     if args.hidden_size:
         cli_overrides["hidden_size"] = args.hidden_size
+    if args.rho_init is not None:
+        cli_overrides["rho_init"] = args.rho_init
     if args.likelihood:
         cli_overrides["likelihood"] = args.likelihood
     if args.activation:
         cli_overrides["activation"] = args.activation
+    if args.target_mode:
+        cli_overrides["target_mode"] = args.target_mode
+    if args.horizon:
+        cli_overrides["horizon"] = args.horizon
     if args.volatility_window:
         cli_overrides["volatility_window"] = args.volatility_window
 
@@ -110,6 +116,8 @@ def cmd_train(args: argparse.Namespace) -> None:
         logger.info(f"  Combined Fitness: {result['final_metrics']['combined_fitness']:.4f}")
         logger.info(f"  Train Loss:       {result['final_metrics']['train_loss']:.4f}")
         logger.info(f"  Val Loss:         {result['final_metrics']['val_loss']:.4f}")
+        logger.info(f"  Direction Acc:    {result['final_metrics'].get('directional_accuracy', 0.0):.4f}")
+        logger.info(f"  Long/Short Edge:  {result['final_metrics'].get('long_short_edge', 0.0):.4f}")
         logger.info(f"  KL Divergence:    {result['final_metrics']['kl_divergence']:.4e}")
         logger.info(f"")
         logger.info(f"Best Performance:")
@@ -140,6 +148,8 @@ def cmd_optimize(args: argparse.Namespace) -> None:
             generations=args.generations,
             population=args.population,
             output_dir=args.output_dir,
+            target_mode=args.target_mode,
+            activation=args.activation,
         )
 
         logger.info("CMA-ES optimization completed successfully")
@@ -176,13 +186,15 @@ Examples:
     )
     train_parser.add_argument(
         "--preset",
-        choices=["fast", "research", "cma_optimized"],
+        choices=["fast", "research", "cma_optimized", "short_directional"],
         help="Configuration preset",
     )
     train_parser.add_argument("--epochs", type=int, help="Number of epochs")
     train_parser.add_argument("--batch-size", type=int, help="Batch size")
     train_parser.add_argument("--learning-rate", type=float, help="Learning rate")
     train_parser.add_argument("--hidden-size", type=int, help="Hidden layer size")
+    train_parser.add_argument("--rho-init", type=float, help="Initial posterior rho")
+    train_parser.add_argument("--horizon", type=int, help="Prediction horizon in bars")
     train_parser.add_argument(
         "--likelihood",
         choices=["mse", "gaussian"],
@@ -192,6 +204,11 @@ Examples:
         "--activation",
         choices=["leaky_relu", "npn"],
         help="Hidden activation function",
+    )
+    train_parser.add_argument(
+        "--target-mode",
+        choices=["delayed_reward", "forward_return"],
+        help="Training target construction",
     )
     train_parser.add_argument(
         "--volatility-window",
@@ -217,6 +234,18 @@ Examples:
     )
     opt_parser.add_argument(
         "--output-dir", default="results/cma_optimization", help="Output directory"
+    )
+    opt_parser.add_argument(
+        "--target-mode",
+        choices=["delayed_reward", "forward_return"],
+        default="delayed_reward",
+        help="Training target construction",
+    )
+    opt_parser.add_argument(
+        "--activation",
+        choices=["leaky_relu", "npn"],
+        default="leaky_relu",
+        help="Hidden activation function",
     )
     opt_parser.set_defaults(func=cmd_optimize)
 

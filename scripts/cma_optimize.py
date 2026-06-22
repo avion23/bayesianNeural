@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import json
+from collections import deque
 import cma
 import numpy as np
 import torch
@@ -22,24 +23,38 @@ from src.preprocessing import BitcoinPreprocessor
 class CMAOptimizer:
 
     def __init__(
-        self, asset_files, generations = 50, population = 40
+        self, asset_files, generations = 50, population = 40, target_mode = "delayed_reward", activation = "leaky_relu"
     ):
         self.asset_files = asset_files
         self.generations = generations
         self.population = population
+        self.target_mode = target_mode
+        self.activation = activation
 
         import logging
         self.logger = logging.getLogger(__name__)
         logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-        self.param_bounds = {
-            "learning_rate": (0.0001, 0.01),
-            "gamma": (0.90, 0.9999),
-            "horizon": (200, 3000),       # Expanded upper bound (hit 1999 before)
-            "hidden_size": (32, 512),     # Expanded lower bound (best was 65 near min)
-            "prior_std": (0.5, 3.0),
-            "window_size": (50, 500),
-        }
+        if target_mode == "forward_return":
+            self.param_bounds = {
+                "learning_rate": (0.0001, 0.01),
+                "gamma": (0.99, 1.0),
+                "horizon": (5, 120),
+                "hidden_size": (32, 256),
+                "prior_std": (0.5, 3.0),
+                "rho_init": (-3.5, -1.5),
+                "window_size": (20, 240),
+            }
+        else:
+            self.param_bounds = {
+                "learning_rate": (0.0001, 0.01),
+                "gamma": (0.90, 0.9999),
+                "horizon": (200, 3000),       # Expanded upper bound (hit 1999 before)
+                "hidden_size": (32, 512),     # Expanded lower bound (best was 65 near min)
+                "prior_std": (0.5, 3.0),
+                "rho_init": (-5.0, -2.0),
+                "window_size": (50, 500),
+            }
 
         self.param_names = list(self.param_bounds.keys())
 
@@ -49,7 +64,10 @@ class CMAOptimizer:
         self.evaluation_count = 0
         self.best_fitness = -float("inf")
         self.best_params = None
-        self.results_log = []
+        self.best_config = None
+        self.best_metrics = None
+        self.output_dir = None
+        self.results_log = deque(maxlen=250)
 
         if torch.backends.mps.is_available():
             self.device = torch.device("mps")
@@ -61,14 +79,26 @@ class CMAOptimizer:
         self.scaler = torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
 
     def _get_initial_params(self):
-        best_params = {
-            "learning_rate": 0.0032,
-            "gamma": 0.9994,
-            "horizon": 500,
-            "hidden_size": 65,
-            "prior_std": 1.056,
-            "window_size": 89,
-        }
+        if self.target_mode == "forward_return":
+            best_params = {
+                "learning_rate": 0.003,
+                "gamma": 1.0,
+                "horizon": 30,
+                "hidden_size": 96,
+                "prior_std": 1.0,
+                "rho_init": -2.5,
+                "window_size": 60,
+            }
+        else:
+            best_params = {
+                "learning_rate": 0.0032,
+                "gamma": 0.9994,
+                "horizon": 500,
+                "hidden_size": 65,
+                "prior_std": 1.056,
+                "rho_init": -3.0,
+                "window_size": 89,
+            }
 
         x0 = []
         for param in self.param_names:
@@ -119,10 +149,23 @@ class CMAOptimizer:
             prior_std=config["prior_std"],
             likelihood=config["likelihood"],
             num_features=5,
+            activation=config.get("activation", "leaky_relu"),
+            rho_init=config.get("rho_init", -3.0),
         ).to(self.device)
         
+        mu_params = [p for n, p in model.named_parameters() if "mu" in n]
+        rho_params = [p for n, p in model.named_parameters() if "rho" in n]
+        other_params = [
+            p for n, p in model.named_parameters()
+            if "mu" not in n and "rho" not in n
+        ]
         optimizer = torch.optim.AdamW(
-            list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
+            [
+                {"params": mu_params, "weight_decay": 1e-5},
+                {"params": rho_params, "weight_decay": 0.0},
+                {"params": other_params, "weight_decay": 1e-5},
+            ],
+            lr=config["learning_rate"],
         )
         
         train_loader = DataLoader(
@@ -186,6 +229,8 @@ class CMAOptimizer:
             "main_correlation": main_correlation,
             "combined_fitness": main_correlation,
             "kl_divergence": 0.0,
+            "directional_accuracy": val_metrics.get("directional_accuracy", 0.0),
+            "long_short_edge": val_metrics.get("long_short_edge", 0.0),
         }
 
         result = {
@@ -218,8 +263,29 @@ class CMAOptimizer:
         config["min_epochs"] = 5
         config["batch_size"] = 512
         config["likelihood"] = "gaussian"
+        config["activation"] = self.activation
+        config["target_mode"] = self.target_mode
 
         return config
+
+    def _write_best_checkpoint(self, entry):
+        if self.output_dir is None or self.best_params is None:
+            return
+        best_config = self._params_to_config(self.best_params)
+        checkpoint = {
+            "best_fitness": self.best_fitness,
+            "best_params": dict(zip(self.param_names, self.best_params.tolist())),
+            "best_config": best_config,
+            "best_metrics": self.best_metrics,
+            "best_entry": entry,
+            "total_evaluations": self.evaluation_count,
+            "asset_files": self.asset_files,
+            "target_mode": self.target_mode,
+            "activation": self.activation,
+        }
+        results_file = os.path.join(self.output_dir, "best_checkpoint.json")
+        with open(results_file, "w") as f:
+            json.dump(checkpoint, f, indent=2)
 
     def objective(self, normalized_params):
         self.evaluation_count += 1
@@ -239,11 +305,21 @@ class CMAOptimizer:
                 raise ValueError("Training failed - no result returned")
 
             correlation = result["final_metrics"]["main_correlation"]
+            directional_accuracy = result["final_metrics"].get("directional_accuracy", 0.0)
+            long_short_edge = result["final_metrics"].get("long_short_edge", 0.0)
             val_loss = result["final_metrics"].get("val_loss", float("inf"))
             kl_div = result["final_metrics"].get("kl_divergence", "N/A")
             final_loss = result["final_metrics"].get("train_loss", "N/A")
 
-            if val_loss != "N/A" and val_loss != float("inf"):
+            if config.get("target_mode") == "forward_return":
+                normalized_val_loss = min(val_loss / 2.0, 1.0) if val_loss != "N/A" else 1.0
+                fitness = (
+                    (directional_accuracy - 0.5)
+                    + 0.25 * correlation
+                    + 0.25 * np.tanh(long_short_edge)
+                    - 0.05 * normalized_val_loss
+                )
+            elif val_loss != "N/A" and val_loss != float("inf"):
                 normalized_val_loss = min(val_loss / 2.0, 1.0)
                 fitness = correlation - 0.3 * normalized_val_loss
             else:
@@ -253,33 +329,39 @@ class CMAOptimizer:
                 "evaluation": self.evaluation_count,
                 "fitness": fitness,
                 "main_correlation": correlation,
+                "directional_accuracy": directional_accuracy,
+                "long_short_edge": long_short_edge,
                 "val_loss": val_loss,
                 "lr": config["learning_rate"],
                 "gamma": config["gamma"],
                 "horizon": config["horizon"],
                 "hidden_size": config["hidden_size"],
                 "prior_std": config["prior_std"],
+                "rho_init": config["rho_init"],
                 "window_size": config["window_size"],
             }
 
             self.results_log.append(result_entry)
-            if len(self.results_log) > 100:
-                self.results_log.pop(0)
 
             self.logger.info(
                 f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} | "
-                f"corr={correlation:.4f} | val_loss={val_loss:.4f} | "
+                f"corr={correlation:.4f} | dir={directional_accuracy:.4f} | "
+                f"edge={long_short_edge:.4f} | val_loss={val_loss:.4f} | "
                 f"lr={config['learning_rate']:.4f} | "
                 f"gamma={config['gamma']:.4f} | "
                 f"horizon={config['horizon']:4d} | "
                 f"hidden={config['hidden_size']:3d} | "
                 f"prior={config['prior_std']:.3f} | "
+                f"rho={config['rho_init']:.2f} | "
                 f"window={config['window_size']:3d}"
             )
 
             if fitness > self.best_fitness:
                 self.best_fitness = fitness
                 self.best_params = normalized_params.copy()
+                self.best_config = config.copy()
+                self.best_metrics = result["final_metrics"]
+                self._write_best_checkpoint(result_entry)
                 self.logger.info(f"*** NEW BEST: fitness={fitness:.4f} ***")
 
             del result
@@ -296,6 +378,7 @@ class CMAOptimizer:
 
     def optimize(self, output_dir = "results/cma_optimization"):
         os.makedirs(output_dir, exist_ok=True)
+        self.output_dir = output_dir
 
         if torch.backends.mps.is_available():
             self.device = torch.device("mps")
@@ -363,7 +446,7 @@ class CMAOptimizer:
         total_time = time.time() - start_time
 
         if self.best_params is not None:
-            best_config = self._params_to_config(self.best_params)
+            best_config = self.best_config or self._params_to_config(self.best_params)
             best_params_dict = dict(zip(self.param_names, self.best_params))
         else:
             best_config = None
@@ -373,10 +456,11 @@ class CMAOptimizer:
             "best_fitness": self.best_fitness,
             "best_params": best_params_dict,
             "best_config": best_config,
+            "best_metrics": self.best_metrics,
             "total_evaluations": self.evaluation_count,
             "total_time": total_time,
             "asset_files": self.asset_files,
-            "all_results": self.results_log,
+            "all_results": list(self.results_log),
         }
 
         results_file = os.path.join(output_dir, "optimization_results.json")
@@ -391,12 +475,18 @@ def run_cma_optimization(
     generations = 50,
     population = 40,
     output_dir = "results/cma_optimization",
+    target_mode = "delayed_reward",
+    activation = "leaky_relu",
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
 
     optimizer = CMAOptimizer(
-        asset_files=asset_files, generations=generations, population=population
+        asset_files=asset_files,
+        generations=generations,
+        population=population,
+        target_mode=target_mode,
+        activation=activation,
     )
     return optimizer.optimize(full_output_dir)
 
@@ -422,6 +512,18 @@ def main():
     parser.add_argument(
         "--output-dir", default="results/cma_optimization", help="Base output directory"
     )
+    parser.add_argument(
+        "--target-mode",
+        choices=["delayed_reward", "forward_return"],
+        default="delayed_reward",
+        help="Training target construction",
+    )
+    parser.add_argument(
+        "--activation",
+        choices=["leaky_relu", "npn"],
+        default="leaky_relu",
+        help="Hidden activation function",
+    )
 
     args = parser.parse_args()
 
@@ -432,6 +534,8 @@ def main():
         generations=args.generations,
         population=args.population,
         output_dir=args.output_dir,
+        target_mode=args.target_mode,
+        activation=args.activation,
     )
 
 

@@ -39,7 +39,7 @@ def npn_moments(mu, var, r=1.0, q=2.0, tau=1.0):
 
 
 class VariationalLayer(nn.Module):
-    def __init__(self, in_features, out_features, prior_std=1.0):
+    def __init__(self, in_features, out_features, prior_std=1.0, rho_init=-3.0):
         super().__init__()
         self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
         self.weight_rho = nn.Parameter(torch.empty(out_features, in_features))
@@ -48,37 +48,84 @@ class VariationalLayer(nn.Module):
         prior_var = torch.tensor(prior_std**2, dtype=torch.float32)
         self.register_buffer("prior_var", prior_var)
         self.register_buffer("prior_log_var", prior_var.log())
+        self.rho_init = rho_init
+        self._tiny = torch.finfo(torch.float32).tiny
         self.reset_parameters()
 
     def reset_parameters(self):
         nn.init.xavier_uniform_(self.weight_mu)
         nn.init.normal_(self.bias_mu, 0.0, 0.05)
-        nn.init.constant_(self.weight_rho, -5.0)
-        nn.init.constant_(self.bias_rho, -5.0)
+        nn.init.constant_(self.weight_rho, self.rho_init)
+        nn.init.constant_(self.bias_rho, self.rho_init)
+
+    def _compute_var(self):
+        weight_std = F.softplus(self.weight_rho) + self._tiny
+        bias_std = F.softplus(self.bias_rho) + self._tiny
+        weight_var = weight_std.square()
+        bias_var = bias_std.square()
+        self._cached_weight_std = weight_std.detach()
+        self._cached_bias_std = bias_std.detach()
+        return weight_var, bias_var
+
+    def kl_divergence(self):
+        weight_var, bias_var = self._compute_var()
+        weight_logvar = weight_var.clamp(min=_EPS).log()
+        bias_logvar = bias_var.clamp(min=_EPS).log()
+        kl_weights = 0.5 * (
+            self.prior_log_var
+            - weight_logvar
+            + (weight_var + self.weight_mu.square()) / self.prior_var
+            - 1.0
+        )
+        kl_bias = 0.5 * (
+            self.prior_log_var
+            - bias_logvar
+            + (bias_var + self.bias_mu.square()) / self.prior_var
+            - 1.0
+        )
+        return kl_weights.sum() + kl_bias.sum()
+
+    @staticmethod
+    def _accum_grad(param, grad):
+        if param.grad is None:
+            param.grad = grad.reshape_as(param)
+        else:
+            param.grad.add_(grad)
+
+    def _add_kl_grads(self, scale):
+        with torch.no_grad():
+            if not hasattr(self, "_cached_weight_std"):
+                self._compute_var()
+            inv_prior_var = self.prior_var.reciprocal()
+            self._accum_grad(self.weight_mu, self.weight_mu * inv_prior_var * scale)
+            self._accum_grad(self.bias_mu, self.bias_mu * inv_prior_var * scale)
+
+            weight_sigmoid = torch.sigmoid(self.weight_rho)
+            bias_sigmoid = torch.sigmoid(self.bias_rho)
+            weight_std = self._cached_weight_std
+            bias_std = self._cached_bias_std
+            weight_grad = (inv_prior_var * weight_std - weight_std.reciprocal()) * weight_sigmoid * scale
+            bias_grad = (inv_prior_var * bias_std - bias_std.reciprocal()) * bias_sigmoid * scale
+            self._accum_grad(self.weight_rho, weight_grad)
+            self._accum_grad(self.bias_rho, bias_grad)
+
     def forward(self, x, sample=True):
         with torch.autocast(device_type=x.device.type, enabled=False):
-            weight_std = F.softplus(self.weight_rho)
-            bias_std = F.softplus(self.bias_rho)
-            weight_var = weight_std.square()
-            bias_var = bias_std.square()
-            weight_logvar = weight_var.clamp(min=_EPS).log()
-            bias_logvar = bias_var.clamp(min=_EPS).log()
-            kl_weights = 0.5 * (self.prior_log_var - weight_logvar + (weight_var + self.weight_mu.square()) / self.prior_var - 1.0)
-            kl_bias = 0.5 * (self.prior_log_var - bias_logvar + (bias_var + self.bias_mu.square()) / self.prior_var - 1.0)
-            kl = kl_weights.sum() + kl_bias.sum()
+            weight_var, bias_var = self._compute_var()
+            kl = torch.zeros((), device=x.device, dtype=torch.float32)
             mean = F.linear(x, self.weight_mu, self.bias_mu)
             if not sample:
                 return mean.to(x.dtype), kl
             activation_var = F.linear(x.square(), weight_var, bias_var)
-            activation_std = torch.sqrt(activation_var.clamp(min=0) + _EPS)
+            activation_std = torch.sqrt(activation_var.clamp(min=0) + self._tiny)
             return (mean + activation_std * torch.randn_like(mean)).to(x.dtype), kl
 
     def forward_probabilistic(self, input_mean, input_var):
         """Propagate independent Gaussian mean/variance through the linear layer."""
         m = input_mean.to(torch.float32)
         v = input_var.to(torch.float32)
-        weight_var = F.softplus(self.weight_rho).square()
-        bias_var = F.softplus(self.bias_rho).square()
+        weight_var = (F.softplus(self.weight_rho) + self._tiny).square()
+        bias_var = (F.softplus(self.bias_rho) + self._tiny).square()
 
         out_mean = F.linear(m, self.weight_mu, self.bias_mu)
         out_var = (
@@ -98,6 +145,7 @@ class BNN(nn.Module):
         num_features=5,
         dataset_size=1,
         activation="leaky_relu",
+        rho_init=-3.0,
     ):
         super().__init__()
         if likelihood == "mse":
@@ -124,7 +172,7 @@ class BNN(nn.Module):
         in_dim = window_size * num_features
         layers = []
         for out_dim in bnn_sizes:
-            layers.append(VariationalLayer(in_dim, out_dim, prior_std))
+            layers.append(VariationalLayer(in_dim, out_dim, prior_std, rho_init))
             in_dim = out_dim
         self.bnn_layers = nn.ModuleList(layers)
         if activation == "npn":
@@ -212,6 +260,13 @@ class BNN(nn.Module):
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+    def kl_divergence(self):
+        return sum(layer.kl_divergence() for layer in self.bnn_layers)
+
+    def add_kl_grads(self, scale):
+        for layer in self.bnn_layers:
+            layer._add_kl_grads(scale)
 
 
 class MultiBranchBNN(nn.Module):

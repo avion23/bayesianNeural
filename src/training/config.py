@@ -10,10 +10,12 @@ def get_default_config():
         "patience": 30,
         "beta_warmup_epochs": 20,
         "prior_std": 1.222,
+        "rho_init": -3.0,
         "beta_schedule": "cyclical",
         "min_epochs": 10,
         "likelihood": "gaussian",
         "activation": "leaky_relu",
+        "target_mode": "delayed_reward",
     }
 
 
@@ -46,9 +48,26 @@ def get_preset_config(preset):
             "patience": 15,
             "beta_warmup_epochs": 10,
             "prior_std": 1.164,
+            "rho_init": -3.0,
             "beta_schedule": "cosine",
             "likelihood": "gaussian",
             "window_size": 61,
+        },
+        "short_directional": {
+            "epochs": 50,
+            "hidden_size": 96,
+            "batch_size": 512,
+            "learning_rate": 0.003,
+            "gamma": 1.0,
+            "horizon": 30,
+            "patience": 12,
+            "beta_warmup_epochs": 8,
+            "prior_std": 1.0,
+            "rho_init": -2.5,
+            "beta_schedule": "cosine",
+            "likelihood": "gaussian",
+            "window_size": 60,
+            "target_mode": "forward_return",
         },
         "breakthrough": {
             "epochs": 100,
@@ -132,13 +151,20 @@ def validate_config(config):
     config["activation"] = config.get("activation", "leaky_relu")
     if config["activation"] not in {"leaky_relu", "npn"}:
         raise ValueError("activation must be 'leaky_relu' or 'npn'")
+    config["target_mode"] = config.get("target_mode", "delayed_reward")
+    if config["target_mode"] not in {"delayed_reward", "forward_return"}:
+        raise ValueError("target_mode must be 'delayed_reward' or 'forward_return'")
     config["epochs"] = int(config["epochs"])
     config["hidden_size"] = int(config["hidden_size"])
+    config["horizon"] = int(config["horizon"])
+    config["rho_init"] = float(config.get("rho_init", -3.0))
 
     if config["epochs"] <= 0:
         raise ValueError("epochs must be positive")
     if config["batch_size"] <= 0:
         raise ValueError("batch_size must be positive")
+    if not -8.0 <= config["rho_init"] <= 2.0:
+        raise ValueError("rho_init must be between -8 and 2")
     if not 0 < config["gamma"] <= 1:
         raise ValueError("gamma must be between 0 and 1 (inclusive)")
     if config["likelihood"] not in ["mse", "gaussian"]:

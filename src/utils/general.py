@@ -208,6 +208,10 @@ def compute_metrics(
     mae = torch.mean(torch.abs(targets - predictions)).item()
     mse = torch.mean((targets - predictions) ** 2).item()
     rmse = np.sqrt(mse)
+    pred_sign = torch.where(predictions >= 0, 1.0, -1.0)
+    target_sign = torch.where(targets >= 0, 1.0, -1.0)
+    directional_accuracy = (pred_sign == target_sign).float().mean().item()
+    long_short_edge = (pred_sign * targets).mean().item()
 
     result = {
         "loss": mse,
@@ -216,6 +220,8 @@ def compute_metrics(
         "correlation": correlation,
         "correlation_p": correlation_p,
         "mae": mae,
+        "directional_accuracy": directional_accuracy,
+        "long_short_edge": long_short_edge,
     }
 
     return result

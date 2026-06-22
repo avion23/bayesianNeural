@@ -99,11 +99,16 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             preprocessor = MultiTimeframePreprocessor(
                 gamma=config["gamma"], 
                 horizon=config["horizon"],
-                window_size=config["window_size"]
+                window_size=config["window_size"],
+                target_mode=config.get("target_mode", "delayed_reward"),
             )
             preprocessor.preprocess_for_training(train_df, fit_stats=True)
         else:
-            preprocessor = BitcoinPreprocessor(gamma=config["gamma"], horizon=config["horizon"])
+            preprocessor = BitcoinPreprocessor(
+                gamma=config["gamma"],
+                horizon=config["horizon"],
+                target_mode=config.get("target_mode", "delayed_reward"),
+            )
             preprocessor.fit_normalization_stats(train_df, config["window_size"])
         
         asset_data_map[asset_name] = {
@@ -114,6 +119,8 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     
     all_train_x, all_train_y = [], []
     all_val_x, all_val_y = [], []
+    all_train_win_x, all_train_win_y = [], []
+    all_val_win_x, all_val_win_y = [], []
     asset_stats = {}
 
     for asset, data in asset_data_map.items():
@@ -131,27 +138,42 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             val_x, val_y = preprocessor.preprocess_for_training(data["val"], config["window_size"], fit_stats=False)
 
         if len(train_x) > 0:
-            all_train_x.append(train_x)
-            all_train_y.append(train_y)
+            if use_multiframe or use_multibranch:
+                all_train_x.append(train_x)
+                all_train_y.append(train_y)
+            else:
+                train_windows_x, train_windows_y = create_windows_from_features(
+                    train_x, train_y, config["window_size"], stride=8
+                )
+                if len(train_windows_x) > 0:
+                    all_train_win_x.append(train_windows_x)
+                    all_train_win_y.append(train_windows_y)
         if len(val_x) > 0:
-            all_val_x.append(val_x)
-            all_val_y.append(val_y)
+            if use_multiframe or use_multibranch:
+                all_val_x.append(val_x)
+                all_val_y.append(val_y)
+            else:
+                val_windows_x, val_windows_y = create_windows_from_features(
+                    val_x, val_y, config["window_size"], stride=10
+                )
+                if len(val_windows_x) > 0:
+                    all_val_win_x.append(val_windows_x)
+                    all_val_win_y.append(val_windows_y)
 
-    if not all_train_x:
+    if not (all_train_x or all_train_win_x):
         raise ValueError("No valid training data after preprocessing")
 
-    final_train_x = np.concatenate(all_train_x, axis=0)
-    final_train_y = np.concatenate(all_train_y, axis=0)
-
-    if all_val_x:
-        final_val_x = np.concatenate(all_val_x, axis=0)
-        final_val_y = np.concatenate(all_val_y, axis=0)
-    else:
-        feature_dim = 18 if (use_multiframe or use_multibranch) else 5
-        final_val_x = np.zeros((0, feature_dim), dtype=np.float32)
-        final_val_y = np.zeros((0,), dtype=np.float32)
-    
     if use_multibranch:
+        final_train_x = np.concatenate(all_train_x, axis=0)
+        final_train_y = np.concatenate(all_train_y, axis=0)
+
+        if all_val_x:
+            final_val_x = np.concatenate(all_val_x, axis=0)
+            final_val_y = np.concatenate(all_val_y, axis=0)
+        else:
+            final_val_x = np.zeros((0, 18), dtype=np.float32)
+            final_val_y = np.zeros((0,), dtype=np.float32)
+
         train_1m, train_15m, train_1h, train_y_mb = create_multibranch_windows(
             final_train_x, final_train_y, stride=8
         )
@@ -172,12 +194,16 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             torch.from_numpy(val_y_mb).float()
         )
     else:
-        train_windows_x, train_windows_y = create_windows_from_features(
-            final_train_x, final_train_y, config["window_size"], stride=8
-        )
-        val_windows_x, val_windows_y = create_windows_from_features(
-            final_val_x, final_val_y, config["window_size"], stride=10
-        )
+        train_windows_x = np.concatenate(all_train_win_x, axis=0)
+        train_windows_y = np.concatenate(all_train_win_y, axis=0)
+        if all_val_win_x:
+            val_windows_x = np.concatenate(all_val_win_x, axis=0)
+            val_windows_y = np.concatenate(all_val_win_y, axis=0)
+        else:
+            val_windows_x = np.zeros(
+                (0, config["window_size"], 5), dtype=np.float32
+            )
+            val_windows_y = np.zeros((0,), dtype=np.float32)
         
         train_dataset = (
             torch.from_numpy(train_windows_x).float(),

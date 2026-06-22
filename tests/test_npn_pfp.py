@@ -35,6 +35,35 @@ def test_variational_layer_probabilistic_shapes():
     assert (out_var >= 0).all()
 
 
+def test_variational_layer_forward_returns_zero_kl_but_tracks_posterior_kl():
+    layer = VariationalLayer(10, 4)
+    x = torch.randn(6, 10)
+
+    _, forward_kl = layer(x, sample=True)
+    posterior_kl = layer.kl_divergence()
+
+    assert forward_kl.item() == 0.0
+    assert posterior_kl.item() > 0.0
+
+
+def test_bnn_add_kl_grads_populates_rho_gradients():
+    model = BNN(window_size=5, bnn_sizes=[8, 4, 2], activation="npn")
+    x = torch.randn(3, 5, 5)
+    target = torch.randn(3)
+
+    outputs = model(x)
+    loss = torch.nn.functional.mse_loss(outputs["mean"].squeeze(-1), target)
+    loss.backward()
+    model.add_kl_grads(1e-3)
+
+    rho_grads = [
+        p.grad for name, p in model.named_parameters()
+        if "rho" in name
+    ]
+    assert all(grad is not None for grad in rho_grads)
+    assert any(torch.any(grad != 0) for grad in rho_grads)
+
+
 def test_bnn_pfp_output_contract():
     model = BNN(
         window_size=5,

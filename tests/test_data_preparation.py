@@ -1,6 +1,13 @@
 import numpy as np
+import polars as pl
 
-from src.data_preparation import create_multibranch_windows, create_windows_from_features
+from src.data_preparation import (
+    create_multibranch_windows,
+    create_windows_from_features,
+    prepare_tensors,
+)
+from src.preprocessing import BitcoinPreprocessor
+from src.utils.general import compute_metrics
 
 
 def test_create_windows_targets_start_index():
@@ -53,3 +60,72 @@ def test_multibranch_targets_start_index():
     assert w15m.shape[0] == win_y.shape[0]
     assert w1h.shape[0] == win_y.shape[0]
     assert win_y[0] == targets[46]
+
+
+def test_forward_return_target_mode_preserves_sign():
+    preprocessor = BitcoinPreprocessor(horizon=2, target_mode="forward_return")
+    returns = np.array([0.01, -0.02, 0.03, 0.04, -0.01], dtype=np.float32)
+
+    targets = preprocessor.compute_targets(returns, window_size=2)
+
+    assert np.allclose(targets, [0.07, 0.03])
+
+
+def test_forward_return_normalization_keeps_zero_direction_boundary():
+    preprocessor = BitcoinPreprocessor(horizon=1, target_mode="forward_return")
+    targets = np.array([-0.02, 0.01, 0.03], dtype=np.float32)
+    preprocessor.target_stats = (0.0, 0.02)
+
+    normalized = preprocessor.normalize_targets(targets)
+
+    assert np.sign(normalized).tolist() == [-1.0, 1.0, 1.0]
+
+
+def test_direction_metrics_force_a_long_or_short_decision():
+    predictions = np.array([0.0, -0.1, 0.2], dtype=np.float32)
+    targets = np.array([0.01, 0.02, -0.03], dtype=np.float32)
+
+    metrics = compute_metrics(predictions, targets)
+
+    assert np.isclose(metrics["directional_accuracy"], 1 / 3)
+    assert np.isclose(metrics["long_short_edge"], (-0.04 / 3), atol=1e-6)
+
+
+def test_prepare_tensors_windows_each_asset_before_concat():
+    def make_df(scale):
+        n = 160
+        base = np.linspace(100.0 * scale, 120.0 * scale, n)
+        return pl.DataFrame(
+            {
+                "open": base,
+                "high": base * 1.001,
+                "low": base * 0.999,
+                "close": base * 1.0005,
+                "volume": np.linspace(1000.0, 2000.0, n),
+            }
+        )
+
+    config = {
+        "window_size": 3,
+        "batch_size": 8,
+        "learning_rate": 0.001,
+        "epochs": 1,
+        "gamma": 1.0,
+        "horizon": 1,
+        "hidden_size": 8,
+        "prior_std": 1.0,
+        "likelihood": "gaussian",
+        "activation": "npn",
+        "target_mode": "forward_return",
+        "beta_schedule": "linear",
+    }
+
+    train_tensors, val_tensors, _ = prepare_tensors(
+        preloaded_data={"a": make_df(1.0), "b": make_df(2.0)},
+        config=config,
+    )
+
+    assert train_tensors[0].shape[0] == 6
+    assert train_tensors[1].shape[0] == 6
+    assert val_tensors[0].shape[0] == 6
+    assert val_tensors[1].shape[0] == 6

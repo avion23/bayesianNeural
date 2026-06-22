@@ -24,10 +24,14 @@ def _batch_train_step(
     if scaler is not None:
         scaler.scale(total_loss).backward()
         scaler.unscale_(optimizer)
+        if hasattr(model, "add_kl_grads"):
+            model.add_kl_grads(beta / dataset_size)
         scaler.step(optimizer)
         scaler.update()
     else:
-        total_loss.backward()
+        main_loss.backward()
+        if hasattr(model, "add_kl_grads"):
+            model.add_kl_grads(beta / dataset_size)
         optimizer.step()
 
     return total_loss.detach()
@@ -63,7 +67,20 @@ def evaluate_model(model, loader, device):
     return {
         "val_loss": torch.stack(losses).mean().item(),
         "main_correlation": np.nan_to_num(val_metrics_dict["correlation"]),
+        "directional_accuracy": val_metrics_dict["directional_accuracy"],
+        "long_short_edge": val_metrics_dict["long_short_edge"],
     }
+
+
+def score_metrics(metrics, target_mode="delayed_reward"):
+    if target_mode == "forward_return":
+        return (
+            (metrics.get("directional_accuracy", 0.0) - 0.5)
+            + 0.25 * metrics.get("main_correlation", 0.0)
+            + 0.25 * np.tanh(metrics.get("long_short_edge", 0.0))
+            - 0.05 * min(metrics.get("val_loss", 2.0) / 2.0, 1.0)
+        )
+    return metrics.get("main_correlation", 0.0)
 
 
 def run_training(
@@ -122,10 +139,22 @@ def run_training(
         likelihood=config["likelihood"],
         num_features=5,
         activation=config.get("activation", "leaky_relu"),
+        rho_init=config.get("rho_init", -3.0),
     ).to(device)
 
+    mu_params = [p for n, p in model.named_parameters() if "mu" in n]
+    rho_params = [p for n, p in model.named_parameters() if "rho" in n]
+    other_params = [
+        p for n, p in model.named_parameters()
+        if "mu" not in n and "rho" not in n
+    ]
     optimizer = torch.optim.AdamW(
-        list(model.parameters()), lr=config["learning_rate"], weight_decay=1e-5
+        [
+            {"params": mu_params, "weight_decay": 1e-5},
+            {"params": rho_params, "weight_decay": 0.0},
+            {"params": other_params, "weight_decay": 1e-5},
+        ],
+        lr=config["learning_rate"],
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=0.8, patience=10
@@ -183,6 +212,7 @@ def run_training(
         val_metrics = evaluate_model(model, val_loader, device)
 
         main_correlation = val_metrics["main_correlation"]
+        current_fitness = score_metrics(val_metrics, config.get("target_mode"))
 
         avg_train_loss = torch.stack(epoch_train_losses).mean().item()
         history["train_loss"].append(avg_train_loss)
@@ -193,8 +223,8 @@ def run_training(
 
         scheduler.step(main_correlation)
 
-        if main_correlation > best_fitness:
-            best_fitness = main_correlation
+        if current_fitness > best_fitness:
+            best_fitness = current_fitness
             plateau_counter = 0
         else:
             plateau_counter += 1
@@ -207,8 +237,10 @@ def run_training(
         "train_loss": history["train_loss"][-1] if history["train_loss"] else 0.0,
         "val_loss": history["val_loss"][-1] if history["val_loss"] else 0.0,
         "main_correlation": history["main_correlation"][-1] if history["main_correlation"] else 0.0,
-        "combined_fitness": history["main_correlation"][-1] if history["main_correlation"] else 0.0,
-        "kl_divergence": history["beta_values"][-1] if history["beta_values"] else 0.0,
+        "combined_fitness": best_fitness if best_fitness > -float("inf") else 0.0,
+        "kl_divergence": model.kl_divergence().item() if hasattr(model, "kl_divergence") else 0.0,
+        "directional_accuracy": val_metrics.get("directional_accuracy", 0.0) if "val_metrics" in locals() else 0.0,
+        "long_short_edge": val_metrics.get("long_short_edge", 0.0) if "val_metrics" in locals() else 0.0,
     }
 
     result = {
