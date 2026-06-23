@@ -178,6 +178,8 @@ class CMAOptimizer:
         )
         
         best_fitness = -float("inf")
+        best_val_metrics = None
+        best_train_loss = None
         plateau_counter = 0
         
         for epoch in range(config["epochs"]):
@@ -218,6 +220,11 @@ class CMAOptimizer:
             
             if current_fitness > best_fitness:
                 best_fitness = current_fitness
+                best_val_metrics = val_metrics.copy()
+                best_train_loss = (
+                    torch.stack(epoch_train_losses).mean().item()
+                    if epoch_train_losses else 0.0
+                )
                 plateau_counter = 0
             else:
                 plateau_counter += 1
@@ -226,19 +233,22 @@ class CMAOptimizer:
             if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
                 break
         
+        final_val_metrics = best_val_metrics if best_val_metrics is not None else val_metrics
         final_metrics = {
-            "train_loss": torch.stack(epoch_train_losses).mean().item() if epoch_train_losses else 0.0,
-            "val_loss": val_metrics["val_loss"],
-            "main_correlation": main_correlation,
+            "train_loss": best_train_loss if best_train_loss is not None else (
+                torch.stack(epoch_train_losses).mean().item() if epoch_train_losses else 0.0
+            ),
+            "val_loss": final_val_metrics["val_loss"],
+            "main_correlation": final_val_metrics["main_correlation"],
             "combined_fitness": best_fitness,
             "kl_divergence": 0.0,
-            "directional_accuracy": val_metrics.get("directional_accuracy", 0.0),
-            "long_short_edge": val_metrics.get("long_short_edge", 0.0),
-            "strategy_gross_return": val_metrics.get("strategy_gross_return", 0.0),
-            "strategy_fee_return": val_metrics.get("strategy_fee_return", 0.0),
-            "strategy_net_return": val_metrics.get("strategy_net_return", 0.0),
-            "strategy_turnover": val_metrics.get("strategy_turnover", 0.0),
-            "trade_coverage": val_metrics.get("trade_coverage", 0.0),
+            "directional_accuracy": final_val_metrics.get("directional_accuracy", 0.0),
+            "long_short_edge": final_val_metrics.get("long_short_edge", 0.0),
+            "strategy_gross_return": final_val_metrics.get("strategy_gross_return", 0.0),
+            "strategy_fee_return": final_val_metrics.get("strategy_fee_return", 0.0),
+            "strategy_net_return": final_val_metrics.get("strategy_net_return", 0.0),
+            "strategy_turnover": final_val_metrics.get("strategy_turnover", 0.0),
+            "trade_coverage": final_val_metrics.get("trade_coverage", 0.0),
         }
 
         result = {

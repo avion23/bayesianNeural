@@ -194,6 +194,8 @@ def run_training(
     }
 
     best_fitness = -float("inf")
+    best_val_metrics = None
+    best_train_loss = None
     plateau_counter = 0
     import time
     start_time = time.time()
@@ -247,6 +249,8 @@ def run_training(
 
         if current_fitness > best_fitness:
             best_fitness = current_fitness
+            best_val_metrics = val_metrics.copy()
+            best_train_loss = avg_train_loss
             plateau_counter = 0
         else:
             plateau_counter += 1
@@ -255,19 +259,22 @@ def run_training(
         if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
             break
 
+    final_val_metrics = best_val_metrics if best_val_metrics is not None else (
+        val_metrics if "val_metrics" in locals() else {}
+    )
     final_metrics = {
-        "train_loss": history["train_loss"][-1] if history["train_loss"] else 0.0,
-        "val_loss": history["val_loss"][-1] if history["val_loss"] else 0.0,
-        "main_correlation": history["main_correlation"][-1] if history["main_correlation"] else 0.0,
+        "train_loss": best_train_loss if best_train_loss is not None else (history["train_loss"][-1] if history["train_loss"] else 0.0),
+        "val_loss": final_val_metrics.get("val_loss", 0.0),
+        "main_correlation": final_val_metrics.get("main_correlation", 0.0),
         "combined_fitness": best_fitness if best_fitness > -float("inf") else 0.0,
         "kl_divergence": model.kl_divergence().item() if hasattr(model, "kl_divergence") else 0.0,
-        "directional_accuracy": val_metrics.get("directional_accuracy", 0.0) if "val_metrics" in locals() else 0.0,
-        "long_short_edge": val_metrics.get("long_short_edge", 0.0) if "val_metrics" in locals() else 0.0,
-        "strategy_gross_return": val_metrics.get("strategy_gross_return", 0.0) if "val_metrics" in locals() else 0.0,
-        "strategy_fee_return": val_metrics.get("strategy_fee_return", 0.0) if "val_metrics" in locals() else 0.0,
-        "strategy_net_return": val_metrics.get("strategy_net_return", 0.0) if "val_metrics" in locals() else 0.0,
-        "strategy_turnover": val_metrics.get("strategy_turnover", 0.0) if "val_metrics" in locals() else 0.0,
-        "trade_coverage": val_metrics.get("trade_coverage", 0.0) if "val_metrics" in locals() else 0.0,
+        "directional_accuracy": final_val_metrics.get("directional_accuracy", 0.0),
+        "long_short_edge": final_val_metrics.get("long_short_edge", 0.0),
+        "strategy_gross_return": final_val_metrics.get("strategy_gross_return", 0.0),
+        "strategy_fee_return": final_val_metrics.get("strategy_fee_return", 0.0),
+        "strategy_net_return": final_val_metrics.get("strategy_net_return", 0.0),
+        "strategy_turnover": final_val_metrics.get("strategy_turnover", 0.0),
+        "trade_coverage": final_val_metrics.get("trade_coverage", 0.0),
     }
 
     result = {
