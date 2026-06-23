@@ -93,12 +93,12 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
 
 def score_metrics(metrics, target_mode="delayed_reward"):
     if target_mode == "forward_return":
-        net_return_score = np.tanh(metrics.get("strategy_net_return", 0.0) * 100.0)
+        net_return_score = np.tanh(metrics.get("strategy_net_return", 0.0) * 1000.0)
         return (
-            (metrics.get("directional_accuracy", 0.0) - 0.5)
-            + 0.25 * metrics.get("main_correlation", 0.0)
-            + 0.25 * net_return_score
-            - 0.05 * min(metrics.get("val_loss", 2.0) / 2.0, 1.0)
+            0.5 * (metrics.get("directional_accuracy", 0.0) - 0.5)
+            + 0.1 * metrics.get("main_correlation", 0.0)
+            + net_return_score
+            - 0.02 * min(metrics.get("val_loss", 2.0) / 2.0, 1.0)
         )
     return metrics.get("main_correlation", 0.0)
 

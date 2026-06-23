@@ -7,6 +7,7 @@ from src.data_preparation import (
     prepare_tensors,
 )
 from src.preprocessing import BitcoinPreprocessor
+from src.training.core import score_metrics
 from src.utils.general import compute_metrics
 
 
@@ -109,6 +110,25 @@ def test_fee_adjusted_metrics_use_denormalized_returns():
     assert np.isclose(metrics["strategy_gross_return"], (-0.04 / 3), atol=1e-6)
     assert np.isclose(metrics["strategy_fee_return"], (0.001 + 0.002 + 0.002) / 3, atol=1e-6)
     assert np.isclose(metrics["strategy_net_return"], (-0.045 / 3), atol=1e-6)
+
+
+def test_forward_return_score_prioritizes_post_fee_net_return():
+    high_correlation_negative_net = {
+        "directional_accuracy": 0.565,
+        "main_correlation": 0.18,
+        "strategy_net_return": -0.00010,
+        "val_loss": 1.35,
+    }
+    modest_correlation_positive_net = {
+        "directional_accuracy": 0.523,
+        "main_correlation": 0.008,
+        "strategy_net_return": 0.00011,
+        "val_loss": 1.44,
+    }
+
+    assert score_metrics(
+        modest_correlation_positive_net, "forward_return"
+    ) > score_metrics(high_correlation_negative_net, "forward_return")
 
 
 def test_prepare_tensors_windows_each_asset_before_concat():

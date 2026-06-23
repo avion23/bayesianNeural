@@ -67,6 +67,7 @@ class CMAOptimizer:
         self.best_params = None
         self.best_config = None
         self.best_metrics = None
+        self.best_entry = None
         self.output_dir = None
         self.results_log = deque(maxlen=250)
 
@@ -370,6 +371,7 @@ class CMAOptimizer:
                 self.best_params = normalized_params.copy()
                 self.best_config = config.copy()
                 self.best_metrics = result["final_metrics"]
+                self.best_entry = result_entry.copy()
                 self._write_best_checkpoint(result_entry)
                 self.logger.info(f"*** NEW BEST: fitness={fitness:.4f} ***")
 
@@ -467,6 +469,7 @@ class CMAOptimizer:
             "best_parameters": best_config,
             "best_config": best_config,
             "best_metrics": self.best_metrics,
+            "best_entry": self.best_entry,
             "total_evaluations": self.evaluation_count,
             "total_time": total_time,
             "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
