@@ -249,6 +249,10 @@ class CMAOptimizer:
             "strategy_net_return": final_val_metrics.get("strategy_net_return", 0.0),
             "strategy_turnover": final_val_metrics.get("strategy_turnover", 0.0),
             "trade_coverage": final_val_metrics.get("trade_coverage", 0.0),
+            "strategy_threshold": final_val_metrics.get("strategy_threshold", 0.0),
+            "active_directional_accuracy": final_val_metrics.get("active_directional_accuracy", 0.0),
+            "active_trade_count": final_val_metrics.get("active_trade_count", 0),
+            "threshold_sweep": final_val_metrics.get("threshold_sweep", []),
         }
 
         result = {
@@ -286,6 +290,14 @@ class CMAOptimizer:
         if self.target_mode == "forward_return":
             config["fee_bps"] = 4.0
             config["trade_threshold"] = 0.0
+            config["threshold_sweep"] = [
+                0.0,
+                0.00002,
+                0.00005,
+                0.0001,
+                0.0002,
+                0.0005,
+            ]
 
         return config
 
@@ -331,6 +343,8 @@ class CMAOptimizer:
             directional_accuracy = result["final_metrics"].get("directional_accuracy", 0.0)
             long_short_edge = result["final_metrics"].get("long_short_edge", 0.0)
             strategy_net_return = result["final_metrics"].get("strategy_net_return", 0.0)
+            strategy_threshold = result["final_metrics"].get("strategy_threshold", 0.0)
+            trade_coverage = result["final_metrics"].get("trade_coverage", 0.0)
             val_loss = result["final_metrics"].get("val_loss", float("inf"))
             kl_div = result["final_metrics"].get("kl_divergence", "N/A")
             final_loss = result["final_metrics"].get("train_loss", "N/A")
@@ -350,6 +364,8 @@ class CMAOptimizer:
                 "directional_accuracy": directional_accuracy,
                 "long_short_edge": long_short_edge,
                 "strategy_net_return": strategy_net_return,
+                "strategy_threshold": strategy_threshold,
+                "trade_coverage": trade_coverage,
                 "val_loss": val_loss,
                 "lr": config["learning_rate"],
                 "gamma": config["gamma"],
@@ -366,6 +382,7 @@ class CMAOptimizer:
                 f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} | "
                 f"corr={correlation:.4f} | dir={directional_accuracy:.4f} | "
                 f"edge={long_short_edge:.6f} | net={strategy_net_return:.6f} | "
+                f"thr={strategy_threshold:.6f} | cov={trade_coverage:.3f} | "
                 f"val_loss={val_loss:.4f} | "
                 f"lr={config['learning_rate']:.4f} | "
                 f"gamma={config['gamma']:.4f} | "

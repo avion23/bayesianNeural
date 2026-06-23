@@ -165,6 +165,152 @@ def validate_data_schema(data):
         raise ValueError("Open price contains non-positive values")
 
 
+def _as_flat_tensor(values, device=None):
+    if isinstance(values, np.ndarray):
+        values = torch.from_numpy(values)
+    if device is not None:
+        values = values.to(device)
+    return values.flatten()
+
+
+def _denormalize_targets(
+    predictions,
+    targets,
+    target_stats=None,
+    target_medians=None,
+    target_iqrs=None,
+):
+    if isinstance(predictions, np.ndarray):
+        predictions = torch.from_numpy(predictions)
+    if isinstance(targets, np.ndarray):
+        targets = torch.from_numpy(targets)
+
+    device = (
+        predictions.device if hasattr(predictions, "device") else torch.device("cpu")
+    )
+    predictions = _as_flat_tensor(predictions, device)
+    targets = _as_flat_tensor(targets, device)
+
+    raw_predictions = predictions
+    raw_targets = targets
+
+    if target_medians is not None and target_iqrs is not None:
+        target_medians = _as_flat_tensor(target_medians, device)
+        target_iqrs = _as_flat_tensor(target_iqrs, device)
+        raw_predictions = predictions * target_iqrs + target_medians
+        raw_targets = targets * target_iqrs + target_medians
+    elif target_stats:
+        target_median, target_iqr = target_stats
+        if hasattr(target_median, "item"):
+            target_median, target_iqr = target_median.item(), target_iqr.item()
+        raw_predictions = predictions * target_iqr + target_median
+        raw_targets = targets * target_iqr + target_median
+
+    return predictions, targets, raw_predictions, raw_targets, device
+
+
+def _strategy_metrics_for_threshold(raw_predictions, raw_targets, fee_bps, threshold):
+    threshold = float(threshold)
+    positions = torch.where(
+        raw_predictions > threshold,
+        torch.ones_like(raw_predictions),
+        torch.where(
+            raw_predictions < -threshold,
+            -torch.ones_like(raw_predictions),
+            torch.zeros_like(raw_predictions),
+        ),
+    )
+    gross_returns = positions * raw_targets
+    if positions.numel() == 0:
+        return {
+            "strategy_gross_return": 0.0,
+            "strategy_fee_return": 0.0,
+            "strategy_net_return": 0.0,
+            "strategy_turnover": 0.0,
+            "trade_coverage": 0.0,
+            "active_directional_accuracy": 0.0,
+            "active_trade_count": 0,
+        }
+
+    previous_positions = torch.cat(
+        [torch.zeros(1, device=positions.device), positions[:-1]]
+    )
+    turnover = torch.abs(positions - previous_positions)
+    fee_rate = float(fee_bps) / 10_000.0
+    fee_returns = turnover * fee_rate
+    net_returns = gross_returns - fee_returns
+    active_mask = positions != 0
+
+    if active_mask.any():
+        target_sign = torch.where(raw_targets >= 0, 1.0, -1.0)
+        active_directional_accuracy = (
+            positions[active_mask] == target_sign[active_mask]
+        ).float().mean().item()
+    else:
+        active_directional_accuracy = 0.0
+
+    return {
+        "strategy_gross_return": gross_returns.mean().item(),
+        "strategy_fee_return": fee_returns.mean().item(),
+        "strategy_net_return": net_returns.mean().item(),
+        "strategy_turnover": turnover.mean().item(),
+        "trade_coverage": active_mask.float().mean().item(),
+        "active_directional_accuracy": active_directional_accuracy,
+        "active_trade_count": int(active_mask.sum().item()),
+    }
+
+
+def compute_threshold_sweep(
+    predictions,
+    targets,
+    thresholds,
+    target_stats=None,
+    target_medians=None,
+    target_iqrs=None,
+    fee_bps=0.0,
+):
+    _, _, raw_predictions, raw_targets, _ = _denormalize_targets(
+        predictions,
+        targets,
+        target_stats=target_stats,
+        target_medians=target_medians,
+        target_iqrs=target_iqrs,
+    )
+
+    threshold_values = [float(threshold) for threshold in thresholds]
+    if not threshold_values:
+        raise ValueError("thresholds must contain at least one value")
+    if any(threshold < 0 for threshold in threshold_values):
+        raise ValueError("thresholds must be non-negative absolute values")
+
+    rows = []
+    for threshold in threshold_values:
+        strategy_metrics = _strategy_metrics_for_threshold(
+            raw_predictions, raw_targets, fee_bps, threshold
+        )
+        rows.append(
+            {
+                "threshold": threshold,
+                "gross_return": strategy_metrics["strategy_gross_return"],
+                "fee_return": strategy_metrics["strategy_fee_return"],
+                "net_return": strategy_metrics["strategy_net_return"],
+                "turnover": strategy_metrics["strategy_turnover"],
+                "coverage": strategy_metrics["trade_coverage"],
+                "active_directional_accuracy": strategy_metrics[
+                    "active_directional_accuracy"
+                ],
+                "active_trade_count": strategy_metrics["active_trade_count"],
+            }
+        )
+
+    best_metrics = max(rows, key=lambda row: row["net_return"])
+    return {
+        "thresholds": rows,
+        "best_threshold": best_metrics["threshold"],
+        "best_metrics": best_metrics,
+    }
+
+
 def compute_metrics(
     predictions,
     targets,
@@ -176,38 +322,13 @@ def compute_metrics(
     include_uncertainty=False,
     predictions_dict=None,
 ):
-    if isinstance(predictions, np.ndarray):
-        predictions = torch.from_numpy(predictions)
-    if isinstance(targets, np.ndarray):
-        targets = torch.from_numpy(targets)
-
-    device = (
-        predictions.device if hasattr(predictions, "device") else torch.device("cpu")
+    predictions, targets, raw_predictions, raw_targets, _ = _denormalize_targets(
+        predictions,
+        targets,
+        target_stats=target_stats,
+        target_medians=target_medians,
+        target_iqrs=target_iqrs,
     )
-    predictions = predictions.to(device)
-    targets = targets.to(device)
-
-    predictions = predictions.flatten()
-    targets = targets.flatten()
-
-    raw_predictions = predictions
-    raw_targets = targets
-
-    if target_medians is not None and target_iqrs is not None:
-        if isinstance(target_medians, np.ndarray):
-            target_medians = torch.from_numpy(target_medians)
-        if isinstance(target_iqrs, np.ndarray):
-            target_iqrs = torch.from_numpy(target_iqrs)
-        target_medians = target_medians.to(device).flatten()
-        target_iqrs = target_iqrs.to(device).flatten()
-        raw_predictions = predictions * target_iqrs + target_medians
-        raw_targets = targets * target_iqrs + target_medians
-    elif target_stats:
-        target_median, target_iqr = target_stats
-        if hasattr(target_median, "item"):
-            target_median, target_iqr = target_median.item(), target_iqr.item()
-        raw_predictions = predictions * target_iqr + target_median
-        raw_targets = targets * target_iqr + target_median
 
     if torch.std(raw_targets) > 1e-8 and torch.std(raw_predictions) > 1e-8:
         p_np = raw_predictions.cpu().numpy()
@@ -230,36 +351,9 @@ def compute_metrics(
     directional_accuracy = (pred_sign == target_sign).float().mean().item()
     long_short_edge = (pred_sign * raw_targets).mean().item()
 
-    threshold = float(trade_threshold)
-    positions = torch.where(
-        raw_predictions > threshold,
-        torch.ones_like(raw_predictions),
-        torch.where(
-            raw_predictions < -threshold,
-            -torch.ones_like(raw_predictions),
-            torch.zeros_like(raw_predictions),
-        ),
+    strategy_metrics = _strategy_metrics_for_threshold(
+        raw_predictions, raw_targets, fee_bps, trade_threshold
     )
-    gross_returns = positions * raw_targets
-    if positions.numel() > 0:
-        previous_positions = torch.cat(
-            [torch.zeros(1, device=device), positions[:-1]]
-        )
-        turnover = torch.abs(positions - previous_positions)
-        fee_rate = float(fee_bps) / 10_000.0
-        fee_returns = turnover * fee_rate
-        net_returns = gross_returns - fee_returns
-        strategy_gross_return = gross_returns.mean().item()
-        strategy_fee_return = fee_returns.mean().item()
-        strategy_net_return = net_returns.mean().item()
-        strategy_turnover = turnover.mean().item()
-        trade_coverage = (positions != 0).float().mean().item()
-    else:
-        strategy_gross_return = 0.0
-        strategy_fee_return = 0.0
-        strategy_net_return = 0.0
-        strategy_turnover = 0.0
-        trade_coverage = 0.0
 
     result = {
         "loss": mse,
@@ -270,11 +364,11 @@ def compute_metrics(
         "mae": mae,
         "directional_accuracy": directional_accuracy,
         "long_short_edge": long_short_edge,
-        "strategy_gross_return": strategy_gross_return,
-        "strategy_fee_return": strategy_fee_return,
-        "strategy_net_return": strategy_net_return,
-        "strategy_turnover": strategy_turnover,
-        "trade_coverage": trade_coverage,
+        "strategy_gross_return": strategy_metrics["strategy_gross_return"],
+        "strategy_fee_return": strategy_metrics["strategy_fee_return"],
+        "strategy_net_return": strategy_metrics["strategy_net_return"],
+        "strategy_turnover": strategy_metrics["strategy_turnover"],
+        "trade_coverage": strategy_metrics["trade_coverage"],
     }
 
     return result

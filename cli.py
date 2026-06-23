@@ -80,6 +80,16 @@ def cmd_train(args: argparse.Namespace) -> None:
         cli_overrides["horizon"] = args.horizon
     if args.volatility_window:
         cli_overrides["volatility_window"] = args.volatility_window
+    if args.fee_bps is not None:
+        cli_overrides["fee_bps"] = args.fee_bps
+    if args.trade_threshold is not None:
+        cli_overrides["trade_threshold"] = args.trade_threshold
+    if args.threshold_sweep:
+        cli_overrides["threshold_sweep"] = [
+            float(value.strip())
+            for value in args.threshold_sweep.split(",")
+            if value.strip()
+        ]
 
     config = merge_configs(config, cli_overrides)
 
@@ -119,6 +129,8 @@ def cmd_train(args: argparse.Namespace) -> None:
         logger.info(f"  Direction Acc:    {result['final_metrics'].get('directional_accuracy', 0.0):.4f}")
         logger.info(f"  Long/Short Edge:  {result['final_metrics'].get('long_short_edge', 0.0):.4f}")
         logger.info(f"  Net Strategy Ret: {result['final_metrics'].get('strategy_net_return', 0.0):.6f}")
+        logger.info(f"  Strategy Thresh:  {result['final_metrics'].get('strategy_threshold', 0.0):.6f}")
+        logger.info(f"  Trade Coverage:   {result['final_metrics'].get('trade_coverage', 0.0):.4f}")
         logger.info(f"  KL Divergence:    {result['final_metrics']['kl_divergence']:.4e}")
         logger.info(f"")
         logger.info(f"Best Performance:")
@@ -215,6 +227,16 @@ Examples:
         "--volatility-window",
         type=int,
         help="Window size for input volatility calculation",
+    )
+    train_parser.add_argument("--fee-bps", type=float, help="Round-trip fee in basis points")
+    train_parser.add_argument(
+        "--trade-threshold",
+        type=float,
+        help="Absolute raw-return prediction threshold for trading",
+    )
+    train_parser.add_argument(
+        "--threshold-sweep",
+        help="Comma-separated absolute raw-return thresholds to select on validation net return",
     )
     train_parser.add_argument("--device", help="Device (mps/cpu/cuda)")
     train_parser.add_argument(

@@ -18,6 +18,7 @@ def get_default_config():
         "target_mode": "delayed_reward",
         "fee_bps": 0.0,
         "trade_threshold": 0.0,
+        "threshold_sweep": [],
     }
 
 
@@ -72,6 +73,7 @@ def get_preset_config(preset):
             "target_mode": "forward_return",
             "fee_bps": 4.0,
             "trade_threshold": 0.0,
+            "threshold_sweep": [0.0, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005],
         },
         "breakthrough": {
             "epochs": 100,
@@ -164,6 +166,10 @@ def validate_config(config):
     config["rho_init"] = float(config.get("rho_init", -3.0))
     config["fee_bps"] = float(config.get("fee_bps", 0.0))
     config["trade_threshold"] = float(config.get("trade_threshold", 0.0))
+    threshold_sweep = config.get("threshold_sweep", [])
+    if threshold_sweep is None:
+        threshold_sweep = []
+    config["threshold_sweep"] = [float(threshold) for threshold in threshold_sweep]
 
     if config["epochs"] <= 0:
         raise ValueError("epochs must be positive")
@@ -177,6 +183,8 @@ def validate_config(config):
         raise ValueError("fee_bps must be non-negative")
     if config["trade_threshold"] < 0:
         raise ValueError("trade_threshold must be non-negative")
+    if any(threshold < 0 for threshold in config["threshold_sweep"]):
+        raise ValueError("threshold_sweep values must be non-negative")
     if config["likelihood"] not in ["mse", "gaussian"]:
         raise ValueError("likelihood must be 'mse' or 'gaussian'")
 

@@ -6,7 +6,12 @@ from torch.utils.data import DataLoader, ConcatDataset
 from ..models import BNN
 from ..data_preparation import prepare_tensors
 from torch.utils.data import TensorDataset
-from ..utils import beta_schedule, compute_loss, compute_metrics
+from ..utils import (
+    beta_schedule,
+    compute_loss,
+    compute_metrics,
+    compute_threshold_sweep,
+)
 
 from .config import validate_config
 
@@ -77,6 +82,34 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         fee_bps=config.get("fee_bps", 0.0),
         trade_threshold=config.get("trade_threshold", 0.0),
     )
+    threshold_sweep = config.get("threshold_sweep", [])
+    if threshold_sweep:
+        sweep = compute_threshold_sweep(
+            predictions_main,
+            actuals_main,
+            threshold_sweep,
+            target_medians=target_medians,
+            target_iqrs=target_iqrs,
+            fee_bps=config.get("fee_bps", 0.0),
+        )
+        best_threshold_metrics = sweep["best_metrics"]
+        val_metrics_dict.update(
+            {
+                "strategy_gross_return": best_threshold_metrics["gross_return"],
+                "strategy_fee_return": best_threshold_metrics["fee_return"],
+                "strategy_net_return": best_threshold_metrics["net_return"],
+                "strategy_turnover": best_threshold_metrics["turnover"],
+                "trade_coverage": best_threshold_metrics["coverage"],
+                "strategy_threshold": sweep["best_threshold"],
+                "active_directional_accuracy": best_threshold_metrics[
+                    "active_directional_accuracy"
+                ],
+                "active_trade_count": best_threshold_metrics["active_trade_count"],
+                "threshold_sweep": sweep["thresholds"],
+            }
+        )
+    else:
+        val_metrics_dict["strategy_threshold"] = config.get("trade_threshold", 0.0)
 
     return {
         "val_loss": torch.stack(losses).mean().item(),
@@ -88,6 +121,12 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         "strategy_net_return": val_metrics_dict["strategy_net_return"],
         "strategy_turnover": val_metrics_dict["strategy_turnover"],
         "trade_coverage": val_metrics_dict["trade_coverage"],
+        "strategy_threshold": val_metrics_dict["strategy_threshold"],
+        "active_directional_accuracy": val_metrics_dict.get(
+            "active_directional_accuracy", 0.0
+        ),
+        "active_trade_count": val_metrics_dict.get("active_trade_count", 0),
+        "threshold_sweep": val_metrics_dict.get("threshold_sweep", []),
     }
 
 
@@ -275,6 +314,10 @@ def run_training(
         "strategy_net_return": final_val_metrics.get("strategy_net_return", 0.0),
         "strategy_turnover": final_val_metrics.get("strategy_turnover", 0.0),
         "trade_coverage": final_val_metrics.get("trade_coverage", 0.0),
+        "strategy_threshold": final_val_metrics.get("strategy_threshold", 0.0),
+        "active_directional_accuracy": final_val_metrics.get("active_directional_accuracy", 0.0),
+        "active_trade_count": final_val_metrics.get("active_trade_count", 0),
+        "threshold_sweep": final_val_metrics.get("threshold_sweep", []),
     }
 
     result = {

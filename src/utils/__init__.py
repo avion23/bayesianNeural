@@ -8,6 +8,7 @@ from .general import (
     sample_predictions,
     validate_data_schema,
     compute_metrics,
+    compute_threshold_sweep,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "sample_predictions",
     "validate_data_schema",
     "compute_metrics",
+    "compute_threshold_sweep",
 ]

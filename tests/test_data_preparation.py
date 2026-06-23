@@ -8,7 +8,7 @@ from src.data_preparation import (
 )
 from src.preprocessing import BitcoinPreprocessor
 from src.training.core import score_metrics
-from src.utils.general import compute_metrics
+from src.utils.general import compute_metrics, compute_threshold_sweep
 
 
 def test_create_windows_targets_start_index():
@@ -110,6 +110,25 @@ def test_fee_adjusted_metrics_use_denormalized_returns():
     assert np.isclose(metrics["strategy_gross_return"], (-0.04 / 3), atol=1e-6)
     assert np.isclose(metrics["strategy_fee_return"], (0.001 + 0.002 + 0.002) / 3, atol=1e-6)
     assert np.isclose(metrics["strategy_net_return"], (-0.045 / 3), atol=1e-6)
+
+
+def test_threshold_sweep_selects_positive_threshold_when_no_trade_improves_net():
+    predictions = np.array([0.01, -0.01, 0.01, -0.01], dtype=np.float32)
+    targets = np.array([-0.001, 0.001, -0.001, 0.001], dtype=np.float32)
+
+    sweep = compute_threshold_sweep(
+        predictions,
+        targets,
+        thresholds=[0.0, 0.02],
+        fee_bps=10.0,
+    )
+
+    assert sweep["best_threshold"] == 0.02
+    assert sweep["best_metrics"]["net_return"] == 0.0
+    assert sweep["best_metrics"]["coverage"] == 0.0
+    assert sweep["thresholds"][0]["net_return"] < 0.0
+    assert sweep["thresholds"][0]["coverage"] == 1.0
+    assert sweep["thresholds"][0]["active_directional_accuracy"] == 0.0
 
 
 def test_forward_return_score_prioritizes_post_fee_net_return():
