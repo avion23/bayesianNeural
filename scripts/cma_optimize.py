@@ -54,6 +54,7 @@ class CMAOptimizer:
         seed=42,
         start_config=None,
         n_folds=N_FOLDS,
+        n_seeds=1,
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -62,6 +63,7 @@ class CMAOptimizer:
         self.activation = activation
         self.seed = int(seed)
         self.n_folds = n_folds
+        self.n_seeds = n_seeds
         self.start_config = (
             self._read_config_file(start_config) if start_config else None
         )
@@ -595,6 +597,8 @@ class CMAOptimizer:
         config["batch_size"] = 512
         config["likelihood"] = "gaussian"
         config["activation"] = self.activation
+        config["max_beta"] = config.get("max_beta", 10.0)
+        config["n_eval_samples"] = config.get("n_eval_samples", 5)
         config["target_mode"] = self.target_mode
         if self.target_mode == "forward_return":
             config["fee_bps"] = 4.0
@@ -681,6 +685,24 @@ class CMAOptimizer:
             std_fitness = float(np.std(fold_fitnesses))
             fitness = mean_fitness - FOLD_STD_PENALTY * std_fitness
 
+            # Multi-seed averaging: re-evaluate best fold with different seed
+            if self.n_seeds > 1 and fitness > -5.0:
+                seed_fitnesses = [fitness]
+                orig_seed = self.seed
+                for s in range(1, self.n_seeds):
+                    self.seed = orig_seed + s * 1000
+                    self._set_eval_seed()
+                    # Re-run just the best fold with new seed
+                    best_fold_idx = int(np.argmax(fold_fitnesses))
+                    seed_metrics = self._train_on_fold(
+                        config, folds[best_fold_idx][0], folds[best_fold_idx][1], folds[best_fold_idx][2]
+                    )
+                    seed_fit = score_metrics(seed_metrics, config.get("target_mode"))
+                    seed_fitnesses.append(seed_fit)
+                self.seed = orig_seed
+                self._set_eval_seed()
+                fitness = float(np.mean(seed_fitnesses))
+
             # Aggregate metrics (last fold's config values, mean numeric values)
             agg = {}
             for key in fold_metrics_list[0]:
@@ -737,7 +759,8 @@ class CMAOptimizer:
                 f"hidden={config['hidden_size']:3d} | "
                 f"prior={config['prior_std']:.3f} | "
                 f"rho={config['rho_init']:.2f} | "
-                f"window={config['window_size']:3d}"
+                f"window={config['window_size']:3d} | "
+                f"post_std={agg.get('avg_posterior_std', 0.0):.4f}"
             )
 
             if fitness > self.best_fitness:
@@ -925,6 +948,7 @@ def run_cma_optimization(
     start_config=None,
     evaluate_config=None,
     n_folds=N_FOLDS,
+    n_seeds=1,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
@@ -938,6 +962,7 @@ def run_cma_optimization(
         seed=seed,
         start_config=start_config,
         n_folds=n_folds,
+        n_seeds=n_seeds,
     )
     if evaluate_config:
         return optimizer.evaluate_config(evaluate_config, full_output_dir)
@@ -997,6 +1022,12 @@ def main():
         default=N_FOLDS,
         help=f"Walk-forward CV folds (default: {N_FOLDS})",
     )
+    parser.add_argument(
+        "--n-seeds",
+        type=int,
+        default=1,
+        help="Number of seeds for multi-seed fitness averaging (default: 1)",
+    )
 
     args = parser.parse_args()
 
@@ -1013,6 +1044,7 @@ def main():
         start_config=args.start_config,
         evaluate_config=args.evaluate_config,
         n_folds=args.n_folds,
+        n_seeds=args.n_seeds,
     )
 
 

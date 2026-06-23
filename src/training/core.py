@@ -55,7 +55,19 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     with torch.no_grad():
         for x_price, target in loader:
             x_price, target = x_price.to(device_obj), target.to(device_obj)
-            outputs = model(x_price, sample=False)
+            # MC sampling: average over n_eval_samples stochastic forward passes
+            n_eval_samples = config.get("n_eval_samples", 5) if config else 5
+            if n_eval_samples > 1 and model.training is False:
+                mc_means = []
+                for _ in range(n_eval_samples):
+                    out = model(x_price, sample=True)
+                    mc_means.append(out["mean"])
+                mean_of_means = torch.stack(mc_means).mean(dim=0)
+                # Use the first pass for loss (approximate)
+                outputs = model(x_price, sample=True)
+                outputs["mean"] = mean_of_means
+            else:
+                outputs = model(x_price, sample=True)
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
             )
@@ -132,14 +144,24 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
 
 def score_metrics(metrics, target_mode="delayed_reward"):
     if target_mode == "forward_return":
-        net_return_score = np.tanh(metrics.get("strategy_net_return", 0.0) * 1000.0)
-        return (
-            0.5 * (metrics.get("directional_accuracy", 0.0) - 0.5)
-            + 0.1 * metrics.get("main_correlation", 0.0)
-            + net_return_score
-            - 0.02 * min(metrics.get("val_loss", 2.0) / 2.0, 1.0)
-        )
-    return metrics.get("main_correlation", 0.0)
+        # Single objective: net-of-fee return with coverage floor
+        net_return = metrics.get("strategy_net_return", 0.0)
+        coverage = metrics.get("trade_coverage", 0.0)
+        min_coverage = 0.05  # Must trade at least 5% of the time
+        coverage_penalty = min(1.0, coverage / min_coverage) if min_coverage > 0 else 1.0
+        
+        # Penalize if active directional accuracy is worse than random
+        active_dir = metrics.get("active_directional_accuracy", 0.5)
+        dir_penalty = max(0.0, (active_dir - 0.48)) * 10.0  # Soft floor at 48%
+        
+        return net_return * coverage_penalty * (0.5 + dir_penalty)
+    
+    # delayed_reward: correlation-based but with coverage floor
+    corr = metrics.get("main_correlation", 0.0)
+    coverage = metrics.get("trade_coverage", 0.0)
+    min_coverage = 0.05
+    coverage_penalty = min(1.0, coverage / min_coverage) if min_coverage > 0 else 1.0
+    return corr * coverage_penalty
 
 
 @torch.no_grad()
@@ -276,7 +298,7 @@ def run_training(
     ]
     optimizer = torch.optim.AdamW(
         [
-            {"params": mu_params, "weight_decay": 1e-5},
+            {"params": mu_params, "weight_decay": 0.0},  # KL prior handles regularization
             {"params": rho_params, "weight_decay": 0.0},
             {"params": other_params, "weight_decay": 1e-5},
         ],
@@ -321,7 +343,7 @@ def run_training(
             by="epoch",
             schedule_type=config["beta_schedule"],
             warmup_ratio=warmup_ratio,
-            max_beta=1.0,
+            max_beta=config.get("max_beta", 10.0),
         )
 
         epoch_train_losses = []

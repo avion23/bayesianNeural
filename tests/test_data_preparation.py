@@ -136,12 +136,16 @@ def test_forward_return_score_prioritizes_post_fee_net_return():
         "directional_accuracy": 0.565,
         "main_correlation": 0.18,
         "strategy_net_return": -0.00010,
+        "trade_coverage": 0.15,
+        "active_directional_accuracy": 0.52,
         "val_loss": 1.35,
     }
     modest_correlation_positive_net = {
         "directional_accuracy": 0.523,
         "main_correlation": 0.008,
         "strategy_net_return": 0.00011,
+        "trade_coverage": 0.20,
+        "active_directional_accuracy": 0.53,
         "val_loss": 1.44,
     }
 

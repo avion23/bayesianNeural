@@ -49,7 +49,15 @@ class BitcoinPreprocessor:
         if np.any(ohlc_data <= 0):
             raise ValueError("OHLC values must be positive for log returns")
 
-        return np.diff(np.log(data_clean), axis=0).astype(np.float32)
+        returns = np.diff(np.log(data_clean), axis=0).astype(np.float32)
+
+        # Winsorize volume log-returns to handle extreme outliers
+        if returns.shape[1] > volume_col:
+            vol_returns = returns[:, volume_col]
+            p1, p99 = np.percentile(vol_returns, [1, 99])
+            returns[:, volume_col] = np.clip(vol_returns, p1, p99)
+
+        return returns
 
     def _get_cache_key(self, returns: np.ndarray, window_size):
         returns_view = np.ascontiguousarray(returns)

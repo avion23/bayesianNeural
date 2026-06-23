@@ -154,8 +154,9 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 all_val_x.append(val_x)
                 all_val_y.append(val_y)
             else:
+                val_stride = max(config["window_size"] // 2, 10)  # At least 50% non-overlap
                 val_windows_x, val_windows_y = create_windows_from_features(
-                    val_x, val_y, config["window_size"], stride=10
+                    val_x, val_y, config["window_size"], stride=val_stride
                 )
                 if len(val_windows_x) > 0:
                     all_val_win_x.append(val_windows_x)
@@ -185,8 +186,9 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         train_1m, train_15m, train_1h, train_y_mb = create_multibranch_windows(
             final_train_x, final_train_y, stride=8
         )
+        val_stride_mb = 50  # Reduce overlap for multibranch validation
         val_1m, val_15m, val_1h, val_y_mb = create_multibranch_windows(
-            final_val_x, final_val_y, stride=10
+            final_val_x, final_val_y, stride=val_stride_mb
         )
         
         train_dataset = (
