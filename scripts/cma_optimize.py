@@ -17,6 +17,7 @@ import polars as pl
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.training import run_training, get_default_config, validate_config
+from src.training.core import score_metrics
 from src.preprocessing import BitcoinPreprocessor
 
 
@@ -210,11 +211,12 @@ class CMAOptimizer:
                 )
                 epoch_train_losses.append(loss_tensor)
             
-            val_metrics = evaluate_model(model, val_loader, self.device)
+            val_metrics = evaluate_model(model, val_loader, self.device, asset_stats, config)
             main_correlation = val_metrics["main_correlation"]
+            current_fitness = score_metrics(val_metrics, config.get("target_mode"))
             
-            if main_correlation > best_fitness:
-                best_fitness = main_correlation
+            if current_fitness > best_fitness:
+                best_fitness = current_fitness
                 plateau_counter = 0
             else:
                 plateau_counter += 1
@@ -227,10 +229,15 @@ class CMAOptimizer:
             "train_loss": torch.stack(epoch_train_losses).mean().item() if epoch_train_losses else 0.0,
             "val_loss": val_metrics["val_loss"],
             "main_correlation": main_correlation,
-            "combined_fitness": main_correlation,
+            "combined_fitness": best_fitness,
             "kl_divergence": 0.0,
             "directional_accuracy": val_metrics.get("directional_accuracy", 0.0),
             "long_short_edge": val_metrics.get("long_short_edge", 0.0),
+            "strategy_gross_return": val_metrics.get("strategy_gross_return", 0.0),
+            "strategy_fee_return": val_metrics.get("strategy_fee_return", 0.0),
+            "strategy_net_return": val_metrics.get("strategy_net_return", 0.0),
+            "strategy_turnover": val_metrics.get("strategy_turnover", 0.0),
+            "trade_coverage": val_metrics.get("trade_coverage", 0.0),
         }
 
         result = {
@@ -265,6 +272,9 @@ class CMAOptimizer:
         config["likelihood"] = "gaussian"
         config["activation"] = self.activation
         config["target_mode"] = self.target_mode
+        if self.target_mode == "forward_return":
+            config["fee_bps"] = 4.0
+            config["trade_threshold"] = 0.0
 
         return config
 
@@ -275,10 +285,12 @@ class CMAOptimizer:
         checkpoint = {
             "best_fitness": self.best_fitness,
             "best_params": dict(zip(self.param_names, self.best_params.tolist())),
+            "best_parameters": best_config,
             "best_config": best_config,
             "best_metrics": self.best_metrics,
             "best_entry": entry,
             "total_evaluations": self.evaluation_count,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "asset_files": self.asset_files,
             "target_mode": self.target_mode,
             "activation": self.activation,
@@ -307,18 +319,13 @@ class CMAOptimizer:
             correlation = result["final_metrics"]["main_correlation"]
             directional_accuracy = result["final_metrics"].get("directional_accuracy", 0.0)
             long_short_edge = result["final_metrics"].get("long_short_edge", 0.0)
+            strategy_net_return = result["final_metrics"].get("strategy_net_return", 0.0)
             val_loss = result["final_metrics"].get("val_loss", float("inf"))
             kl_div = result["final_metrics"].get("kl_divergence", "N/A")
             final_loss = result["final_metrics"].get("train_loss", "N/A")
 
             if config.get("target_mode") == "forward_return":
-                normalized_val_loss = min(val_loss / 2.0, 1.0) if val_loss != "N/A" else 1.0
-                fitness = (
-                    (directional_accuracy - 0.5)
-                    + 0.25 * correlation
-                    + 0.25 * np.tanh(long_short_edge)
-                    - 0.05 * normalized_val_loss
-                )
+                fitness = result["final_metrics"].get("combined_fitness", 0.0)
             elif val_loss != "N/A" and val_loss != float("inf"):
                 normalized_val_loss = min(val_loss / 2.0, 1.0)
                 fitness = correlation - 0.3 * normalized_val_loss
@@ -331,6 +338,7 @@ class CMAOptimizer:
                 "main_correlation": correlation,
                 "directional_accuracy": directional_accuracy,
                 "long_short_edge": long_short_edge,
+                "strategy_net_return": strategy_net_return,
                 "val_loss": val_loss,
                 "lr": config["learning_rate"],
                 "gamma": config["gamma"],
@@ -346,7 +354,8 @@ class CMAOptimizer:
             self.logger.info(
                 f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} | "
                 f"corr={correlation:.4f} | dir={directional_accuracy:.4f} | "
-                f"edge={long_short_edge:.4f} | val_loss={val_loss:.4f} | "
+                f"edge={long_short_edge:.6f} | net={strategy_net_return:.6f} | "
+                f"val_loss={val_loss:.4f} | "
                 f"lr={config['learning_rate']:.4f} | "
                 f"gamma={config['gamma']:.4f} | "
                 f"horizon={config['horizon']:4d} | "
@@ -447,7 +456,7 @@ class CMAOptimizer:
 
         if self.best_params is not None:
             best_config = self.best_config or self._params_to_config(self.best_params)
-            best_params_dict = dict(zip(self.param_names, self.best_params))
+            best_params_dict = dict(zip(self.param_names, self.best_params.tolist()))
         else:
             best_config = None
             best_params_dict = None
@@ -455,10 +464,13 @@ class CMAOptimizer:
         final_results = {
             "best_fitness": self.best_fitness,
             "best_params": best_params_dict,
+            "best_parameters": best_config,
             "best_config": best_config,
             "best_metrics": self.best_metrics,
             "total_evaluations": self.evaluation_count,
             "total_time": total_time,
+            "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "output_dir": output_dir,
             "asset_files": self.asset_files,
             "all_results": list(self.results_log),
         }

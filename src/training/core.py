@@ -39,7 +39,7 @@ def _batch_train_step(
 
 
 
-def evaluate_model(model, loader, device):
+def evaluate_model(model, loader, device, asset_stats=None, config=None):
     model.eval()
 
     losses = []
@@ -62,22 +62,42 @@ def evaluate_model(model, loader, device):
     predictions_main = torch.cat(predictions_main)
     actuals_main = torch.cat(actuals_main)
 
-    val_metrics_dict = compute_metrics(predictions_main, actuals_main)
+    target_medians = None
+    target_iqrs = None
+    if asset_stats:
+        target_medians = asset_stats.get("_val_target_medians")
+        target_iqrs = asset_stats.get("_val_target_iqrs")
+
+    config = config or {}
+    val_metrics_dict = compute_metrics(
+        predictions_main,
+        actuals_main,
+        target_medians=target_medians,
+        target_iqrs=target_iqrs,
+        fee_bps=config.get("fee_bps", 0.0),
+        trade_threshold=config.get("trade_threshold", 0.0),
+    )
 
     return {
         "val_loss": torch.stack(losses).mean().item(),
         "main_correlation": np.nan_to_num(val_metrics_dict["correlation"]),
         "directional_accuracy": val_metrics_dict["directional_accuracy"],
         "long_short_edge": val_metrics_dict["long_short_edge"],
+        "strategy_gross_return": val_metrics_dict["strategy_gross_return"],
+        "strategy_fee_return": val_metrics_dict["strategy_fee_return"],
+        "strategy_net_return": val_metrics_dict["strategy_net_return"],
+        "strategy_turnover": val_metrics_dict["strategy_turnover"],
+        "trade_coverage": val_metrics_dict["trade_coverage"],
     }
 
 
 def score_metrics(metrics, target_mode="delayed_reward"):
     if target_mode == "forward_return":
+        net_return_score = np.tanh(metrics.get("strategy_net_return", 0.0) * 100.0)
         return (
             (metrics.get("directional_accuracy", 0.0) - 0.5)
             + 0.25 * metrics.get("main_correlation", 0.0)
-            + 0.25 * np.tanh(metrics.get("long_short_edge", 0.0))
+            + 0.25 * net_return_score
             - 0.05 * min(metrics.get("val_loss", 2.0) / 2.0, 1.0)
         )
     return metrics.get("main_correlation", 0.0)
@@ -167,6 +187,7 @@ def run_training(
             "train_loss",
             "val_loss",
             "main_correlation",
+            "combined_fitness",
             "beta_values",
             "learning_rates",
         ]
@@ -209,7 +230,7 @@ def run_training(
             )
             epoch_train_losses.append(loss_tensor)
 
-        val_metrics = evaluate_model(model, val_loader, device)
+        val_metrics = evaluate_model(model, val_loader, device, asset_stats, config)
 
         main_correlation = val_metrics["main_correlation"]
         current_fitness = score_metrics(val_metrics, config.get("target_mode"))
@@ -218,6 +239,7 @@ def run_training(
         history["train_loss"].append(avg_train_loss)
         history["val_loss"].append(val_metrics["val_loss"])
         history["main_correlation"].append(main_correlation)
+        history["combined_fitness"].append(current_fitness)
         history["beta_values"].append(beta)
         history["learning_rates"].append(optimizer.param_groups[0]["lr"])
 
@@ -241,6 +263,11 @@ def run_training(
         "kl_divergence": model.kl_divergence().item() if hasattr(model, "kl_divergence") else 0.0,
         "directional_accuracy": val_metrics.get("directional_accuracy", 0.0) if "val_metrics" in locals() else 0.0,
         "long_short_edge": val_metrics.get("long_short_edge", 0.0) if "val_metrics" in locals() else 0.0,
+        "strategy_gross_return": val_metrics.get("strategy_gross_return", 0.0) if "val_metrics" in locals() else 0.0,
+        "strategy_fee_return": val_metrics.get("strategy_fee_return", 0.0) if "val_metrics" in locals() else 0.0,
+        "strategy_net_return": val_metrics.get("strategy_net_return", 0.0) if "val_metrics" in locals() else 0.0,
+        "strategy_turnover": val_metrics.get("strategy_turnover", 0.0) if "val_metrics" in locals() else 0.0,
+        "trade_coverage": val_metrics.get("trade_coverage", 0.0) if "val_metrics" in locals() else 0.0,
     }
 
     result = {

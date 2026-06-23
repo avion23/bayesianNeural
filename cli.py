@@ -102,7 +102,7 @@ def cmd_train(args: argparse.Namespace) -> None:
 
         history = result['history']
         best_correlation = max(history['main_correlation']) if history['main_correlation'] else 0.0
-        best_fitness = best_correlation
+        best_fitness = max(history.get('combined_fitness', [])) if history.get('combined_fitness') else best_correlation
         epochs_completed = len(history['train_loss'])
 
         logger.info(f"\n{'='*60}")
@@ -118,6 +118,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         logger.info(f"  Val Loss:         {result['final_metrics']['val_loss']:.4f}")
         logger.info(f"  Direction Acc:    {result['final_metrics'].get('directional_accuracy', 0.0):.4f}")
         logger.info(f"  Long/Short Edge:  {result['final_metrics'].get('long_short_edge', 0.0):.4f}")
+        logger.info(f"  Net Strategy Ret: {result['final_metrics'].get('strategy_net_return', 0.0):.6f}")
         logger.info(f"  KL Divergence:    {result['final_metrics']['kl_divergence']:.4e}")
         logger.info(f"")
         logger.info(f"Best Performance:")

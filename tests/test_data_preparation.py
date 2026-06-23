@@ -91,6 +91,26 @@ def test_direction_metrics_force_a_long_or_short_decision():
     assert np.isclose(metrics["long_short_edge"], (-0.04 / 3), atol=1e-6)
 
 
+def test_fee_adjusted_metrics_use_denormalized_returns():
+    predictions = np.array([1.0, -1.0, 0.5], dtype=np.float32)
+    targets = np.array([1.0, 1.0, -1.0], dtype=np.float32)
+    target_iqrs = np.array([0.01, 0.02, 0.03], dtype=np.float32)
+    target_medians = np.zeros(3, dtype=np.float32)
+
+    metrics = compute_metrics(
+        predictions,
+        targets,
+        target_medians=target_medians,
+        target_iqrs=target_iqrs,
+        fee_bps=10.0,
+    )
+
+    assert np.isclose(metrics["long_short_edge"], (-0.04 / 3), atol=1e-6)
+    assert np.isclose(metrics["strategy_gross_return"], (-0.04 / 3), atol=1e-6)
+    assert np.isclose(metrics["strategy_fee_return"], (0.001 + 0.002 + 0.002) / 3, atol=1e-6)
+    assert np.isclose(metrics["strategy_net_return"], (-0.045 / 3), atol=1e-6)
+
+
 def test_prepare_tensors_windows_each_asset_before_concat():
     def make_df(scale):
         n = 160
@@ -120,7 +140,7 @@ def test_prepare_tensors_windows_each_asset_before_concat():
         "beta_schedule": "linear",
     }
 
-    train_tensors, val_tensors, _ = prepare_tensors(
+    train_tensors, val_tensors, asset_stats = prepare_tensors(
         preloaded_data={"a": make_df(1.0), "b": make_df(2.0)},
         config=config,
     )
@@ -129,3 +149,5 @@ def test_prepare_tensors_windows_each_asset_before_concat():
     assert train_tensors[1].shape[0] == 6
     assert val_tensors[0].shape[0] == 6
     assert val_tensors[1].shape[0] == 6
+    assert asset_stats["_val_target_medians"].shape[0] == val_tensors[1].shape[0]
+    assert asset_stats["_val_target_iqrs"].shape[0] == val_tensors[1].shape[0]

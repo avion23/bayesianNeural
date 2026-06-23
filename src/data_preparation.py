@@ -121,6 +121,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     all_val_x, all_val_y = [], []
     all_train_win_x, all_train_win_y = [], []
     all_val_win_x, all_val_win_y = [], []
+    all_val_win_target_medians, all_val_win_target_iqrs = [], []
     asset_stats = {}
 
     for asset, data in asset_data_map.items():
@@ -159,6 +160,13 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 if len(val_windows_x) > 0:
                     all_val_win_x.append(val_windows_x)
                     all_val_win_y.append(val_windows_y)
+                    target_median, target_iqr = preprocessor.target_stats
+                    all_val_win_target_medians.append(
+                        np.full(len(val_windows_y), target_median, dtype=np.float32)
+                    )
+                    all_val_win_target_iqrs.append(
+                        np.full(len(val_windows_y), target_iqr, dtype=np.float32)
+                    )
 
     if not (all_train_x or all_train_win_x):
         raise ValueError("No valid training data after preprocessing")
@@ -199,11 +207,18 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         if all_val_win_x:
             val_windows_x = np.concatenate(all_val_win_x, axis=0)
             val_windows_y = np.concatenate(all_val_win_y, axis=0)
+            val_target_medians = np.concatenate(all_val_win_target_medians, axis=0)
+            val_target_iqrs = np.concatenate(all_val_win_target_iqrs, axis=0)
         else:
             val_windows_x = np.zeros(
                 (0, config["window_size"], 5), dtype=np.float32
             )
             val_windows_y = np.zeros((0,), dtype=np.float32)
+            val_target_medians = np.zeros((0,), dtype=np.float32)
+            val_target_iqrs = np.zeros((0,), dtype=np.float32)
+
+        asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
+        asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
         
         train_dataset = (
             torch.from_numpy(train_windows_x).float(),

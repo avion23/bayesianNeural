@@ -16,6 +16,8 @@ def get_default_config():
         "likelihood": "gaussian",
         "activation": "leaky_relu",
         "target_mode": "delayed_reward",
+        "fee_bps": 0.0,
+        "trade_threshold": 0.0,
     }
 
 
@@ -68,6 +70,8 @@ def get_preset_config(preset):
             "likelihood": "gaussian",
             "window_size": 60,
             "target_mode": "forward_return",
+            "fee_bps": 4.0,
+            "trade_threshold": 0.0,
         },
         "breakthrough": {
             "epochs": 100,
@@ -158,6 +162,8 @@ def validate_config(config):
     config["hidden_size"] = int(config["hidden_size"])
     config["horizon"] = int(config["horizon"])
     config["rho_init"] = float(config.get("rho_init", -3.0))
+    config["fee_bps"] = float(config.get("fee_bps", 0.0))
+    config["trade_threshold"] = float(config.get("trade_threshold", 0.0))
 
     if config["epochs"] <= 0:
         raise ValueError("epochs must be positive")
@@ -167,6 +173,10 @@ def validate_config(config):
         raise ValueError("rho_init must be between -8 and 2")
     if not 0 < config["gamma"] <= 1:
         raise ValueError("gamma must be between 0 and 1 (inclusive)")
+    if config["fee_bps"] < 0:
+        raise ValueError("fee_bps must be non-negative")
+    if config["trade_threshold"] < 0:
+        raise ValueError("trade_threshold must be non-negative")
     if config["likelihood"] not in ["mse", "gaussian"]:
         raise ValueError("likelihood must be 'mse' or 'gaussian'")
 

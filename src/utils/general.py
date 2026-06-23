@@ -169,6 +169,10 @@ def compute_metrics(
     predictions,
     targets,
     target_stats=None,
+    target_medians=None,
+    target_iqrs=None,
+    fee_bps=0.0,
+    trade_threshold=0.0,
     include_uncertainty=False,
     predictions_dict=None,
 ):
@@ -186,15 +190,28 @@ def compute_metrics(
     predictions = predictions.flatten()
     targets = targets.flatten()
 
-    if target_stats:
+    raw_predictions = predictions
+    raw_targets = targets
+
+    if target_medians is not None and target_iqrs is not None:
+        if isinstance(target_medians, np.ndarray):
+            target_medians = torch.from_numpy(target_medians)
+        if isinstance(target_iqrs, np.ndarray):
+            target_iqrs = torch.from_numpy(target_iqrs)
+        target_medians = target_medians.to(device).flatten()
+        target_iqrs = target_iqrs.to(device).flatten()
+        raw_predictions = predictions * target_iqrs + target_medians
+        raw_targets = targets * target_iqrs + target_medians
+    elif target_stats:
         target_median, target_iqr = target_stats
         if hasattr(target_median, "item"):
             target_median, target_iqr = target_median.item(), target_iqr.item()
-        predictions = predictions * target_iqr + target_median
-        targets = targets * target_iqr + target_median
+        raw_predictions = predictions * target_iqr + target_median
+        raw_targets = targets * target_iqr + target_median
 
-    if torch.std(targets) > 1e-8 and torch.std(predictions) > 1e-8:
-        p_np, t_np = predictions.cpu().numpy(), targets.cpu().numpy()
+    if torch.std(raw_targets) > 1e-8 and torch.std(raw_predictions) > 1e-8:
+        p_np = raw_predictions.cpu().numpy()
+        t_np = raw_targets.cpu().numpy()
         try:
             correlation = np.corrcoef(p_np, t_np)[0, 1]
             correlation = 0.0 if np.isnan(correlation) else correlation
@@ -205,13 +222,44 @@ def compute_metrics(
     else:
         correlation, correlation_p = 0.0, 1.0
 
-    mae = torch.mean(torch.abs(targets - predictions)).item()
-    mse = torch.mean((targets - predictions) ** 2).item()
+    mae = torch.mean(torch.abs(raw_targets - raw_predictions)).item()
+    mse = torch.mean((raw_targets - raw_predictions) ** 2).item()
     rmse = np.sqrt(mse)
-    pred_sign = torch.where(predictions >= 0, 1.0, -1.0)
-    target_sign = torch.where(targets >= 0, 1.0, -1.0)
+    pred_sign = torch.where(raw_predictions >= 0, 1.0, -1.0)
+    target_sign = torch.where(raw_targets >= 0, 1.0, -1.0)
     directional_accuracy = (pred_sign == target_sign).float().mean().item()
-    long_short_edge = (pred_sign * targets).mean().item()
+    long_short_edge = (pred_sign * raw_targets).mean().item()
+
+    threshold = float(trade_threshold)
+    positions = torch.where(
+        raw_predictions > threshold,
+        torch.ones_like(raw_predictions),
+        torch.where(
+            raw_predictions < -threshold,
+            -torch.ones_like(raw_predictions),
+            torch.zeros_like(raw_predictions),
+        ),
+    )
+    gross_returns = positions * raw_targets
+    if positions.numel() > 0:
+        previous_positions = torch.cat(
+            [torch.zeros(1, device=device), positions[:-1]]
+        )
+        turnover = torch.abs(positions - previous_positions)
+        fee_rate = float(fee_bps) / 10_000.0
+        fee_returns = turnover * fee_rate
+        net_returns = gross_returns - fee_returns
+        strategy_gross_return = gross_returns.mean().item()
+        strategy_fee_return = fee_returns.mean().item()
+        strategy_net_return = net_returns.mean().item()
+        strategy_turnover = turnover.mean().item()
+        trade_coverage = (positions != 0).float().mean().item()
+    else:
+        strategy_gross_return = 0.0
+        strategy_fee_return = 0.0
+        strategy_net_return = 0.0
+        strategy_turnover = 0.0
+        trade_coverage = 0.0
 
     result = {
         "loss": mse,
@@ -222,6 +270,11 @@ def compute_metrics(
         "mae": mae,
         "directional_accuracy": directional_accuracy,
         "long_short_edge": long_short_edge,
+        "strategy_gross_return": strategy_gross_return,
+        "strategy_fee_return": strategy_fee_return,
+        "strategy_net_return": strategy_net_return,
+        "strategy_turnover": strategy_turnover,
+        "trade_coverage": trade_coverage,
     }
 
     return result
