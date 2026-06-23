@@ -16,7 +16,7 @@ import polars as pl
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.training import run_training, get_default_config, validate_config
+from src.training import run_training, get_default_config, validate_config, merge_configs
 from src.training.core import score_metrics
 from src.preprocessing import BitcoinPreprocessor
 
@@ -24,13 +24,22 @@ from src.preprocessing import BitcoinPreprocessor
 class CMAOptimizer:
 
     def __init__(
-        self, asset_files, generations = 50, population = 40, target_mode = "delayed_reward", activation = "leaky_relu"
+        self,
+        asset_files,
+        generations = 50,
+        population = 40,
+        target_mode = "delayed_reward",
+        activation = "leaky_relu",
+        seed = 42,
+        start_config = None,
     ):
         self.asset_files = asset_files
         self.generations = generations
         self.population = population
         self.target_mode = target_mode
         self.activation = activation
+        self.seed = int(seed)
+        self.start_config = self._read_config_file(start_config) if start_config else None
 
         import logging
         self.logger = logging.getLogger(__name__)
@@ -80,8 +89,21 @@ class CMAOptimizer:
         self.preloaded_data = self._preload_data()
         self.scaler = torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
 
+    @staticmethod
+    def _read_config_file(path):
+        with open(path) as f:
+            data = json.load(f)
+        for key in ("best_config", "best_parameters", "config"):
+            if isinstance(data, dict) and isinstance(data.get(key), dict):
+                return data[key]
+        if isinstance(data, dict):
+            return data
+        raise ValueError(f"Config file must contain a JSON object: {path}")
+
     def _get_initial_params(self):
-        if self.target_mode == "forward_return":
+        if self.start_config:
+            best_params = self.start_config
+        elif self.target_mode == "forward_return":
             best_params = {
                 "learning_rate": 0.003,
                 "gamma": 1.0,
@@ -112,6 +134,13 @@ class CMAOptimizer:
             x0.append(np.clip(normalized, 0, 1))
 
         return x0
+
+    def _set_eval_seed(self):
+        eval_seed = self.seed + self.evaluation_count
+        np.random.seed(eval_seed)
+        torch.manual_seed(eval_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(eval_seed)
 
     def _preload_data(self):
         data = {}
@@ -301,6 +330,14 @@ class CMAOptimizer:
 
         return config
 
+    def _config_to_normalized_params(self, config):
+        normalized = []
+        for param_name in self.param_names:
+            low, high = self.param_bounds[param_name]
+            value = config.get(param_name, (low + high) / 2)
+            normalized.append(np.clip((value - low) / (high - low), 0, 1))
+        return np.array(normalized, dtype=float)
+
     def _write_best_checkpoint(self, entry):
         if self.output_dir is None or self.best_params is None:
             return
@@ -324,6 +361,7 @@ class CMAOptimizer:
 
     def objective(self, normalized_params):
         self.evaluation_count += 1
+        self._set_eval_seed()
 
         try:
             config = self._params_to_config(normalized_params)
@@ -438,6 +476,7 @@ class CMAOptimizer:
                 "popsize": self.population,
                 "maxiter": self.generations,
                 "bounds": [0, 1],
+                "seed": self.seed,
                 "verbose": 1,
             },
         )
@@ -511,6 +550,41 @@ class CMAOptimizer:
 
         return final_results
 
+    def evaluate_config(self, config_path, output_dir = "results/cma_evaluate_config"):
+        os.makedirs(output_dir, exist_ok=True)
+        self.output_dir = output_dir
+        raw_config = self._read_config_file(config_path)
+        config = merge_configs(get_default_config(), raw_config)
+        config["activation"] = config.get("activation", self.activation)
+        config["target_mode"] = config.get("target_mode", self.target_mode)
+        config = validate_config(config)
+
+        self.evaluation_count = 1
+        self._set_eval_seed()
+        train_dataset, val_dataset, asset_stats = self._prepare_tensors_from_preloaded(config)
+        result = self._run_lightweight_training(
+            config, train_dataset, val_dataset, asset_stats
+        )
+        metrics = result["final_metrics"]
+        fitness = (
+            metrics.get("combined_fitness", 0.0)
+            if config.get("target_mode") == "forward_return"
+            else metrics.get("main_correlation", 0.0)
+        )
+        evaluation = {
+            "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "config_path": config_path,
+            "config": config,
+            "fitness": fitness,
+            "metrics": metrics,
+            "asset_files": self.asset_files,
+            "seed": self.seed,
+        }
+        results_file = os.path.join(output_dir, "evaluation.json")
+        with open(results_file, "w") as f:
+            json.dump(evaluation, f, indent=2)
+        return evaluation
+
 
 def run_cma_optimization(
     asset_files,
@@ -519,6 +593,9 @@ def run_cma_optimization(
     output_dir = "results/cma_optimization",
     target_mode = "delayed_reward",
     activation = "leaky_relu",
+    seed = 42,
+    start_config = None,
+    evaluate_config = None,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
@@ -529,7 +606,11 @@ def run_cma_optimization(
         population=population,
         target_mode=target_mode,
         activation=activation,
+        seed=seed,
+        start_config=start_config,
     )
+    if evaluate_config:
+        return optimizer.evaluate_config(evaluate_config, full_output_dir)
     return optimizer.optimize(full_output_dir)
 
 
@@ -566,6 +647,15 @@ def main():
         default="leaky_relu",
         help="Hidden activation function",
     )
+    parser.add_argument("--seed", type=int, default=42, help="CMA/training seed")
+    parser.add_argument(
+        "--start-config",
+        help="JSON config/checkpoint to use as CMA initial point",
+    )
+    parser.add_argument(
+        "--evaluate-config",
+        help="JSON config/checkpoint to train/evaluate once without CMA",
+    )
 
     args = parser.parse_args()
 
@@ -578,6 +668,9 @@ def main():
         output_dir=args.output_dir,
         target_mode=args.target_mode,
         activation=args.activation,
+        seed=args.seed,
+        start_config=args.start_config,
+        evaluate_config=args.evaluate_config,
     )
 
 

@@ -156,6 +156,12 @@ def cmd_optimize(args: argparse.Namespace) -> None:
     from scripts.cma_optimize import run_cma_optimization
 
     try:
+        if args.generations <= 0:
+            raise ValueError("--generations must be positive")
+        if args.population <= 0:
+            raise ValueError("--population must be positive")
+        if args.seed < 0:
+            raise ValueError("--seed must be non-negative")
         result = run_cma_optimization(
             asset_files=asset_files,
             generations=args.generations,
@@ -163,11 +169,18 @@ def cmd_optimize(args: argparse.Namespace) -> None:
             output_dir=args.output_dir,
             target_mode=args.target_mode,
             activation=args.activation,
+            seed=args.seed,
+            start_config=args.start_config,
+            evaluate_config=args.evaluate_config,
         )
 
-        logger.info("CMA-ES optimization completed successfully")
-        logger.info(f"Best fitness: {result['best_fitness']:.4f}")
-        logger.info(f"Total evaluations: {result['total_evaluations']}")
+        if args.evaluate_config:
+            logger.info("Config evaluation completed successfully")
+            logger.info(f"Fitness: {result['fitness']:.4f}")
+        else:
+            logger.info("CMA-ES optimization completed successfully")
+            logger.info(f"Best fitness: {result['best_fitness']:.4f}")
+            logger.info(f"Total evaluations: {result['total_evaluations']}")
         logger.info(f"Results saved to: {os.path.abspath(args.output_dir)}")
 
     except Exception as e:
@@ -269,6 +282,15 @@ Examples:
         choices=["leaky_relu", "npn"],
         default="leaky_relu",
         help="Hidden activation function",
+    )
+    opt_parser.add_argument("--seed", type=int, default=42, help="CMA/training seed")
+    opt_parser.add_argument(
+        "--start-config",
+        help="JSON config/checkpoint to use as CMA initial point",
+    )
+    opt_parser.add_argument(
+        "--evaluate-config",
+        help="JSON config/checkpoint to train/evaluate once without CMA",
     )
     opt_parser.set_defaults(func=cmd_optimize)
 
