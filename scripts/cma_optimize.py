@@ -417,10 +417,12 @@ class CMAOptimizer:
         best_val_metrics = None
         best_train_loss = None
         plateau_counter = 0
+        last_vm = None
 
         ws = config["window_size"]
         nf = 5
         val_loader_3d = self._Reshape3DLoader(val_loader, ws, nf)
+        eval_interval = config.get("eval_interval", 1)
 
         for epoch in range(config["epochs"]):
             model.train()
@@ -457,29 +459,38 @@ class CMAOptimizer:
                 )
                 epoch_train_losses.append(loss_tensor)
 
-            val_metrics = evaluate_model(
-                model, val_loader_3d, self.device, asset_stats, config
-            )
-            current_fitness = score_metrics(val_metrics, config.get("target_mode"))
+            # Eval at eval_interval cadence and always on last epoch
+            is_last = epoch == config["epochs"] - 1
+            should_eval = (epoch % eval_interval == 0) or is_last
 
-            if current_fitness > best_fitness:
-                best_fitness = current_fitness
-                best_val_metrics = val_metrics.copy()
-                best_train_loss = (
-                    torch.stack(epoch_train_losses).mean().item()
-                    if epoch_train_losses
-                    else 0.0
+            if should_eval:
+                val_metrics = evaluate_model(
+                    model, val_loader_3d, self.device, asset_stats, config
                 )
-                plateau_counter = 0
+                last_vm = val_metrics
             else:
-                plateau_counter += 1
+                val_metrics = last_vm
+
+            if val_metrics is not None:
+                current_fitness = score_metrics(val_metrics, config.get("target_mode"))
+                if current_fitness > best_fitness:
+                    best_fitness = current_fitness
+                    best_val_metrics = val_metrics.copy()
+                    best_train_loss = (
+                        torch.stack(epoch_train_losses).mean().item()
+                        if epoch_train_losses
+                        else 0.0
+                    )
+                    plateau_counter = 0
+                else:
+                    plateau_counter += 1
 
             patience = config.get("patience", 30)
             if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
                 break
 
         final_val_metrics = (
-            best_val_metrics if best_val_metrics is not None else val_metrics
+            best_val_metrics if best_val_metrics is not None else last_vm
         )
         metrics = {
             "train_loss": (
@@ -516,6 +527,7 @@ class CMAOptimizer:
             ),
             "active_trade_count": final_val_metrics.get("active_trade_count", 0),
             "threshold_sweep": final_val_metrics.get("threshold_sweep", []),
+            "avg_posterior_std": model.posterior_width_diagnostics(),
         }
 
         del model, optimizer

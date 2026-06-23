@@ -142,6 +142,73 @@ def score_metrics(metrics, target_mode="delayed_reward"):
     return metrics.get("main_correlation", 0.0)
 
 
+@torch.no_grad()
+def calibrate_uncertainty(model, val_loader, device):
+    """Post-hoc calibration of PFP uncertainty scale via CRPS.
+
+    Finds the scalar that minimizes CRPS between predicted Gaussian
+    (mean, total_std * scale) and observed targets. Sets model.uncertainty_scale.
+    Returns calibrated scale and CRPS value.
+    """
+    from scipy.optimize import minimize_scalar
+    from scipy.stats import norm as sp_norm
+
+    if not hasattr(model, "predict_with_pfp") or not hasattr(model, "uncertainty_scale"):
+        return 1.0, float("inf")
+
+    was_training = model.training
+    model.eval()
+    model.uncertainty_scale.fill_(1.0)
+
+    device_obj = torch.device(device)
+    all_mean, all_std, all_target = [], [], []
+
+    for x_price, target in val_loader:
+        x_price = x_price.to(device_obj)
+        target = target.to(device_obj)
+        # Need 3D for PFP: (batch, window, features)
+        ws = model.window_size
+        nf = model.num_features
+        if x_price.dim() == 2:
+            x_price = x_price.reshape(-1, ws, nf)
+        pfp = model.predict_with_pfp(x_price)
+        all_mean.append(pfp["mean"].cpu())
+        all_std.append(pfp["total_std"].cpu())
+        all_target.append(target.cpu())
+
+    mean_np = torch.cat(all_mean).numpy().ravel()
+    std_np = torch.cat(all_std).numpy().ravel()
+    target_np = torch.cat(all_target).numpy().ravel()
+
+    valid = np.isfinite(mean_np) & np.isfinite(std_np) & np.isfinite(target_np) & (std_np > 1e-10)
+    if valid.sum() < 10:
+        return 1.0, float("inf")
+
+    mean_np = mean_np[valid]
+    std_np = std_np[valid]
+    target_np = target_np[valid]
+
+    def crps_objective(scale):
+        s = std_np * scale
+        z = (target_np - mean_np) / (s + 1e-10)
+        crps = s * (z * (2 * sp_norm.cdf(z) - 1) + 2 * sp_norm.pdf(z) - 1 / (np.pi ** 0.5))
+        return crps.mean()
+
+    result = minimize_scalar(crps_objective, bounds=(0.1, 50.0), method="bounded")
+    scale = float(result.x)
+    model.uncertainty_scale.fill_(scale)
+
+    # Compute coverage diagnostics
+    std_cal = std_np * scale
+    cov1 = float(((target_np >= mean_np - std_cal) & (target_np <= mean_np + std_cal)).mean())
+    cov2 = float(((target_np >= mean_np - 2 * std_cal) & (target_np <= mean_np + 2 * std_cal)).mean())
+
+    if was_training:
+        model.train()
+
+    return scale, result.fun
+
+
 def run_training(
     config,
     asset_files = None,
