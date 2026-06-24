@@ -87,12 +87,12 @@ class CMAOptimizer:
         else:
             self.param_bounds = {
                 "learning_rate": (0.0001, 0.01),
-                "gamma": (0.90, 0.9999),
-                "horizon": (200, 3000),
+                "gamma": (0.5, 1.0),  # Wide range: low gamma focuses on near-term
+                "horizon": (5, 500),   # Reduced: low gamma makes long horizons irrelevant
                 "hidden_size": (32, 512),
                 "prior_std": (0.05, 3.0),
                 "rho_init": (-5.0, 1.0),
-                "window_size": (50, 500),
+                "window_size": (20, 500),
             }
 
         self.param_names = list(self.param_bounds.keys())
@@ -147,8 +147,8 @@ class CMAOptimizer:
         else:
             best_params = {
                 "learning_rate": 0.001,
-                "gamma": 1.0,
-                "horizon": 200,
+                "gamma": 0.95,  # Focus on near-term returns
+                "horizon": 50,   # Shorter horizon with discounting
                 "hidden_size": 128,
                 "prior_std": 0.1,
                 "rho_init": -3.0,
