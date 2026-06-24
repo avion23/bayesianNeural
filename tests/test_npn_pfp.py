@@ -35,15 +35,18 @@ def test_variational_layer_probabilistic_shapes():
     assert (out_var >= 0).all()
 
 
-def test_variational_layer_forward_returns_zero_kl_but_tracks_posterior_kl():
+def test_variational_layer_forward_returns_actual_kl():
     layer = VariationalLayer(10, 4)
     x = torch.randn(6, 10)
 
     _, forward_kl = layer(x, sample=True)
     posterior_kl = layer.kl_divergence()
 
-    assert forward_kl.item() == 0.0
+    # forward() now returns actual KL for proper backpropagation
+    assert forward_kl.item() > 0.0
     assert posterior_kl.item() > 0.0
+    # They should be the same value
+    assert abs(forward_kl.item() - posterior_kl.item()) < 1e-5
 
 
 def test_bnn_add_kl_grads_populates_rho_gradients():

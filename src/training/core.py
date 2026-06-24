@@ -29,14 +29,10 @@ def _batch_train_step(
     if scaler is not None:
         scaler.scale(total_loss).backward()
         scaler.unscale_(optimizer)
-        if hasattr(model, "add_kl_grads"):
-            model.add_kl_grads(beta / dataset_size)
         scaler.step(optimizer)
         scaler.update()
     else:
-        main_loss.backward()
-        if hasattr(model, "add_kl_grads"):
-            model.add_kl_grads(beta / dataset_size)
+        total_loss.backward()
         optimizer.step()
 
     return total_loss.detach()

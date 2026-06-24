@@ -156,7 +156,10 @@ class VariationalLayer(nn.Module):
             else:
                 noise = torch.randn_like(mean)
             out = mean + activation_std * noise
-            return out.to(x.dtype), self._zero_kl
+
+            # Return actual KL for proper backpropagation through autograd
+            kl = self.kl_divergence()
+            return out.to(x.dtype), kl
 
     def forward_probabilistic(self, input_mean, input_var):
         """Propagate independent Gaussian mean/variance through the linear layer."""
