@@ -24,6 +24,8 @@ import numpy as np
 import torch
 import polars as pl
 
+torch.set_num_threads(2)
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.training import run_training, get_default_config, validate_config, merge_configs

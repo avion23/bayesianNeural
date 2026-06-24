@@ -219,6 +219,24 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             val_target_medians = np.zeros((0,), dtype=np.float32)
             val_target_iqrs = np.zeros((0,), dtype=np.float32)
 
+        # Per-feature standardization. Stats computed from train only to avoid
+        # leakage; applied to both train and val. Features are 3D
+        # (n_samples, window_size, n_features); statistics are reduced over the
+        # first two axes to give per-feature mean/std of shape (n_features,).
+        feat_mean = train_windows_x.reshape(-1, train_windows_x.shape[-1]).mean(axis=0)
+        feat_std = train_windows_x.reshape(-1, train_windows_x.shape[-1]).std(axis=0)
+        train_windows_x = ((train_windows_x - feat_mean) / (feat_std + 1e-8)).astype(
+            np.float32
+        )
+        if val_windows_x.shape[0] > 0:
+            val_windows_x = ((val_windows_x - feat_mean) / (feat_std + 1e-8)).astype(
+                np.float32
+            )
+        asset_stats["input_stats"] = {
+            "mean": feat_mean.astype(np.float32),
+            "std": feat_std.astype(np.float32),
+        }
+
         asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
         asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
         

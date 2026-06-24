@@ -1,5 +1,7 @@
 import torch
 import polars as pl
+
+torch.set_num_threads(2)
 import numpy as np
 from torch.utils.data import DataLoader, ConcatDataset
 
@@ -279,7 +281,7 @@ def run_training(
         ],
         prior_std=config["prior_std"],
         likelihood=config["likelihood"],
-        num_features=5,
+        num_features=config.get("num_features", 5),
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
     ).to(device)
