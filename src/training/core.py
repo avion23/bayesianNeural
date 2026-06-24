@@ -51,7 +51,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     with torch.no_grad():
         for x_price, target in loader:
             x_price, target = x_price.to(device_obj), target.to(device_obj)
-            outputs = model(x_price, sample=True)
+            outputs = model(x_price, sample=False)
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
             )
@@ -143,10 +143,10 @@ def score_metrics(metrics, target_mode="delayed_reward"):
         coverage_ratio = coverage / min_coverage if min_coverage > 0 else 1.0
         coverage_penalty = min(1.0, coverage_ratio)
 
-        # Directional accuracy: penalize below random (0.5) quadratically
+        # Directional accuracy: penalize below random (0.5)
         active_dir = metrics.get("active_directional_accuracy", 0.5)
-        dir_penalty = max(0.0, 1.0 - 2.0 * abs(active_dir - 0.5))
-        # dir_penalty = 1.0 when dir_acc = 0.5 (random), 0.0 when dir_acc = 0 or 1
+        dir_penalty = min(1.0, 2.0 * active_dir)
+        # dir_penalty = 0.0 at da=0, 0.5 at da=0.25, 1.0 at da>=0.5
 
         return net_return * coverage_penalty * dir_penalty
     
