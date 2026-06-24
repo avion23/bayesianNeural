@@ -386,7 +386,7 @@ class CMAOptimizer:
         from src.training.core import _batch_train_step, evaluate_model
         from src.utils import beta_schedule
 
-        num_features = config.get("num_features", 18)
+        num_features = config.get("num_features", 5)
         model = BNN(
             window_size=config["window_size"],
             bnn_sizes=[
@@ -424,7 +424,7 @@ class CMAOptimizer:
         last_vm = None
 
         ws = config["window_size"]
-        nf = config.get("num_features", 18)
+        nf = config.get("num_features", 5)
         val_loader_3d = self._Reshape3DLoader(val_loader, ws, nf)
         eval_interval = config.get("eval_interval", 1)
 

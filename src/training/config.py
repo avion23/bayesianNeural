@@ -27,7 +27,7 @@ def get_default_config():
             0.00036,
         ],
         "max_beta": 1.0,
-        "n_eval_samples": 5,
+        "num_features": 5,
     }
 
 
