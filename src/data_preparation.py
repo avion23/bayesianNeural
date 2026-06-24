@@ -154,7 +154,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 all_val_x.append(val_x)
                 all_val_y.append(val_y)
             else:
-                val_stride = max(config["window_size"] // 2, 10)  # At least 50% non-overlap
+                val_stride = config["window_size"]  # No overlap for unbiased metrics
                 val_windows_x, val_windows_y = create_windows_from_features(
                     val_x, val_y, config["window_size"], stride=val_stride
                 )

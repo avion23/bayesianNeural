@@ -94,7 +94,15 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         fee_bps=config.get("fee_bps", 0.0),
         trade_threshold=config.get("trade_threshold", 0.0),
     )
-    threshold_sweep = config.get("threshold_sweep", [])
+    threshold_sweep = config.get("threshold_sweep") or [
+        0.0,
+        0.005,
+        0.01,
+        0.02,
+        0.03,
+        0.05,
+        0.1,
+    ]
     if threshold_sweep:
         sweep = compute_threshold_sweep(
             predictions_main,
@@ -147,14 +155,16 @@ def score_metrics(metrics, target_mode="delayed_reward"):
         # Single objective: net-of-fee return with coverage floor
         net_return = metrics.get("strategy_net_return", 0.0)
         coverage = metrics.get("trade_coverage", 0.0)
-        min_coverage = 0.05  # Must trade at least 5% of the time
-        coverage_penalty = min(1.0, coverage / min_coverage) if min_coverage > 0 else 1.0
-        
-        # Penalize if active directional accuracy is worse than random
+        min_coverage = 0.05  # 5% floor: must actually trade
+        coverage_ratio = coverage / min_coverage if min_coverage > 0 else 1.0
+        coverage_penalty = min(1.0, coverage_ratio)
+
+        # Directional accuracy: penalize below random (0.5) quadratically
         active_dir = metrics.get("active_directional_accuracy", 0.5)
-        dir_penalty = max(0.0, (active_dir - 0.48)) * 10.0  # Soft floor at 48%
-        
-        return net_return * coverage_penalty * (0.5 + dir_penalty)
+        dir_penalty = max(0.0, 1.0 - 2.0 * abs(active_dir - 0.5))
+        # dir_penalty = 1.0 when dir_acc = 0.5 (random), 0.0 when dir_acc = 0 or 1
+
+        return net_return * coverage_penalty * dir_penalty
     
     # delayed_reward: correlation-based but with coverage floor
     corr = metrics.get("main_correlation", 0.0)
@@ -343,7 +353,7 @@ def run_training(
             by="epoch",
             schedule_type=config["beta_schedule"],
             warmup_ratio=warmup_ratio,
-            max_beta=config.get("max_beta", 10.0),
+            max_beta=config.get("max_beta", 1.0),
         )
 
         epoch_train_losses = []

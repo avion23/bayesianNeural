@@ -190,7 +190,7 @@ def test_prepare_tensors_windows_each_asset_before_concat():
 
     assert train_tensors[0].shape[0] == 6
     assert train_tensors[1].shape[0] == 6
-    assert val_tensors[0].shape[0] == 6
-    assert val_tensors[1].shape[0] == 6
+    assert val_tensors[0].shape[0] == 20
+    assert val_tensors[1].shape[0] == 20
     assert asset_stats["_val_target_medians"].shape[0] == val_tensors[1].shape[0]
     assert asset_stats["_val_target_iqrs"].shape[0] == val_tensors[1].shape[0]

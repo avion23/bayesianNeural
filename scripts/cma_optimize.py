@@ -79,8 +79,8 @@ class CMAOptimizer:
                 "gamma": (0.99, 1.0),
                 "horizon": (5, 120),
                 "hidden_size": (32, 256),
-                "prior_std": (0.5, 3.0),
-                "rho_init": (-3.5, -1.5),
+                "prior_std": (0.05, 3.0),
+                "rho_init": (-5.0, 1.0),
                 "window_size": (20, 240),
             }
         else:
@@ -89,8 +89,8 @@ class CMAOptimizer:
                 "gamma": (0.90, 0.9999),
                 "horizon": (200, 3000),
                 "hidden_size": (32, 512),
-                "prior_std": (0.5, 3.0),
-                "rho_init": (-5.0, -2.0),
+                "prior_std": (0.05, 3.0),
+                "rho_init": (-5.0, 1.0),
                 "window_size": (50, 500),
             }
 
@@ -135,23 +135,23 @@ class CMAOptimizer:
             best_params = self.start_config
         elif self.target_mode == "forward_return":
             best_params = {
-                "learning_rate": 0.003,
+                "learning_rate": 0.001,
                 "gamma": 1.0,
-                "horizon": 30,
-                "hidden_size": 96,
-                "prior_std": 1.0,
-                "rho_init": -2.5,
-                "window_size": 60,
+                "horizon": 200,
+                "hidden_size": 128,
+                "prior_std": 0.1,
+                "rho_init": -3.0,
+                "window_size": 120,
             }
         else:
             best_params = {
-                "learning_rate": 0.0032,
-                "gamma": 0.9994,
-                "horizon": 500,
-                "hidden_size": 65,
-                "prior_std": 1.056,
+                "learning_rate": 0.001,
+                "gamma": 1.0,
+                "horizon": 200,
+                "hidden_size": 128,
+                "prior_std": 0.1,
                 "rho_init": -3.0,
-                "window_size": 89,
+                "window_size": 120,
             }
 
         x0 = []
@@ -597,7 +597,9 @@ class CMAOptimizer:
         config["batch_size"] = 512
         config["likelihood"] = "gaussian"
         config["activation"] = self.activation
-        config["max_beta"] = config.get("max_beta", 10.0)
+        config["max_beta"] = 1.0
+        config["beta_warmup_epochs"] = 2
+        config["beta_schedule"] = "cosine"
         config["n_eval_samples"] = config.get("n_eval_samples", 5)
         config["target_mode"] = self.target_mode
         if self.target_mode == "forward_return":
