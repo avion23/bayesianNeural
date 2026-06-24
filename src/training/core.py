@@ -55,19 +55,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     with torch.no_grad():
         for x_price, target in loader:
             x_price, target = x_price.to(device_obj), target.to(device_obj)
-            # MC sampling: average over n_eval_samples stochastic forward passes
-            n_eval_samples = config.get("n_eval_samples", 5) if config else 5
-            if n_eval_samples > 1 and model.training is False:
-                mc_means = []
-                for _ in range(n_eval_samples):
-                    out = model(x_price, sample=True)
-                    mc_means.append(out["mean"])
-                mean_of_means = torch.stack(mc_means).mean(dim=0)
-                # Use the first pass for loss (approximate)
-                outputs = model(x_price, sample=True)
-                outputs["mean"] = mean_of_means
-            else:
-                outputs = model(x_price, sample=True)
+            outputs = model(x_price, sample=True)
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
             )

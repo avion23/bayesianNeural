@@ -5,6 +5,7 @@ Walk-forward CV, rejection gates, fold variance penalty.
 """
 
 import os
+import pickle
 
 # Prevent cma/BLAS from corrupting PyTorch's BLAS state on macOS ARM.
 # Must be set before any BLAS-linked library is imported.
@@ -385,6 +386,7 @@ class CMAOptimizer:
         from src.training.core import _batch_train_step, evaluate_model
         from src.utils import beta_schedule
 
+        num_features = config.get("num_features", 18)
         model = BNN(
             window_size=config["window_size"],
             bnn_sizes=[
@@ -394,7 +396,7 @@ class CMAOptimizer:
             ],
             prior_std=config["prior_std"],
             likelihood=config["likelihood"],
-            num_features=5,
+            num_features=num_features,
             activation=config.get("activation", "leaky_relu"),
             rho_init=config.get("rho_init", -3.0),
         ).to(self.device)
@@ -408,7 +410,7 @@ class CMAOptimizer:
         ]
         optimizer = torch.optim.AdamW(
             [
-                {"params": mu_params, "weight_decay": 1e-5},
+                {"params": mu_params, "weight_decay": 0.0},  # KL prior handles regularization
                 {"params": rho_params, "weight_decay": 0.0},
                 {"params": other_params, "weight_decay": 1e-5},
             ],
@@ -422,7 +424,7 @@ class CMAOptimizer:
         last_vm = None
 
         ws = config["window_size"]
-        nf = 5
+        nf = config.get("num_features", 18)
         val_loader_3d = self._Reshape3DLoader(val_loader, ws, nf)
         eval_interval = config.get("eval_interval", 1)
 
@@ -600,7 +602,6 @@ class CMAOptimizer:
         config["max_beta"] = 1.0
         config["beta_warmup_epochs"] = 2
         config["beta_schedule"] = "cosine"
-        config["n_eval_samples"] = config.get("n_eval_samples", 5)
         config["target_mode"] = self.target_mode
         if self.target_mode == "forward_return":
             config["fee_bps"] = 4.0
@@ -645,6 +646,33 @@ class CMAOptimizer:
         results_file = os.path.join(self.output_dir, "best_checkpoint.json")
         with open(results_file, "w") as f:
             json.dump(checkpoint, f, indent=2)
+
+    def _save_cma_state(self, es, generation, no_improvement_count, last_best_fitness):
+        """Pickle CMA state + optimizer bookkeeping for resume."""
+        if self.output_dir is None:
+            return
+        state = {
+            "es": es,
+            "generation": generation,
+            "no_improvement_count": no_improvement_count,
+            "last_best_fitness": last_best_fitness,
+            "best_fitness": self.best_fitness,
+            "best_params": self.best_params,
+            "best_config": self.best_config,
+            "best_metrics": self.best_metrics,
+            "best_entry": self.best_entry,
+            "evaluation_count": self.evaluation_count,
+            "results_log": list(self.results_log),
+        }
+        state_file = os.path.join(self.output_dir, "cma_state.pkl")
+        with open(state_file, "wb") as f:
+            pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+    @staticmethod
+    def _load_cma_state(path):
+        """Load pickled CMA state from previous run."""
+        with open(path, "rb") as f:
+            return pickle.load(f)
 
     # ------------------------------------------------------------------ #
     # CMA objective (walk-forward + rejection + fold-variance penalty)
@@ -792,7 +820,7 @@ class CMAOptimizer:
     # Run CMA loop
     # ------------------------------------------------------------------ #
 
-    def optimize(self, output_dir="results/cma_optimization"):
+    def optimize(self, output_dir="results/cma_optimization", resume_state=None):
         os.makedirs(output_dir, exist_ok=True)
         self.output_dir = output_dir
 
@@ -805,27 +833,44 @@ class CMAOptimizer:
         else:
             self.device = torch.device("cpu")
 
+        if resume_state is not None:
+            es = resume_state["es"]
+            generation = resume_state["generation"]
+            no_improvement_count = resume_state["no_improvement_count"]
+            last_best_fitness = resume_state["last_best_fitness"]
+            self.best_fitness = resume_state["best_fitness"]
+            self.best_params = resume_state["best_params"]
+            self.best_config = resume_state["best_config"]
+            self.best_metrics = resume_state["best_metrics"]
+            self.best_entry = resume_state.get("best_entry")
+            self.evaluation_count = resume_state["evaluation_count"]
+            self.results_log = deque(resume_state.get("results_log", []), maxlen=250)
+            self.logger.info(
+                f"CMA-ES RESUMED from generation {generation}, "
+                f"best={self.best_fitness:.4f}, evals={self.evaluation_count}"
+            )
+        else:
+            es = cma.CMAEvolutionStrategy(
+                self.x0,
+                self.sigma0,
+                {
+                    "popsize": self.population,
+                    "maxiter": self.generations,
+                    "bounds": [0, 1],
+                    "seed": self.seed,
+                    "verbose": 1,
+                },
+            )
+            generation = 0
+            no_improvement_count = 0
+            last_best_fitness = -float("inf")
+
         self.logger.info(
             f"CMA-ES starting: {self.n_folds}-fold walk-forward, "
             f"pop={self.population}, gens={self.generations}"
         )
 
-        es = cma.CMAEvolutionStrategy(
-            self.x0,
-            self.sigma0,
-            {
-                "popsize": self.population,
-                "maxiter": self.generations,
-                "bounds": [0, 1],
-                "seed": self.seed,
-                "verbose": 1,
-            },
-        )
-
         start_time = time.time()
-        generation = 0
-        no_improvement_count = 0
-        last_best_fitness = -float("inf")
 
         while not es.stop():
             generation += 1
@@ -842,7 +887,8 @@ class CMAOptimizer:
             es.tell(solutions, fitnesses)
 
             gen_time = time.time() - gen_start
-            best_gen_fitness = -min(f for f in fitnesses if f < CMA_FAILURE_PENALTY)
+            valid_fitnesses = [f for f in fitnesses if f < CMA_FAILURE_PENALTY]
+            best_gen_fitness = -min(valid_fitnesses) if valid_fitnesses else -float("inf")
             self.logger.info(
                 f"Generation {generation} complete: "
                 f"best_fitness={best_gen_fitness:.4f} | "
@@ -854,6 +900,9 @@ class CMAOptimizer:
                 no_improvement_count = 0
             else:
                 no_improvement_count += 1
+
+            # Save state after each generation for resume
+            self._save_cma_state(es, generation, no_improvement_count, last_best_fitness)
 
             if no_improvement_count >= 5:
                 self.logger.info(
@@ -951,6 +1000,7 @@ def run_cma_optimization(
     evaluate_config=None,
     n_folds=N_FOLDS,
     n_seeds=1,
+    resume_state=None,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
@@ -968,7 +1018,7 @@ def run_cma_optimization(
     )
     if evaluate_config:
         return optimizer.evaluate_config(evaluate_config, full_output_dir)
-    return optimizer.optimize(full_output_dir)
+    return optimizer.optimize(full_output_dir, resume_state=resume_state)
 
 
 def main():
@@ -1030,10 +1080,21 @@ def main():
         default=1,
         help="Number of seeds for multi-seed fitness averaging (default: 1)",
     )
+    parser.add_argument(
+        "--resume",
+        default=None,
+        help="Path to cma_state.pkl to resume previous CMA-ES run",
+    )
 
     args = parser.parse_args()
 
     asset_files = [f.strip() for f in args.assets.split(",")]
+
+    resume_state = (
+        CMAOptimizer._load_cma_state(args.resume)
+        if args.resume is not None
+        else None
+    )
 
     result = run_cma_optimization(
         asset_files=asset_files,
@@ -1047,6 +1108,7 @@ def main():
         evaluate_config=args.evaluate_config,
         n_folds=args.n_folds,
         n_seeds=args.n_seeds,
+        resume_state=resume_state,
     )
 
 
