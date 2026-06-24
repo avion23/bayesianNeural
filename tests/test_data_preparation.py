@@ -69,7 +69,9 @@ def test_forward_return_target_mode_preserves_sign():
 
     targets = preprocessor.compute_targets(returns, window_size=2)
 
-    assert np.allclose(targets, [0.07, 0.03])
+    # +1 offset avoids lookahead: features through bar t predict from open[t+1]
+    # Only 1 valid target with 5 returns, window_size=2, horizon=2
+    assert np.allclose(targets, [0.03])
 
 
 def test_forward_return_normalization_keeps_zero_direction_boundary():
@@ -190,7 +192,8 @@ def test_prepare_tensors_windows_each_asset_before_concat():
 
     assert train_tensors[0].shape[0] == 6
     assert train_tensors[1].shape[0] == 6
-    assert val_tensors[0].shape[0] == 20
-    assert val_tensors[1].shape[0] == 20
+    # +1 lookahead offset reduces sample count by 1 per asset
+    assert val_tensors[0].shape[0] == 18
+    assert val_tensors[1].shape[0] == 18
     assert asset_stats["_val_target_medians"].shape[0] == val_tensors[1].shape[0]
     assert asset_stats["_val_target_iqrs"].shape[0] == val_tensors[1].shape[0]

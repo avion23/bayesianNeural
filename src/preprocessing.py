@@ -83,6 +83,7 @@ class BitcoinPreprocessor:
                 except OSError:
                     pass
         
+        # +1 offset: features through bar t predict from open[t+1] onward
         min_returns_len = window_size + 1 + self.horizon
 
         if len(returns) < min_returns_len:
@@ -95,8 +96,9 @@ class BitcoinPreprocessor:
 
         gamma_powers = self.gamma ** np.arange(self.horizon, dtype=np.float32)
         
+        # Start at window_size + 1 to avoid lookahead bias
         future_returns_matrix = np.lib.stride_tricks.as_strided(
-            returns[window_size:],
+            returns[window_size + 1:],
             shape=(n_samples, self.horizon),
             strides=(returns.strides[0], returns.strides[0]),
             writeable=False
@@ -111,16 +113,18 @@ class BitcoinPreprocessor:
         return result
 
     def compute_forward_returns(self, returns: np.ndarray, window_size):
-        min_returns_len = window_size + self.horizon
+        # +1 offset: features through bar t predict from open[t+1] onward
+        min_returns_len = window_size + 1 + self.horizon
         if len(returns) < min_returns_len:
             return np.array([], dtype=np.float32)
 
-        n_samples = len(returns) - window_size - self.horizon + 1
+        n_samples = len(returns) - window_size - self.horizon
         if n_samples <= 0:
             return np.array([], dtype=np.float32)
 
+        # Start at window_size + 1 to avoid lookahead bias
         future_returns_matrix = np.lib.stride_tricks.as_strided(
-            returns[window_size:],
+            returns[window_size + 1:],
             shape=(n_samples, self.horizon),
             strides=(returns.strides[0], returns.strides[0]),
             writeable=False,
