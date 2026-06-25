@@ -42,10 +42,9 @@ def test_variational_layer_forward_returns_actual_kl():
     _, forward_kl = layer(x, sample=True)
     posterior_kl = layer.kl_divergence()
 
-    # forward() returns cached zero KL; actual KL is computed separately
-    # via kl_divergence() and injected through add_kl_grads during training
-    assert forward_kl.item() == 0.0
-    assert posterior_kl.item() > 0.0
+    # forward() now returns actual analytical KL matching kl_divergence()
+    assert forward_kl.item() > 0.0
+    assert abs(forward_kl.item() - posterior_kl.item()) < 1e-4
 
 
 def test_bnn_add_kl_grads_populates_rho_gradients():

@@ -75,10 +75,6 @@ class VariationalLayer(nn.Module):
             torch.empty(self._DEFAULT_NOISE_BUF_ROWS, out_features),
             persistent=False,
         )
-        # Cached dummy KL returned by forward; registered so it follows .to(device/dtype)
-        self.register_buffer(
-            "_zero_kl", torch.tensor(0.0, dtype=torch.float32), persistent=False
-        )
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -157,8 +153,16 @@ class VariationalLayer(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             w_var, b_var = self._compute_var()
             mean = F.linear(x, self.weight_mu, self.bias_mu)
+
+            # Always compute analytical KL (doesn't depend on sample)
+            prior_log_var = self.prior_log_var
+            inv_pv = torch.exp(-prior_log_var)
+            kl_w = 0.5 * (prior_log_var - torch.log(w_var) + (w_var + self.weight_mu.square()) * inv_pv - 1.0)
+            kl_b = 0.5 * (prior_log_var - torch.log(b_var) + (b_var + self.bias_mu.square()) * inv_pv - 1.0)
+            kl = kl_w.sum() + kl_b.sum()
+
             if not sample:
-                return mean.to(x.dtype), self._zero_kl
+                return mean.to(x.dtype), kl
 
             activation_var = F.linear(x.square(), w_var, b_var)
             activation_std = torch.sqrt(activation_var + self._tiny)
@@ -169,7 +173,7 @@ class VariationalLayer(nn.Module):
             else:
                 noise = torch.randn_like(mean)
             out = mean + activation_std * noise
-            return out.to(x.dtype), self._zero_kl
+            return out.to(x.dtype), kl
 
     def forward_probabilistic(self, input_mean, input_var):
         """Propagate independent Gaussian mean/variance through the linear layer."""
@@ -248,7 +252,7 @@ class BNN(nn.Module):
         if x_features.shape[1:] != (self.window_size, self.num_features):
             raise ValueError(f"Expected shape (_, {self.window_size}, {self.num_features})")
         h = x_features.flatten(1)
-        total_kl = self.bnn_layers[0]._zero_kl
+        total_kl = 0.0
         for i, layer in enumerate(self.bnn_layers):
             h, kl = layer(h, sample)
             total_kl = total_kl + kl
@@ -430,7 +434,7 @@ class MultiBranchBNN(nn.Module):
 
     def _process_branch(self, x, layers, sample):
         h = x.flatten(1)
-        kl = layers[0]._zero_kl
+        kl = 0.0
         for i, layer in enumerate(layers):
             h, layer_kl = layer(h, sample)
             kl = kl + layer_kl
@@ -440,7 +444,7 @@ class MultiBranchBNN(nn.Module):
 
     def forward(self, x_1m, x_15m, x_1h, sample=True):
         inputs = {"1m": x_1m, "15m": x_15m, "1h": x_1h}
-        total_kl = self.encoders[list(self.encoders.keys())[0]][0]._zero_kl
+        total_kl = 0.0
         branch_outputs = []
         for name, layers in self.encoders.items():
             h, kl = self._process_branch(inputs[name], layers, sample)
