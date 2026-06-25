@@ -6,6 +6,7 @@ Walk-forward CV, rejection gates, fold variance penalty.
 
 import os
 import pickle
+import tempfile
 
 # Prevent cma/BLAS from corrupting PyTorch's BLAS state on macOS ARM.
 # Must be set before any BLAS-linked library is imported.
@@ -76,7 +77,7 @@ class CMAOptimizer:
 
         import logging
 
-        self.logger = logging.getLogger(__name__)
+        self.logger = logging.getLogger("bnn_trader.cma")
         logging.basicConfig(level=logging.INFO, format="%(message)s")
 
         if target_mode == "forward_return":
@@ -112,7 +113,7 @@ class CMAOptimizer:
         self.best_metrics = None
         self.best_entry = None
         self.output_dir = None
-        self.results_log = deque(maxlen=250)
+        self.results_log = deque(maxlen=100000)
 
         if torch.backends.mps.is_available():
             self.device = torch.device("mps")
@@ -669,8 +670,16 @@ class CMAOptimizer:
             "n_folds": self.n_folds,
         }
         results_file = os.path.join(self.output_dir, "best_checkpoint.json")
-        with open(results_file, "w") as f:
-            json.dump(checkpoint, f, indent=2)
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w", dir=self.output_dir, delete=False, suffix=".tmp"
+        )
+        try:
+            json.dump(checkpoint, tmp, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        finally:
+            tmp.close()
+        os.replace(tmp.name, results_file)
 
     def _save_cma_state(self, es, generation, no_improvement_count, last_best_fitness):
         """Pickle CMA state + optimizer bookkeeping for resume."""
@@ -690,8 +699,16 @@ class CMAOptimizer:
             "results_log": list(self.results_log),
         }
         state_file = os.path.join(self.output_dir, "cma_state.pkl")
-        with open(state_file, "wb") as f:
-            pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp = tempfile.NamedTemporaryFile(
+            dir=self.output_dir, delete=False, suffix=".tmp"
+        )
+        try:
+            pickle.dump(state, tmp, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        finally:
+            tmp.close()
+        os.replace(tmp.name, state_file)
 
     @staticmethod
     def _load_cma_state(path):
@@ -780,6 +797,8 @@ class CMAOptimizer:
 
             result_entry = {
                 "evaluation": self.evaluation_count,
+                "generation": self.generation,
+                "timestamp": time.time(),
                 "fitness": fitness,
                 "mean_fold_fitness": mean_fitness,
                 "fold_std": std_fitness,
@@ -869,7 +888,7 @@ class CMAOptimizer:
             self.best_metrics = resume_state["best_metrics"]
             self.best_entry = resume_state.get("best_entry")
             self.evaluation_count = resume_state["evaluation_count"]
-            self.results_log = deque(resume_state.get("results_log", []), maxlen=250)
+            self.results_log = deque(resume_state.get("results_log", []), maxlen=100000)
             self.logger.info(
                 f"CMA-ES RESUMED from generation {generation}, "
                 f"best={self.best_fitness:.4f}, evals={self.evaluation_count}"
@@ -899,6 +918,7 @@ class CMAOptimizer:
 
         while not es.stop():
             generation += 1
+            self.generation = generation
             gen_start = time.time()
 
             self.logger.info(f"\nGeneration {generation}/{self.generations}")
@@ -963,12 +983,23 @@ class CMAOptimizer:
             "asset_files": self.asset_files,
             "n_folds": self.n_folds,
             "fold_std_penalty": FOLD_STD_PENALTY,
+            "popsize": self.population,
+            "generations": self.generations,
+            "target_mode": self.target_mode,
             "all_results": list(self.results_log),
         }
 
         results_file = os.path.join(output_dir, "optimization_results.json")
-        with open(results_file, "w") as f:
-            json.dump(final_results, f, indent=2)
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w", dir=output_dir, delete=False, suffix=".tmp"
+        )
+        try:
+            json.dump(final_results, tmp, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        finally:
+            tmp.close()
+        os.replace(tmp.name, results_file)
 
         return final_results
 
