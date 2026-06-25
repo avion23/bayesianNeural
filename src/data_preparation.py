@@ -270,10 +270,6 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         }
         # Backward compat: keep "input_stats" pointing to z-score stats
         asset_stats["input_stats"] = asset_stats["input_stats_zscore"]
-        asset_stats["input_stats_zscore"] = {
-            "mean": feat_mean.astype(np.float32),
-            "std": feat_std.astype(np.float32),
-        }
 
         asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
         asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
