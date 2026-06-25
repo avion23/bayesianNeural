@@ -59,13 +59,20 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
             n_eval_samples = config.get("n_eval_samples", 5) if config else 5
             if n_eval_samples > 1 and model.training is False:
                 mc_means = []
+                mc_log_vars = []
                 for _ in range(n_eval_samples):
                     out = model(x_price, sample=True)
                     mc_means.append(out["mean"])
-                mean_of_means = torch.stack(mc_means).mean(dim=0)
-                # Use the first pass for loss (approximate)
-                outputs = model(x_price, sample=True)
-                outputs["mean"] = mean_of_means
+                    if "log_var" in out:
+                        mc_log_vars.append(out["log_var"])
+                mean_samples = torch.stack(mc_means)
+                outputs = {"mean": mean_samples.mean(dim=0), "kl": torch.tensor(0.0, device=device_obj)}
+                if mc_log_vars:
+                    var_samples = torch.stack(mc_log_vars).exp()
+                    pred_var = var_samples.mean(dim=0) + mean_samples.var(
+                        dim=0, unbiased=False
+                    )
+                    outputs["log_var"] = pred_var.clamp_min(1e-8).log()
             else:
                 outputs = model(x_price, sample=True)
             main_loss, kl_div = compute_loss(
@@ -94,15 +101,17 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         fee_bps=config.get("fee_bps", 0.0),
         trade_threshold=config.get("trade_threshold", 0.0),
     )
-    threshold_sweep = config.get("threshold_sweep") or [
-        0.0,
-        0.005,
-        0.01,
-        0.02,
-        0.03,
-        0.05,
-        0.1,
-    ]
+    threshold_sweep = config.get("threshold_sweep", None)
+    if threshold_sweep is None:
+        threshold_sweep = [
+            0.0,
+            0.005,
+            0.01,
+            0.02,
+            0.03,
+            0.05,
+            0.1,
+        ]
     if threshold_sweep:
         sweep = compute_threshold_sweep(
             predictions_main,
@@ -159,12 +168,13 @@ def score_metrics(metrics, target_mode="delayed_reward"):
         coverage_ratio = coverage / min_coverage if min_coverage > 0 else 1.0
         coverage_penalty = min(1.0, coverage_ratio)
 
-        # Directional accuracy: penalize below random (0.5) quadratically
+        # Reward only active directional accuracy above random.
         active_dir = metrics.get("active_directional_accuracy", 0.5)
-        dir_penalty = max(0.0, 1.0 - 2.0 * abs(active_dir - 0.5))
-        # dir_penalty = 1.0 when dir_acc = 0.5 (random), 0.0 when dir_acc = 0 or 1
+        direction_quality = max(0.0, 2.0 * (active_dir - 0.5))
 
-        return net_return * coverage_penalty * dir_penalty
+        if net_return > 0.0:
+            return net_return * coverage_penalty * direction_quality
+        return net_return
     
     # delayed_reward: correlation-based but with coverage floor
     corr = metrics.get("main_correlation", 0.0)

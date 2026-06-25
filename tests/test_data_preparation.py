@@ -82,14 +82,24 @@ def test_forward_return_normalization_keeps_zero_direction_boundary():
     assert np.sign(normalized).tolist() == [-1.0, 1.0, 1.0]
 
 
-def test_direction_metrics_force_a_long_or_short_decision():
+def test_direction_metrics_do_not_count_zero_prediction_as_correct():
     predictions = np.array([0.0, -0.1, 0.2], dtype=np.float32)
     targets = np.array([0.01, 0.02, -0.03], dtype=np.float32)
 
     metrics = compute_metrics(predictions, targets)
 
-    assert np.isclose(metrics["directional_accuracy"], 1 / 3)
-    assert np.isclose(metrics["long_short_edge"], (-0.04 / 3), atol=1e-6)
+    assert np.isclose(metrics["directional_accuracy"], 0.0)
+    assert np.isclose(metrics["long_short_edge"], (-0.05 / 3), atol=1e-6)
+
+
+def test_all_zero_predictions_have_zero_directional_accuracy_and_coverage():
+    predictions = np.zeros(4, dtype=np.float32)
+    targets = np.array([0.01, 0.02, -0.03, 0.04], dtype=np.float32)
+
+    metrics = compute_metrics(predictions, targets)
+
+    assert metrics["directional_accuracy"] == 0.0
+    assert metrics["trade_coverage"] == 0.0
 
 
 def test_fee_adjusted_metrics_use_denormalized_returns():
@@ -152,6 +162,42 @@ def test_forward_return_score_prioritizes_post_fee_net_return():
     assert score_metrics(
         modest_correlation_positive_net, "forward_return"
     ) > score_metrics(high_correlation_negative_net, "forward_return")
+
+
+def test_forward_return_score_rewards_good_active_direction():
+    base = {
+        "strategy_net_return": 0.001,
+        "trade_coverage": 0.20,
+        "val_loss": 1.0,
+    }
+
+    random_dir = {**base, "active_directional_accuracy": 0.50}
+    good_dir = {**base, "active_directional_accuracy": 0.75}
+    perfect_dir = {**base, "active_directional_accuracy": 1.00}
+
+    assert score_metrics(good_dir, "forward_return") > score_metrics(
+        random_dir, "forward_return"
+    )
+    assert score_metrics(perfect_dir, "forward_return") >= score_metrics(
+        good_dir, "forward_return"
+    )
+
+
+def test_delayed_reward_keeps_last_valid_window():
+    preprocessor = BitcoinPreprocessor(
+        gamma=1.0, horizon=2, target_mode="delayed_reward"
+    )
+    returns = np.arange(6, dtype=np.float32)
+
+    targets = preprocessor.compute_targets(returns, window_size=2)
+
+    assert targets.tolist() == [5.0, 7.0, 9.0]
+
+
+def test_target_price_column_defaults_to_close():
+    preprocessor = BitcoinPreprocessor(horizon=1, target_mode="forward_return")
+    assert preprocessor.target_price_col == "close"
+    assert preprocessor.target_price_idx == 3
 
 
 def test_prepare_tensors_windows_each_asset_before_concat():

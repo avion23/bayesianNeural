@@ -191,7 +191,7 @@ class CMAOptimizer:
     # ------------------------------------------------------------------ #
 
     def _build_wf_folds(self, config):
-        """Build n_folds CV folds + 1 held-out test fold.
+        """Build walk-forward CV folds.
 
         Returns list of (train_loader, val_loader, asset_stats) tuples.
         Each fold normalizes on its own train stats only (no leakage).
@@ -216,17 +216,6 @@ class CMAOptimizer:
             )
             if fold is not None:
                 folds.append(fold)
-
-        # Held-out test fold: trained on everything before it
-        train_all_end = block * (self.n_folds + 1)
-        test_start = train_all_end + gap
-        test_end = min_len
-        if test_start < test_end:
-            test_fold = self._make_fold_from_slices(
-                config, 0, train_all_end, test_start, test_end
-            )
-            if test_fold is not None:
-                folds.append(test_fold)
 
         return folds
 
@@ -260,6 +249,7 @@ class CMAOptimizer:
                 gamma=config["gamma"],
                 horizon=config["horizon"],
                 target_mode=config.get("target_mode", "delayed_reward"),
+                target_price_col=config.get("target_price_col", "close"),
             )
             preprocessor.fit_normalization_stats(train_df, config["window_size"])
 
@@ -285,7 +275,7 @@ class CMAOptimizer:
 
             if len(val_x) > 0:
                 win_x, win_y = create_windows_from_features(
-                    val_x, val_y, config["window_size"], stride=10
+                    val_x, val_y, config["window_size"], stride=config["window_size"]
                 )
                 if len(win_x) > 0:
                     all_val_x.append(win_x)
@@ -340,18 +330,29 @@ class CMAOptimizer:
     # Rejection gates
     # ------------------------------------------------------------------ #
 
-    def _metrics_rejected(self, metrics):
+    def _metrics_rejected(self, metrics, target_mode=None):
         """Return (rejected, reason) for clearly-bad configs."""
-        da = metrics.get("directional_accuracy", 0.0)
+        target_mode = target_mode or self.target_mode
         vl = metrics.get("val_loss", float("inf"))
         nr = metrics.get("strategy_net_return", float("nan"))
 
-        if not math.isfinite(da) or da < DIR_ACC_REJECT:
-            return True, f"dir_acc={da:.4f}"
         if not math.isfinite(vl) or vl > VAL_LOSS_REJECT:
             return True, f"val_loss={vl:.4g}"
         if not math.isfinite(nr):
             return True, f"net_return={nr}"
+        if target_mode == "forward_return":
+            coverage = metrics.get("trade_coverage", 0.0)
+            active_count = metrics.get("active_trade_count", 0)
+            active_dir = metrics.get("active_directional_accuracy", 0.0)
+            if active_count <= 0 or coverage <= 0.0:
+                return True, "no_active_trades"
+            if active_dir < DIR_ACC_REJECT and nr <= 0.0:
+                return True, f"active_dir={active_dir:.4f}, net_return={nr:.6g}"
+            return False, ""
+
+        da = metrics.get("directional_accuracy", 0.0)
+        if not math.isfinite(da) or da < DIR_ACC_REJECT:
+            return True, f"dir_acc={da:.4f}"
         return False, ""
 
     # ------------------------------------------------------------------ #
@@ -408,7 +409,7 @@ class CMAOptimizer:
         ]
         optimizer = torch.optim.AdamW(
             [
-                {"params": mu_params, "weight_decay": 1e-5},
+                {"params": mu_params, "weight_decay": 0.0},
                 {"params": rho_params, "weight_decay": 0.0},
                 {"params": other_params, "weight_decay": 1e-5},
             ],
@@ -429,7 +430,7 @@ class CMAOptimizer:
         for epoch in range(config["epochs"]):
             model.train()
 
-            beta_warmup_epochs = config.get("beta_warmup_epochs", 20)
+            beta_warmup_epochs = config.get("beta_warmup_epochs", 2)
             warmup_ratio = (
                 beta_warmup_epochs / config["epochs"]
                 if config["epochs"] > 0
@@ -443,7 +444,7 @@ class CMAOptimizer:
                 by="epoch",
                 schedule_type=config["beta_schedule"],
                 warmup_ratio=warmup_ratio,
-                max_beta=1.0,
+                max_beta=config.get("max_beta", 1.0),
             )
 
             epoch_train_losses = []
@@ -507,7 +508,7 @@ class CMAOptimizer:
             "val_loss": final_val_metrics["val_loss"],
             "main_correlation": final_val_metrics["main_correlation"],
             "combined_fitness": best_fitness,
-            "kl_divergence": 0.0,
+            "kl_divergence": model.kl_divergence().item(),
             "directional_accuracy": final_val_metrics.get(
                 "directional_accuracy", 0.0
             ),
@@ -671,7 +672,9 @@ class CMAOptimizer:
                     config, train_loader, val_loader, fold_stats
                 )
 
-                rejected, reason = self._metrics_rejected(metrics)
+                rejected, reason = self._metrics_rejected(
+                    metrics, config.get("target_mode")
+                )
                 if rejected:
                     self.logger.info(
                         f"  Fold {fold_idx}: REJECTED ({reason})"
@@ -687,23 +690,29 @@ class CMAOptimizer:
             std_fitness = float(np.std(fold_fitnesses))
             fitness = mean_fitness - FOLD_STD_PENALTY * std_fitness
 
-            # Multi-seed averaging: re-evaluate best fold with different seed
+            # Multi-seed averaging: re-evaluate the same all-fold objective.
             if self.n_seeds > 1 and fitness > -5.0:
-                seed_fitnesses = [fitness]
+                seed_objectives = [fitness]
                 orig_seed = self.seed
                 for s in range(1, self.n_seeds):
                     self.seed = orig_seed + s * 1000
                     self._set_eval_seed()
-                    # Re-run just the best fold with new seed
-                    best_fold_idx = int(np.argmax(fold_fitnesses))
-                    seed_metrics = self._train_on_fold(
-                        config, folds[best_fold_idx][0], folds[best_fold_idx][1], folds[best_fold_idx][2]
+                    seed_fold_fitnesses = []
+                    for train_loader, val_loader, fold_stats in folds:
+                        seed_metrics = self._train_on_fold(
+                            config, train_loader, val_loader, fold_stats
+                        )
+                        seed_fold_fitnesses.append(
+                            score_metrics(seed_metrics, config.get("target_mode"))
+                        )
+                    seed_mean = float(np.mean(seed_fold_fitnesses))
+                    seed_std = float(np.std(seed_fold_fitnesses))
+                    seed_objectives.append(
+                        seed_mean - FOLD_STD_PENALTY * seed_std
                     )
-                    seed_fit = score_metrics(seed_metrics, config.get("target_mode"))
-                    seed_fitnesses.append(seed_fit)
                 self.seed = orig_seed
                 self._set_eval_seed()
-                fitness = float(np.mean(seed_fitnesses))
+                fitness = float(np.mean(seed_objectives))
 
             # Aggregate metrics (last fold's config values, mean numeric values)
             agg = {}
@@ -842,7 +851,8 @@ class CMAOptimizer:
             es.tell(solutions, fitnesses)
 
             gen_time = time.time() - gen_start
-            best_gen_fitness = -min(f for f in fitnesses if f < CMA_FAILURE_PENALTY)
+            valid_fitnesses = [f for f in fitnesses if f < CMA_FAILURE_PENALTY]
+            best_gen_fitness = -min(valid_fitnesses) if valid_fitnesses else -float("inf")
             self.logger.info(
                 f"Generation {generation} complete: "
                 f"best_fitness={best_gen_fitness:.4f} | "

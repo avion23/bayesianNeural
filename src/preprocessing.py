@@ -6,16 +6,32 @@ import polars as pl
 from typing import Optional, Tuple
 
 
+PRICE_COLUMN_TO_INDEX = {"open": 0, "high": 1, "low": 2, "close": 3}
+
+
 class BitcoinPreprocessor:
 
-    def __init__(self, gamma = 0.997, horizon = 1710, target_mode = "delayed_reward"):
+    def __init__(
+        self,
+        gamma=0.997,
+        horizon=1710,
+        target_mode="delayed_reward",
+        target_price_col="close",
+    ):
         self.gamma = gamma
         self.horizon = horizon
         self.target_mode = target_mode
+        self.target_price_col = target_price_col
         self.input_stats = None
         self.target_stats = None
         if target_mode not in {"delayed_reward", "forward_return"}:
             raise ValueError("target_mode must be 'delayed_reward' or 'forward_return'")
+        if target_price_col not in PRICE_COLUMN_TO_INDEX:
+            raise ValueError(
+                "target_price_col must be one of "
+                f"{sorted(PRICE_COLUMN_TO_INDEX)}"
+            )
+        self.target_price_idx = PRICE_COLUMN_TO_INDEX[target_price_col]
 
     def compute_log_returns(self, prices: np.ndarray):
         if len(prices) < 2:
@@ -62,7 +78,10 @@ class BitcoinPreprocessor:
     def _get_cache_key(self, returns: np.ndarray, window_size):
         returns_view = np.ascontiguousarray(returns)
         data_hash = hashlib.blake2b(returns_view.view(np.uint8), digest_size=8).hexdigest()
-        return f"rewards_{self.target_mode}_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}"
+        return (
+            f"rewards_{self.target_mode}_{self.target_price_col}_{data_hash}_"
+            f"{self.gamma:.6f}_{self.horizon}_{window_size}"
+        )
     
     def compute_delayed_rewards(
         self, returns: np.ndarray, window_size
@@ -83,12 +102,12 @@ class BitcoinPreprocessor:
                 except OSError:
                     pass
         
-        min_returns_len = window_size + 1 + self.horizon
+        min_returns_len = window_size + self.horizon
 
         if len(returns) < min_returns_len:
             return np.array([], dtype=np.float32)
 
-        n_samples = len(returns) - window_size - self.horizon
+        n_samples = len(returns) - window_size - self.horizon + 1
 
         if n_samples <= 0:
             return np.array([], dtype=np.float32)
@@ -144,7 +163,7 @@ class BitcoinPreprocessor:
             features = data
         
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_targets(returns[:,0], window_size)
+        targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
@@ -273,7 +292,7 @@ class BitcoinPreprocessor:
             features = data
 
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_targets(returns[:,0], window_size)
+        targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
         if len(targets) == 0:
             return np.zeros((0,5),dtype=np.float32), np.zeros((0,),dtype=np.float32)
@@ -315,8 +334,15 @@ def compute_rsi(series: pl.Series, period: int = 14) -> pl.Series:
 
 class MultiTimeframePreprocessor(BitcoinPreprocessor):
     
-    def __init__(self, gamma=0.997, horizon=1710, window_size=134, target_mode="delayed_reward"):
-        super().__init__(gamma, horizon, target_mode)
+    def __init__(
+        self,
+        gamma=0.997,
+        horizon=1710,
+        window_size=134,
+        target_mode="delayed_reward",
+        target_price_col="close",
+    ):
+        super().__init__(gamma, horizon, target_mode, target_price_col)
         self.window_size = window_size
         self.timeframes = {"1m": 1, "15m": 15, "1h": 60}
     

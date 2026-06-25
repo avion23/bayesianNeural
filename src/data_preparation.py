@@ -101,6 +101,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 horizon=config["horizon"],
                 window_size=config["window_size"],
                 target_mode=config.get("target_mode", "delayed_reward"),
+                target_price_col=config.get("target_price_col", "close"),
             )
             preprocessor.preprocess_for_training(train_df, fit_stats=True)
         else:
@@ -108,6 +109,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 gamma=config["gamma"],
                 horizon=config["horizon"],
                 target_mode=config.get("target_mode", "delayed_reward"),
+                target_price_col=config.get("target_price_col", "close"),
             )
             preprocessor.fit_normalization_stats(train_df, config["window_size"])
         

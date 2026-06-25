@@ -7,6 +7,19 @@ from typing import Final, Optional
 from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB
 
 _EPS: Final = 1e-6
+_VAR_FLOOR: Final = 1e-4
+_LOG_VAR_MIN: Final = -8.0
+_LOG_VAR_MAX: Final = 4.0
+
+
+def _raw_variance_to_log_var(raw_var):
+    return torch.log(F.softplus(raw_var) + _VAR_FLOOR).clamp(
+        _LOG_VAR_MIN, _LOG_VAR_MAX
+    )
+
+
+def _inverse_softplus(value: float) -> float:
+    return math.log(math.expm1(value))
 
 
 class NPNActivation(nn.Module):
@@ -226,7 +239,10 @@ class BNN(nn.Module):
             with torch.no_grad():
                 for layer in self.bnn_layers[:-1]:
                     layer.weight_mu.mul_(2.0)
-                self.bnn_layers[-1].bias_mu.fill_(0.5)
+                final_bias = self.bnn_layers[-1].bias_mu
+                final_bias.zero_()
+                if self.likelihood == "gaussian" and final_bias.numel() >= 2:
+                    final_bias[1].fill_(_inverse_softplus(1.0 - _VAR_FLOOR))
 
     def forward(self, x_features, sample=True):
         if x_features.shape[1:] != (self.window_size, self.num_features):
@@ -241,7 +257,7 @@ class BNN(nn.Module):
         result = {"kl": total_kl}
         if self.likelihood == "gaussian":
             mean, raw_var = h.chunk(2, dim=-1)
-            log_var = F.softplus(raw_var).add(_EPS).log()
+            log_var = _raw_variance_to_log_var(raw_var)
             result.update({"mean": mean, "log_var": log_var})
         else:
             result["mean"] = h
@@ -269,7 +285,7 @@ class BNN(nn.Module):
             if self.likelihood == "gaussian":
                 mean, raw_var_mean = h_mean.chunk(2, dim=-1)
                 mean_var, _ = h_var.chunk(2, dim=-1)
-                aleatoric_var = F.softplus(raw_var_mean).add(_EPS)
+                aleatoric_var = torch.exp(_raw_variance_to_log_var(raw_var_mean))
             else:
                 mean = h_mean
                 mean_var = h_var
