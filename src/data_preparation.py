@@ -93,6 +93,15 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     for asset_name, asset_info in asset_data_map.items():
         df = asset_info["df"]
 
+        # Deduplicate multi-exchange data: keep highest-volume row per timestamp
+        if "exchange" in df.columns and "volume" in df.columns:
+            n_before = len(df)
+            df = df.sort("volume", descending=True).unique(subset="timestamp", keep="first")
+            n_after = len(df)
+            if n_before != n_after:
+                print(f"Dedup: {n_before} -> {n_after} rows (removed {n_before - n_after} duplicates)")
+            df = df.sort("timestamp")
+
         # Detect gaps in timestamps before splitting
         if "time" in df.columns:
             ts = df["time"].to_numpy()
