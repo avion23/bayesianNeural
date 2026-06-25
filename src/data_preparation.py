@@ -92,7 +92,30 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     # Now process each asset for train/val splits and preprocessing
     for asset_name, asset_info in asset_data_map.items():
         df = asset_info["df"]
-        
+
+        # Detect gaps in timestamps before splitting
+        if "time" in df.columns:
+            ts = df["time"].to_numpy()
+        elif "timestamp" in df.columns:
+            ts = df["timestamp"].to_numpy()
+        elif "open_time" in df.columns:
+            ts = df["open_time"].to_numpy()
+        else:
+            ts = None
+
+        if ts is not None:
+            from .preprocessing import detect_gaps
+            if hasattr(ts, 'astype'):
+                ts_ms = ts.astype(np.int64) if ts.dtype.kind != 'i' else ts
+                gap_mask = detect_gaps(ts_ms)
+                n_gaps = int(gap_mask.sum())
+                if n_gaps > 0:
+                    import logging
+                    logging.warning(
+                        f"Asset {asset_name}: detected {n_gaps} gap(s) in "
+                        f"timestamps — values may contain outliers from missing bars"
+                    )
+
         split_point = int(len(df) * 0.8)
         gap = config["horizon"] + config["window_size"] + 100
         train_df, val_df = df[: split_point - gap], df[split_point:]
@@ -130,7 +153,9 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         preprocessor = data["preprocessor"]
         asset_stats[asset] = {
             "input_stats": preprocessor.input_stats,
+            "input_stats_robust": preprocessor.input_stats,
             "target_stats": preprocessor.target_stats,
+            "target_stats_robust": preprocessor.target_stats,
         }
 
         if use_multiframe or use_multibranch:
@@ -234,7 +259,18 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             val_windows_x = ((val_windows_x - feat_mean) / (feat_std + 1e-8)).astype(
                 np.float32
             )
-        asset_stats["input_stats"] = {
+        # Preserve the original robust (median, iqr) normalization stats from
+        # the preprocessor so inference can apply the two-pass pipeline.
+        _ref_key = next(iter(asset_stats))
+        asset_stats["input_stats_robust"] = asset_stats[_ref_key]["input_stats"]
+
+        asset_stats["input_stats_zscore"] = {
+            "mean": feat_mean.astype(np.float32),
+            "std": feat_std.astype(np.float32),
+        }
+        # Backward compat: keep "input_stats" pointing to z-score stats
+        asset_stats["input_stats"] = asset_stats["input_stats_zscore"]
+        asset_stats["input_stats_zscore"] = {
             "mean": feat_mean.astype(np.float32),
             "std": feat_std.astype(np.float32),
         }
