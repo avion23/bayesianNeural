@@ -5,7 +5,44 @@ import json
 import logging
 from datetime import datetime
 
+from ..constants import EPS_PROB
+
 PI = torch.pi
+
+
+def expected_calibration_error(p_up, y, n_bins=15):
+    """Vectorized Expected Calibration Error for binary predictions.
+
+    Args:
+        p_up: 1-D array of predicted probabilities of "up".
+        y:    1-D array of binary targets (any values; thresholded at 0.5).
+        n_bins: number of equal-width bins over [0, 1].
+
+    Returns:
+        ECE in [0, 1]. Returns ``nan`` if inputs are empty.
+    """
+    p = np.asarray(p_up, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+    valid = np.isfinite(p) & np.isfinite(y_arr)
+    p = p[valid]
+    y_arr = y_arr[valid]
+    if p.size == 0:
+        return float("nan")
+    p = np.clip(p, EPS_PROB, 1.0 - EPS_PROB)
+    y_bin = (y_arr >= 0.5).astype(np.float64)
+
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    bin_idx = np.clip(np.digitize(p, edges) - 1, 0, n_bins - 1)
+    n = len(y_bin)
+    counts = np.bincount(bin_idx, minlength=n_bins)[:n_bins].astype(np.float64)
+    sum_y = np.bincount(bin_idx, weights=y_bin, minlength=n_bins)[:n_bins]
+    sum_p = np.bincount(bin_idx, weights=p, minlength=n_bins)[:n_bins]
+    nz = counts > 0
+    bin_acc = np.zeros(n_bins)
+    bin_conf = np.zeros(n_bins)
+    bin_acc[nz] = sum_y[nz] / counts[nz]
+    bin_conf[nz] = sum_p[nz] / counts[nz]
+    return float(np.sum(counts[nz] / n * np.abs(bin_acc[nz] - bin_conf[nz])))
 
 
 def set_seed(seed=42):
@@ -351,6 +388,15 @@ def compute_metrics(
     directional_accuracy = (pred_sign == target_sign).float().mean().item()
     long_short_edge = (pred_sign * raw_targets).mean().item()
 
+    # ECE on sigmoid-style up-probability derived from prediction magnitude.
+    # Maps |prediction| to a confidence in (0.5, 1] and the prediction sign to
+    # the predicted class. Cheap, fully vectorized, depends only on (p, y).
+    p_mag = torch.sigmoid(raw_predictions.abs()).cpu().numpy()
+    p_up = np.where(
+        raw_predictions.cpu().numpy() >= 0, p_mag, 1.0 - p_mag
+    )
+    ece = expected_calibration_error(p_up, raw_targets.cpu().numpy())
+
     strategy_metrics = _strategy_metrics_for_threshold(
         raw_predictions, raw_targets, fee_bps, trade_threshold
     )
@@ -364,6 +410,7 @@ def compute_metrics(
         "mae": mae,
         "directional_accuracy": directional_accuracy,
         "long_short_edge": long_short_edge,
+        "ece": ece,
         "strategy_gross_return": strategy_metrics["strategy_gross_return"],
         "strategy_fee_return": strategy_metrics["strategy_fee_return"],
         "strategy_net_return": strategy_metrics["strategy_net_return"],

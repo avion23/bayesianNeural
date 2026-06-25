@@ -9,6 +9,7 @@ from .general import (
     validate_data_schema,
     compute_metrics,
     compute_threshold_sweep,
+    expected_calibration_error,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
     "validate_data_schema",
     "compute_metrics",
     "compute_threshold_sweep",
+    "expected_calibration_error",
 ]

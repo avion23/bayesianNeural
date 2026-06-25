@@ -24,7 +24,10 @@ import numpy as np
 import torch
 import polars as pl
 
-torch.set_num_threads(2)
+# Single-threaded BLAS avoids the OMP pthread_mutex_init failures observed
+# when CMA's BLAS and PyTorch's BLAS both try to spawn thread pools inside
+# the same process. Per-fold training also sets num_threads=1 explicitly.
+torch.set_num_threads(1)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -181,10 +184,11 @@ class CMAOptimizer:
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
-            df = (
-                pl.read_csv(asset_file)
-                .tail(150000 if "btc" in asset_file.lower() else 200000)
-            )
+            if asset_file.endswith(".parquet"):
+                df = pl.read_parquet(asset_file)
+            else:
+                df = pl.read_csv(asset_file)
+            df = df.tail(150000 if "btc" in asset_file.lower() else 200000)
             data[asset_name] = df
         self.logger.info("Data pre-loading complete.")
         return data
@@ -384,6 +388,20 @@ class CMAOptimizer:
 
     def _train_on_fold(self, config, train_loader, val_loader, asset_stats):
         """Train on one fold and return metrics dict."""
+        # Force single-threaded BLAS for the duration of this fold. CMA's
+        # objective runs sequentially in one process, so multiple BLAS thread
+        # pools only contend and trigger OMP pthread_mutex_init failures.
+        # Save/restore so process-global state isn't leaked across folds.
+        saved_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            return self._train_on_fold_impl(
+                config, train_loader, val_loader, asset_stats
+            )
+        finally:
+            torch.set_num_threads(saved_threads)
+
+    def _train_on_fold_impl(self, config, train_loader, val_loader, asset_stats):
         from src.models import BNN
         from src.training.core import _batch_train_step, evaluate_model
         from src.utils import beta_schedule
@@ -404,7 +422,7 @@ class CMAOptimizer:
         ).to(self.device)
 
         mu_params = [p for n, p in model.named_parameters() if "mu" in n]
-        rho_params = [p for n, p in model.named_parameters() if "rho" in n]
+        rho_params = [p for n, p in model.named_parameters() if "rho" in n and "mu" not in n]
         other_params = [
             p
             for n, p in model.named_parameters()
@@ -412,12 +430,14 @@ class CMAOptimizer:
         ]
         optimizer = torch.optim.AdamW(
             [
-                {"params": mu_params, "weight_decay": 0.0},  # KL prior handles regularization
-                {"params": rho_params, "weight_decay": 0.0},
-                {"params": other_params, "weight_decay": 1e-5},
+                {"params": mu_params, "weight_decay": 0.01},
+                {"params": rho_params, "weight_decay": 0.0},  # rho must stay free; KL handles regularization
+                {"params": other_params, "weight_decay": 0.01},
             ],
             lr=config["learning_rate"],
         )
+        grad_clip = config.get("grad_clip")
+        rho_grad_clip = config.get("rho_grad_clip")
 
         best_fitness = -float("inf")
         best_val_metrics = None
@@ -462,6 +482,9 @@ class CMAOptimizer:
                     len(train_loader.dataset),
                     beta,
                     scaler=self.scaler,
+                    rho_params=rho_params,
+                    rho_grad_clip=rho_grad_clip,
+                    grad_clip=grad_clip,
                 )
                 epoch_train_losses.append(loss_tensor)
 

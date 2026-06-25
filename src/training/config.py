@@ -30,6 +30,8 @@ def get_default_config():
         ],
         "max_beta": 0.1,
         "num_features": 5,
+        "grad_clip": 1.0,
+        "rho_grad_clip": 1.0,
     }
 
 

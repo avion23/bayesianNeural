@@ -18,7 +18,8 @@ from .config import validate_config
 
 
 def _batch_train_step(
-    model, optimizer, x_price, target, dataset_size, beta, scaler=None
+    model, optimizer, x_price, target, dataset_size, beta, scaler=None,
+    rho_params=None, rho_grad_clip=None, grad_clip=None,
 ):
     optimizer.zero_grad(set_to_none=True)
 
@@ -34,10 +35,18 @@ def _batch_train_step(
     if scaler is not None:
         scaler.scale(total_loss).backward()
         scaler.unscale_(optimizer)
+        if grad_clip is not None and grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        if rho_grad_clip is not None and rho_params:
+            torch.nn.utils.clip_grad_norm_(rho_params, rho_grad_clip)
         scaler.step(optimizer)
         scaler.update()
     else:
         total_loss.backward()
+        if grad_clip is not None and grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        if rho_grad_clip is not None and rho_params:
+            torch.nn.utils.clip_grad_norm_(rho_params, rho_grad_clip)
         optimizer.step()
 
     return total_loss.detach()
@@ -165,21 +174,26 @@ def score_metrics(metrics, target_mode="delayed_reward"):
 
 @torch.no_grad()
 def calibrate_uncertainty(model, val_loader, device):
-    """Post-hoc calibration of PFP uncertainty scale via CRPS.
+    """Post-hoc calibration of PFP uncertainty (scale + min_std) via CRPS.
 
-    Finds the scalar that minimizes CRPS between predicted Gaussian
-    (mean, total_std * scale) and observed targets. Sets model.uncertainty_scale.
-    Returns calibrated scale and CRPS value.
+    Jointly optimizes a scalar ``scale`` and a ``min_std`` floor that the
+    predicted std is clamped to. The floor fixes overconfident predictions
+    when the posterior std collapses near zero. Both values are written back
+    into model buffers (``uncertainty_scale``, ``min_pred_std``).
+
+    Returns (scale, min_std, CRPS).
     """
-    from scipy.optimize import minimize_scalar
+    from scipy.optimize import minimize
     from scipy.stats import norm as sp_norm
 
     if not hasattr(model, "predict_with_pfp") or not hasattr(model, "uncertainty_scale"):
-        return 1.0, float("inf")
+        return 1.0, 0.0, float("inf")
 
     was_training = model.training
     model.eval()
     model.uncertainty_scale.fill_(1.0)
+    if hasattr(model, "min_pred_std"):
+        model.min_pred_std.fill_(0.0)
 
     device_obj = torch.device(device)
     all_mean, all_std, all_target = [], [], []
@@ -203,31 +217,40 @@ def calibrate_uncertainty(model, val_loader, device):
 
     valid = np.isfinite(mean_np) & np.isfinite(std_np) & np.isfinite(target_np) & (std_np > 1e-10)
     if valid.sum() < 10:
-        return 1.0, float("inf")
+        return 1.0, 0.0, float("inf")
 
     mean_np = mean_np[valid]
     std_np = std_np[valid]
     target_np = target_np[valid]
 
-    def crps_objective(scale):
-        s = std_np * scale
+    def crps_objective(params):
+        scale, min_std = float(params[0]), float(params[1])
+        s = np.maximum(std_np * scale, min_std)
         z = (target_np - mean_np) / (s + 1e-10)
         crps = s * (z * (2 * sp_norm.cdf(z) - 1) + 2 * sp_norm.pdf(z) - 1 / (np.pi ** 0.5))
         return crps.mean()
 
-    result = minimize_scalar(crps_objective, bounds=(0.1, 50.0), method="bounded")
-    scale = float(result.x)
+    result = minimize(
+        crps_objective,
+        x0=[1.5, 0.0],
+        method="Nelder-Mead",
+        options={"maxiter": 50, "xatol": 1e-4, "fatol": 1e-6},
+    )
+    scale = max(0.1, float(result.x[0]))
+    min_std = max(0.0, float(result.x[1]))
     model.uncertainty_scale.fill_(scale)
+    if hasattr(model, "min_pred_std"):
+        model.min_pred_std.fill_(min_std)
 
     # Compute coverage diagnostics
-    std_cal = std_np * scale
+    std_cal = np.maximum(std_np * scale, min_std)
     cov1 = float(((target_np >= mean_np - std_cal) & (target_np <= mean_np + std_cal)).mean())
     cov2 = float(((target_np >= mean_np - 2 * std_cal) & (target_np <= mean_np + 2 * std_cal)).mean())
 
     if was_training:
         model.train()
 
-    return scale, result.fun
+    return scale, min_std, result.fun
 
 
 def run_training(
@@ -290,16 +313,16 @@ def run_training(
     ).to(device)
 
     mu_params = [p for n, p in model.named_parameters() if "mu" in n]
-    rho_params = [p for n, p in model.named_parameters() if "rho" in n]
+    rho_params = [p for n, p in model.named_parameters() if "rho" in n and "mu" not in n]
     other_params = [
         p for n, p in model.named_parameters()
         if "mu" not in n and "rho" not in n
     ]
     optimizer = torch.optim.AdamW(
         [
-            {"params": mu_params, "weight_decay": 0.0},  # KL prior handles regularization
-            {"params": rho_params, "weight_decay": 0.0},
-            {"params": other_params, "weight_decay": 1e-5},
+            {"params": mu_params, "weight_decay": 0.01},
+            {"params": rho_params, "weight_decay": 0.0},  # rho must stay free; KL handles regularization
+            {"params": other_params, "weight_decay": 0.01},
         ],
         lr=config["learning_rate"],
     )
@@ -307,6 +330,8 @@ def run_training(
         optimizer, mode="max", factor=0.8, patience=10
     )
     scaler = torch.cuda.amp.GradScaler() if device == "cuda" else None
+    grad_clip = config.get("grad_clip")
+    rho_grad_clip = config.get("rho_grad_clip")
 
     history = {
         k: []
@@ -368,6 +393,9 @@ def run_training(
                     len(train_loader.dataset),
                     beta,
                     scaler=scaler,
+                    rho_params=rho_params,
+                    rho_grad_clip=rho_grad_clip,
+                    grad_clip=grad_clip,
                 )
                 if loss_tensor is None:
                     # NaN/Inf loss; optimizer step was skipped

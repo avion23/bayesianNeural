@@ -13,6 +13,17 @@ EPS_TIGHT: Final = 1e-12
 # Log guard: argument to log() that must stay positive.
 EPS_LOG: Final = 1e-6
 
+# Sigma clamp floor: minimum predicted volatility.
+EPS_SIGMA: Final = 1e-6
+
+# Domain ceiling for sigma-style metrics. Values above this are not realistic
+# for this project and should not be treated as ordinary finite data just
+# because the dtype can represent them.
+SIGMA_CEIL: Final = 10.0
+
+# Explicit variance-ratio bound shared by torch and numpy metrics (e.g. QLIKE).
+RATIO_CEIL: Final = 1e12
+
 # Probability clamp: floor/ceiling for CDF outputs before log().
 EPS_PROB: Final = 1e-7
 
