@@ -463,6 +463,7 @@ class CMAOptimizer:
                     len(train_loader.dataset),
                     beta,
                     scaler=self.scaler,
+                    config=config,
                 )
                 epoch_train_losses.append(loss_tensor)
 

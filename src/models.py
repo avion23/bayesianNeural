@@ -8,14 +8,14 @@ from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB
 
 _EPS: Final = 1e-6
 _VAR_FLOOR: Final = 1e-4
-_LOG_VAR_MIN: Final = -8.0
-_LOG_VAR_MAX: Final = 4.0
+_LOG_SIGMA_MIN: Final = -10.0
+_LOG_SIGMA_MAX: Final = 2.0
+_LOG_SIGMA_RANGE: Final = _LOG_SIGMA_MAX - _LOG_SIGMA_MIN
 
 
 def _raw_variance_to_log_var(raw_var):
-    return torch.log(F.softplus(raw_var) + _VAR_FLOOR).clamp(
-        _LOG_VAR_MIN, _LOG_VAR_MAX
-    )
+    """Monotone bounded mapping: log_sigma = MIN + RANGE * sigmoid(h)."""
+    return _LOG_SIGMA_MIN + _LOG_SIGMA_RANGE * torch.sigmoid(raw_var)
 
 
 def _inverse_softplus(value: float) -> float:
@@ -464,7 +464,7 @@ class MultiBranchBNN(nn.Module):
         result = {"kl": total_kl}
         if self.likelihood == "gaussian":
             mean, raw_var = h.chunk(2, dim=-1)
-            log_var = F.softplus(raw_var).add(_EPS).log()
+            log_var = _raw_variance_to_log_var(raw_var)
             result.update({"mean": mean, "log_var": log_var})
         else:
             result["mean"] = h

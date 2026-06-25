@@ -269,6 +269,7 @@ def train_on_fold(config, train_loader, val_loader, asset_stats, device):
                 len(train_loader.dataset),
                 beta,
                 scaler=None,
+                config=config,
             )
             epoch_train_losses.append(loss_tensor)
 

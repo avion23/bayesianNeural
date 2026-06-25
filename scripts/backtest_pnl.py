@@ -196,7 +196,7 @@ def train_model(config, train_t, test_t, asset_stats, device):
         epoch_losses = []
         for x_price, target in train_loader:
             x_price, target = x_price.to(device), target.to(device)
-            loss_t = _batch_train_step(model, optimizer, x_price, target, len(train_loader.dataset), beta)
+            loss_t = _batch_train_step(model, optimizer, x_price, target, len(train_loader.dataset), beta, config=config)
             epoch_losses.append(loss_t)
 
         val_metrics = evaluate_model(model, test_loader, device, asset_stats, config)
