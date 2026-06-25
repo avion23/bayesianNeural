@@ -62,6 +62,7 @@ class CMAOptimizer:
         start_config=None,
         n_folds=N_FOLDS,
         n_seeds=1,
+        fold_std_penalty: float = 0.3,  # Penalize high variance across CV folds (0 = ignore, higher = stricter)
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -71,6 +72,7 @@ class CMAOptimizer:
         self.seed = int(seed)
         self.n_folds = n_folds
         self.n_seeds = n_seeds
+        self.fold_std_penalty = fold_std_penalty
         self.start_config = (
             self._read_config_file(start_config) if start_config else None
         )
@@ -767,7 +769,7 @@ class CMAOptimizer:
             # Aggregate: mean fitness minus fold-variance penalty
             mean_fitness = float(np.mean(fold_fitnesses))
             std_fitness = float(np.std(fold_fitnesses))
-            fitness = mean_fitness - FOLD_STD_PENALTY * std_fitness
+            fitness = mean_fitness - self.fold_std_penalty * std_fitness
 
             # Multi-seed averaging: re-evaluate best fold with different seed
             if self.n_seeds > 1 and fitness > -5.0:
@@ -1009,7 +1011,7 @@ class CMAOptimizer:
             "output_dir": output_dir,
             "asset_files": self.asset_files,
             "n_folds": self.n_folds,
-            "fold_std_penalty": FOLD_STD_PENALTY,
+            "fold_std_penalty": self.fold_std_penalty,
             "popsize": self.population,
             "generations": self.generations,
             "target_mode": self.target_mode,
@@ -1091,6 +1093,7 @@ def run_cma_optimization(
     evaluate_config=None,
     n_folds=N_FOLDS,
     n_seeds=1,
+    fold_std_penalty=0.3,
     resume_state=None,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -1106,6 +1109,7 @@ def run_cma_optimization(
         start_config=start_config,
         n_folds=n_folds,
         n_seeds=n_seeds,
+        fold_std_penalty=fold_std_penalty,
     )
     if evaluate_config:
         return optimizer.evaluate_config(evaluate_config, full_output_dir)
@@ -1172,6 +1176,12 @@ def main():
         help="Number of seeds for multi-seed fitness averaging (default: 1)",
     )
     parser.add_argument(
+        "--fold-std-penalty",
+        type=float,
+        default=0.3,
+        help="Penalty for high variance across CV folds (default: 0.3)",
+    )
+    parser.add_argument(
         "--resume",
         default=None,
         help="Path to cma_state.pkl to resume previous CMA-ES run",
@@ -1199,6 +1209,7 @@ def main():
         evaluate_config=args.evaluate_config,
         n_folds=args.n_folds,
         n_seeds=args.n_seeds,
+        fold_std_penalty=args.fold_std_penalty,
         resume_state=resume_state,
     )
 

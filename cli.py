@@ -189,7 +189,20 @@ def cmd_optimize(args: argparse.Namespace) -> None:
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
-    raise NotImplementedError("Analysis command not yet implemented.")
+    cma_run = getattr(args, 'cma_run', None)
+    checkpoint = getattr(args, 'checkpoint', None)
+    data = getattr(args, 'data', None)
+
+    if cma_run:
+        print(f"CMA convergence dashboard: python scripts/viz_cma_convergence.py --cma-run {cma_run}")
+    if checkpoint:
+        print(f"Inference tracker: python scripts/viz_tracking.py --checkpoint {checkpoint}")
+    if data:
+        print(f"  --data {data}")
+    if not any([cma_run, checkpoint]):
+        print("Usage examples:")
+        print("  python scripts/viz_cma_convergence.py --cma-run results/cma_full_data/cma_opt_20260625_102734")
+        print("  python scripts/viz_tracking.py --checkpoint path/to/checkpoint.pth --data data/processed/btc_training.csv")
 
 
 def main():
@@ -295,7 +308,9 @@ Examples:
     opt_parser.set_defaults(func=cmd_optimize)
 
     analyze_parser = subparsers.add_parser("analyze", help="Analyze results")
-    analyze_parser.add_argument("results_dir", help="Results directory to analyze")
+    analyze_parser.add_argument("--cma-run", help="Path to CMA results directory")
+    analyze_parser.add_argument("--checkpoint", help="Path to BNN checkpoint .pth file")
+    analyze_parser.add_argument("--data", help="Path to BTC data file (.csv or .parquet)")
     analyze_parser.set_defaults(func=cmd_analyze)
 
     args = parser.parse_args()

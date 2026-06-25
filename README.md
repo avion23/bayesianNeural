@@ -81,10 +81,14 @@ bnn = BNNInference.from_checkpoint("results/checkpoints/best_model.pth")
 # Get a prediction with uncertainty from 20 model samples
 result = bnn.predict_with_uncertainty(price_data, n_samples=20)
 
-print(f"Prediction: {result['mean_prediction']:.4f}")
-print(f"95% CI: [{result['confidence_intervals']['95%']['lower']:.4f}, {result['confidence_intervals']['95%']['upper']:.4f}]")
-print(f"Volatility Forecast: {result['volatility_prediction']:.4f}")
+print(f"Prediction: {result['mean']:.4f}")
+print(f"95% CI: [{result['pred_interval_95']['lower']:.4f}, {result['pred_interval_95']['upper']:.4f}]")
+print(f"Total std: {result['std']:.4f}")
+print(f"Epistemic std: {result['epistemic_std']:.4f}")
+print(f"Aleatoric std: {result['aleatoric_std']:.4f}")
 ```
+
+`BNNInference.from_checkpoint(path, device="cpu")` loads a saved checkpoint (expects keys: `config`, `asset_stats`, `model_state_dict`) and reconstructs the BNN model and preprocessor.
 
 ## Critical Issues Identified
 

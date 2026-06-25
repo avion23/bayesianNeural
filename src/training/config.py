@@ -32,6 +32,7 @@ def get_default_config():
         "num_features": 5,
         "grad_clip": 1.0,
         "rho_grad_clip": 1.0,
+        "volatility_window": 30,
     }
 
 
@@ -167,6 +168,7 @@ def validate_config(config):
     config["num_threads"] = int(config.get("num_threads", 1))
     config["fee_bps"] = float(config.get("fee_bps", 0.0))
     config["trade_threshold"] = float(config.get("trade_threshold", 0.0))
+    config["volatility_window"] = int(config.get("volatility_window", 30))
     threshold_sweep = config.get("threshold_sweep", [])
     if threshold_sweep is None:
         threshold_sweep = []
