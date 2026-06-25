@@ -38,7 +38,7 @@ from src.preprocessing import BitcoinPreprocessor
 from src.batch_loader import TensorBatchLoader
 
 # Walk-forward CV
-N_FOLDS = 3
+N_FOLDS = 2
 FOLD_STD_PENALTY = 0.3
 
 # Rejection gates -- configs worse than these are hard-rejected
@@ -285,7 +285,7 @@ class CMAOptimizer:
 
             if len(train_x) > 0:
                 win_x, win_y = create_windows_from_features(
-                    train_x, train_y, config["window_size"], stride=8
+                    train_x, train_y, config["window_size"], stride=16
                 )
                 if len(win_x) > 0:
                     all_train_x.append(win_x)
@@ -293,7 +293,7 @@ class CMAOptimizer:
 
             if len(val_x) > 0:
                 win_x, win_y = create_windows_from_features(
-                    val_x, val_y, config["window_size"], stride=10
+                    val_x, val_y, config["window_size"], stride=20
                 )
                 if len(win_x) > 0:
                     all_val_x.append(win_x)
@@ -619,10 +619,11 @@ class CMAOptimizer:
                 else:
                     config[param_name] = float(val)
 
-        config["epochs"] = 8
+        config["epochs"] = 5
         config["patience"] = 3
-        config["min_epochs"] = 5
-        config["batch_size"] = 512
+        config["min_epochs"] = 3
+        config["batch_size"] = 1024
+        config["eval_interval"] = 2
         config["likelihood"] = "gaussian"
         config["activation"] = self.activation
         config["max_beta"] = 1.0
@@ -1095,8 +1096,8 @@ def main():
     parser.add_argument(
         "--population",
         type=int,
-        default=40,
-        help="Population size (default: 40)",
+        default=20,
+        help="Population size (default: 20)",
     )
     parser.add_argument(
         "--output-dir",
