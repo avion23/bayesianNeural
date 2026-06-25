@@ -281,11 +281,12 @@ def run_training(
         train_dataset = TensorDataset(train_tensors[0], train_tensors[1])
         val_dataset = TensorDataset(val_tensors[0], val_tensors[1])
 
+    num_workers = int(config.get("num_workers", 2))
     train_loader = DataLoader(
         train_dataset,
         batch_size=config["batch_size"],
         shuffle=True,
-        num_workers=2,
+        num_workers=num_workers,
         pin_memory=True,
         persistent_workers=False,
     )
@@ -293,7 +294,7 @@ def run_training(
         val_dataset,
         batch_size=config["batch_size"],
         shuffle=False,
-        num_workers=2,
+        num_workers=num_workers,
         pin_memory=True,
         persistent_workers=False,
     )

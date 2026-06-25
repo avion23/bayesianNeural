@@ -188,7 +188,7 @@ class CMAOptimizer:
                 df = pl.read_parquet(asset_file)
             else:
                 df = pl.read_csv(asset_file)
-            df = df.tail(150000 if "btc" in asset_file.lower() else 200000)
+            pass  # use all rows
             data[asset_name] = df
         self.logger.info("Data pre-loading complete.")
         return data

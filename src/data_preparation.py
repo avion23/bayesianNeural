@@ -79,12 +79,14 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     
     if preloaded_data:
         for i, (asset_name, df) in enumerate(preloaded_data.items()):
-            df = df.tail(150000 if "btc" in str(asset_name).lower() else 200000)
             asset_data_map[asset_name] = {"df": df}
     else:
         for i, asset_file in enumerate(asset_files):
             asset_name = f"asset_{i}"
-            df = pl.read_csv(asset_file).tail(150000 if "btc" in asset_file.lower() else 200000)
+            if asset_file.endswith(".parquet"):
+                df = pl.read_parquet(asset_file)
+            else:
+                df = pl.read_csv(asset_file)
             asset_data_map[asset_name] = {"df": df}
     
     # Now process each asset for train/val splits and preprocessing
