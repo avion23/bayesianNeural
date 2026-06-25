@@ -279,7 +279,7 @@ def _strategy_metrics_for_threshold(raw_predictions, raw_targets, fee_bps, thres
     active_mask = positions != 0
 
     if active_mask.any():
-        target_sign = torch.where(raw_targets >= 0, 1.0, -1.0)
+        target_sign = torch.sign(raw_targets)
         active_directional_accuracy = (
             positions[active_mask] == target_sign[active_mask]
         ).float().mean().item()
@@ -383,9 +383,8 @@ def compute_metrics(
     mae = torch.mean(torch.abs(raw_targets - raw_predictions)).item()
     mse = torch.mean((raw_targets - raw_predictions) ** 2).item()
     rmse = np.sqrt(mse)
-    pred_sign = torch.where(raw_predictions >= 0, 1.0, -1.0)
-    target_sign = torch.where(raw_targets >= 0, 1.0, -1.0)
-    directional_accuracy = (pred_sign == target_sign).float().mean().item()
+    pred_sign = torch.sign(raw_predictions)
+    directional_accuracy = ((raw_predictions * raw_targets) > 0).float().mean().item()
     long_short_edge = (pred_sign * raw_targets).mean().item()
 
     # ECE on sigmoid-style up-probability derived from prediction magnitude.

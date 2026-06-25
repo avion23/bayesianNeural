@@ -21,7 +21,9 @@ def process_raw_file(input_file, output_file, symbol_name):
     df = df.sort("open_time")
     
     # Create preprocessor instance
-    preprocessor = BitcoinPreprocessor(gamma=0.9998, horizon=549)
+    preprocessor = BitcoinPreprocessor(
+        gamma=0.9998, horizon=549, target_price_col="close"
+    )
     
     # Get OHLCV data as numpy array
     ohlcv_cols = ["open", "high", "low", "close", "volume"]
@@ -41,9 +43,11 @@ def process_raw_file(input_file, output_file, symbol_name):
     
     returns = preprocessor.compute_log_returns_ohlcv(features)
     
-    # Compute delayed rewards using close price returns (column 0)
+    # Compute delayed rewards using close-to-close returns
     window_size = 61  # Using default from breakthrough config
-    rewards = preprocessor.compute_delayed_rewards(returns[:, 0], window_size)
+    rewards = preprocessor.compute_delayed_rewards(
+        returns[:, preprocessor.target_price_idx], window_size
+    )
     
     # Create output dataframe with the format expected by training
     # We need to align the data properly - rewards correspond to future returns

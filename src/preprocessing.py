@@ -6,40 +6,32 @@ import polars as pl
 from typing import Optional, Tuple
 
 
-def detect_gaps(timestamps, expected_interval_ms=60000, max_gap_multiplier=5):
-    """Detect gaps in timestamp series. Returns boolean mask (True = gap before this row)."""
-    ts = np.array(timestamps, dtype=np.int64)
-    diffs = np.diff(ts)
-    threshold = expected_interval_ms * max_gap_multiplier
-    gaps = np.zeros(len(ts), dtype=bool)
-    gaps[1:] = diffs > threshold
-    return gaps
-
-
-def clip_returns(returns, sigma_clip=10.0):
-    """Clip extreme values in returns using robust sigma clipping. Modifies in-place."""
-    median = np.median(returns, axis=0)
-    mad = np.median(np.abs(returns - median), axis=0) * 1.4826  # MAD to sigma
-    mad = np.maximum(mad, 1e-10)
-    z_scores = np.abs((returns - median) / mad)
-    mask = z_scores > sigma_clip
-    clipped = np.sum(mask)
-    if clipped > 0:
-        print(f"clip_returns: clipped {clipped} values ({clipped/returns.size*100:.2f}%)")
-    np.clip(returns, median - sigma_clip * mad, median + sigma_clip * mad, out=returns)
-    return returns
+PRICE_COLUMN_TO_INDEX = {"open": 0, "high": 1, "low": 2, "close": 3}
 
 
 class BitcoinPreprocessor:
 
-    def __init__(self, gamma = 0.997, horizon = 1710, target_mode = "delayed_reward"):
+    def __init__(
+        self,
+        gamma=0.997,
+        horizon=1710,
+        target_mode="delayed_reward",
+        target_price_col="close",
+    ):
         self.gamma = gamma
         self.horizon = horizon
         self.target_mode = target_mode
+        self.target_price_col = target_price_col
         self.input_stats = None
         self.target_stats = None
         if target_mode not in {"delayed_reward", "forward_return"}:
             raise ValueError("target_mode must be 'delayed_reward' or 'forward_return'")
+        if target_price_col not in PRICE_COLUMN_TO_INDEX:
+            raise ValueError(
+                "target_price_col must be one of "
+                f"{sorted(PRICE_COLUMN_TO_INDEX)}"
+            )
+        self.target_price_idx = PRICE_COLUMN_TO_INDEX[target_price_col]
 
     def compute_log_returns(self, prices: np.ndarray):
         if len(prices) < 2:
@@ -74,7 +66,6 @@ class BitcoinPreprocessor:
             raise ValueError("OHLC values must be positive for log returns")
 
         returns = np.diff(np.log(data_clean), axis=0).astype(np.float32)
-        clip_returns(returns)
 
         # Winsorize volume log-returns to handle extreme outliers
         if returns.shape[1] > volume_col:
@@ -87,7 +78,10 @@ class BitcoinPreprocessor:
     def _get_cache_key(self, returns: np.ndarray, window_size):
         returns_view = np.ascontiguousarray(returns)
         data_hash = hashlib.blake2b(returns_view.view(np.uint8), digest_size=8).hexdigest()
-        return f"rewards_{self.target_mode}_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}"
+        return (
+            f"rewards_{self.target_mode}_{self.target_price_col}_{data_hash}_"
+            f"{self.gamma:.6f}_{self.horizon}_{window_size}"
+        )
     
     def compute_delayed_rewards(
         self, returns: np.ndarray, window_size
@@ -108,22 +102,20 @@ class BitcoinPreprocessor:
                 except OSError:
                     pass
         
-        # +1 offset: features through bar t predict from open[t+1] onward
-        min_returns_len = window_size + 1 + self.horizon
+        min_returns_len = window_size + self.horizon
 
         if len(returns) < min_returns_len:
             return np.array([], dtype=np.float32)
 
-        n_samples = len(returns) - window_size - self.horizon
+        n_samples = len(returns) - window_size - self.horizon + 1
 
         if n_samples <= 0:
             return np.array([], dtype=np.float32)
 
         gamma_powers = self.gamma ** np.arange(self.horizon, dtype=np.float32)
         
-        # Start at window_size + 1 to avoid lookahead bias
         future_returns_matrix = np.lib.stride_tricks.as_strided(
-            returns[window_size + 1:],
+            returns[window_size:],
             shape=(n_samples, self.horizon),
             strides=(returns.strides[0], returns.strides[0]),
             writeable=False
@@ -138,18 +130,16 @@ class BitcoinPreprocessor:
         return result
 
     def compute_forward_returns(self, returns: np.ndarray, window_size):
-        # +1 offset: features through bar t predict from open[t+1] onward
-        min_returns_len = window_size + 1 + self.horizon
+        min_returns_len = window_size + self.horizon
         if len(returns) < min_returns_len:
             return np.array([], dtype=np.float32)
 
-        n_samples = len(returns) - window_size - self.horizon
+        n_samples = len(returns) - window_size - self.horizon + 1
         if n_samples <= 0:
             return np.array([], dtype=np.float32)
 
-        # Start at window_size + 1 to avoid lookahead bias
         future_returns_matrix = np.lib.stride_tricks.as_strided(
-            returns[window_size + 1:],
+            returns[window_size:],
             shape=(n_samples, self.horizon),
             strides=(returns.strides[0], returns.strides[0]),
             writeable=False,
@@ -173,7 +163,7 @@ class BitcoinPreprocessor:
             features = data
         
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_targets(returns[:,0], window_size)
+        targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
@@ -302,7 +292,7 @@ class BitcoinPreprocessor:
             features = data
 
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_targets(returns[:,0], window_size)
+        targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
         if len(targets) == 0:
             return np.zeros((0,5),dtype=np.float32), np.zeros((0,),dtype=np.float32)
@@ -344,8 +334,15 @@ def compute_rsi(series: pl.Series, period: int = 14) -> pl.Series:
 
 class MultiTimeframePreprocessor(BitcoinPreprocessor):
     
-    def __init__(self, gamma=0.997, horizon=1710, window_size=134, target_mode="delayed_reward"):
-        super().__init__(gamma, horizon, target_mode)
+    def __init__(
+        self,
+        gamma=0.997,
+        horizon=1710,
+        window_size=134,
+        target_mode="delayed_reward",
+        target_price_col="close",
+    ):
+        super().__init__(gamma, horizon, target_mode, target_price_col)
         self.window_size = window_size
         self.timeframes = {"1m": 1, "15m": 15, "1h": 60}
     
@@ -482,30 +479,10 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
     
     def preprocess_for_inference(self, df: pl.DataFrame, input_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> torch.Tensor:
         features = self.create_features(df)
-
-        # Mirror training: convert OHLCV to log returns per timeframe
-        ohlcv_indices = list(range(5)) + list(range(6, 11)) + list(range(12, 17))
-        rsi_indices = [5, 11, 17]
-
-        processed = np.zeros_like(features, dtype=np.float32)
-
-        ohlcv_1m = features[:, :5]
-        processed[:, :5] = self.compute_log_returns_ohlcv(ohlcv_1m)
-
-        ohlcv_15m = features[:, 6:11]
-        processed[:, 6:11] = self.compute_log_returns_ohlcv(ohlcv_15m)
-
-        ohlcv_1h = features[:, 12:17]
-        processed[:, 12:17] = self.compute_log_returns_ohlcv(ohlcv_1h)
-
-        # Keep RSI values as-is (not log returns)
-        for idx in rsi_indices:
-            processed[:, idx] = features[:, idx]
-
-        norm = self.normalize_features(processed, input_stats)
-
+        norm = self.normalize_features(features, input_stats)
+        
         if len(norm) < self.window_size:
             raise ValueError(f"Need at least {self.window_size} samples")
-
+        
         x = torch.tensor(norm[-self.window_size:], dtype=torch.float32).unsqueeze(0)
         return x

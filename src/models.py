@@ -7,6 +7,19 @@ from typing import Final, Optional
 from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB
 
 _EPS: Final = 1e-6
+_VAR_FLOOR: Final = 1e-4
+_LOG_VAR_MIN: Final = -8.0
+_LOG_VAR_MAX: Final = 4.0
+
+
+def _raw_variance_to_log_var(raw_var):
+    return torch.log(F.softplus(raw_var) + _VAR_FLOOR).clamp(
+        _LOG_VAR_MIN, _LOG_VAR_MAX
+    )
+
+
+def _inverse_softplus(value: float) -> float:
+    return math.log(math.expm1(value))
 
 
 class NPNActivation(nn.Module):
@@ -62,11 +75,6 @@ class VariationalLayer(nn.Module):
             torch.empty(self._DEFAULT_NOISE_BUF_ROWS, out_features),
             persistent=False,
         )
-        # When True, forward() slices _noise_buf without regenerating. Set by
-        # prefill_noise() so one normal_() per epoch replaces one per batch.
-        # Must be reset via reset_noise_prefill() before MC sampling so each
-        # draw gets fresh noise.
-        self._noise_prefilled = False
         # Cached dummy KL returned by forward; registered so it follows .to(device/dtype)
         self.register_buffer(
             "_zero_kl", torch.tensor(0.0, dtype=torch.float32), persistent=False
@@ -145,55 +153,23 @@ class VariationalLayer(nn.Module):
                 (inv_pv * b_std - b_std.reciprocal()) * b_sig * scale,
             )
 
-    def prefill_noise(self, max_batch_size):
-        """Pre-generate Gaussian noise for the whole epoch in one call.
-
-        Fills ``_noise_buf`` once so :meth:`forward` can slice without calling
-        ``normal_()`` per batch. Within an epoch every batch reuses the same
-        ``[0:bs]`` slice; this is acceptable because weight updates between
-        batches change ``mean`` and ``activation_std``, so the output and its
-        gradient still differ across batches. KL does not depend on noise.
-
-        Must be reset via :meth:`reset_noise_prefill` (or never used) when
-        fresh per-call noise is required (e.g. MC sampling).
-        """
-        out_features = self.weight_mu.shape[0]
-        if (
-            self._noise_buf.size(0) < max_batch_size
-            or self._noise_buf.size(1) != out_features
-        ):
-            self._noise_buf = torch.empty(
-                max_batch_size, out_features, device=self.weight_mu.device
-            )
-        self._noise_buf[:max_batch_size].normal_()
-        self._noise_prefilled = True
-
-    def reset_noise_prefill(self):
-        """Restore per-forward noise regeneration (disables prefill mode)."""
-        self._noise_prefilled = False
-
     def forward(self, x, sample=True):
-        if not sample:
-            return F.linear(x, self.weight_mu, self.bias_mu), self._zero_kl
-
         with torch.autocast(device_type=x.device.type, enabled=False):
             w_var, b_var = self._compute_var()
             mean = F.linear(x, self.weight_mu, self.bias_mu)
+            if not sample:
+                return mean.to(x.dtype), self._zero_kl
+
             activation_var = F.linear(x.square(), w_var, b_var)
             activation_std = torch.sqrt(activation_var + self._tiny)
             # Reuse pre-allocated noise buffer when possible
             bs = mean.size(0)
-            if self._noise_prefilled and bs <= self._noise_buf.size(0):
-                noise = self._noise_buf[:bs]
-            elif bs <= self._noise_buf.size(0):
+            if bs <= self._noise_buf.size(0):
                 noise = self._noise_buf[:bs, :].normal_()
             else:
                 noise = torch.randn_like(mean)
             out = mean + activation_std * noise
-
-            # Return actual KL for proper backpropagation through autograd
-            kl = self.kl_divergence()
-            return out.to(x.dtype), kl
+            return out.to(x.dtype), self._zero_kl
 
     def forward_probabilistic(self, input_mean, input_var):
         """Propagate independent Gaussian mean/variance through the linear layer."""
@@ -259,14 +235,14 @@ class BNN(nn.Module):
         self.bnn_layers = nn.ModuleList(layers)
         # Uncertainty calibration scale (set by calibrate_uncertainty)
         self.register_buffer("uncertainty_scale", torch.tensor(1.0))
-        # Floor on predicted std (set by calibrate_uncertainty). Prevents
-        # overconfident predictions when posterior std collapses near zero.
-        self.register_buffer("min_pred_std", torch.tensor(0.0))
         if activation == "npn":
             with torch.no_grad():
                 for layer in self.bnn_layers[:-1]:
                     layer.weight_mu.mul_(2.0)
-                self.bnn_layers[-1].bias_mu.fill_(0.5)
+                final_bias = self.bnn_layers[-1].bias_mu
+                final_bias.zero_()
+                if self.likelihood == "gaussian" and final_bias.numel() >= 2:
+                    final_bias[1].fill_(_inverse_softplus(1.0 - _VAR_FLOOR))
 
     def forward(self, x_features, sample=True):
         if x_features.shape[1:] != (self.window_size, self.num_features):
@@ -281,7 +257,7 @@ class BNN(nn.Module):
         result = {"kl": total_kl}
         if self.likelihood == "gaussian":
             mean, raw_var = h.chunk(2, dim=-1)
-            log_var = F.softplus(raw_var).add(_EPS).log()
+            log_var = _raw_variance_to_log_var(raw_var)
             result.update({"mean": mean, "log_var": log_var})
         else:
             result["mean"] = h
@@ -309,23 +285,20 @@ class BNN(nn.Module):
             if self.likelihood == "gaussian":
                 mean, raw_var_mean = h_mean.chunk(2, dim=-1)
                 mean_var, _ = h_var.chunk(2, dim=-1)
-                aleatoric_var = F.softplus(raw_var_mean).add(_EPS)
+                aleatoric_var = torch.exp(_raw_variance_to_log_var(raw_var_mean))
             else:
                 mean = h_mean
                 mean_var = h_var
                 aleatoric_var = torch.zeros_like(mean)
 
             total_var = mean_var.clamp(min=0.0) + aleatoric_var.clamp(min=0.0)
-            total_std = torch.sqrt(total_var + _EPS) * self.uncertainty_scale
-            # Floor prevents overconfident near-zero std predictions after
-            # calibration (set by calibrate_uncertainty via CRPS).
-            total_std = torch.clamp(total_std, min=self.min_pred_std)
+            total_std = torch.sqrt(total_var + _EPS)
             result = {
                 "mean": mean,
                 "epistemic_var": mean_var.clamp(min=0.0),
                 "aleatoric_var": aleatoric_var.clamp(min=0.0),
                 "total_var": total_var,
-                "total_std": total_std,
+                "total_std": total_std * self.uncertainty_scale,
             }
             result["pred_interval_95"] = {
                 "lower": mean - 1.96 * result["total_std"],

@@ -18,6 +18,7 @@ def get_default_config():
         "likelihood": "mse",
         "activation": "leaky_relu",
         "target_mode": "delayed_reward",
+        "target_price_col": "close",
         "fee_bps": 0.0,
         "trade_threshold": 0.0,
         "threshold_sweep": [
@@ -160,6 +161,9 @@ def validate_config(config):
     config["target_mode"] = config.get("target_mode", "delayed_reward")
     if config["target_mode"] not in {"delayed_reward", "forward_return"}:
         raise ValueError("target_mode must be 'delayed_reward' or 'forward_return'")
+    config["target_price_col"] = config.get("target_price_col", "close")
+    if config["target_price_col"] not in {"open", "high", "low", "close"}:
+        raise ValueError("target_price_col must be one of: open, high, low, close")
     config["epochs"] = int(config["epochs"])
     config["hidden_size"] = int(config["hidden_size"])
     config["horizon"] = int(config["horizon"])
