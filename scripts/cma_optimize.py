@@ -151,13 +151,13 @@ class CMAOptimizer:
             }
         else:
             best_params = {
-                "learning_rate": 0.001,
-                "gamma": 0.95,  # Focus on near-term returns
-                "horizon": 50,   # Shorter horizon with discounting
+                "learning_rate": 0.003,
+                "gamma": 0.95,
+                "horizon": 50,
                 "hidden_size": 128,
-                "prior_std": 0.1,
+                "prior_std": 0.5,
                 "rho_init": -3.0,
-                "window_size": 120,
+                "window_size": 30,
             }
 
         x0 = []
