@@ -166,8 +166,12 @@ class CMAOptimizer:
 
         return x0
 
-    def _set_eval_seed(self):
-        eval_seed = self.seed + self.evaluation_count
+    def _set_eval_seed(self, normalized_params=None):
+        if normalized_params is not None:
+            param_hash = hash(normalized_params.tobytes()) & 0xFFFFFFFF
+            eval_seed = (self.seed + param_hash) % (2**31)
+        else:
+            eval_seed = self.seed + self.evaluation_count
         np.random.seed(eval_seed)
         torch.manual_seed(eval_seed)
         if torch.cuda.is_available():
@@ -592,9 +596,9 @@ class CMAOptimizer:
                 else:
                     config[param_name] = float(val)
 
-        config["epochs"] = 8
-        config["patience"] = 3
-        config["min_epochs"] = 5
+        config["epochs"] = 50
+        config["patience"] = 15
+        config["min_epochs"] = 20
         config["batch_size"] = 512
         config["likelihood"] = "gaussian"
         config["activation"] = self.activation
@@ -653,7 +657,7 @@ class CMAOptimizer:
 
     def objective(self, normalized_params):
         self.evaluation_count += 1
-        self._set_eval_seed()
+        self._set_eval_seed(normalized_params)
 
         try:
             config = self._params_to_config(normalized_params)
@@ -819,58 +823,33 @@ class CMAOptimizer:
             f"pop={self.population}, gens={self.generations}"
         )
 
-        es = cma.CMAEvolutionStrategy(
+        start_time = time.time()
+
+        def _objective_for_fmin(normalized_params):
+            return self.objective(np.array(normalized_params))
+
+        res = cma.fmin(
+            _objective_for_fmin,
             self.x0,
             self.sigma0,
-            {
+            options={
                 "popsize": self.population,
                 "maxiter": self.generations,
                 "bounds": [0, 1],
                 "seed": self.seed,
                 "verbose": 1,
+                "restarts": "cma restarts",
+                "tolfun": 1e-10,
+                "tolx": 1e-10,
             },
         )
-
-        start_time = time.time()
-        generation = 0
-        no_improvement_count = 0
-        last_best_fitness = -float("inf")
-
-        while not es.stop():
-            generation += 1
-            gen_start = time.time()
-
-            self.logger.info(f"\nGeneration {generation}/{self.generations}")
-
-            solutions = es.ask()
-
-            fitnesses = []
-            for solution in solutions:
-                fitnesses.append(self.objective(solution))
-
-            es.tell(solutions, fitnesses)
-
-            gen_time = time.time() - gen_start
-            valid_fitnesses = [f for f in fitnesses if f < CMA_FAILURE_PENALTY]
-            best_gen_fitness = -min(valid_fitnesses) if valid_fitnesses else -float("inf")
-            self.logger.info(
-                f"Generation {generation} complete: "
-                f"best_fitness={best_gen_fitness:.4f} | "
-                f"time={gen_time:.1f}s"
-            )
-
-            if best_gen_fitness > last_best_fitness + 1e-4:
-                last_best_fitness = best_gen_fitness
-                no_improvement_count = 0
-            else:
-                no_improvement_count += 1
-
-            if no_improvement_count >= 5:
-                self.logger.info(
-                    f"Early stopping: no improvement for "
-                    f"{no_improvement_count} generations"
-                )
-                break
+        # res = (xbest, fbest, ...)
+        best_x = np.array(res[0])
+        if -res[1] > self.best_fitness:
+            self.best_fitness = -res[1]
+            self.best_params = best_x.copy()
+            self.best_config = self._params_to_config(best_x)
+            self.best_entry = {"fitness": -res[1], "fbest": res[1]}
 
         total_time = time.time() - start_time
 
