@@ -6,6 +6,30 @@ import polars as pl
 from typing import Optional, Tuple
 
 
+def detect_gaps(timestamps, expected_interval_ms=60000, max_gap_multiplier=5):
+    """Detect gaps in timestamp series. Returns boolean mask (True = gap before this row)."""
+    ts = np.array(timestamps, dtype=np.int64)
+    diffs = np.diff(ts)
+    threshold = expected_interval_ms * max_gap_multiplier
+    gaps = np.zeros(len(ts), dtype=bool)
+    gaps[1:] = diffs > threshold
+    return gaps
+
+
+def clip_returns(returns, sigma_clip=10.0):
+    """Clip extreme values in returns using robust sigma clipping. Modifies in-place."""
+    median = np.median(returns, axis=0)
+    mad = np.median(np.abs(returns - median), axis=0) * 1.4826  # MAD to sigma
+    mad = np.maximum(mad, 1e-10)
+    z_scores = np.abs((returns - median) / mad)
+    mask = z_scores > sigma_clip
+    clipped = np.sum(mask)
+    if clipped > 0:
+        print(f"clip_returns: clipped {clipped} values ({clipped/returns.size*100:.2f}%)")
+    np.clip(returns, median - sigma_clip * mad, median + sigma_clip * mad, out=returns)
+    return returns
+
+
 PRICE_COLUMN_TO_INDEX = {"open": 0, "high": 1, "low": 2, "close": 3}
 
 
@@ -66,6 +90,9 @@ class BitcoinPreprocessor:
             raise ValueError("OHLC values must be positive for log returns")
 
         returns = np.diff(np.log(data_clean), axis=0).astype(np.float32)
+
+        # Robust sigma-clipping of extreme OHLCV returns
+        returns = clip_returns(returns)
 
         # Winsorize volume log-returns to handle extreme outliers
         if returns.shape[1] > volume_col:
@@ -479,10 +506,17 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
     
     def preprocess_for_inference(self, df: pl.DataFrame, input_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> torch.Tensor:
         features = self.create_features(df)
-        norm = self.normalize_features(features, input_stats)
-        
+
+        # Mirror training: convert OHLCV to log returns per timeframe
+        ohlcv_data = features[:, :5]
+        returns = self.compute_log_returns_ohlcv(ohlcv_data)
+        processed = features.copy()
+        processed[:, :5] = returns
+
+        norm = self.normalize_features(processed, input_stats)
+
         if len(norm) < self.window_size:
             raise ValueError(f"Need at least {self.window_size} samples")
-        
+
         x = torch.tensor(norm[-self.window_size:], dtype=torch.float32).unsqueeze(0)
         return x
