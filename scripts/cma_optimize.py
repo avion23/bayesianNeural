@@ -114,6 +114,7 @@ class CMAOptimizer:
         self.best_entry = None
         self.output_dir = None
         self.results_log = deque(maxlen=100000)
+        self.test_fold = None
 
         if torch.backends.mps.is_available():
             self.device = torch.device("mps")
@@ -173,12 +174,19 @@ class CMAOptimizer:
 
         return x0
 
-    def _set_eval_seed(self):
-        eval_seed = self.seed + self.evaluation_count
+    def _set_eval_seed(self, normalized_params=None):
+        if normalized_params is not None:
+            param_hash = hash(normalized_params.tobytes()) & 0xFFFFFFFF
+            eval_seed = (self.seed + param_hash) % (2**31)
+        else:
+            eval_seed = self.seed
         np.random.seed(eval_seed)
         torch.manual_seed(eval_seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(eval_seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.allow_tf32 = False
 
     def _preload_data(self):
         data = {}
@@ -199,10 +207,10 @@ class CMAOptimizer:
     # ------------------------------------------------------------------ #
 
     def _build_wf_folds(self, config):
-        """Build n_folds CV folds + 1 held-out test fold.
+        """Build n_folds CV folds and a held-out test fold.
 
-        Returns list of (train_loader, val_loader, asset_stats) tuples.
-        Each fold normalizes on its own train stats only (no leakage).
+        CV folds are returned in the list. The test fold is stored separately
+        as self.test_fold and must NOT be used during CMA optimization.
         """
         from src.data_preparation import create_windows_from_features
 
@@ -225,7 +233,8 @@ class CMAOptimizer:
             if fold is not None:
                 folds.append(fold)
 
-        # Held-out test fold: trained on everything before it
+        # Held-out test fold: stored separately, NOT included in CV folds
+        self.test_fold = None
         train_all_end = block * (self.n_folds + 1)
         test_start = train_all_end + gap
         test_end = min_len
@@ -234,7 +243,7 @@ class CMAOptimizer:
                 config, 0, train_all_end, test_start, test_end
             )
             if test_fold is not None:
-                folds.append(test_fold)
+                self.test_fold = test_fold
 
         return folds
 
@@ -723,10 +732,12 @@ class CMAOptimizer:
 
     def objective(self, normalized_params):
         self.evaluation_count += 1
-        self._set_eval_seed()
+        self._set_eval_seed(normalized_params)
 
         try:
             config = self._params_to_config(normalized_params)
+            config["_cma_mode"] = True
+            config["_skip_threshold_sweep"] = True
             config = validate_config(config)
 
             # Walk-forward CV
@@ -879,10 +890,6 @@ class CMAOptimizer:
             self.device = torch.device("cpu")
 
         if resume_state is not None:
-            es = resume_state["es"]
-            generation = resume_state["generation"]
-            no_improvement_count = resume_state["no_improvement_count"]
-            last_best_fitness = resume_state["last_best_fitness"]
             self.best_fitness = resume_state["best_fitness"]
             self.best_params = resume_state["best_params"]
             self.best_config = resume_state["best_config"]
@@ -891,24 +898,9 @@ class CMAOptimizer:
             self.evaluation_count = resume_state["evaluation_count"]
             self.results_log = deque(resume_state.get("results_log", []), maxlen=100000)
             self.logger.info(
-                f"CMA-ES RESUMED from generation {generation}, "
-                f"best={self.best_fitness:.4f}, evals={self.evaluation_count}"
+                f"CMA-ES RESUMED: best={self.best_fitness:.4f}, "
+                f"evals={self.evaluation_count}"
             )
-        else:
-            es = cma.CMAEvolutionStrategy(
-                self.x0,
-                self.sigma0,
-                {
-                    "popsize": self.population,
-                    "maxiter": self.generations,
-                    "bounds": [0, 1],
-                    "seed": self.seed,
-                    "verbose": 1,
-                },
-            )
-            generation = 0
-            no_improvement_count = 0
-            last_best_fitness = -float("inf")
 
         self.logger.info(
             f"CMA-ES starting: {self.n_folds}-fold walk-forward, "
@@ -916,48 +908,82 @@ class CMAOptimizer:
         )
 
         start_time = time.time()
+        self.generation = 0
+        self._resume_state = resume_state
 
-        while not es.stop():
-            generation += 1
-            self.generation = generation
-            gen_start = time.time()
+        def objective_wrapper(x):
+            return self.objective(x)
 
-            self.logger.info(f"\nGeneration {generation}/{self.generations}")
+        def cma_callback(xopt, fitness, iteration, best_fevals, sigma):
+            """Called after each CMA generation. Save checkpoints and log."""
+            self.generation = iteration
+            gen_time_key = f"_gen_{iteration}_time"
+            self._last_gen_start = getattr(self, "_last_gen_start", time.time())
+            gen_time = time.time() - self._last_gen_start
+            self._last_gen_start = time.time()
 
-            solutions = es.ask()
-
-            fitnesses = []
-            for solution in solutions:
-                fitnesses.append(self.objective(solution))
-
-            es.tell(solutions, fitnesses)
-
-            gen_time = time.time() - gen_start
-            valid_fitnesses = [f for f in fitnesses if f < CMA_FAILURE_PENALTY]
-            best_gen_fitness = -min(valid_fitnesses) if valid_fitnesses else -float("inf")
+            valid_count = sum(
+                1 for e in range(max(0, self.evaluation_count - self.population),
+                                  self.evaluation_count)
+            )
             self.logger.info(
-                f"Generation {generation} complete: "
-                f"best_fitness={best_gen_fitness:.4f} | "
-                f"time={gen_time:.1f}s"
+                f"Generation {iteration}: fbest={fitness:.4f} | "
+                f"sigma={sigma:.4f} | time={gen_time:.1f}s"
             )
 
-            if best_gen_fitness > last_best_fitness + 1e-4:
-                last_best_fitness = best_gen_fitness
-                no_improvement_count = 0
-            else:
-                no_improvement_count += 1
+            # Build a minimal es-like object for state saving
+            class _FakeES:
+                pass
+            fake_es = _FakeES()
+            fake_es.result = type("result", (), {"xfavorite": xopt})()
 
-            # Save state after each generation for resume
-            self._save_cma_state(es, generation, no_improvement_count, last_best_fitness)
+            self._save_cma_state(
+                fake_es, iteration, 0, -fitness
+            )
 
-            if no_improvement_count >= 5:
-                self.logger.info(
-                    f"Early stopping: no improvement for "
-                    f"{no_improvement_count} generations"
-                )
-                break
+        res = cma.fmin(
+            objective_wrapper,
+            self.x0,
+            self.sigma0,
+            options={
+                "popsize": self.population,
+                "maxiter": self.generations,
+                "bounds": [0, 1],
+                "seed": self.seed,
+                "verbose": 1,
+                "restarts": "cma restarts",
+                "tolfun": 1e-10,
+                "tolx": 1e-10,
+            },
+            callback=cma_callback,
+        )
+
+        # res = (xbest, fbest, evals_best, evaluations, iterations,
+        #        xfavorite, stds, ... , stop, es, logger)
+        xbest = res[0]
+        fbest = res[1]
+        es = res[-2]
 
         total_time = time.time() - start_time
+
+        # Evaluate best config on held-out test fold
+        test_fold_metrics = None
+        test_fitness = None
+        if self.test_fold is not None and self.best_params is not None:
+            self.logger.info("Evaluating best config on held-out test fold...")
+            self._set_eval_seed(self.best_params)
+            best_config = self.best_config or self._params_to_config(self.best_params)
+            test_fold_metrics = self._train_on_fold(
+                best_config, *self.test_fold
+            )
+            test_fitness = self._compute_fitness_from_metrics(
+                test_fold_metrics, best_config.get("target_mode")
+            )
+            self.logger.info(
+                f"Test fold: fitness={test_fitness:.4f} | "
+                f"corr={test_fold_metrics.get('main_correlation', 0.0):.4f} | "
+                f"net={test_fold_metrics.get('strategy_net_return', 0.0):.6f}"
+            )
 
         if self.best_params is not None:
             best_config = self.best_config or self._params_to_config(
@@ -990,6 +1016,10 @@ class CMAOptimizer:
             "all_results": list(self.results_log),
         }
 
+        if test_fold_metrics is not None:
+            final_results["test_fold_metrics"] = test_fold_metrics
+            final_results["test_fitness"] = test_fitness
+
         results_file = os.path.join(output_dir, "optimization_results.json")
         tmp = tempfile.NamedTemporaryFile(
             mode="w", dir=output_dir, delete=False, suffix=".tmp"
@@ -1003,6 +1033,10 @@ class CMAOptimizer:
         os.replace(tmp.name, results_file)
 
         return final_results
+
+    def _compute_fitness_from_metrics(self, metrics, target_mode):
+        """Public wrapper around score_metrics for test fold evaluation."""
+        return score_metrics(metrics, target_mode)
 
     def evaluate_config(
         self, config_path, output_dir="results/cma_evaluate_config"

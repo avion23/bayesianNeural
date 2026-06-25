@@ -92,42 +92,67 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         fee_bps=config.get("fee_bps", 0.0),
         trade_threshold=config.get("trade_threshold", 0.0),
     )
-    threshold_sweep = config.get("threshold_sweep") or [
-        0.0,
-        0.005,
-        0.01,
-        0.02,
-        0.03,
-        0.05,
-        0.1,
-    ]
-    if threshold_sweep:
-        sweep = compute_threshold_sweep(
+    if not config.get("_skip_threshold_sweep", False):
+        threshold_sweep = config.get("threshold_sweep") or [
+            0.0,
+            0.005,
+            0.01,
+            0.02,
+            0.03,
+            0.05,
+            0.1,
+        ]
+        if threshold_sweep:
+            sweep = compute_threshold_sweep(
+                predictions_main,
+                actuals_main,
+                threshold_sweep,
+                target_medians=target_medians,
+                target_iqrs=target_iqrs,
+                fee_bps=config.get("fee_bps", 0.0),
+            )
+            best_threshold_metrics = sweep["best_metrics"]
+            val_metrics_dict.update(
+                {
+                    "strategy_gross_return": best_threshold_metrics["gross_return"],
+                    "strategy_fee_return": best_threshold_metrics["fee_return"],
+                    "strategy_net_return": best_threshold_metrics["net_return"],
+                    "strategy_turnover": best_threshold_metrics["turnover"],
+                    "trade_coverage": best_threshold_metrics["coverage"],
+                    "strategy_threshold": sweep["best_threshold"],
+                    "active_directional_accuracy": best_threshold_metrics[
+                        "active_directional_accuracy"
+                    ],
+                    "active_trade_count": best_threshold_metrics["active_trade_count"],
+                    "threshold_sweep": sweep["thresholds"],
+                }
+            )
+        else:
+            val_metrics_dict["strategy_threshold"] = config.get("trade_threshold", 0.0)
+    else:
+        # Skip threshold sweep during CMA fitness evaluation to prevent
+        # fitting the threshold to the validation data it scores on.
+        val_metrics_dict["strategy_threshold"] = 0.0
+        val_metrics_dict["threshold_sweep"] = [0.0]
+        # Recompute strategy metrics with fixed threshold=0
+        fixed = compute_threshold_sweep(
             predictions_main,
             actuals_main,
-            threshold_sweep,
+            [0.0],
             target_medians=target_medians,
             target_iqrs=target_iqrs,
             fee_bps=config.get("fee_bps", 0.0),
         )
-        best_threshold_metrics = sweep["best_metrics"]
-        val_metrics_dict.update(
-            {
-                "strategy_gross_return": best_threshold_metrics["gross_return"],
-                "strategy_fee_return": best_threshold_metrics["fee_return"],
-                "strategy_net_return": best_threshold_metrics["net_return"],
-                "strategy_turnover": best_threshold_metrics["turnover"],
-                "trade_coverage": best_threshold_metrics["coverage"],
-                "strategy_threshold": sweep["best_threshold"],
-                "active_directional_accuracy": best_threshold_metrics[
-                    "active_directional_accuracy"
-                ],
-                "active_trade_count": best_threshold_metrics["active_trade_count"],
-                "threshold_sweep": sweep["thresholds"],
-            }
-        )
-    else:
-        val_metrics_dict["strategy_threshold"] = config.get("trade_threshold", 0.0)
+        fm = fixed["best_metrics"]
+        val_metrics_dict.update({
+            "strategy_gross_return": fm["gross_return"],
+            "strategy_fee_return": fm["fee_return"],
+            "strategy_net_return": fm["net_return"],
+            "strategy_turnover": fm["turnover"],
+            "trade_coverage": fm["coverage"],
+            "active_directional_accuracy": fm["active_directional_accuracy"],
+            "active_trade_count": fm["active_trade_count"],
+        })
 
     return {
         "val_loss": torch.stack(losses).mean().item(),
