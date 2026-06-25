@@ -81,7 +81,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
                 if mc_log_vars:
                     var_samples = torch.stack(mc_log_vars).exp()
                     pred_var = var_samples.mean(dim=0) + mean_samples.var(
-                        dim=0, unbiased=False
+                        dim=0, unbiased=True
                     )
                     outputs["log_var"] = pred_var.clamp_min(1e-8).log()
             else:
