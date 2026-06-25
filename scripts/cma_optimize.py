@@ -168,7 +168,9 @@ class CMAOptimizer:
 
     def _set_eval_seed(self, normalized_params=None):
         if normalized_params is not None:
-            param_hash = hash(normalized_params.tobytes()) & 0xFFFFFFFF
+            import hashlib
+            h = hashlib.blake2b(normalized_params.tobytes(), digest_size=8).digest()
+            param_hash = int.from_bytes(h, byteorder="little")
             eval_seed = (self.seed + param_hash) % (2**31)
         else:
             eval_seed = self.seed + self.evaluation_count
@@ -648,9 +650,19 @@ class CMAOptimizer:
             "activation": self.activation,
             "n_folds": self.n_folds,
         }
+        import tempfile
         results_file = os.path.join(self.output_dir, "best_checkpoint.json")
-        with open(results_file, "w") as f:
-            json.dump(checkpoint, f, indent=2)
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=self.output_dir, suffix=".tmp")
+        try:
+            with os.fdopen(tmp_fd, "w") as f:
+                json.dump(checkpoint, f, indent=2)
+            os.replace(tmp_path, results_file)  # atomic on POSIX
+        except:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     # ------------------------------------------------------------------ #
     # CMA objective (walk-forward + rejection + fold-variance penalty)
@@ -707,9 +719,19 @@ class CMAOptimizer:
                         seed_metrics = self._train_on_fold(
                             config, train_loader, val_loader, fold_stats
                         )
+                        rejected, reason = self._metrics_rejected(
+                            seed_metrics, config.get("target_mode")
+                        )
+                        if rejected:
+                            break
                         seed_fold_fitnesses.append(
                             score_metrics(seed_metrics, config.get("target_mode"))
                         )
+                    if not seed_fold_fitnesses:
+                        self.seed = orig_seed
+                        self._set_eval_seed()
+                        fitness = CMA_FAILURE_PENALTY
+                        break
                     seed_mean = float(np.mean(seed_fold_fitnesses))
                     seed_std = float(np.std(seed_fold_fitnesses))
                     seed_objectives.append(
@@ -839,7 +861,7 @@ class CMAOptimizer:
                 "bounds": [0, 1],
                 "seed": self.seed,
                 "verbose": 1,
-                "restarts": "cma restarts",
+                "restarts": "ipop",
                 "tolfun": 1e-10,
                 "tolx": 1e-10,
             },
@@ -882,9 +904,19 @@ class CMAOptimizer:
             "all_results": list(self.results_log),
         }
 
+        import tempfile
         results_file = os.path.join(output_dir, "optimization_results.json")
-        with open(results_file, "w") as f:
-            json.dump(final_results, f, indent=2)
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=output_dir, suffix=".tmp")
+        try:
+            with os.fdopen(tmp_fd, "w") as f:
+                json.dump(final_results, f, indent=2)
+            os.replace(tmp_path, results_file)  # atomic on POSIX
+        except:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
         return final_results
 
@@ -909,11 +941,7 @@ class CMAOptimizer:
             config, train_dataset, val_dataset, asset_stats
         )
         metrics = result
-        fitness = (
-            metrics.get("combined_fitness", 0.0)
-            if config.get("target_mode") == "forward_return"
-            else metrics.get("main_correlation", 0.0)
-        )
+        fitness = score_metrics(metrics, config.get("target_mode"))
         evaluation = {
             "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "config_path": config_path,

@@ -96,8 +96,6 @@ class VariationalLayer(nn.Module):
         b_var = b_std.square()
         object.__setattr__(self, "_cached_w_std", w_std.detach())
         object.__setattr__(self, "_cached_b_std", b_std.detach())
-        object.__setattr__(self, "_cached_w_var", w_var.detach())
-        object.__setattr__(self, "_cached_b_var", b_var.detach())
         return w_var, b_var
 
     def kl_divergence(self):
@@ -123,7 +121,7 @@ class VariationalLayer(nn.Module):
         if param.grad is None:
             param.grad = grad.reshape_as(param)
         else:
-            param.grad.add_(grad)
+            param.grad.add_(grad.reshape_as(param))
 
     def _add_kl_grads(self, scale):
         """Add analytical KL gradients scaled by scale (= beta/dataset_size).
@@ -246,7 +244,7 @@ class BNN(nn.Module):
                 final_bias = self.bnn_layers[-1].bias_mu
                 final_bias.zero_()
                 if self.likelihood == "gaussian" and final_bias.numel() >= 2:
-                    final_bias[1].fill_(_inverse_softplus(1.0 - _VAR_FLOOR))
+                    final_bias[1].fill_(math.log(5.0))  # sigmoid(log(5)) = 5/6 → log_var = -10 + 12*(5/6) = 0 → σ² = 1.0
 
     def forward(self, x_features, sample=True):
         if x_features.shape[1:] != (self.window_size, self.num_features):
