@@ -141,12 +141,12 @@ class VariationalLayer(nn.Module):
             )
 
     def forward(self, x, sample=True):
+        if not sample:
+            return F.linear(x, self.weight_mu, self.bias_mu), self._zero_kl
+
         with torch.autocast(device_type=x.device.type, enabled=False):
             w_var, b_var = self._compute_var()
             mean = F.linear(x, self.weight_mu, self.bias_mu)
-            if not sample:
-                return mean.to(x.dtype), self._zero_kl
-
             activation_var = F.linear(x.square(), w_var, b_var)
             activation_std = torch.sqrt(activation_var + self._tiny)
             # Reuse pre-allocated noise buffer when possible

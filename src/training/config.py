@@ -9,8 +9,10 @@ def get_default_config():
         "hidden_size": 64,
         "patience": 20,
         "beta_warmup_epochs": 10,
-        "prior_std": 0.01,
-        "rho_init": -6.0,
+        "prior_std": 0.1,
+        "rho_init": -2.0,
+        "eval_interval": 5,
+        "num_threads": 1,
         "beta_schedule": "cosine",
         "min_epochs": 5,
         "likelihood": "mse",
@@ -159,6 +161,8 @@ def validate_config(config):
     config["hidden_size"] = int(config["hidden_size"])
     config["horizon"] = int(config["horizon"])
     config["rho_init"] = float(config.get("rho_init", -3.0))
+    config["eval_interval"] = int(config.get("eval_interval", 5))
+    config["num_threads"] = int(config.get("num_threads", 1))
     config["fee_bps"] = float(config.get("fee_bps", 0.0))
     config["trade_threshold"] = float(config.get("trade_threshold", 0.0))
     threshold_sweep = config.get("threshold_sweep", [])
@@ -172,6 +176,10 @@ def validate_config(config):
         raise ValueError("batch_size must be positive")
     if not -8.0 <= config["rho_init"] <= 2.0:
         raise ValueError("rho_init must be between -8 and 2")
+    if config["eval_interval"] <= 0:
+        raise ValueError("eval_interval must be positive")
+    if config["num_threads"] <= 0:
+        raise ValueError("num_threads must be positive")
     if not 0 < config["gamma"] <= 1:
         raise ValueError("gamma must be between 0 and 1 (inclusive)")
     if config["fee_bps"] < 0:

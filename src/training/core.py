@@ -1,7 +1,6 @@
 import torch
 import polars as pl
 
-torch.set_num_threads(2)
 import numpy as np
 from torch.utils.data import DataLoader, ConcatDataset
 
@@ -27,6 +26,10 @@ def _batch_train_step(
         outputs = model(x_price)
         main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
         total_loss = main_loss + beta * kl_div / dataset_size
+
+    # NaN guard: skip this batch instead of propagating bad gradients
+    if not torch.isfinite(total_loss):
+        return None
 
     if scaler is not None:
         scaler.scale(total_loss).backward()
@@ -320,68 +323,123 @@ def run_training(
     best_fitness = -float("inf")
     best_val_metrics = None
     best_train_loss = None
+    best_state_dict = None
     plateau_counter = 0
     import time
     start_time = time.time()
 
-    for epoch in range(config["epochs"]):
-        model.train()
+    # Single-threaded BLAS is faster on CPU for our small matrices (thread-pool
+    # sync overhead dominates compute). Save and restore around training so eval
+    # can use the default thread count.
+    saved_threads = torch.get_num_threads()
+    eval_interval = config.get("eval_interval", 5)
+    num_threads = config.get("num_threads", 1)
+    is_cpu = device == "cpu"
+    if is_cpu:
+        torch.set_num_threads(num_threads)
 
-        beta_warmup_epochs = config.get("beta_warmup_epochs", 10)
-        warmup_ratio = (
-            beta_warmup_epochs / config["epochs"] if config["epochs"] > 0 else 0.0
-        )
+    try:
+        for epoch in range(config["epochs"]):
+            model.train()
 
-        beta = beta_schedule(
-            epoch,
-            config["epochs"],
-            len(train_loader.dataset),
-            by="epoch",
-            schedule_type=config["beta_schedule"],
-            warmup_ratio=warmup_ratio,
-            max_beta=config.get("max_beta", 1.0),
-        )
-
-        epoch_train_losses = []
-        for x_price, target in train_loader:
-            x_price, target = x_price.to(device_obj), target.to(device_obj)
-            loss_tensor = _batch_train_step(
-                model,
-                optimizer,
-                x_price,
-                target,
-                len(train_loader.dataset),
-                beta,
-                scaler=scaler,
+            beta_warmup_epochs = config.get("beta_warmup_epochs", 10)
+            warmup_ratio = (
+                beta_warmup_epochs / config["epochs"] if config["epochs"] > 0 else 0.0
             )
-            epoch_train_losses.append(loss_tensor)
 
-        val_metrics = evaluate_model(model, val_loader, device, asset_stats, config)
+            beta = beta_schedule(
+                epoch,
+                config["epochs"],
+                len(train_loader.dataset),
+                by="epoch",
+                schedule_type=config["beta_schedule"],
+                warmup_ratio=warmup_ratio,
+                max_beta=config.get("max_beta", 1.0),
+            )
 
-        main_correlation = val_metrics["main_correlation"]
-        current_fitness = score_metrics(val_metrics, config.get("target_mode"))
+            epoch_train_losses = []
+            for x_price, target in train_loader:
+                x_price, target = x_price.to(device_obj), target.to(device_obj)
+                loss_tensor = _batch_train_step(
+                    model,
+                    optimizer,
+                    x_price,
+                    target,
+                    len(train_loader.dataset),
+                    beta,
+                    scaler=scaler,
+                )
+                if loss_tensor is None:
+                    # NaN/Inf loss; optimizer step was skipped
+                    continue
+                epoch_train_losses.append(loss_tensor)
 
-        avg_train_loss = torch.stack(epoch_train_losses).mean().item()
-        history["train_loss"].append(avg_train_loss)
-        history["val_loss"].append(val_metrics["val_loss"])
-        history["main_correlation"].append(main_correlation)
-        history["combined_fitness"].append(current_fitness)
-        history["beta_values"].append(beta)
-        history["learning_rates"].append(optimizer.param_groups[0]["lr"])
+            is_last_epoch = epoch == config["epochs"] - 1
+            should_eval = (epoch % eval_interval == 0) or is_last_epoch
 
-        scheduler.step(main_correlation)
+            if should_eval:
+                # Restore threads for evaluation
+                if is_cpu:
+                    torch.set_num_threads(saved_threads)
+                val_metrics = evaluate_model(
+                    model, val_loader, device, asset_stats, config
+                )
+                if is_cpu:
+                    torch.set_num_threads(num_threads)
+            else:
+                # Reuse last val_metrics; still need history entries
+                val_metrics = (
+                    val_metrics if "val_metrics" in locals() else None
+                )
 
-        if current_fitness > best_fitness:
-            best_fitness = current_fitness
-            best_val_metrics = val_metrics.copy()
-            best_train_loss = avg_train_loss
-            plateau_counter = 0
-        else:
-            plateau_counter += 1
+            main_correlation = (
+                val_metrics["main_correlation"] if val_metrics else 0.0
+            )
+            current_fitness = (
+                score_metrics(val_metrics, config.get("target_mode"))
+                if val_metrics
+                else best_fitness
+            )
 
-        patience = config.get("patience", 30)
-        if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
-            break
+            avg_train_loss = (
+                torch.stack(epoch_train_losses).mean().item()
+                if epoch_train_losses
+                else float("nan")
+            )
+            history["train_loss"].append(avg_train_loss)
+            history["val_loss"].append(
+                val_metrics["val_loss"] if val_metrics else float("nan")
+            )
+            history["main_correlation"].append(main_correlation)
+            history["combined_fitness"].append(current_fitness)
+            history["beta_values"].append(beta)
+            history["learning_rates"].append(optimizer.param_groups[0]["lr"])
+
+            if should_eval and val_metrics is not None:
+                scheduler.step(main_correlation)
+
+            if should_eval and val_metrics is not None and current_fitness > best_fitness:
+                best_fitness = current_fitness
+                best_val_metrics = val_metrics.copy()
+                best_train_loss = avg_train_loss
+                best_state_dict = {
+                    k: v.detach().clone() for k, v in model.state_dict().items()
+                }
+                plateau_counter = 0
+            elif should_eval:
+                plateau_counter += 1
+
+            patience = config.get("patience", 30)
+            if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
+                break
+    finally:
+        if is_cpu:
+            torch.set_num_threads(saved_threads)
+
+    # Restore best model found during training so downstream eval/inference
+    # uses the peak-fitness weights rather than the (possibly overfit) final ones.
+    if best_state_dict is not None:
+        model.load_state_dict(best_state_dict)
 
     final_val_metrics = best_val_metrics if best_val_metrics is not None else (
         val_metrics if "val_metrics" in locals() else {}
