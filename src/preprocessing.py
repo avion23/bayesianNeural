@@ -5,6 +5,8 @@ import os
 import polars as pl
 from typing import Optional, Tuple
 
+from src.features import compute_reversal_features
+
 
 def detect_gaps(timestamps, expected_interval_ms=60000, max_gap_multiplier=5):
     """Detect gaps in timestamp series. Returns boolean mask (True = gap before this row)."""
@@ -101,6 +103,18 @@ class BitcoinPreprocessor:
             returns[:, volume_col] = np.clip(vol_returns, p1, p99)
 
         return returns
+
+    def compute_enhanced_features(self, ohlcv_returns):
+        """Compute OHLCV log returns + reversal features.
+        
+        Args:
+            ohlcv_returns: (T, 5) array of OHLCV log returns
+        Returns:
+            (T, 17) array: 5 original + 12 reversal features
+        """
+        base_features = ohlcv_returns  # already (T, 5)
+        reversal_features = compute_reversal_features(ohlcv_returns)
+        return np.hstack([base_features, reversal_features])
 
     def _get_cache_key(self, returns: np.ndarray, window_size):
         returns_view = np.ascontiguousarray(returns)
