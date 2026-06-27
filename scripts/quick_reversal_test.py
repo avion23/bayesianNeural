@@ -12,7 +12,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.training.config import PRESETS, validate_config
+from src.training.config import PRESETS, get_preset_config, validate_config
 
 
 def main():
@@ -21,7 +21,7 @@ def main():
     print("=" * 60)
 
     # Use the simplest config
-    config = dict(PRESETS.get("reversal_1m", {}))
+    config = get_preset_config("reversal_1m")
     config["horizon"] = 3
     config["epochs"] = 5
     config["data_limit"] = 50000  # small subset

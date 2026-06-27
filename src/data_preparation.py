@@ -120,7 +120,12 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         if ts is not None:
             from .preprocessing import detect_gaps
             if hasattr(ts, 'astype'):
-                ts_ms = ts.astype(np.int64) if ts.dtype.kind != 'i' else ts
+                if ts.dtype.kind == 'i':
+                    ts_ms = ts
+                elif ts.dtype.kind in ('U', 'S', 'O'):  # string or object timestamps
+                    ts_ms = ts.astype('datetime64[ms]').astype(np.int64)
+                else:
+                    ts_ms = ts.astype(np.int64)
                 gap_mask = detect_gaps(ts_ms)
                 n_gaps = int(gap_mask.sum())
                 if n_gaps > 0:
