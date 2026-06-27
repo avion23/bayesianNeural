@@ -11,6 +11,15 @@ from .general import (
     compute_threshold_sweep,
     expected_calibration_error,
 )
+from .losses import (
+    _finite_inputs,
+    _weighted_mean,
+    qlike_loss_fast,
+    qlike_loss,
+    mse_loss,
+    log_mse_loss,
+    beta_nll_loss,
+)
 
 __all__ = [
     "set_seed",
@@ -24,4 +33,11 @@ __all__ = [
     "compute_metrics",
     "compute_threshold_sweep",
     "expected_calibration_error",
+    "_finite_inputs",
+    "_weighted_mean",
+    "qlike_loss_fast",
+    "qlike_loss",
+    "mse_loss",
+    "log_mse_loss",
+    "beta_nll_loss",
 ]

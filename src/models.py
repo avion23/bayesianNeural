@@ -12,6 +12,15 @@ _LOG_SIGMA_MIN: Final = -10.0
 _LOG_SIGMA_MAX: Final = 2.0
 _LOG_SIGMA_RANGE: Final = _LOG_SIGMA_MAX - _LOG_SIGMA_MIN
 
+_ACTIVATIONS = {
+    "leaky_relu": lambda: nn.LeakyReLU(0.01),
+    "gelu": nn.GELU,
+    "silu": nn.SiLU,
+    "relu": nn.ReLU,
+    "tanh": nn.Tanh,
+    "npn": lambda: NPNActivation(1.0, 2.0, 1.0),
+}
+
 
 def _raw_variance_to_log_var(raw_var):
     """Monotone bounded mapping: log_sigma = MIN + RANGE * sigmoid(h)."""
@@ -223,12 +232,11 @@ class BNN(nn.Module):
         self.likelihood = likelihood
         self.dataset_size = float(dataset_size)
         self.activation_name = activation
-        if activation == "npn":
-            self.activation = NPNActivation()
-        elif activation == "leaky_relu":
-            self.activation = nn.LeakyReLU(0.01)
-        else:
-            raise ValueError("activation must be 'leaky_relu' or 'npn'")
+        if activation not in _ACTIVATIONS:
+            raise ValueError(
+                f"activation must be one of {list(_ACTIVATIONS)}, got '{activation}'"
+            )
+        self.activation = _ACTIVATIONS[activation]()
         in_dim = window_size * num_features
         layers = []
         for out_dim in bnn_sizes:
