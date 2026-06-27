@@ -418,3 +418,69 @@ def compute_metrics(
     }
 
     return result
+
+
+def compute_reversal_metrics(predictions, targets, current_returns, confidence_threshold=0.5):
+    """Compute metrics for reversal/direction classification tasks.
+    
+    Args:
+        predictions: model output (continuous, threshold at 0.5 for binary)
+        targets: ground truth (0/1, or -1 for skip)
+        current_returns: the current bar's return (for conditioning)
+        confidence_threshold: decision threshold on model output
+    Returns:
+        dict of metrics
+    """
+    # Filter out skip targets
+    valid = targets >= 0
+    if valid.sum() == 0:
+        return {"error": "no valid samples"}
+    
+    preds_valid = predictions[valid]
+    targets_valid = targets[valid]
+    current_valid = current_returns[valid]
+    
+    # Binary predictions via threshold
+    binary_preds = (preds_valid > confidence_threshold).astype(float)
+    
+    # Overall hit rate
+    hit_rate = (binary_preds == targets_valid).mean()
+    
+    # Base rate
+    base_rate = targets_valid.mean()
+    
+    # Conditioned hit rates by move magnitude
+    sigma = np.std(current_valid)
+    metrics = {
+        "hit_rate": float(hit_rate),
+        "base_rate": float(base_rate),
+        "n_samples": int(valid.sum()),
+        "lift": float(hit_rate - base_rate),
+    }
+    
+    for label, low, high in [
+        ("small", 0, 1.0),
+        ("medium", 1.0, 2.0),
+        ("large", 2.0, 3.0),
+        ("extreme", 3.0, float("inf")),
+    ]:
+        mask = (np.abs(current_valid) >= low * sigma) & (np.abs(current_valid) < high * sigma)
+        if mask.sum() > 10:
+            metrics[f"hit_rate_{label}"] = float((binary_preds[mask] == targets_valid[mask]).mean())
+            metrics[f"n_{label}"] = int(mask.sum())
+    
+    # Profit factor for a simple reversal strategy
+    # If prediction says reversal: bet against current move
+    positions = np.zeros(len(preds_valid))
+    positions[binary_preds == 1] = np.where(current_valid[binary_preds == 1] > 0, -1, 1)
+    
+    strategy_returns = positions * current_valid  # returns from next bar
+    if strategy_returns.std() > 0:
+        gross = strategy_returns.sum()
+        wins = strategy_returns[strategy_returns > 0].sum()
+        losses = abs(strategy_returns[strategy_returns < 0].sum())
+        metrics["profit_factor"] = float(wins / (losses + 1e-10))
+        metrics["total_return"] = float(gross)
+        metrics["n_trades"] = int((positions != 0).sum())
+    
+    return metrics

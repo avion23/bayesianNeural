@@ -126,6 +126,59 @@ def get_preset_config(preset):
             "epochs": 80,
             "patience": 25,
         },
+        "reversal_1m": {
+            "epochs": 50,
+            "hidden_size": 96,
+            "batch_size": 256,
+            "learning_rate": 0.003,
+            "gamma": 1.0,
+            "horizon": 1,
+            "window_size": 60,
+            "patience": 15,
+            "likelihood": "mse",
+            "target_mode": "direction",
+            "beta_warmup_epochs": 3,
+        },
+        "reversal_5m": {
+            "epochs": 50,
+            "hidden_size": 96,
+            "batch_size": 256,
+            "learning_rate": 0.003,
+            "gamma": 1.0,
+            "horizon": 5,
+            "window_size": 60,
+            "patience": 15,
+            "likelihood": "mse",
+            "target_mode": "reversal",
+            "beta_warmup_epochs": 3,
+        },
+        "reversal_15m": {
+            "epochs": 50,
+            "hidden_size": 96,
+            "batch_size": 256,
+            "learning_rate": 0.003,
+            "gamma": 1.0,
+            "horizon": 15,
+            "window_size": 60,
+            "patience": 15,
+            "likelihood": "mse",
+            "target_mode": "reversal",
+            "beta_warmup_epochs": 3,
+        },
+        "reversal_with_features": {
+            "epochs": 80,
+            "hidden_size": 128,
+            "batch_size": 256,
+            "learning_rate": 0.002,
+            "gamma": 1.0,
+            "horizon": 5,
+            "window_size": 60,
+            "patience": 20,
+            "likelihood": "mse",
+            "target_mode": "reversal",
+            "num_features": 17,
+            "beta_warmup_epochs": 3,
+        },
     }
 
     if preset not in presets:
@@ -159,8 +212,8 @@ def validate_config(config):
     if config["activation"] not in {"leaky_relu", "npn"}:
         raise ValueError("activation must be 'leaky_relu' or 'npn'")
     config["target_mode"] = config.get("target_mode", "delayed_reward")
-    if config["target_mode"] not in {"delayed_reward", "forward_return"}:
-        raise ValueError("target_mode must be 'delayed_reward' or 'forward_return'")
+    if config["target_mode"] not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal"}:
+        raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', or 'magnitude_reversal'")
     config["target_price_col"] = config.get("target_price_col", "close")
     if config["target_price_col"] not in {"open", "high", "low", "close"}:
         raise ValueError("target_price_col must be one of: open, high, low, close")

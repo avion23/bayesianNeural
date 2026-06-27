@@ -8,6 +8,7 @@ from .general import (
     sample_predictions,
     validate_data_schema,
     compute_metrics,
+    compute_reversal_metrics,
     compute_threshold_sweep,
     expected_calibration_error,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "sample_predictions",
     "validate_data_schema",
     "compute_metrics",
+    "compute_reversal_metrics",
     "compute_threshold_sweep",
     "expected_calibration_error",
     "_finite_inputs",

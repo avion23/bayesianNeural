@@ -4,7 +4,7 @@ import torch
 from .preprocessing import BitcoinPreprocessor, MultiTimeframePreprocessor
 
 
-def create_windows_from_features(features: np.ndarray, targets: np.ndarray, window_size: int, stride: int):
+def create_windows_from_features(features: np.ndarray, targets: np.ndarray, window_size: int, stride: int, mask: np.ndarray = None):
     if len(features) < window_size or len(targets) < 1:
         return np.zeros((0, window_size, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 
@@ -31,6 +31,11 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
 
     target_indices = start_indices
     windowed_targets = targets[target_indices].astype(np.float32)
+
+    if mask is not None:
+        valid = mask[target_indices]
+        windowed_features = windowed_features[valid]
+        windowed_targets = windowed_targets[valid]
 
     return windowed_features, windowed_targets
 
@@ -178,11 +183,27 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
 
         if len(train_x) > 0:
             if use_multiframe or use_multibranch:
+                # Filter skip/masked targets for new target modes
+                target_mode = config.get("target_mode", "delayed_reward")
+                if target_mode == "reversal" and hasattr(preprocessor, '_skip_mask'):
+                    valid = ~preprocessor._skip_mask
+                    train_x = train_x[valid]
+                    train_y = train_y[valid]
+                elif target_mode == "magnitude_reversal" and hasattr(preprocessor, '_magnitude_mask'):
+                    valid = preprocessor._magnitude_mask
+                    train_x = train_x[valid]
+                    train_y = train_y[valid]
                 all_train_x.append(train_x)
                 all_train_y.append(train_y)
             else:
+                target_mode = config.get("target_mode", "delayed_reward")
+                train_mask = None
+                if target_mode == "reversal" and hasattr(preprocessor, '_skip_mask'):
+                    train_mask = preprocessor._skip_mask
+                elif target_mode == "magnitude_reversal" and hasattr(preprocessor, '_magnitude_mask'):
+                    train_mask = preprocessor._magnitude_mask
                 train_windows_x, train_windows_y = create_windows_from_features(
-                    train_x, train_y, config["window_size"], stride=8
+                    train_x, train_y, config["window_size"], stride=8, mask=train_mask
                 )
                 if len(train_windows_x) > 0:
                     all_train_win_x.append(train_windows_x)

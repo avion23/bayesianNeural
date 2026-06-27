@@ -13,6 +13,7 @@ from ..utils import (
     compute_loss,
     compute_metrics,
     compute_threshold_sweep,
+    compute_reversal_metrics,
 )
 
 from .config import validate_config
@@ -136,6 +137,22 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         fee_bps=config.get("fee_bps", 0.0),
         trade_threshold=config.get("trade_threshold", 0.0),
     )
+    target_mode = config.get("target_mode", "delayed_reward")
+    if target_mode in ("direction", "reversal"):
+        preds_np = predictions_main.cpu().numpy()
+        targets_np = actuals_main.cpu().numpy()
+        if target_mode == "reversal":
+            valid = targets_np >= 0
+            preds_np = preds_np[valid]
+            targets_np = targets_np[valid]
+        if len(targets_np) > 0:
+            binary_preds = (preds_np > 0.5).astype(float)
+            hit_rate = float((binary_preds == targets_np).mean())
+            base_rate = float(targets_np.mean())
+            val_metrics_dict["hit_rate"] = hit_rate
+            val_metrics_dict["base_rate"] = base_rate
+            val_metrics_dict["lift"] = hit_rate - base_rate
+            val_metrics_dict["n_class_samples"] = len(targets_np)
     threshold_sweep = config.get("threshold_sweep", None)
     if threshold_sweep is None:
         threshold_sweep = [
@@ -191,6 +208,10 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         ),
         "active_trade_count": val_metrics_dict.get("active_trade_count", 0),
         "threshold_sweep": val_metrics_dict.get("threshold_sweep", []),
+        "hit_rate": val_metrics_dict.get("hit_rate", None),
+        "base_rate": val_metrics_dict.get("base_rate", None),
+        "lift": val_metrics_dict.get("lift", None),
+        "n_class_samples": val_metrics_dict.get("n_class_samples", None),
     }
 
 
@@ -210,6 +231,14 @@ def score_metrics(metrics, target_mode="delayed_reward"):
         if net_return > 0.0:
             return net_return * coverage_penalty * direction_quality
         return net_return
+    
+    if target_mode in ("direction", "reversal"):
+        hit_rate = metrics.get("hit_rate", 0.5)
+        coverage = metrics.get("trade_coverage", 0.0)
+        min_coverage = 0.05
+        coverage_penalty = min(1.0, coverage / min_coverage) if min_coverage > 0 else 1.0
+        # Reward hit rate above random (0.5), penalized by coverage
+        return (hit_rate - 0.5) * coverage_penalty
     
     # delayed_reward: correlation-based but with coverage floor
     corr = metrics.get("main_correlation", 0.0)
@@ -505,6 +534,10 @@ def run_training(
         "active_directional_accuracy": final_val_metrics.get("active_directional_accuracy", 0.0),
         "active_trade_count": final_val_metrics.get("active_trade_count", 0),
         "threshold_sweep": final_val_metrics.get("threshold_sweep", []),
+        "hit_rate": final_val_metrics.get("hit_rate"),
+        "base_rate": final_val_metrics.get("base_rate"),
+        "lift": final_val_metrics.get("lift"),
+        "n_class_samples": final_val_metrics.get("n_class_samples"),
     }
 
     result = {

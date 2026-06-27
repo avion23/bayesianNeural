@@ -48,8 +48,8 @@ class BitcoinPreprocessor:
         self.target_price_col = target_price_col
         self.input_stats = None
         self.target_stats = None
-        if target_mode not in {"delayed_reward", "forward_return"}:
-            raise ValueError("target_mode must be 'delayed_reward' or 'forward_return'")
+        if target_mode not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal"}:
+            raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', or 'magnitude_reversal'")
         if target_price_col not in PRICE_COLUMN_TO_INDEX:
             raise ValueError(
                 "target_price_col must be one of "
@@ -173,9 +173,103 @@ class BitcoinPreprocessor:
         )
         return future_returns_matrix.sum(axis=1).astype(np.float32)
 
+    def compute_direction_targets(self, close_returns, window_size):
+        """Binary classification: 1 if next-bar return > 0, else 0.
+        
+        Args:
+            close_returns: 1D array of close-to-close log returns
+            window_size: input window size (for alignment)
+        Returns:
+            1D float32 array of binary targets, aligned with windows
+        """
+        n = len(close_returns) - window_size - 1
+        if n <= 0:
+            return np.array([], dtype=np.float32)
+        future_returns = close_returns[window_size:window_size + n]
+        return (future_returns > 0).astype(np.float32)
+
+
+    def compute_reversal_targets(self, close_returns, window_size, horizon=5):
+        """Binary classification: 1 if price reverses direction within next `horizon` bars.
+        
+        Reversal = sign of cumulative future return opposes sign of current bar's return.
+        Bars with near-zero current return (|r| < 1e-10) are marked with target=-1 (skip).
+        
+        Args:
+            close_returns: 1D array of close-to-close log returns
+            window_size: input window size
+            horizon: how many future bars to check for reversal
+        Returns:
+            1D float32 array: 0/1 for reversal, -1 for skip
+        """
+        n = len(close_returns) - window_size - horizon
+        if n <= 0:
+            return np.array([], dtype=np.float32)
+        
+        current_returns = close_returns[window_size - 1 : window_size - 1 + n]
+        
+        # Build future cumulative returns using stride tricks
+        future_starts = np.arange(window_size, window_size + n)
+        future_matrix = np.lib.stride_tricks.as_strided(
+            close_returns,
+            shape=(n, horizon),
+            strides=(close_returns.strides[0], close_returns.strides[0]),
+        )
+        future_cumulative = future_matrix.sum(axis=1)
+        
+        # Reversal: sign mismatch
+        reversal = (np.sign(current_returns) * np.sign(future_cumulative) < 0).astype(np.float32)
+        
+        # Mask near-zero current moves
+        tiny_mask = np.abs(current_returns) < 1e-10
+        reversal[tiny_mask] = -1.0
+        
+        return reversal
+
+
+    def compute_magnitude_reversal_targets(self, close_returns, window_size, horizon=5, move_threshold_sigma=1.0):
+        """Predict reversal magnitude conditional on large moves.
+        
+        For each bar where |current_return| > threshold:
+            target = -current_return (expected reversal magnitude)
+        For bars below threshold:
+            target = 0, mask = False
+        
+        Args:
+            close_returns: 1D array of close-to-close log returns
+            window_size: input window size
+            horizon: future bars
+            move_threshold_sigma: threshold in units of return std
+        Returns:
+            (targets, mask) both 1D float32
+        """
+        n = len(close_returns) - window_size - horizon
+        if n <= 0:
+            return np.array([], dtype=np.float32), np.array([], dtype=bool)
+        
+        current_returns = close_returns[window_size - 1 : window_size - 1 + n]
+        
+        sigma = np.std(current_returns)
+        threshold = move_threshold_sigma * sigma
+        
+        targets = -current_returns  # reversal magnitude
+        mask = np.abs(current_returns) > threshold
+        
+        return targets.astype(np.float32), mask
+
     def compute_targets(self, returns: np.ndarray, window_size):
         if self.target_mode == "forward_return":
             return self.compute_forward_returns(returns, window_size)
+        elif self.target_mode == "direction":
+            return self.compute_direction_targets(returns, window_size)
+        elif self.target_mode == "reversal":
+            targets = self.compute_reversal_targets(returns, window_size, self.horizon)
+            self._skip_mask = (targets == -1.0)
+            return targets
+        elif self.target_mode == "magnitude_reversal":
+            targets, mask = self.compute_magnitude_reversal_targets(returns, window_size, self.horizon)
+            self._magnitude_mask = mask
+            return targets
         return self.compute_delayed_rewards(returns, window_size)
 
     def fit_normalization_stats(
@@ -194,8 +288,8 @@ class BitcoinPreprocessor:
 
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
-        t_med = 0.0 if self.target_mode == "forward_return" else np.median(targets)
-        t_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal") else np.median(targets)
+        t_iqr = 1.0 if self.target_mode in ("direction", "reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
 
         self.input_stats = (med, iqr)
         self.target_stats = (t_med, t_iqr)
@@ -282,8 +376,8 @@ class BitcoinPreprocessor:
             targets = self.compute_targets(returns, window_size)
             price_median = np.median(returns)
             price_iqr = np.percentile(returns, 75) - np.percentile(returns, 25) + 1e-8
-            target_median = 0.0 if self.target_mode == "forward_return" else np.median(targets)
-            target_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+            target_median = 0.0 if self.target_mode in ("forward_return", "direction", "reversal") else np.median(targets)
+            target_iqr = 1.0 if self.target_mode in ("direction", "reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
             self.input_stats = (price_median, price_iqr)
             self.target_stats = (target_median, target_iqr)
 
@@ -498,8 +592,8 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         combined_iqr[ohlcv_indices] = ohlcv_iqr
         combined_iqr[rsi_indices] = rsi_iqr
 
-        t_med = 0.0 if self.target_mode == "forward_return" else np.median(targets)
-        t_iqr = np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal") else np.median(targets)
+        t_iqr = 1.0 if self.target_mode in ("direction", "reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
 
         self.input_stats = (combined_med, combined_iqr)
         self.target_stats = (t_med, t_iqr)
