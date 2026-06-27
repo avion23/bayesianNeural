@@ -55,7 +55,7 @@ def npn_moments(mu, var, r=1.0, q=2.0, tau=1.0):
 
 
 class VariationalLayer(nn.Module):
-    _DEFAULT_NOISE_BUF_ROWS = 1024
+    _DEFAULT_NOISE_BUF_ROWS = 4096
 
     def __init__(self, in_features, out_features, prior_std=1.0, rho_init=-3.0):
         super().__init__()
@@ -67,6 +67,9 @@ class VariationalLayer(nn.Module):
             "prior_log_var",
             torch.tensor(2.0 * math.log(prior_std), dtype=torch.float32),
         )
+        self.register_buffer(
+            "_inv_prior_var", torch.exp(-self.prior_log_var), persistent=False,
+        )
         self.rho_init = rho_init
         self._tiny = torch.finfo(torch.float32).tiny
         # Pre-allocated noise buffer to avoid allocation per forward pass
@@ -75,6 +78,9 @@ class VariationalLayer(nn.Module):
             torch.empty(self._DEFAULT_NOISE_BUF_ROWS, out_features),
             persistent=False,
         )
+        self._noise_prefilled = False
+        # Cached dummy KL returned by forward; registered so it follows .to(device/dtype).
+        self.register_buffer("_zero_kl", torch.tensor(0.0, dtype=torch.float32), persistent=False)
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -86,9 +92,9 @@ class VariationalLayer(nn.Module):
     def _compute_var(self):
         """Compute posterior variance from rho (softplus + square).
 
-        Caches std/var for reuse in _add_kl_grads. Uses object.__setattr__
-        for the non-Parameter cache tensors to bypass nn.Module.__setattr__
-        isinstance checks.
+        Caches std/var for reuse in add_kl_grads_single / kl_from_cached.
+        Uses object.__setattr__ for the non-Parameter cache tensors to bypass
+        nn.Module.__setattr__ isinstance checks.
         """
         w_std = F.softplus(self.weight_rho) + self._tiny
         b_std = F.softplus(self.bias_rho) + self._tiny
@@ -96,7 +102,27 @@ class VariationalLayer(nn.Module):
         b_var = b_std.square()
         object.__setattr__(self, "_cached_w_std", w_std.detach())
         object.__setattr__(self, "_cached_b_std", b_std.detach())
+        object.__setattr__(self, "_cached_w_var", w_var.detach())
+        object.__setattr__(self, "_cached_b_var", b_var.detach())
         return w_var, b_var
+
+    def kl_from_cached(self):
+        """KL using cached var from last _compute_var() call (no recomputation)."""
+        prior_log_var = self.prior_log_var
+        inv_pv = torch.exp(-prior_log_var)
+        w_var = self._cached_w_var
+        b_var = self._cached_b_var
+        mu_sq_w = self.weight_mu.square()
+        mu_sq_b = self.bias_mu.square()
+        kl_w = 0.5 * (
+            prior_log_var - torch.log(w_var)
+            + (w_var + mu_sq_w) * inv_pv - 1.0
+        )
+        kl_b = 0.5 * (
+            prior_log_var - torch.log(b_var)
+            + (b_var + mu_sq_b) * inv_pv - 1.0
+        )
+        return kl_w.sum() + kl_b.sum()
 
     def kl_divergence(self):
         """Analytical KL(q||p). Standalone version for eval/external callers."""
@@ -123,7 +149,7 @@ class VariationalLayer(nn.Module):
         else:
             param.grad.add_(grad.reshape_as(param))
 
-    def _add_kl_grads(self, scale):
+    def add_kl_grads_single(self, scale):
         """Add analytical KL gradients scaled by scale (= beta/dataset_size).
 
         Reuses cached std/var from _compute_var().
@@ -147,31 +173,51 @@ class VariationalLayer(nn.Module):
                 (inv_pv * b_std - b_std.reciprocal()) * b_sig * scale,
             )
 
-    def forward(self, x, sample=True):
+    def prefill_noise(self, max_batch_size: int) -> None:
+        out_features = self.weight_mu.shape[0]
+        if (
+            self._noise_buf.size(0) < max_batch_size
+            or self._noise_buf.size(1) != out_features
+        ):
+            self._noise_buf = torch.empty(
+                max_batch_size, out_features, device=self.weight_mu.device,
+            )
+        self._noise_buf[:max_batch_size].normal_()
+        self._noise_prefilled = True
+
+    def reset_noise_prefill(self) -> None:
+        self._noise_prefilled = False
+
+    def forward(self, x, sample=True, return_kl_grad=True):
         with torch.autocast(device_type=x.device.type, enabled=False):
             w_var, b_var = self._compute_var()
             mean = F.linear(x, self.weight_mu, self.bias_mu)
 
-            # Always compute analytical KL (doesn't depend on sample)
-            prior_log_var = self.prior_log_var
-            inv_pv = torch.exp(-prior_log_var)
-            kl_w = 0.5 * (prior_log_var - torch.log(w_var) + (w_var + self.weight_mu.square()) * inv_pv - 1.0)
-            kl_b = 0.5 * (prior_log_var - torch.log(b_var) + (b_var + self.bias_mu.square()) * inv_pv - 1.0)
-            kl = kl_w.sum() + kl_b.sum()
-
             if not sample:
-                return mean.to(x.dtype), kl
+                return mean.to(x.dtype), self._zero_kl
 
             activation_var = F.linear(x.square(), w_var, b_var)
             activation_std = torch.sqrt(activation_var + self._tiny)
             # Reuse pre-allocated noise buffer when possible
             bs = mean.size(0)
-            if bs <= self._noise_buf.size(0):
+            if self._noise_prefilled and bs <= self._noise_buf.size(0):
+                noise = self._noise_buf[:bs]
+            elif bs <= self._noise_buf.size(0):
                 noise = self._noise_buf[:bs, :].normal_()
             else:
                 noise = torch.randn_like(mean)
             out = mean + activation_std * noise
-            return out.to(x.dtype), kl
+
+            if not return_kl_grad:
+                return out.to(x.dtype), self._zero_kl
+
+            # Inline KL(q||p) with gradients flowing through mu, rho
+            inv_pv = self._inv_prior_var
+            mu_sq_w = self.weight_mu.square()
+            mu_sq_b = self.bias_mu.square()
+            kl_w = 0.5 * (self.prior_log_var - torch.log(w_var) + (w_var + mu_sq_w) * inv_pv - 1.0)
+            kl_b = 0.5 * (self.prior_log_var - torch.log(b_var) + (b_var + mu_sq_b) * inv_pv - 1.0)
+            return out.to(x.dtype), kl_w.sum() + kl_b.sum()
 
     def forward_probabilistic(self, input_mean, input_var):
         """Propagate independent Gaussian mean/variance through the linear layer."""
@@ -188,11 +234,6 @@ class VariationalLayer(nn.Module):
             + F.linear(m.square(), w_var)
         )
         return out_mean, out_var.clamp(min=0.0)
-
-
-def _supports_foreach(device: torch.device) -> bool:
-    """torch._foreach_* ops don't work on MPS."""
-    return device.type != "mps"
 
 
 class BNN(nn.Module):
@@ -246,13 +287,13 @@ class BNN(nn.Module):
                 if self.likelihood == "gaussian" and final_bias.numel() >= 2:
                     final_bias[1].fill_(math.log(5.0))  # sigmoid(log(5)) = 5/6 → log_var = -10 + 12*(5/6) = 0 → σ² = 1.0
 
-    def forward(self, x_features, sample=True):
+    def forward(self, x_features, sample=True, return_kl_grad=True):
         if x_features.shape[1:] != (self.window_size, self.num_features):
             raise ValueError(f"Expected shape (_, {self.window_size}, {self.num_features})")
         h = x_features.flatten(1)
         total_kl = 0.0
         for i, layer in enumerate(self.bnn_layers):
-            h, kl = layer(h, sample)
+            h, kl = layer(h, sample, return_kl_grad=return_kl_grad)
             total_kl = total_kl + kl
             if i < len(self.bnn_layers) - 1:
                 h = self.activation(h)
@@ -326,65 +367,13 @@ class BNN(nn.Module):
         return sum(layer.kl_divergence() for layer in self.bnn_layers)
 
     def add_kl_grads(self, scale):
-        """Vectorized analytical KL gradient injection across all BNN layers.
+        """Inject analytical KL-divergence gradients into all BNN layer parameters.
 
-        Uses torch._foreach_* ops on CUDA/CPU for fused batched operations.
-        Falls back to per-layer loop on MPS where _foreach is unsupported.
+        Delegates to src.utils.kl.add_kl_grads. Returns total KL divergence
+        (scalar tensor) for stats tracking.
         """
-        layers = self.bnn_layers
-        n = len(layers)
-        if n == 0:
-            return
-
-        device = layers[0].weight_mu.device
-        if not _supports_foreach(device):
-            for layer in layers:
-                layer._add_kl_grads(scale)
-            return
-
-        # Gather per-layer params and cached stds
-        weight_mus = [l.weight_mu for l in layers]
-        bias_mus = [l.bias_mu for l in layers]
-        weight_rhos = [l.weight_rho for l in layers]
-        bias_rhos = [l.bias_rho for l in layers]
-        w_stds = [l._cached_w_std for l in layers]
-        b_stds = [l._cached_b_std for l in layers]
-        inv_pvs = [torch.exp(-l.prior_log_var) for l in layers]
-
-        # mu grads: w_mu * inv_pv * scale, b_mu * inv_pv * scale
-        inv_pv_scales = torch._foreach_mul(inv_pvs, scale)
-        mu_w_grads = torch._foreach_mul(weight_mus, inv_pv_scales)
-        mu_b_grads = torch._foreach_mul(bias_mus, inv_pv_scales)
-
-        # rho grads: (inv_pv * std - 1/std) * sigmoid(rho) * scale
-        inv_pv_w_stds = torch._foreach_mul(w_stds, inv_pvs)
-        recip_w_stds = torch._foreach_reciprocal(w_stds)
-        diff_w = torch._foreach_sub(inv_pv_w_stds, recip_w_stds)
-        w_sigs = torch._foreach_sigmoid(weight_rhos)
-        rho_w_grads = torch._foreach_mul(diff_w, w_sigs)
-        rho_w_grads = torch._foreach_mul(rho_w_grads, scale)
-
-        inv_pv_b_stds = torch._foreach_mul(b_stds, inv_pvs)
-        recip_b_stds = torch._foreach_reciprocal(b_stds)
-        diff_b = torch._foreach_sub(inv_pv_b_stds, recip_b_stds)
-        b_sigs = torch._foreach_sigmoid(bias_rhos)
-        rho_b_grads = torch._foreach_mul(diff_b, b_sigs)
-        rho_b_grads = torch._foreach_mul(rho_b_grads, scale)
-
-        def _ensure(p):
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-            return p.grad
-
-        w_mu_grads = [_ensure(p) for p in weight_mus]
-        b_mu_grads = [_ensure(p) for p in bias_mus]
-        w_rho_grads = [_ensure(p) for p in weight_rhos]
-        b_rho_grads = [_ensure(p) for p in bias_rhos]
-
-        torch._foreach_add_(w_mu_grads, mu_w_grads)
-        torch._foreach_add_(b_mu_grads, mu_b_grads)
-        torch._foreach_add_(w_rho_grads, rho_w_grads)
-        torch._foreach_add_(b_rho_grads, rho_b_grads)
+        from src.utils.kl import add_kl_grads as _add_kl_grads
+        return _add_kl_grads(self.bnn_layers, scale)
 
     def posterior_width_diagnostics(self):
         """Return average posterior std across all layers for diagnostics."""
@@ -477,52 +466,18 @@ class MultiBranchBNN(nn.Module):
                 m.reset_parameters()
 
     def add_kl_grads(self, scale):
-        """Vectorized KL gradient injection (same approach as BNN)."""
+        """Inject analytical KL-divergence gradients into all layers.
+
+        Delegates to src.utils.kl.add_kl_grads. Returns total KL divergence
+        (scalar tensor) for stats tracking.
+        """
+        from src.utils.kl import add_kl_grads as _add_kl_grads
         all_layers = []
         for layers in self.encoders.values():
             all_layers.extend(layers)
         all_layers.extend(self.fusion_layers)
         all_layers.extend(self.head_layers)
-
-        device = all_layers[0].weight_mu.device
-        if not _supports_foreach(device):
-            for layer in all_layers:
-                layer._add_kl_grads(scale)
-            return
-
-        weight_mus = [l.weight_mu for l in all_layers]
-        bias_mus = [l.bias_mu for l in all_layers]
-        weight_rhos = [l.weight_rho for l in all_layers]
-        bias_rhos = [l.bias_rho for l in all_layers]
-        w_stds = [l._cached_w_std for l in all_layers]
-        b_stds = [l._cached_b_std for l in all_layers]
-        inv_pvs = [torch.exp(-l.prior_log_var) for l in all_layers]
-
-        inv_pv_scales = torch._foreach_mul(inv_pvs, scale)
-        mu_w_grads = torch._foreach_mul(weight_mus, inv_pv_scales)
-        mu_b_grads = torch._foreach_mul(bias_mus, inv_pv_scales)
-
-        inv_pv_w_stds = torch._foreach_mul(w_stds, inv_pvs)
-        recip_w_stds = torch._foreach_reciprocal(w_stds)
-        diff_w = torch._foreach_sub(inv_pv_w_stds, recip_w_stds)
-        w_sigs = torch._foreach_sigmoid(weight_rhos)
-        rho_w_grads = torch._foreach_mul(torch._foreach_mul(diff_w, w_sigs), scale)
-
-        inv_pv_b_stds = torch._foreach_mul(b_stds, inv_pvs)
-        recip_b_stds = torch._foreach_reciprocal(b_stds)
-        diff_b = torch._foreach_sub(inv_pv_b_stds, recip_b_stds)
-        b_sigs = torch._foreach_sigmoid(bias_rhos)
-        rho_b_grads = torch._foreach_mul(torch._foreach_mul(diff_b, b_sigs), scale)
-
-        def _ensure(p):
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-            return p.grad
-
-        torch._foreach_add_([_ensure(p) for p in weight_mus], mu_w_grads)
-        torch._foreach_add_([_ensure(p) for p in bias_mus], mu_b_grads)
-        torch._foreach_add_([_ensure(p) for p in weight_rhos], rho_w_grads)
-        torch._foreach_add_([_ensure(p) for p in bias_rhos], rho_b_grads)
+        return _add_kl_grads(nn.ModuleList(all_layers), scale)
 
     def posterior_width_diagnostics(self):
         """Return average posterior std across all layers."""
