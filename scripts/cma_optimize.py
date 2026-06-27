@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 CMA-ES optimization for BNN hyperparameters.
-Walk-forward CV, rejection gates, fold variance penalty.
+Walk-forward CV, rejection gates, fold variance penalty, coverage penalty,
+multiprocessing, resume, held-out test split, uncertainty quality.
 """
 
 import os
@@ -17,7 +18,12 @@ import sys
 import time
 import json
 import math
+import pickle
+import tempfile
+import hashlib
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+
 import cma
 import numpy as np
 import torch
@@ -41,6 +47,755 @@ FITNESS_WORST = -10.0
 
 CMA_FAILURE_PENALTY = 1e30
 
+# Coverage penalty in fitness (deviation from Gaussian expectation)
+COVERAGE_TARGET_1SIGMA = 0.6827  # erf(1/sqrt(2))
+COVERAGE_TARGET_2SIGMA = 0.9545  # erf(2/sqrt(2))
+COVERAGE_PENALTY_1SIGMA = 0.5
+COVERAGE_PENALTY_2SIGMA = 0.25
+
+# ---------------------------------------------------------------------------
+# Module-level multiprocessing state
+# ---------------------------------------------------------------------------
+_WORKER_PRELOADED_DATA = None
+_WORKER_N_FOLDS = None
+
+
+def _set_worker_preloaded_data(data, n_folds):
+    global _WORKER_PRELOADED_DATA, _WORKER_N_FOLDS
+    _WORKER_PRELOADED_DATA = data
+    _WORKER_N_FOLDS = n_folds
+
+
+def _get_worker_preloaded_data():
+    return _WORKER_PRELOADED_DATA, _WORKER_N_FOLDS
+
+
+def _worker_init(preloaded_data, n_folds):
+    """ProcessPoolExecutor initializer: send preloaded data + fold count once."""
+    _set_worker_preloaded_data(preloaded_data, n_folds)
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+
+
+# ---------------------------------------------------------------------------
+# Utility helpers (module-level for pickling / multiprocessing)
+# ---------------------------------------------------------------------------
+
+def _finite_float(value, default):
+    if value is None:
+        return default
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, deque):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_safe(value.item())
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return value
+
+
+def _metrics_rejected_standalone(metrics, target_mode):
+    """Module-level metric rejection gate."""
+    vl = metrics.get("val_loss", float("inf"))
+    nr = metrics.get("strategy_net_return", float("nan"))
+
+    if not math.isfinite(vl) or vl > VAL_LOSS_REJECT:
+        return True, f"val_loss={vl:.4g}"
+    if not math.isfinite(nr):
+        return True, f"net_return={nr}"
+    if target_mode == "forward_return":
+        coverage = metrics.get("trade_coverage", 0.0)
+        active_count = metrics.get("active_trade_count", 0)
+        active_dir = metrics.get("active_directional_accuracy", 0.0)
+        if active_count <= 0 or coverage <= 0.0:
+            return True, "no_active_trades"
+        if active_dir < DIR_ACC_REJECT and nr <= 0.0:
+            return True, f"active_dir={active_dir:.4f}, net_return={nr:.6g}"
+        return False, ""
+
+    da = metrics.get("directional_accuracy", 0.0)
+    if not math.isfinite(da) or da < DIR_ACC_REJECT:
+        return True, f"dir_acc={da:.4f}"
+    return False, ""
+
+
+# ---------------------------------------------------------------------------
+# Atomic write helper
+# ---------------------------------------------------------------------------
+
+def _atomic_json_write(data, filepath, indent=2):
+    """Write JSON atomically via tempfile + os.replace."""
+    directory = os.path.dirname(filepath)
+    tmp_fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(tmp_fd, "w") as f:
+            json.dump(data, f, indent=indent)
+        os.replace(tmp_path, filepath)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Module-level fold building (for multiprocessing workers)
+# ---------------------------------------------------------------------------
+
+class _Reshape3DLoader:
+    """Wraps a TensorBatchLoader, reshaping 2D (N, W*F) back to 3D (N, W, F)."""
+
+    def __init__(self, loader, window_size, num_features):
+        self._loader = loader
+        self._ws = window_size
+        self._nf = num_features
+        self.dataset = loader.dataset
+
+    def __len__(self):
+        return len(self._loader)
+
+    def __iter__(self):
+        for tensors in self._loader:
+            x, y = tensors[0], tensors[1]
+            yield x.reshape(-1, self._ws, self._nf), y
+
+
+def _make_fold_from_slices_standalone(
+    config, train_start, train_end, val_start, val_end, preloaded_data,
+):
+    """Build one fold from temporal slices of preloaded DataFrames."""
+    from src.data_preparation import create_windows_from_features
+
+    all_train_x, all_train_y = [], []
+    all_val_x, all_val_y = [], []
+    all_val_target_medians, all_val_target_iqrs = [], []
+    asset_stats = {}
+
+    for asset_name, df in preloaded_data.items():
+        n = len(df)
+        te = min(train_end, n)
+        vs = min(val_start, n)
+        ve = min(val_end, n)
+        if te <= train_start or ve <= vs:
+            continue
+
+        train_df = df.slice(train_start, te - train_start)
+        val_df = df.slice(vs, ve - vs)
+
+        if len(train_df) == 0 or len(val_df) == 0:
+            continue
+
+        preprocessor = BitcoinPreprocessor(
+            gamma=config["gamma"],
+            horizon=config["horizon"],
+            target_mode=config.get("target_mode", "delayed_reward"),
+            target_price_col=config.get("target_price_col", "close"),
+        )
+        preprocessor.fit_normalization_stats(train_df, config["window_size"])
+
+        asset_stats[asset_name] = {
+            "input_stats": preprocessor.input_stats,
+            "target_stats": preprocessor.target_stats,
+        }
+
+        train_x, train_y = preprocessor.preprocess_for_training(
+            train_df, config["window_size"], fit_stats=False
+        )
+        val_x, val_y = preprocessor.preprocess_for_training(
+            val_df, config["window_size"], fit_stats=False
+        )
+
+        if len(train_x) > 0:
+            win_x, win_y = create_windows_from_features(
+                train_x, train_y, config["window_size"], stride=8
+            )
+            if len(win_x) > 0:
+                all_train_x.append(win_x)
+                all_train_y.append(win_y)
+
+        if len(val_x) > 0:
+            win_x, win_y = create_windows_from_features(
+                val_x, val_y, config["window_size"], stride=config["window_size"]
+            )
+            if len(win_x) > 0:
+                all_val_x.append(win_x)
+                all_val_y.append(win_y)
+                target_median, target_iqr = preprocessor.target_stats
+                all_val_target_medians.append(
+                    np.full(len(win_y), target_median, dtype=np.float32)
+                )
+                all_val_target_iqrs.append(
+                    np.full(len(win_y), target_iqr, dtype=np.float32)
+                )
+
+    if not all_train_x or not all_val_x:
+        return None
+
+    train_x = np.concatenate(all_train_x, axis=0)
+    train_y = np.concatenate(all_train_y, axis=0)
+    val_x = np.concatenate(all_val_x, axis=0)
+    val_y = np.concatenate(all_val_y, axis=0)
+    val_target_medians = np.concatenate(all_val_target_medians, axis=0)
+    val_target_iqrs = np.concatenate(all_val_target_iqrs, axis=0)
+
+    asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
+    asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
+
+    train_N, train_W, train_F = train_x.shape
+    val_N, val_W, val_F = val_x.shape
+    asset_stats["_window_shape"] = (train_W, train_F)
+
+    bs = config["batch_size"]
+    train_loader = TensorBatchLoader(
+        train_x.reshape(train_N, train_W * train_F).astype(np.float32),
+        train_y.astype(np.float32),
+        batch_size=bs,
+        shuffle=True,
+    )
+    val_loader = TensorBatchLoader(
+        val_x.reshape(val_N, val_W * val_F).astype(np.float32),
+        val_y.astype(np.float32),
+        batch_size=bs,
+        shuffle=False,
+    )
+
+    return train_loader, val_loader, asset_stats
+
+
+def _build_wf_folds_standalone(config, preloaded_data, n_folds):
+    """Build walk-forward CV folds from preloaded data."""
+    gap = config["horizon"] + config["window_size"] + 100
+    min_len = min(len(df) for df in preloaded_data.values())
+
+    n_blocks = n_folds + 2
+    block = max(1, min_len // n_blocks)
+
+    folds = []
+    for i in range(n_folds):
+        train_end = block * (i + 1)
+        val_start = train_end + gap
+        val_end = min(train_end + block, min_len)
+        if val_start >= val_end:
+            continue
+        fold = _make_fold_from_slices_standalone(
+            config, 0, train_end, val_start, val_end, preloaded_data,
+        )
+        if fold is not None:
+            folds.append(fold)
+
+    return folds
+
+
+# ---------------------------------------------------------------------------
+# Module-level training function (for multiprocessing)
+# ---------------------------------------------------------------------------
+
+def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, device_str, scaler, seed, eval_num=0):
+    """Train on one fold. Returns (metrics_dict, model)."""
+    from src.models import BNN
+    from src.training.core import _batch_train_step, evaluate_model
+    from src.utils import beta_schedule
+
+    device_obj = torch.device(device_str)
+    model = BNN(
+        window_size=config["window_size"],
+        bnn_sizes=[
+            config["hidden_size"],
+            config["hidden_size"] // 2,
+            (2 if config["likelihood"] == "gaussian" else 1),
+        ],
+        prior_std=config["prior_std"],
+        likelihood=config["likelihood"],
+        num_features=5,
+        activation=config.get("activation", "leaky_relu"),
+        rho_init=config.get("rho_init", -3.0),
+    ).to(device_obj)
+
+    mu_params = [p for n, p in model.named_parameters() if "mu" in n]
+    rho_params = [p for n, p in model.named_parameters() if "rho" in n]
+    other_params = [
+        p
+        for n, p in model.named_parameters()
+        if "mu" not in n and "rho" not in n
+    ]
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": mu_params, "weight_decay": 0.0},
+            {"params": rho_params, "weight_decay": 0.0},
+            {"params": other_params, "weight_decay": 1e-5},
+        ],
+        lr=config["learning_rate"],
+    )
+
+    best_fitness = -float("inf")
+    best_val_metrics = None
+    best_train_loss = None
+    plateau_counter = 0
+    last_vm = None
+
+    ws = config["window_size"]
+    nf = 5
+    val_loader_3d = _Reshape3DLoader(val_loader, ws, nf)
+    eval_interval = config.get("eval_interval", 1)
+
+    for epoch in range(config["epochs"]):
+        model.train()
+
+        beta_warmup_epochs = config.get("beta_warmup_epochs", 2)
+        warmup_ratio = (
+            beta_warmup_epochs / config["epochs"]
+            if config["epochs"] > 0
+            else 0.0
+        )
+
+        beta = beta_schedule(
+            epoch,
+            config["epochs"],
+            len(train_loader.dataset),
+            by="epoch",
+            schedule_type=config["beta_schedule"],
+            warmup_ratio=warmup_ratio,
+            max_beta=config.get("max_beta", 1.0),
+        )
+
+        epoch_train_losses = []
+        for x_price, target in train_loader:
+            x_price = x_price.reshape(-1, ws, nf).to(device_obj)
+            target = target.to(device_obj)
+            loss_tensor = _batch_train_step(
+                model,
+                optimizer,
+                x_price,
+                target,
+                len(train_loader.dataset),
+                beta,
+                scaler=scaler,
+                config=config,
+            )
+            epoch_train_losses.append(loss_tensor)
+
+        is_last = epoch == config["epochs"] - 1
+        should_eval = (epoch % eval_interval == 0) or is_last
+
+        if should_eval:
+            val_metrics = evaluate_model(
+                model, val_loader_3d, device_str, asset_stats, config
+            )
+            last_vm = val_metrics
+        else:
+            val_metrics = last_vm
+
+        if val_metrics is not None:
+            current_fitness = score_metrics(val_metrics, config.get("target_mode"))
+            if current_fitness > best_fitness:
+                best_fitness = current_fitness
+                best_val_metrics = val_metrics.copy()
+                best_train_loss = (
+                    torch.stack(epoch_train_losses).mean().item()
+                    if epoch_train_losses
+                    else 0.0
+                )
+                plateau_counter = 0
+            else:
+                plateau_counter += 1
+
+        patience = config.get("patience", 30)
+        if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
+            break
+
+    final_val_metrics = (
+        best_val_metrics if best_val_metrics is not None else last_vm
+    )
+    metrics = {
+        "train_loss": (
+            best_train_loss
+            if best_train_loss is not None
+            else (
+                torch.stack(epoch_train_losses).mean().item()
+                if epoch_train_losses
+                else 0.0
+            )
+        ),
+        "val_loss": final_val_metrics["val_loss"],
+        "main_correlation": final_val_metrics["main_correlation"],
+        "combined_fitness": best_fitness,
+        "kl_divergence": model.kl_divergence().item(),
+        "directional_accuracy": final_val_metrics.get(
+            "directional_accuracy", 0.0
+        ),
+        "long_short_edge": final_val_metrics.get("long_short_edge", 0.0),
+        "strategy_gross_return": final_val_metrics.get(
+            "strategy_gross_return", 0.0
+        ),
+        "strategy_fee_return": final_val_metrics.get(
+            "strategy_fee_return", 0.0
+        ),
+        "strategy_net_return": final_val_metrics.get(
+            "strategy_net_return", 0.0
+        ),
+        "strategy_turnover": final_val_metrics.get("strategy_turnover", 0.0),
+        "trade_coverage": final_val_metrics.get("trade_coverage", 0.0),
+        "strategy_threshold": final_val_metrics.get("strategy_threshold", 0.0),
+        "active_directional_accuracy": final_val_metrics.get(
+            "active_directional_accuracy", 0.0
+        ),
+        "active_trade_count": final_val_metrics.get("active_trade_count", 0),
+        "threshold_sweep": final_val_metrics.get("threshold_sweep", []),
+        "avg_posterior_std": model.posterior_width_diagnostics(),
+    }
+
+    return metrics, model
+
+
+# ---------------------------------------------------------------------------
+# Module-level candidate evaluation (picklable for multiprocessing)
+# ---------------------------------------------------------------------------
+
+def _eval_candidate_standalone(args_tuple):
+    """Module-level candidate evaluation. Picklable for multiprocessing.
+
+    args_tuple layout:
+      (normalized_params, device_str, seed, eval_num, target_mode,
+       activation, n_folds, n_seeds)
+
+    preloaded_data is provided once per worker via _worker_init.
+    """
+    (
+        normalized_params, device_str, seed, eval_num, target_mode,
+        activation, n_folds, n_seeds,
+    ) = args_tuple
+
+    worker_data, worker_n_folds = _get_worker_preloaded_data()
+    if worker_data is None:
+        raise RuntimeError("_WORKER_PRELOADED_DATA not set; worker initializer did not run")
+    preloaded_data = worker_data
+    if n_folds is None:
+        n_folds = worker_n_folds
+
+    # Build config from normalized params
+    config = _params_to_config_static(normalized_params, target_mode, activation)
+    config = validate_config(config)
+
+    # Build WF folds
+    folds = _build_wf_folds_standalone(config, preloaded_data, n_folds)
+    if not folds:
+        return {
+            "fitness": CMA_FAILURE_PENALTY,
+            "rejected": True,
+            "reject_reason": "no_valid_folds",
+            "error": None,
+            "target_mode": target_mode,
+            "config": config,
+            "mean_fitness": 0.0,
+            "fold_std": 0.0,
+            "coverage_penalty": 0.0,
+            "crps": None,
+            "coverage_1sigma": None,
+            "coverage_2sigma": None,
+        }
+
+    # Set seeds per-candidate for reproducibility
+    param_hash = hashlib.blake2b(
+        np.asarray(normalized_params, dtype=float).tobytes(), digest_size=8
+    ).digest()
+    candidate_seed = (seed + int.from_bytes(param_hash, byteorder="little")) % (2**31)
+
+    device_obj = torch.device(device_str)
+    scaler = torch.cuda.amp.GradScaler() if device_obj.type == "cuda" else None
+
+    fold_metrics_list = []
+    fold_fitnesses = []
+    last_model = None
+
+    for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
+        torch.manual_seed(candidate_seed + fold_idx)
+        np.random.seed((candidate_seed + fold_idx) % (2**31))
+        try:
+            metrics, model = _train_on_fold_standalone(
+                config, train_loader, val_loader, fold_stats,
+                device_str, scaler, candidate_seed, eval_num,
+            )
+        except Exception as e:
+            return {
+                "fitness": CMA_FAILURE_PENALTY,
+                "rejected": True,
+                "reject_reason": f"fold_{fold_idx}_error: {type(e).__name__}: {e}",
+                "error": f"{type(e).__name__}: {e}",
+                "target_mode": target_mode,
+                "config": config,
+                "mean_fitness": 0.0,
+                "fold_std": 0.0,
+                "coverage_penalty": 0.0,
+                "crps": None,
+                "coverage_1sigma": None,
+                "coverage_2sigma": None,
+            }
+
+        rejected, reason = _metrics_rejected_standalone(metrics, target_mode)
+        if rejected:
+            return {
+                "fitness": CMA_FAILURE_PENALTY,
+                "rejected": True,
+                "reject_reason": reason,
+                "error": None,
+                "target_mode": target_mode,
+                "config": config,
+                "mean_fitness": 0.0,
+                "fold_std": 0.0,
+                "coverage_penalty": 0.0,
+                "crps": None,
+                "coverage_1sigma": None,
+                "coverage_2sigma": None,
+            }
+
+        fold_fit = score_metrics(metrics, target_mode)
+        fold_fitnesses.append(fold_fit)
+        fold_metrics_list.append(metrics)
+        last_model = model
+
+        # Free non-last-fold models
+        if fold_idx < len(folds) - 1:
+            del model
+
+    # Aggregate: mean fitness minus fold-variance penalty
+    mean_fitness = float(np.mean(fold_fitnesses))
+    std_fitness = float(np.std(fold_fitnesses))
+    fitness = mean_fitness - FOLD_STD_PENALTY * std_fitness
+
+    # Coverage penalty: evaluate PFP uncertainty on all val data
+    coverage_penalty = 0.0
+    crps = None
+    cov1 = cov2 = None
+    if activation == "npn" and last_model is not None:
+        cov_result = _evaluate_coverage_standalone(
+            last_model, folds, device_str,
+        )
+        if cov_result is not None:
+            crps = cov_result["crps"]
+            cov1 = cov_result["coverage_1sigma"]
+            cov2 = cov_result["coverage_2sigma"]
+            coverage_penalty = (
+                COVERAGE_PENALTY_1SIGMA * abs(cov1 - COVERAGE_TARGET_1SIGMA)
+                + COVERAGE_PENALTY_2SIGMA * abs(cov2 - COVERAGE_TARGET_2SIGMA)
+            )
+            fitness -= coverage_penalty
+    del last_model
+
+    # Multi-seed averaging
+    if n_seeds > 1 and fitness > FITNESS_WORST:
+        seed_objectives = [fitness]
+        for s in range(1, n_seeds):
+            seed_candidate_seed = (candidate_seed + s * 1000) % (2**31)
+            seed_fold_fitnesses = []
+            for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
+                torch.manual_seed(seed_candidate_seed + fold_idx)
+                np.random.seed((seed_candidate_seed + fold_idx) % (2**31))
+                try:
+                    seed_metrics, _ = _train_on_fold_standalone(
+                        config, train_loader, val_loader, fold_stats,
+                        device_str, scaler, seed_candidate_seed, eval_num,
+                    )
+                except Exception:
+                    break
+                rejected, _ = _metrics_rejected_standalone(seed_metrics, target_mode)
+                if rejected:
+                    break
+                seed_fold_fitnesses.append(
+                    score_metrics(seed_metrics, target_mode)
+                )
+            if not seed_fold_fitnesses:
+                fitness = CMA_FAILURE_PENALTY
+                break
+            seed_mean = float(np.mean(seed_fold_fitnesses))
+            seed_std = float(np.std(seed_fold_fitnesses))
+            seed_objectives.append(
+                seed_mean - FOLD_STD_PENALTY * seed_std
+            )
+        if fitness != CMA_FAILURE_PENALTY:
+            fitness = float(np.mean(seed_objectives))
+
+    # Aggregate metrics
+    agg = {}
+    for key in fold_metrics_list[0]:
+        vals = [fm[key] for fm in fold_metrics_list]
+        if isinstance(vals[0], (int, float)):
+            agg[key] = float(np.mean(vals))
+        else:
+            agg[key] = vals[-1]
+    agg["fold_std"] = std_fitness
+
+    return {
+        "fitness": fitness,
+        "rejected": False,
+        "reject_reason": "",
+        "error": None,
+        "target_mode": target_mode,
+        "config": config,
+        "mean_fitness": mean_fitness,
+        "fold_std": std_fitness,
+        "main_correlation": agg["main_correlation"],
+        "directional_accuracy": agg["directional_accuracy"],
+        "long_short_edge": agg["long_short_edge"],
+        "strategy_net_return": agg["strategy_net_return"],
+        "strategy_threshold": fold_metrics_list[-1].get("strategy_threshold", 0.0),
+        "trade_coverage": agg["trade_coverage"],
+        "val_loss": agg["val_loss"],
+        "coverage_penalty": coverage_penalty,
+        "crps": crps,
+        "coverage_1sigma": cov1,
+        "coverage_2sigma": cov2,
+        "avg_posterior_std": agg.get("avg_posterior_std", 0.0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Module-level uncertainty evaluation (for coverage penalty)
+# ---------------------------------------------------------------------------
+
+def _evaluate_coverage_standalone(model, folds, device_str):
+    """Evaluate uncertainty coverage using PFP. Returns CRPS + coverage dict."""
+    from scipy.special import ndtr
+
+    if not hasattr(model, "predict_with_pfp"):
+        return None
+
+    model.eval()
+    device_obj = torch.device(device_str)
+    all_mean, all_std, all_target = [], [], []
+
+    with torch.no_grad():
+        for _train_loader, val_loader, _fold_stats in folds:
+            for x_price, target in val_loader:
+                x_price = x_price.to(device_obj, dtype=torch.float32)
+                ws = model.window_size
+                nf = model.num_features
+                if x_price.dim() == 2:
+                    x_price = x_price.reshape(-1, ws, nf)
+                try:
+                    pfp = model.predict_with_pfp(x_price)
+                except (ValueError, RuntimeError):
+                    return None
+                all_mean.append(pfp["mean"].cpu())
+                all_std.append(pfp["total_std"].cpu())
+                all_target.append(target.cpu())
+
+    if not all_mean:
+        return None
+
+    mean_np = torch.cat(all_mean).numpy().ravel()
+    std_np = torch.cat(all_std).numpy().ravel()
+    target_np = torch.cat(all_target).numpy().ravel()
+
+    valid = (
+        np.isfinite(mean_np)
+        & np.isfinite(std_np)
+        & np.isfinite(target_np)
+        & (std_np > 1e-10)
+    )
+    if valid.sum() < 10:
+        return None
+
+    mean_np = mean_np[valid]
+    std_np = std_np[valid]
+    target_np = target_np[valid]
+
+    z = (target_np - mean_np) / std_np
+    cdf = ndtr(z)
+    pdf = np.exp(-0.5 * z * z) * 0.3989422804014327
+    crps = float(np.mean(
+        std_np * (z * (2 * cdf - 1) + 2 * pdf - 1 / math.sqrt(math.pi))
+    ))
+    cov1 = float(np.mean(np.abs(target_np - mean_np) <= std_np))
+    cov2 = float(np.mean(np.abs(target_np - mean_np) <= 2 * std_np))
+
+    return {"crps": crps, "coverage_1sigma": cov1, "coverage_2sigma": cov2}
+
+
+# ---------------------------------------------------------------------------
+# Module-level config encoding (for multiprocessing)
+# ---------------------------------------------------------------------------
+
+def _params_to_config_standalone(normalized_params, target_mode, activation):
+    """Build config from normalized params. Module-level for multiprocessing."""
+    config = get_default_config()
+
+    if normalized_params is not None:
+        param_names = _PARAM_NAMES_FOR_MODE(target_mode)
+        bounds = _PARAM_BOUNDS_FOR_MODE(target_mode)
+        for i, param_name in enumerate(param_names):
+            low, high = bounds[param_name]
+            val = low + normalized_params[i] * (high - low)
+            if param_name in ["horizon", "hidden_size", "window_size"]:
+                config[param_name] = int(round(val))
+            else:
+                config[param_name] = float(val)
+
+    config["epochs"] = 50
+    config["patience"] = 15
+    config["min_epochs"] = 20
+    config["batch_size"] = 512
+    config["likelihood"] = "gaussian"
+    config["activation"] = activation
+    config["max_beta"] = 1.0
+    config["beta_warmup_epochs"] = 2
+    config["beta_schedule"] = "cosine"
+    config["n_eval_samples"] = config.get("n_eval_samples", 5)
+    config["target_mode"] = target_mode
+    if target_mode == "forward_return":
+        config["fee_bps"] = 4.0
+        config["trade_threshold"] = 0.0
+        config["threshold_sweep"] = [0.0, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005]
+
+    return config
+
+
+def _PARAM_BOUNDS_FOR_MODE(target_mode):
+    if target_mode == "forward_return":
+        return {
+            "learning_rate": (0.0001, 0.01),
+            "gamma": (0.99, 1.0),
+            "horizon": (5, 120),
+            "hidden_size": (32, 256),
+            "prior_std": (0.05, 3.0),
+            "rho_init": (-5.0, 1.0),
+            "window_size": (20, 240),
+        }
+    return {
+        "learning_rate": (0.0001, 0.01),
+        "gamma": (0.90, 0.9999),
+        "horizon": (200, 3000),
+        "hidden_size": (32, 512),
+        "prior_std": (0.05, 3.0),
+        "rho_init": (-5.0, 1.0),
+        "window_size": (50, 500),
+    }
+
+
+def _PARAM_NAMES_FOR_MODE(target_mode):
+    return list(_PARAM_BOUNDS_FOR_MODE(target_mode).keys())
+
+
+# Alias for use inside _eval_candidate_standalone
+_params_to_config_static = _params_to_config_standalone
+
+
+# ---------------------------------------------------------------------------
+# CMAOptimizer
+# ---------------------------------------------------------------------------
 
 class CMAOptimizer:
 
@@ -55,6 +810,8 @@ class CMAOptimizer:
         start_config=None,
         n_folds=N_FOLDS,
         n_seeds=1,
+        held_out_frac=0.10,
+        n_workers=1,
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -64,6 +821,8 @@ class CMAOptimizer:
         self.seed = int(seed)
         self.n_folds = n_folds
         self.n_seeds = n_seeds
+        self.held_out_frac = held_out_frac
+        self.n_workers = max(1, int(n_workers))
         self.start_config = (
             self._read_config_file(start_config) if start_config else None
         )
@@ -107,6 +866,7 @@ class CMAOptimizer:
         self.best_entry = None
         self.output_dir = None
         self.results_log = deque(maxlen=250)
+        self._executor = None
 
         if torch.backends.mps.is_available():
             self.device = torch.device("mps")
@@ -114,7 +874,8 @@ class CMAOptimizer:
             self.device = torch.device("cuda")
         else:
             self.device = torch.device("cpu")
-        self.preloaded_data = self._preload_data()
+
+        self.preloaded_data, self.held_out_data = self._preload_data()
         self.scaler = (
             torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
         )
@@ -168,7 +929,6 @@ class CMAOptimizer:
 
     def _set_eval_seed(self, normalized_params=None):
         if normalized_params is not None:
-            import hashlib
             h = hashlib.blake2b(normalized_params.tobytes(), digest_size=8).digest()
             param_hash = int.from_bytes(h, byteorder="little")
             eval_seed = (self.seed + param_hash) % (2**31)
@@ -180,7 +940,9 @@ class CMAOptimizer:
             torch.cuda.manual_seed_all(eval_seed)
 
     def _preload_data(self):
+        """Load all asset data, split into train_val and held_out test."""
         data = {}
+        test_data = {}
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
@@ -188,149 +950,33 @@ class CMAOptimizer:
                 pl.read_csv(asset_file)
                 .tail(150000 if "btc" in asset_file.lower() else 200000)
             )
-            data[asset_name] = df
-        self.logger.info("Data pre-loading complete.")
-        return data
+            n = len(df)
+            held_out_n = max(1, int(n * self.held_out_frac))
+            gap = 1440  # gap between train_val and test to prevent leakage
+            train_val_n = n - held_out_n - gap
+            if train_val_n <= 0:
+                raise ValueError(
+                    f"Not enough data for asset {asset_name}: n={n}, "
+                    f"held_out_frac={self.held_out_frac}"
+                )
+            data[asset_name] = df.slice(0, train_val_n)
+            test_start = train_val_n + gap
+            test_data[asset_name] = df.slice(test_start, n - test_start)
+        self.logger.info("Data pre-loading complete. Train-val + held-out split done.")
+        return data, test_data
 
     # ------------------------------------------------------------------ #
     # Walk-forward fold builder
     # ------------------------------------------------------------------ #
 
     def _build_wf_folds(self, config):
-        """Build walk-forward CV folds.
+        """Build walk-forward CV folds. Delegates to standalone function."""
+        return _build_wf_folds_standalone(config, self.preloaded_data, self.n_folds)
 
-        Returns list of (train_loader, val_loader, asset_stats) tuples.
-        Each fold normalizes on its own train stats only (no leakage).
-        """
-        from src.data_preparation import create_windows_from_features
-
-        gap = config["horizon"] + config["window_size"] + 100
-        min_len = min(len(df) for df in self.preloaded_data.values())
-
-        n_blocks = self.n_folds + 2
-        block = max(1, min_len // n_blocks)
-
-        folds = []
-        for i in range(self.n_folds):
-            train_end = block * (i + 1)
-            val_start = train_end + gap
-            val_end = min(train_end + block, min_len)
-            if val_start >= val_end:
-                continue
-            fold = self._make_fold_from_slices(
-                config, 0, train_end, val_start, val_end
-            )
-            if fold is not None:
-                folds.append(fold)
-
-        return folds
-
-    def _make_fold_from_slices(
-        self, config, train_start, train_end, val_start, val_end
-    ):
-        """Build one fold from temporal slices of preloaded DataFrames."""
-        from src.data_preparation import create_windows_from_features
-
-        all_train_x, all_train_y = [], []
-        all_val_x, all_val_y = [], []
-        all_val_target_medians, all_val_target_iqrs = [], []
-        asset_stats = {}
-
-        for asset_name, df in self.preloaded_data.items():
-            n = len(df)
-            # Clamp to actual data length
-            te = min(train_end, n)
-            vs = min(val_start, n)
-            ve = min(val_end, n)
-            if te <= train_start or ve <= vs:
-                continue
-
-            train_df = df.slice(train_start, te - train_start)
-            val_df = df.slice(vs, ve - vs)
-
-            if len(train_df) == 0 or len(val_df) == 0:
-                continue
-
-            preprocessor = BitcoinPreprocessor(
-                gamma=config["gamma"],
-                horizon=config["horizon"],
-                target_mode=config.get("target_mode", "delayed_reward"),
-                target_price_col=config.get("target_price_col", "close"),
-            )
-            preprocessor.fit_normalization_stats(train_df, config["window_size"])
-
-            asset_stats[asset_name] = {
-                "input_stats": preprocessor.input_stats,
-                "target_stats": preprocessor.target_stats,
-            }
-
-            train_x, train_y = preprocessor.preprocess_for_training(
-                train_df, config["window_size"], fit_stats=False
-            )
-            val_x, val_y = preprocessor.preprocess_for_training(
-                val_df, config["window_size"], fit_stats=False
-            )
-
-            if len(train_x) > 0:
-                win_x, win_y = create_windows_from_features(
-                    train_x, train_y, config["window_size"], stride=8
-                )
-                if len(win_x) > 0:
-                    all_train_x.append(win_x)
-                    all_train_y.append(win_y)
-
-            if len(val_x) > 0:
-                win_x, win_y = create_windows_from_features(
-                    val_x, val_y, config["window_size"], stride=config["window_size"]
-                )
-                if len(win_x) > 0:
-                    all_val_x.append(win_x)
-                    all_val_y.append(win_y)
-                    target_median, target_iqr = preprocessor.target_stats
-                    all_val_target_medians.append(
-                        np.full(len(win_y), target_median, dtype=np.float32)
-                    )
-                    all_val_target_iqrs.append(
-                        np.full(len(win_y), target_iqr, dtype=np.float32)
-                    )
-
-        if not all_train_x or not all_val_x:
-            return None
-
-        train_x = np.concatenate(all_train_x, axis=0)
-        train_y = np.concatenate(all_train_y, axis=0)
-        val_x = np.concatenate(all_val_x, axis=0)
-        val_y = np.concatenate(all_val_y, axis=0)
-        val_target_medians = np.concatenate(all_val_target_medians, axis=0)
-        val_target_iqrs = np.concatenate(all_val_target_iqrs, axis=0)
-
-        asset_stats["_val_target_medians"] = torch.from_numpy(
-            val_target_medians
-        ).float()
-        asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
-
-        # Flatten 3D windows (N, W, F) to 2D (N, W*F) for TensorBatchLoader
-        # Pass as numpy arrays so shuffling happens at numpy level
-        # (avoids torch fancy-indexing segfaults from cma BLAS conflict)
-        train_N, train_W, train_F = train_x.shape
-        val_N, val_W, val_F = val_x.shape
-        asset_stats["_window_shape"] = (train_W, train_F)
-
-        bs = config["batch_size"]
-        train_loader = TensorBatchLoader(
-            train_x.reshape(train_N, train_W * train_F).astype(np.float32),
-            train_y.astype(np.float32),
-            batch_size=bs,
-            shuffle=True,
+    def _make_fold_from_slices(self, config, train_start, train_end, val_start, val_end):
+        return _make_fold_from_slices_standalone(
+            config, train_start, train_end, val_start, val_end, self.preloaded_data,
         )
-        val_loader = TensorBatchLoader(
-            val_x.reshape(val_N, val_W * val_F).astype(np.float32),
-            val_y.astype(np.float32),
-            batch_size=bs,
-            shuffle=False,
-        )
-
-        return train_loader, val_loader, asset_stats
 
     # ------------------------------------------------------------------ #
     # Rejection gates
@@ -338,250 +984,42 @@ class CMAOptimizer:
 
     def _metrics_rejected(self, metrics, target_mode=None):
         """Return (rejected, reason) for clearly-bad configs."""
-        target_mode = target_mode or self.target_mode
-        vl = metrics.get("val_loss", float("inf"))
-        nr = metrics.get("strategy_net_return", float("nan"))
-
-        if not math.isfinite(vl) or vl > VAL_LOSS_REJECT:
-            return True, f"val_loss={vl:.4g}"
-        if not math.isfinite(nr):
-            return True, f"net_return={nr}"
-        if target_mode == "forward_return":
-            coverage = metrics.get("trade_coverage", 0.0)
-            active_count = metrics.get("active_trade_count", 0)
-            active_dir = metrics.get("active_directional_accuracy", 0.0)
-            if active_count <= 0 or coverage <= 0.0:
-                return True, "no_active_trades"
-            if active_dir < DIR_ACC_REJECT and nr <= 0.0:
-                return True, f"active_dir={active_dir:.4f}, net_return={nr:.6g}"
-            return False, ""
-
-        da = metrics.get("directional_accuracy", 0.0)
-        if not math.isfinite(da) or da < DIR_ACC_REJECT:
-            return True, f"dir_acc={da:.4f}"
-        return False, ""
+        return _metrics_rejected_standalone(metrics, target_mode or self.target_mode)
 
     # ------------------------------------------------------------------ #
-    # Reshape wrapper: 2D flattened windows back to 3D for the model
+    # Reshape wrapper
     # ------------------------------------------------------------------ #
 
     class _Reshape3DLoader:
         """Wraps a TensorBatchLoader, reshaping 2D (N, W*F) back to 3D (N, W, F)."""
-
         def __init__(self, loader, window_size, num_features):
             self._loader = loader
             self._ws = window_size
             self._nf = num_features
             self.dataset = loader.dataset
-
         def __len__(self):
             return len(self._loader)
-
         def __iter__(self):
             for tensors in self._loader:
                 x, y = tensors[0], tensors[1]
                 yield x.reshape(-1, self._ws, self._nf), y
 
     # ------------------------------------------------------------------ #
-    # Single-fold training (uses TensorBatchLoader)
+    # Single-fold training
     # ------------------------------------------------------------------ #
 
     def _train_on_fold(self, config, train_loader, val_loader, asset_stats):
         """Train on one fold and return metrics dict."""
-        from src.models import BNN
-        from src.training.core import _batch_train_step, evaluate_model
-        from src.utils import beta_schedule
-
-        model = BNN(
-            window_size=config["window_size"],
-            bnn_sizes=[
-                config["hidden_size"],
-                config["hidden_size"] // 2,
-                (2 if config["likelihood"] == "gaussian" else 1),
-            ],
-            prior_std=config["prior_std"],
-            likelihood=config["likelihood"],
-            num_features=5,
-            activation=config.get("activation", "leaky_relu"),
-            rho_init=config.get("rho_init", -3.0),
-        ).to(self.device)
-
-        mu_params = [p for n, p in model.named_parameters() if "mu" in n]
-        rho_params = [p for n, p in model.named_parameters() if "rho" in n]
-        other_params = [
-            p
-            for n, p in model.named_parameters()
-            if "mu" not in n and "rho" not in n
-        ]
-        optimizer = torch.optim.AdamW(
-            [
-                {"params": mu_params, "weight_decay": 0.0},
-                {"params": rho_params, "weight_decay": 0.0},
-                {"params": other_params, "weight_decay": 1e-5},
-            ],
-            lr=config["learning_rate"],
+        metrics, model = _train_on_fold_standalone(
+            config, train_loader, val_loader, asset_stats,
+            str(self.device), self.scaler, self.seed, self.evaluation_count,
         )
-
-        best_fitness = -float("inf")
-        best_val_metrics = None
-        best_train_loss = None
-        plateau_counter = 0
-        last_vm = None
-
-        ws = config["window_size"]
-        nf = 5
-        val_loader_3d = self._Reshape3DLoader(val_loader, ws, nf)
-        eval_interval = config.get("eval_interval", 1)
-
-        for epoch in range(config["epochs"]):
-            model.train()
-
-            beta_warmup_epochs = config.get("beta_warmup_epochs", 2)
-            warmup_ratio = (
-                beta_warmup_epochs / config["epochs"]
-                if config["epochs"] > 0
-                else 0.0
-            )
-
-            beta = beta_schedule(
-                epoch,
-                config["epochs"],
-                len(train_loader.dataset),
-                by="epoch",
-                schedule_type=config["beta_schedule"],
-                warmup_ratio=warmup_ratio,
-                max_beta=config.get("max_beta", 1.0),
-            )
-
-            epoch_train_losses = []
-            for x_price, target in train_loader:
-                x_price = x_price.reshape(-1, ws, nf).to(self.device)
-                target = target.to(self.device)
-                loss_tensor = _batch_train_step(
-                    model,
-                    optimizer,
-                    x_price,
-                    target,
-                    len(train_loader.dataset),
-                    beta,
-                    scaler=self.scaler,
-                    config=config,
-                )
-                epoch_train_losses.append(loss_tensor)
-
-            # Eval at eval_interval cadence and always on last epoch
-            is_last = epoch == config["epochs"] - 1
-            should_eval = (epoch % eval_interval == 0) or is_last
-
-            if should_eval:
-                val_metrics = evaluate_model(
-                    model, val_loader_3d, self.device, asset_stats, config
-                )
-                last_vm = val_metrics
-            else:
-                val_metrics = last_vm
-
-            if val_metrics is not None:
-                current_fitness = score_metrics(val_metrics, config.get("target_mode"))
-                if current_fitness > best_fitness:
-                    best_fitness = current_fitness
-                    best_val_metrics = val_metrics.copy()
-                    best_train_loss = (
-                        torch.stack(epoch_train_losses).mean().item()
-                        if epoch_train_losses
-                        else 0.0
-                    )
-                    plateau_counter = 0
-                else:
-                    plateau_counter += 1
-
-            patience = config.get("patience", 30)
-            if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
-                break
-
-        final_val_metrics = (
-            best_val_metrics if best_val_metrics is not None else last_vm
-        )
-        metrics = {
-            "train_loss": (
-                best_train_loss
-                if best_train_loss is not None
-                else (
-                    torch.stack(epoch_train_losses).mean().item()
-                    if epoch_train_losses
-                    else 0.0
-                )
-            ),
-            "val_loss": final_val_metrics["val_loss"],
-            "main_correlation": final_val_metrics["main_correlation"],
-            "combined_fitness": best_fitness,
-            "kl_divergence": model.kl_divergence().item(),
-            "directional_accuracy": final_val_metrics.get(
-                "directional_accuracy", 0.0
-            ),
-            "long_short_edge": final_val_metrics.get("long_short_edge", 0.0),
-            "strategy_gross_return": final_val_metrics.get(
-                "strategy_gross_return", 0.0
-            ),
-            "strategy_fee_return": final_val_metrics.get(
-                "strategy_fee_return", 0.0
-            ),
-            "strategy_net_return": final_val_metrics.get(
-                "strategy_net_return", 0.0
-            ),
-            "strategy_turnover": final_val_metrics.get("strategy_turnover", 0.0),
-            "trade_coverage": final_val_metrics.get("trade_coverage", 0.0),
-            "strategy_threshold": final_val_metrics.get("strategy_threshold", 0.0),
-            "active_directional_accuracy": final_val_metrics.get(
-                "active_directional_accuracy", 0.0
-            ),
-            "active_trade_count": final_val_metrics.get("active_trade_count", 0),
-            "threshold_sweep": final_val_metrics.get("threshold_sweep", []),
-            "avg_posterior_std": model.posterior_width_diagnostics(),
-        }
-
-        del model, optimizer
+        del model
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
         elif self.device.type == "mps" and torch.backends.mps.is_available():
             torch.mps.empty_cache()
-
         return metrics
-
-    # ------------------------------------------------------------------ #
-    # Legacy single-split path (used by evaluate_config)
-    # ------------------------------------------------------------------ #
-
-    def _prepare_tensors_from_preloaded(self, config):
-        from src.data_preparation import prepare_tensors
-        from torch.utils.data import TensorDataset
-
-        train_tensors, val_tensors, asset_stats = prepare_tensors(
-            preloaded_data=self.preloaded_data, config=config
-        )
-        train_dataset = TensorDataset(train_tensors[0], train_tensors[1])
-        val_dataset = TensorDataset(val_tensors[0], val_tensors[1])
-
-        return train_dataset, val_dataset, asset_stats
-
-    def _run_lightweight_training(
-        self, config, train_dataset, val_dataset, asset_stats
-    ):
-        from torch.utils.data import DataLoader
-
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=config["batch_size"],
-            shuffle=True,
-            num_workers=0,
-        )
-        val_loader = DataLoader(
-            val_dataset,
-            batch_size=config["batch_size"],
-            shuffle=False,
-            num_workers=0,
-        )
-        return self._train_on_fold(config, train_loader, val_loader, asset_stats)
 
     # ------------------------------------------------------------------ #
     # Config encoding / decoding
@@ -614,12 +1052,7 @@ class CMAOptimizer:
             config["fee_bps"] = 4.0
             config["trade_threshold"] = 0.0
             config["threshold_sweep"] = [
-                0.0,
-                0.00002,
-                0.00005,
-                0.0001,
-                0.0002,
-                0.0005,
+                0.0, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005,
             ]
 
         return config
@@ -650,22 +1083,130 @@ class CMAOptimizer:
             "activation": self.activation,
             "n_folds": self.n_folds,
         }
-        import tempfile
-        results_file = os.path.join(self.output_dir, "best_checkpoint.json")
-        tmp_fd, tmp_path = tempfile.mkstemp(dir=self.output_dir, suffix=".tmp")
+        _atomic_json_write(checkpoint, os.path.join(self.output_dir, "best_checkpoint.json"))
+
+    # ------------------------------------------------------------------ #
+    # CMA state save/load (for resume)
+    # ------------------------------------------------------------------ #
+
+    def _save_cma_state(self, es, gen, stale, prev_best):
+        """Pickle CMA state + optimizer bookkeeping for resume."""
+        if self.output_dir is None:
+            return
+        state = {
+            "es": es,
+            "gen": gen,
+            "stale": stale,
+            "prev_overall_best": prev_best,
+            "best_fitness": self.best_fitness,
+            "best_params": self.best_params,
+            "best_config": self.best_config,
+            "best_metrics": self.best_metrics,
+            "best_entry": self.best_entry,
+            "evaluation_count": self.evaluation_count,
+        }
+        out_file = os.path.join(self.output_dir, "cma_state.pkl")
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            dir=self.output_dir, suffix=".tmp",
+        )
         try:
-            with os.fdopen(tmp_fd, "w") as f:
-                json.dump(checkpoint, f, indent=2)
-            os.replace(tmp_path, results_file)  # atomic on POSIX
-        except:
+            with os.fdopen(tmp_fd, "wb") as f:
+                pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_path, out_file)
+        except BaseException:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
             raise
 
+    @staticmethod
+    def _load_cma_state(path):
+        """Load pickled CMA state from a previous run."""
+        with open(path, "rb") as f:
+            return pickle.load(f)
+
     # ------------------------------------------------------------------ #
-    # CMA objective (walk-forward + rejection + fold-variance penalty)
+    # Multiprocessing infrastructure
+    # ------------------------------------------------------------------ #
+
+    def _build_payload(self, normalized_params, eval_num):
+        """Build the argument tuple for _eval_candidate_standalone."""
+        return (
+            np.asarray(normalized_params, dtype=float),
+            str(self.device),
+            self.seed,
+            eval_num,
+            self.target_mode,
+            self.activation,
+            self.n_folds,
+            self.n_seeds,
+        )
+
+    def _maybe_start_executor(self):
+        """Create a ProcessPoolExecutor if n_workers > 1; fall back to sequential."""
+        if self.n_workers <= 1:
+            return
+        try:
+            start_method = "fork" if sys.platform.startswith("linux") else "spawn"
+            import torch.multiprocessing as _tmp
+            ctx = _tmp.get_context(start_method)
+            self._executor = ProcessPoolExecutor(
+                max_workers=self.n_workers,
+                mp_context=ctx,
+                initializer=_worker_init,
+                initargs=(self.preloaded_data, self.n_folds),
+            )
+            self.logger.info(
+                "Parallel eval enabled: %d workers (start=%s)",
+                self.n_workers, start_method,
+            )
+        except Exception as e:
+            self.logger.warning(
+                "ProcessPoolExecutor unavailable (%s: %s); falling back to sequential.",
+                type(e).__name__, e,
+            )
+            self._executor = None
+            self.n_workers = 1
+
+    def _shutdown_executor(self):
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+
+    def _eval_generation(self, solutions):
+        """Evaluate all candidates in a generation, parallel or sequential."""
+        if self._executor is None:
+            return [self.objective(s) for s in solutions]
+        return self._eval_generation_parallel(solutions)
+
+    def _eval_generation_parallel(self, solutions):
+        """Parallel candidate evaluation via ProcessPoolExecutor."""
+        payloads = [self._build_payload(s, self.evaluation_count + i + 1)
+                    for i, s in enumerate(solutions)]
+        executor = self._executor
+        assert executor is not None
+        try:
+            results = list(executor.map(_eval_candidate_standalone, payloads))
+        except Exception as e:
+            self.logger.warning(
+                "Parallel generation failed (%s: %s); falling back to sequential.",
+                type(e).__name__, e,
+            )
+            self._shutdown_executor()
+            self.n_workers = 1
+            return [self.objective(s) for s in solutions]
+
+        base_eval = self.evaluation_count
+        fitnesses = []
+        for i, (sol, res) in enumerate(zip(solutions, results)):
+            eval_num = base_eval + i + 1
+            cost = self._record_result(eval_num, sol, res)
+            fitnesses.append(cost)
+        return fitnesses
+
+    # ------------------------------------------------------------------ #
+    # CMA objective (walk-forward + rejection + fold-variance + coverage)
     # ------------------------------------------------------------------ #
 
     def objective(self, normalized_params):
@@ -684,31 +1225,54 @@ class CMAOptimizer:
 
             fold_fitnesses = []
             fold_metrics_list = []
+            last_model = None
             for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
-                metrics = self._train_on_fold(
-                    config, train_loader, val_loader, fold_stats
+                metrics, model = _train_on_fold_standalone(
+                    config, train_loader, val_loader, fold_stats,
+                    str(self.device), self.scaler, self.seed, self.evaluation_count,
                 )
 
                 rejected, reason = self._metrics_rejected(
                     metrics, config.get("target_mode")
                 )
                 if rejected:
-                    self.logger.info(
-                        f"  Fold {fold_idx}: REJECTED ({reason})"
-                    )
+                    self.logger.info(f"  Fold {fold_idx}: REJECTED ({reason})")
+                    del model
                     return CMA_FAILURE_PENALTY
 
                 fold_fit = score_metrics(metrics, config.get("target_mode"))
                 fold_fitnesses.append(fold_fit)
                 fold_metrics_list.append(metrics)
+                last_model = model
+                if fold_idx < len(folds) - 1:
+                    del model
 
             # Aggregate: mean fitness minus fold-variance penalty
             mean_fitness = float(np.mean(fold_fitnesses))
             std_fitness = float(np.std(fold_fitnesses))
             fitness = mean_fitness - FOLD_STD_PENALTY * std_fitness
 
-            # Multi-seed averaging: re-evaluate the same all-fold objective.
-            if self.n_seeds > 1 and fitness > -5.0:
+            # Coverage penalty: evaluate PFP uncertainty on all val data
+            coverage_penalty = 0.0
+            crps = None
+            cov1 = cov2 = None
+            if self.activation == "npn" and last_model is not None:
+                cov_result = _evaluate_coverage_standalone(
+                    last_model, folds, str(self.device),
+                )
+                if cov_result is not None:
+                    crps = cov_result["crps"]
+                    cov1 = cov_result["coverage_1sigma"]
+                    cov2 = cov_result["coverage_2sigma"]
+                    coverage_penalty = (
+                        COVERAGE_PENALTY_1SIGMA * abs(cov1 - COVERAGE_TARGET_1SIGMA)
+                        + COVERAGE_PENALTY_2SIGMA * abs(cov2 - COVERAGE_TARGET_2SIGMA)
+                    )
+                    fitness -= coverage_penalty
+            del last_model
+
+            # Multi-seed averaging
+            if self.n_seeds > 1 and fitness > FITNESS_WORST:
                 seed_objectives = [fitness]
                 orig_seed = self.seed
                 for s in range(1, self.n_seeds):
@@ -716,8 +1280,9 @@ class CMAOptimizer:
                     self._set_eval_seed()
                     seed_fold_fitnesses = []
                     for train_loader, val_loader, fold_stats in folds:
-                        seed_metrics = self._train_on_fold(
-                            config, train_loader, val_loader, fold_stats
+                        seed_metrics, _ = _train_on_fold_standalone(
+                            config, train_loader, val_loader, fold_stats,
+                            str(self.device), self.scaler, self.seed, self.evaluation_count,
                         )
                         rejected, reason = self._metrics_rejected(
                             seed_metrics, config.get("target_mode")
@@ -739,19 +1304,19 @@ class CMAOptimizer:
                     )
                 self.seed = orig_seed
                 self._set_eval_seed()
-                fitness = float(np.mean(seed_objectives))
+                if fitness != CMA_FAILURE_PENALTY:
+                    fitness = float(np.mean(seed_objectives))
 
-            # Aggregate metrics (last fold's config values, mean numeric values)
+            # Aggregate metrics
             agg = {}
             for key in fold_metrics_list[0]:
                 vals = [fm[key] for fm in fold_metrics_list]
                 if isinstance(vals[0], (int, float)):
                     agg[key] = float(np.mean(vals))
                 else:
-                    agg[key] = vals[-1]  # keep last fold's sweep etc.
+                    agg[key] = vals[-1]
             agg["fold_std"] = std_fitness
 
-            # Use last fold's config-specific values for logging
             last_metrics = fold_metrics_list[-1]
             correlation = agg["main_correlation"]
             directional_accuracy = agg["directional_accuracy"]
@@ -780,6 +1345,10 @@ class CMAOptimizer:
                 "prior_std": config["prior_std"],
                 "rho_init": config["rho_init"],
                 "window_size": config["window_size"],
+                "coverage_penalty": coverage_penalty,
+                "crps": crps,
+                "coverage_1sigma": cov1,
+                "coverage_2sigma": cov2,
             }
 
             self.results_log.append(result_entry)
@@ -799,6 +1368,7 @@ class CMAOptimizer:
                 f"rho={config['rho_init']:.2f} | "
                 f"window={config['window_size']:3d} | "
                 f"post_std={agg.get('avg_posterior_std', 0.0):.4f}"
+                + (f" | CRPS={crps:.4f} cov1={cov1:.3f} cov2={cov2:.3f}" if crps is not None else "")
             )
 
             if fitness > self.best_fitness:
@@ -824,11 +1394,262 @@ class CMAOptimizer:
             )
             return CMA_FAILURE_PENALTY
 
+    def _record_result(self, eval_num, x, result):
+        """Record a candidate result from parallel evaluation."""
+        self.evaluation_count = eval_num
+        fitness = result["fitness"]
+
+        if result.get("error"):
+            self.logger.warning("Eval %d runtime error: %s", eval_num, result["error"])
+            return CMA_FAILURE_PENALTY
+
+        if result["rejected"]:
+            self.logger.info(
+                "Eval %3d: REJECTED (%s)", eval_num, result["reject_reason"],
+            )
+            return CMA_FAILURE_PENALTY
+
+        config = result["config"]
+        result_entry = {
+            "evaluation": eval_num,
+            "fitness": fitness,
+            "mean_fold_fitness": result["mean_fitness"],
+            "fold_std": result["fold_std"],
+            "main_correlation": result["main_correlation"],
+            "directional_accuracy": result["directional_accuracy"],
+            "long_short_edge": result["long_short_edge"],
+            "strategy_net_return": result["strategy_net_return"],
+            "strategy_threshold": result["strategy_threshold"],
+            "trade_coverage": result["trade_coverage"],
+            "val_loss": result["val_loss"],
+            "lr": config["learning_rate"],
+            "gamma": config["gamma"],
+            "horizon": config["horizon"],
+            "hidden_size": config["hidden_size"],
+            "prior_std": config["prior_std"],
+            "rho_init": config["rho_init"],
+            "window_size": config["window_size"],
+            "coverage_penalty": result["coverage_penalty"],
+            "crps": result["crps"],
+            "coverage_1sigma": result["coverage_1sigma"],
+            "coverage_2sigma": result["coverage_2sigma"],
+        }
+
+        self.results_log.append(result_entry)
+
+        if fitness > self.best_fitness:
+            self.best_fitness = fitness
+            self.best_params = np.asarray(x, dtype=float).copy()
+            self.best_config = config.copy()
+            self.best_metrics = result
+            self.best_entry = result_entry.copy()
+            self._write_best_checkpoint(result_entry)
+            self.logger.info(f"*** NEW BEST (parallel): fitness={fitness:.4f} ***")
+
+        self.logger.info(
+            "Eval %3d: fitness=%.4f corr=%.4f dir=%.4f net=%.6f | "
+            "lr=%.4f gamma=%.4f horizon=%4d hidden=%3d",
+            eval_num, fitness,
+            result["main_correlation"], result["directional_accuracy"],
+            result["strategy_net_return"],
+            config["learning_rate"], config["gamma"],
+            config["horizon"], config["hidden_size"],
+        )
+        return -fitness
+
+    # ------------------------------------------------------------------ #
+    # Held-out test evaluation
+    # ------------------------------------------------------------------ #
+
+    def _evaluate_held_out(self, best_config):
+        """Retrain best config on all train_val data, evaluate on held-out test."""
+        if not self.held_out_data:
+            self.logger.warning("No held-out test data available.")
+            return None, None
+
+        self.logger.info(
+            "Evaluating best config on held-out test set..."
+        )
+        config = best_config.copy()
+        config["epochs"] = config.get("epochs", 50)
+        config["patience"] = config.get("patience", 15)
+
+        # Build train_val loader (all train_val data)
+        all_train_x, all_train_y = [], []
+        all_val_target_medians, all_val_target_iqrs = [], []
+        asset_stats = {}
+
+        for asset_name, df in self.preloaded_data.items():
+            preprocessor = BitcoinPreprocessor(
+                gamma=config["gamma"],
+                horizon=config["horizon"],
+                target_mode=config.get("target_mode", "delayed_reward"),
+                target_price_col=config.get("target_price_col", "close"),
+            )
+            preprocessor.fit_normalization_stats(df, config["window_size"])
+            asset_stats[asset_name] = {
+                "input_stats": preprocessor.input_stats,
+                "target_stats": preprocessor.target_stats,
+            }
+            tx, ty = preprocessor.preprocess_for_training(
+                df, config["window_size"], fit_stats=False
+            )
+            if len(tx) > 0:
+                from src.data_preparation import create_windows_from_features
+                win_x, win_y = create_windows_from_features(
+                    tx, ty, config["window_size"], stride=8
+                )
+                if len(win_x) > 0:
+                    all_train_x.append(win_x)
+                    all_train_y.append(win_y)
+
+        if not all_train_x:
+            self.logger.warning("No train data for held-out retrain.")
+            return None, None
+
+        train_x = np.concatenate(all_train_x, axis=0)
+        train_y = np.concatenate(all_train_y, axis=0)
+        n = len(train_x)
+        val_n = max(1, int(n * 0.15))
+        train_n = n - val_n
+
+        train_N, train_W, train_F = train_x.shape
+
+        # Val split from end of train_val
+        train_loader = TensorBatchLoader(
+            train_x[:train_n].reshape(train_n, train_W * train_F).astype(np.float32),
+            train_y[:train_n].astype(np.float32),
+            batch_size=config["batch_size"], shuffle=True,
+        )
+        val_loader = TensorBatchLoader(
+            train_x[train_n:].reshape(val_n, train_W * train_F).astype(np.float32),
+            train_y[train_n:].astype(np.float32),
+            batch_size=config["batch_size"], shuffle=False,
+        )
+
+        # Build test loader from held-out data
+        all_test_x, all_test_y = [], []
+        test_asset_stats = {}
+        for asset_name, df in self.held_out_data.items():
+            preprocessor = BitcoinPreprocessor(
+                gamma=config["gamma"],
+                horizon=config["horizon"],
+                target_mode=config.get("target_mode", "delayed_reward"),
+                target_price_col=config.get("target_price_col", "close"),
+            )
+            # Use train_val stats for normalization (no leakage)
+            if asset_name in asset_stats:
+                preprocessor.input_stats = asset_stats[asset_name]["input_stats"]
+                preprocessor.target_stats = asset_stats[asset_name]["target_stats"]
+            else:
+                preprocessor.fit_normalization_stats(df, config["window_size"])
+            test_asset_stats[asset_name] = {
+                "input_stats": preprocessor.input_stats,
+                "target_stats": preprocessor.target_stats,
+            }
+            tx, ty = preprocessor.preprocess_for_training(
+                df, config["window_size"], fit_stats=False
+            )
+            if len(tx) > 0:
+                from src.data_preparation import create_windows_from_features
+                win_x, win_y = create_windows_from_features(
+                    tx, ty, config["window_size"], stride=config["window_size"]
+                )
+                if len(win_x) > 0:
+                    all_test_x.append(win_x)
+                    all_test_y.append(win_y)
+                    target_median, target_iqr = preprocessor.target_stats
+                    all_val_target_medians.append(
+                        np.full(len(win_y), target_median, dtype=np.float32)
+                    )
+                    all_val_target_iqrs.append(
+                        np.full(len(win_y), target_iqr, dtype=np.float32)
+                    )
+
+        if not all_test_x:
+            self.logger.warning("No held-out test windows.")
+            return None, None
+
+        test_x = np.concatenate(all_test_x, axis=0)
+        test_y = np.concatenate(all_test_y, axis=0)
+        test_N, test_W, test_F = test_x.shape
+
+        # Merge asset stats for test
+        if all_val_target_medians:
+            test_asset_stats["_val_target_medians"] = torch.from_numpy(
+                np.concatenate(all_val_target_medians)
+            ).float()
+            test_asset_stats["_val_target_iqrs"] = torch.from_numpy(
+                np.concatenate(all_val_target_iqrs)
+            ).float()
+
+        test_loader = TensorBatchLoader(
+            test_x.reshape(test_N, test_W * test_F).astype(np.float32),
+            test_y.astype(np.float32),
+            batch_size=config["batch_size"], shuffle=False,
+        )
+
+        # Merge train_val asset stats for val_loader
+        if all_val_target_medians:
+            asset_stats["_val_target_medians"] = test_asset_stats["_val_target_medians"]
+            asset_stats["_val_target_iqrs"] = test_asset_stats["_val_target_iqrs"]
+
+        # Retrain
+        torch.manual_seed(self.seed)
+        metrics, model = _train_on_fold_standalone(
+            config, train_loader, val_loader, asset_stats,
+            str(self.device), self.scaler, self.seed, 0,
+        )
+
+        # Evaluate on test
+        from src.training.core import evaluate_model
+        test_loader_3d = _Reshape3DLoader(test_loader, config["window_size"], 5)
+        test_metrics = evaluate_model(
+            model, test_loader_3d, str(self.device), test_asset_stats, config,
+        )
+
+        # Uncertainty coverage on test
+        uncertainty_metrics = None
+        if self.activation == "npn":
+            unc_result = _evaluate_coverage_standalone(
+                model, [(train_loader, test_loader, test_asset_stats)],
+                str(self.device),
+            )
+            if unc_result is not None:
+                uncertainty_metrics = unc_result
+                self.logger.info(
+                    "Held-out uncertainty: CRPS=%.4f cov1sigma=%.3f cov2sigma=%.3f",
+                    unc_result["crps"], unc_result["coverage_1sigma"],
+                    unc_result["coverage_2sigma"],
+                )
+
+        # Check rejection gate on test
+        rejected, reason = self._metrics_rejected(test_metrics)
+        test_passed_gate = not rejected
+        if rejected:
+            self.logger.error("Held-out test metrics rejected: %s.", reason)
+        else:
+            self.logger.info(
+                "Held-out test: corr=%.4f dir=%.4f net_return=%.6f val_loss=%.4f",
+                test_metrics.get("main_correlation", 0.0),
+                test_metrics.get("directional_accuracy", 0.0),
+                test_metrics.get("strategy_net_return", 0.0),
+                test_metrics.get("val_loss", 0.0),
+            )
+
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+
+        return test_metrics, uncertainty_metrics
+
     # ------------------------------------------------------------------ #
     # Run CMA loop
     # ------------------------------------------------------------------ #
 
-    def optimize(self, output_dir="results/cma_optimization"):
+    def optimize(self, output_dir="results/cma_optimization", resume_state=None):
         os.makedirs(output_dir, exist_ok=True)
         self.output_dir = output_dir
 
@@ -841,45 +1662,93 @@ class CMAOptimizer:
         else:
             self.device = torch.device("cpu")
 
+        if resume_state is not None:
+            es = resume_state["es"]
+            gen = resume_state["gen"]
+            stale = resume_state["stale"]
+            prev_overall_best = resume_state["prev_overall_best"]
+            self.best_fitness = resume_state["best_fitness"]
+            self.best_params = resume_state["best_params"]
+            self.best_config = resume_state["best_config"]
+            self.best_metrics = resume_state["best_metrics"]
+            self.best_entry = resume_state.get("best_entry")
+            self.evaluation_count = resume_state["evaluation_count"]
+            self.logger.info(
+                "CMA-ES RESUMED from gen %d, best=%.4f, %d evals so far",
+                gen, self.best_fitness, self.evaluation_count,
+            )
+        else:
+            es = cma.CMAEvolutionStrategy(
+                self.x0,
+                self.sigma0,
+                {
+                    "popsize": self.population,
+                    "maxiter": self.generations,
+                    "bounds": [0, 1],
+                    "seed": self.seed,
+                    "verbose": 1,
+                },
+            )
+            gen = 0
+            stale = 0
+            prev_overall_best = -float("inf")
+
         self.logger.info(
-            f"CMA-ES starting: {self.n_folds}-fold walk-forward, "
-            f"pop={self.population}, gens={self.generations}"
+            f"CMA-ES: {self.generations} generations, pop={self.population}, "
+            f"device={self.device}, n_workers={self.n_workers}, "
+            f"n_folds={self.n_folds}, held_out_frac={self.held_out_frac}"
         )
+
+        self._maybe_start_executor()
 
         start_time = time.time()
 
-        def _objective_for_fmin(normalized_params):
-            return self.objective(np.array(normalized_params))
+        try:
+            while not es.stop():
+                gen += 1
+                t0 = time.time()
+                solutions = es.ask()
+                fitnesses = self._eval_generation(solutions)
+                es.tell(solutions, fitnesses)
 
-        res = cma.fmin(
-            _objective_for_fmin,
-            self.x0,
-            self.sigma0,
-            options={
-                "popsize": self.population,
-                "maxiter": self.generations,
-                "bounds": [0, 1],
-                "seed": self.seed,
-                "verbose": 1,
-                "restarts": "ipop",
-                "tolfun": 1e-10,
-                "tolx": 1e-10,
-            },
-        )
-        # res = (xbest, fbest, ...)
-        best_x = np.array(res[0])
-        if -res[1] > self.best_fitness:
-            self.best_fitness = -res[1]
-            self.best_params = best_x.copy()
-            self.best_config = self._params_to_config(best_x)
-            self.best_entry = {"fitness": -res[1], "fbest": res[1]}
+                best_gen = -min(fitnesses)
+                dt = time.time() - t0
+                self.logger.info(
+                    "Gen %d/%d: best_gen=%.4f overall_best=%.4f (%.1fs)",
+                    gen, self.generations, best_gen, self.best_fitness, dt,
+                )
+
+                if self.best_fitness > prev_overall_best + 1e-4:
+                    prev_overall_best = self.best_fitness
+                    stale = 0
+                else:
+                    stale += 1
+
+                # Save CMA state after every generation for resume
+                self._save_cma_state(es, gen, stale, prev_overall_best)
+
+                if stale >= 6:
+                    self.logger.info(
+                        "Early stopping: %d generations without improvement", stale,
+                    )
+                    break
+        finally:
+            self._shutdown_executor()
 
         total_time = time.time() - start_time
 
+        # Held-out test evaluation
+        test_metrics = None
+        test_passed_gate = False
+        uncertainty_metrics = None
+        if self.best_config is not None:
+            test_metrics, uncertainty_metrics = self._evaluate_held_out(self.best_config)
+            if test_metrics is not None:
+                rejected, reason = self._metrics_rejected(test_metrics)
+                test_passed_gate = not rejected
+
         if self.best_params is not None:
-            best_config = self.best_config or self._params_to_config(
-                self.best_params
-            )
+            best_config = self.best_config or self._params_to_config(self.best_params)
             best_params_dict = dict(
                 zip(self.param_names, self.best_params.tolist())
             )
@@ -894,6 +1763,9 @@ class CMAOptimizer:
             "best_config": best_config,
             "best_metrics": self.best_metrics,
             "best_entry": self.best_entry,
+            "test_metrics": test_metrics,
+            "test_passed_gate": test_passed_gate,
+            "uncertainty_metrics": uncertainty_metrics,
             "total_evaluations": self.evaluation_count,
             "total_time": total_time,
             "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -901,28 +1773,18 @@ class CMAOptimizer:
             "asset_files": self.asset_files,
             "n_folds": self.n_folds,
             "fold_std_penalty": FOLD_STD_PENALTY,
+            "held_out_frac": self.held_out_frac,
             "all_results": list(self.results_log),
         }
 
-        import tempfile
-        results_file = os.path.join(output_dir, "optimization_results.json")
-        tmp_fd, tmp_path = tempfile.mkstemp(dir=output_dir, suffix=".tmp")
-        try:
-            with os.fdopen(tmp_fd, "w") as f:
-                json.dump(final_results, f, indent=2)
-            os.replace(tmp_path, results_file)  # atomic on POSIX
-        except:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        _atomic_json_write(
+            final_results, os.path.join(output_dir, "optimization_results.json"),
+        )
+        self.logger.info("Results saved to %s", output_dir)
 
         return final_results
 
-    def evaluate_config(
-        self, config_path, output_dir="results/cma_evaluate_config"
-    ):
+    def evaluate_config(self, config_path, output_dir="results/cma_evaluate_config"):
         """Single-split evaluation (no walk-forward) for a saved config."""
         os.makedirs(output_dir, exist_ok=True)
         self.output_dir = output_dir
@@ -934,12 +1796,21 @@ class CMAOptimizer:
 
         self.evaluation_count = 1
         self._set_eval_seed()
-        train_dataset, val_dataset, asset_stats = (
-            self._prepare_tensors_from_preloaded(config)
+        from src.data_preparation import prepare_tensors
+        from torch.utils.data import TensorDataset
+        train_tensors, val_tensors, asset_stats = prepare_tensors(
+            preloaded_data=self.preloaded_data, config=config
         )
-        result = self._run_lightweight_training(
-            config, train_dataset, val_dataset, asset_stats
+        train_dataset = TensorDataset(train_tensors[0], train_tensors[1])
+        val_dataset = TensorDataset(val_tensors[0], val_tensors[1])
+        from torch.utils.data import DataLoader
+        train_loader = DataLoader(
+            train_dataset, batch_size=config["batch_size"], shuffle=True, num_workers=0,
         )
+        val_loader = DataLoader(
+            val_dataset, batch_size=config["batch_size"], shuffle=False, num_workers=0,
+        )
+        result = self._train_on_fold(config, train_loader, val_loader, asset_stats)
         metrics = result
         fitness = score_metrics(metrics, config.get("target_mode"))
         evaluation = {
@@ -951,9 +1822,7 @@ class CMAOptimizer:
             "asset_files": self.asset_files,
             "seed": self.seed,
         }
-        results_file = os.path.join(output_dir, "evaluation.json")
-        with open(results_file, "w") as f:
-            json.dump(evaluation, f, indent=2)
+        _atomic_json_write(evaluation, os.path.join(output_dir, "evaluation.json"))
         return evaluation
 
 
@@ -969,6 +1838,9 @@ def run_cma_optimization(
     evaluate_config=None,
     n_folds=N_FOLDS,
     n_seeds=1,
+    held_out_frac=0.10,
+    n_workers=1,
+    resume_state=None,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
@@ -983,10 +1855,12 @@ def run_cma_optimization(
         start_config=start_config,
         n_folds=n_folds,
         n_seeds=n_seeds,
+        held_out_frac=held_out_frac,
+        n_workers=n_workers,
     )
     if evaluate_config:
         return optimizer.evaluate_config(evaluate_config, full_output_dir)
-    return optimizer.optimize(full_output_dir)
+    return optimizer.optimize(full_output_dir, resume_state=resume_state)
 
 
 def main():
@@ -999,33 +1873,24 @@ def main():
         "--assets", required=True, help="Comma-separated asset file paths"
     )
     parser.add_argument(
-        "--generations",
-        type=int,
-        default=50,
+        "--generations", type=int, default=50,
         help="Number of generations (default: 50)",
     )
     parser.add_argument(
-        "--population",
-        type=int,
-        default=40,
+        "--population", type=int, default=40,
         help="Population size (default: 40)",
     )
     parser.add_argument(
-        "--output-dir",
-        default="results/cma_optimization",
+        "--output-dir", default="results/cma_optimization",
         help="Base output directory",
     )
     parser.add_argument(
-        "--target-mode",
-        choices=["delayed_reward", "forward_return"],
-        default="delayed_reward",
-        help="Training target construction",
+        "--target-mode", choices=["delayed_reward", "forward_return"],
+        default="delayed_reward", help="Training target construction",
     )
     parser.add_argument(
-        "--activation",
-        choices=["leaky_relu", "npn"],
-        default="leaky_relu",
-        help="Hidden activation function",
+        "--activation", choices=["leaky_relu", "npn"],
+        default="leaky_relu", help="Hidden activation function",
     )
     parser.add_argument("--seed", type=int, default=42, help="CMA/training seed")
     parser.add_argument(
@@ -1037,21 +1902,33 @@ def main():
         help="JSON config/checkpoint to train/evaluate once without CMA",
     )
     parser.add_argument(
-        "--n-folds",
-        type=int,
-        default=N_FOLDS,
+        "--n-folds", type=int, default=N_FOLDS,
         help=f"Walk-forward CV folds (default: {N_FOLDS})",
     )
     parser.add_argument(
-        "--n-seeds",
-        type=int,
-        default=1,
+        "--n-seeds", type=int, default=1,
         help="Number of seeds for multi-seed fitness averaging (default: 1)",
+    )
+    parser.add_argument(
+        "--resume", type=str, default=None, metavar="PKL_PATH",
+        help="Resume from a pickled CMA state file (cma_state.pkl)",
+    )
+    parser.add_argument(
+        "--n-workers", type=int, default=1,
+        help="Number of parallel worker processes for candidate evaluation (default: 1)",
+    )
+    parser.add_argument(
+        "--held-out-frac", type=float, default=0.10,
+        help="Fraction of data held out for final test evaluation (default: 0.10)",
     )
 
     args = parser.parse_args()
 
     asset_files = [f.strip() for f in args.assets.split(",")]
+
+    resume_state = None
+    if args.resume:
+        resume_state = CMAOptimizer._load_cma_state(args.resume)
 
     result = run_cma_optimization(
         asset_files=asset_files,
@@ -1065,6 +1942,9 @@ def main():
         evaluate_config=args.evaluate_config,
         n_folds=args.n_folds,
         n_seeds=args.n_seeds,
+        held_out_frac=args.held_out_frac,
+        n_workers=args.n_workers,
+        resume_state=resume_state,
     )
 
 
