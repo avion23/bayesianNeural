@@ -1,6 +1,8 @@
 import torch
 import polars as pl
 import numpy as np
+import os
+import subprocess
 from torch.utils.data import DataLoader, ConcatDataset
 
 from ..models import BNN
@@ -14,6 +16,28 @@ from ..utils import (
 )
 
 from .config import validate_config
+
+
+def _detect_physical_cores() -> int:
+    """Detect performance cores. On Apple Silicon this is P-cores only.
+
+    M-series chips have P-cores (perflevel0) and E-cores (perflevel1).
+    We want P-core count for thread pinning — E-cores are too slow for
+    tight training loops and cause contention.
+    """
+    try:
+        for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
+            result = subprocess.run(
+                ["sysctl", "-n", key],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                n = int(result.stdout.strip())
+                if n > 0:
+                    return n
+    except Exception:
+        pass
+    return os.cpu_count() or 4
 
 
 def _batch_train_step(
@@ -356,6 +380,7 @@ def run_training(
     best_val_metrics = None
     best_train_loss = None
     plateau_counter = 0
+    last_val_metrics = None
     import time
     start_time = time.time()
 
@@ -367,10 +392,23 @@ def run_training(
         if cur != num_threads:
             restore_threads = cur
             torch.set_num_threads(num_threads)
+    else:
+        # Auto-detect physical cores for single-threaded BLAS speedup
+        target_threads = _detect_physical_cores()
+        cur = torch.get_num_threads()
+        if cur != target_threads:
+            restore_threads = cur
+            torch.set_num_threads(target_threads)
 
     try:
         for epoch in range(config["epochs"]):
             model.train()
+
+            # Pre-generate per-epoch noise for BNN layers: replaces a normal_()
+            # call per batch per layer with one call per epoch per layer.
+            max_bs = config["batch_size"]
+            if hasattr(model, 'prefill_noise'):
+                model.prefill_noise(max_bs)
 
             beta_warmup_epochs = config.get("beta_warmup_epochs", 10)
             warmup_ratio = (
@@ -402,28 +440,43 @@ def run_training(
                 )
                 epoch_train_losses.append(loss_tensor)
 
-            val_metrics = evaluate_model(model, val_loader, device, asset_stats, config)
+            # Restore per-forward noise regeneration after training loop
+            if hasattr(model, 'reset_noise_prefill'):
+                model.reset_noise_prefill()
 
-            main_correlation = val_metrics["main_correlation"]
-            current_fitness = score_metrics(val_metrics, config.get("target_mode"))
+            # Eval interval: only evaluate validation set every N epochs
+            # Always evaluate on last epoch
+            eval_interval = config.get("eval_interval", 1)
+            is_last_epoch = epoch == config["epochs"] - 1
+            if is_last_epoch or (epoch % eval_interval == 0):
+                val_metrics = evaluate_model(model, val_loader, device, asset_stats, config)
+            else:
+                val_metrics = last_val_metrics if last_val_metrics is not None else None
+
+            if val_metrics is not None:
+                last_val_metrics = val_metrics
+
+            main_correlation = val_metrics["main_correlation"] if val_metrics else 0.0
+            current_fitness = score_metrics(val_metrics, config.get("target_mode")) if val_metrics else 0.0
 
             avg_train_loss = torch.stack(epoch_train_losses).mean().item()
             history["train_loss"].append(avg_train_loss)
-            history["val_loss"].append(val_metrics["val_loss"])
+            history["val_loss"].append(val_metrics["val_loss"] if val_metrics else 0.0)
             history["main_correlation"].append(main_correlation)
             history["combined_fitness"].append(current_fitness)
             history["beta_values"].append(beta)
             history["learning_rates"].append(optimizer.param_groups[0]["lr"])
 
-            scheduler.step(main_correlation)
+            if val_metrics is not None:
+                scheduler.step(main_correlation)
 
-            if current_fitness > best_fitness:
-                best_fitness = current_fitness
-                best_val_metrics = val_metrics.copy()
-                best_train_loss = avg_train_loss
-                plateau_counter = 0
-            else:
-                plateau_counter += 1
+                if current_fitness > best_fitness:
+                    best_fitness = current_fitness
+                    best_val_metrics = val_metrics.copy()
+                    best_train_loss = avg_train_loss
+                    plateau_counter = 0
+                else:
+                    plateau_counter += 1
 
             patience = config.get("patience", 30)
             if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):

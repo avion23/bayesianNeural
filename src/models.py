@@ -83,6 +83,23 @@ class VariationalLayer(nn.Module):
         nn.init.constant_(self.weight_rho, self.rho_init)
         nn.init.constant_(self.bias_rho, self.rho_init)
 
+    def prefill_noise(self, max_batch_size: int) -> None:
+        """Pre-generate noise for the entire epoch to avoid per-batch allocation."""
+        out_features = self.weight_mu.shape[0]
+        if (
+            self._noise_buf.size(0) < max_batch_size
+            or self._noise_buf.size(1) != out_features
+        ):
+            self._noise_buf = torch.empty(
+                max_batch_size, out_features, device=self.weight_mu.device,
+            )
+        self._noise_buf[:max_batch_size].normal_()
+        self._noise_prefilled = True
+
+    def reset_noise_prefill(self) -> None:
+        """Restore per-forward noise regeneration."""
+        self._noise_prefilled = False
+
     def _compute_var(self):
         """Compute posterior variance from rho (softplus + square).
 
@@ -166,7 +183,9 @@ class VariationalLayer(nn.Module):
             activation_std = torch.sqrt(activation_var + self._tiny)
             # Reuse pre-allocated noise buffer when possible
             bs = mean.size(0)
-            if bs <= self._noise_buf.size(0):
+            if getattr(self, '_noise_prefilled', False) and bs <= self._noise_buf.size(0):
+                noise = self._noise_buf[:bs, :]
+            elif bs <= self._noise_buf.size(0):
                 noise = self._noise_buf[:bs, :].normal_()
             else:
                 noise = torch.randn_like(mean)
@@ -395,6 +414,16 @@ class BNN(nn.Module):
             avg_post_std.append(w_std)
             avg_post_std.append(b_std)
         return sum(avg_post_std) / len(avg_post_std) if avg_post_std else 0.0
+
+    def prefill_noise(self, max_batch_size: int) -> None:
+        """Pre-generate noise for all BNN layers (call once per epoch)."""
+        for layer in self.bnn_layers:
+            layer.prefill_noise(max_batch_size)
+
+    def reset_noise_prefill(self) -> None:
+        """Restore per-forward noise regeneration for all BNN layers."""
+        for layer in self.bnn_layers:
+            layer.reset_noise_prefill()
 
 
 class MultiBranchBNN(nn.Module):
