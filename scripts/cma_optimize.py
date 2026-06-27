@@ -1476,7 +1476,7 @@ class CMAOptimizer:
 
         # Build train_val loader (all train_val data)
         all_train_x, all_train_y = [], []
-        all_val_target_medians, all_val_target_iqrs = [], []
+        all_train_target_medians, all_train_target_iqrs = [], []
         asset_stats = {}
 
         for asset_name, df in self.preloaded_data.items():
@@ -1502,6 +1502,13 @@ class CMAOptimizer:
                 if len(win_x) > 0:
                     all_train_x.append(win_x)
                     all_train_y.append(win_y)
+                    target_median, target_iqr = preprocessor.target_stats
+                    all_train_target_medians.append(
+                        np.full(len(win_y), target_median, dtype=np.float32)
+                    )
+                    all_train_target_iqrs.append(
+                        np.full(len(win_y), target_iqr, dtype=np.float32)
+                    )
 
         if not all_train_x:
             self.logger.warning("No train data for held-out retrain.")
@@ -1515,6 +1522,12 @@ class CMAOptimizer:
 
         train_N, train_W, train_F = train_x.shape
 
+        # Per-sample stats for val split (last 15% of concatenated train data)
+        all_train_medians_flat = np.concatenate(all_train_target_medians)
+        all_train_iqrs_flat = np.concatenate(all_train_target_iqrs)
+        val_medians = torch.from_numpy(all_train_medians_flat[train_n:]).float()
+        val_iqrs = torch.from_numpy(all_train_iqrs_flat[train_n:]).float()
+
         # Val split from end of train_val
         train_loader = TensorBatchLoader(
             train_x[:train_n].reshape(train_n, train_W * train_F).astype(np.float32),
@@ -1527,8 +1540,13 @@ class CMAOptimizer:
             batch_size=config["batch_size"], shuffle=False,
         )
 
+        # Attach per-sample val stats for validation evaluation during retrain
+        asset_stats["_val_target_medians"] = val_medians
+        asset_stats["_val_target_iqrs"] = val_iqrs
+
         # Build test loader from held-out data
         all_test_x, all_test_y = [], []
+        all_test_target_medians, all_test_target_iqrs = [], []
         test_asset_stats = {}
         for asset_name, df in self.held_out_data.items():
             preprocessor = BitcoinPreprocessor(
@@ -1559,10 +1577,10 @@ class CMAOptimizer:
                     all_test_x.append(win_x)
                     all_test_y.append(win_y)
                     target_median, target_iqr = preprocessor.target_stats
-                    all_val_target_medians.append(
+                    all_test_target_medians.append(
                         np.full(len(win_y), target_median, dtype=np.float32)
                     )
-                    all_val_target_iqrs.append(
+                    all_test_target_iqrs.append(
                         np.full(len(win_y), target_iqr, dtype=np.float32)
                     )
 
@@ -1574,13 +1592,13 @@ class CMAOptimizer:
         test_y = np.concatenate(all_test_y, axis=0)
         test_N, test_W, test_F = test_x.shape
 
-        # Merge asset stats for test
-        if all_val_target_medians:
+        # Per-sample stats for test set
+        if all_test_target_medians:
             test_asset_stats["_val_target_medians"] = torch.from_numpy(
-                np.concatenate(all_val_target_medians)
+                np.concatenate(all_test_target_medians)
             ).float()
             test_asset_stats["_val_target_iqrs"] = torch.from_numpy(
-                np.concatenate(all_val_target_iqrs)
+                np.concatenate(all_test_target_iqrs)
             ).float()
 
         test_loader = TensorBatchLoader(
@@ -1589,12 +1607,7 @@ class CMAOptimizer:
             batch_size=config["batch_size"], shuffle=False,
         )
 
-        # Merge train_val asset stats for val_loader
-        if all_val_target_medians:
-            asset_stats["_val_target_medians"] = test_asset_stats["_val_target_medians"]
-            asset_stats["_val_target_iqrs"] = test_asset_stats["_val_target_iqrs"]
-
-        # Retrain
+        # Retrain (asset_stats has val split per-sample stats)
         torch.manual_seed(self.seed)
         metrics, model = _train_on_fold_standalone(
             config, train_loader, val_loader, asset_stats,
