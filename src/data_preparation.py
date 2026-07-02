@@ -277,6 +277,9 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     else:
         train_windows_x = np.concatenate(all_train_win_x, axis=0)
         train_windows_y = np.concatenate(all_train_win_y, axis=0)
+        # Feature count is derived from the actual preprocessed data, not
+        # hardcoded — it now includes the explicit lag-1 return column.
+        n_features = train_windows_x.shape[-1]
         if all_val_win_x:
             val_windows_x = np.concatenate(all_val_win_x, axis=0)
             val_windows_y = np.concatenate(all_val_win_y, axis=0)
@@ -284,7 +287,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             val_target_iqrs = np.concatenate(all_val_win_target_iqrs, axis=0)
         else:
             val_windows_x = np.zeros(
-                (0, config["window_size"], 5), dtype=np.float32
+                (0, config["window_size"], n_features), dtype=np.float32
             )
             val_windows_y = np.zeros((0,), dtype=np.float32)
             val_target_medians = np.zeros((0,), dtype=np.float32)

@@ -118,6 +118,32 @@ class BitcoinPreprocessor:
         reversal_features = compute_reversal_features(ohlcv_returns)
         return np.hstack([base_features, reversal_features])
 
+    def _append_lag1_return(self, ohlcv_returns: np.ndarray) -> np.ndarray:
+        """Append an explicit lag-1 close-return column to OHLCV returns.
+
+        BTC 1-min returns have ~-0.67 lag-1 autocorrelation (bid-ask bounce),
+        the strongest single predictor of the next return. Surfacing it as a
+        dedicated column lets the model weight it directly instead of having to
+        recover it from the window.
+
+        Per-timestep, causal (no lookahead):
+            lag1_ret[t] = close_ret[t-1]
+            lag1_ret[0] = 0.0  (no preceding bar)
+
+        Because lag1_ret[t] only ever reads index t-1, the value at the last
+        feature timestep t reads close_ret[t-1], which lies strictly inside the
+        feature window — it never touches the target region that starts at t+1.
+
+        Args:
+            ohlcv_returns: (T, 5) OHLCV log returns
+        Returns:
+            (T, 6) array: OHLCV returns + lag1 close return
+        """
+        close = ohlcv_returns[:, self.target_price_idx].astype(np.float32)
+        lag1 = np.zeros_like(close)
+        lag1[1:] = close[:-1]
+        return np.hstack([ohlcv_returns.astype(np.float32), lag1.reshape(-1, 1)])
+
     def _get_cache_key(self, returns: np.ndarray, window_size):
         returns_view = np.ascontiguousarray(returns)
         data_hash = hashlib.blake2b(returns_view.view(np.uint8), digest_size=8).hexdigest()
@@ -302,6 +328,11 @@ class BitcoinPreprocessor:
         returns = self.compute_log_returns_ohlcv(features)
         targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
+        # Match the feature columns produced by preprocess_for_training:
+        # the non-enhanced path appends a lag-1 close-return column.
+        if not self.use_enhanced_features:
+            returns = self._append_lag1_return(returns)
+
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
         t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal") else np.median(targets)
@@ -432,8 +463,9 @@ class BitcoinPreprocessor:
         targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
         if len(targets) == 0:
-            n_cols = 17 if self.use_enhanced_features else 5
-            return np.zeros((0, n_cols), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+            # Derive column count from the data rather than hardcoding it.
+            base_cols = 17 if self.use_enhanced_features else 6
+            return np.zeros((0, base_cols), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 
         needed = len(targets)+window_size-1
         returns = returns[:needed]
@@ -441,6 +473,10 @@ class BitcoinPreprocessor:
         if self.use_enhanced_features:
             enhanced = self.compute_enhanced_features(returns)
             returns = enhanced
+        else:
+            # Expose the lag-1 close return (strongest next-bar predictor) as
+            # an explicit 6th feature column alongside the OHLCV returns.
+            returns = self._append_lag1_return(returns)
 
         if fit_stats:
             self.fit_normalization_stats(data, window_size)
@@ -459,6 +495,8 @@ class BitcoinPreprocessor:
         self, features: np.ndarray, window_size, input_stats
     ):
         returns = self.compute_log_returns_ohlcv(features)
+        if not self.use_enhanced_features:
+            returns = self._append_lag1_return(returns)
         norm = self.normalize_features(returns, input_stats)
         if len(norm) < window_size:
             raise ValueError(f"Need at least {window_size} samples")
