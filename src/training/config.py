@@ -5,11 +5,11 @@ def get_default_config():
         "learning_rate": 0.003,
         "epochs": 100,
         "gamma": 0.95,
-        "horizon": 50,
+        "horizon": 10,
         "hidden_size": 128,
         "patience": 20,
         "beta_warmup_epochs": 10,
-        "prior_std": 0.5,
+        "prior_std": 0.05,
         "rho_init": -3.0,
         "eval_interval": 1,
         "num_threads": 1,
@@ -30,11 +30,33 @@ def get_default_config():
             0.00027,
             0.00036,
         ],
-        "max_beta": 0.1,
+        "max_beta": 0.01,
         "num_features": 5,
         "grad_clip": 1.0,
         "volatility_window": 30,
     }
+
+
+MICROSTRUCTURE_CONFIG = {
+    "window_size": 30,
+    "num_features": 5,
+    "hidden_sizes": [128, 64],
+    "prior_std": 0.05,
+    "rho_init": -3.0,
+    "likelihood": "gaussian",
+    "activation": "npn",
+    "learning_rate": 0.001,
+    "epochs": 50,
+    "batch_size": 256,
+    "beta_schedule": "cosine",
+    "beta_warmup_epochs": 5,
+    "max_beta": 0.01,
+    "target_mode": "forward_return",
+    "gamma": 0.99,
+    "horizon": 5,
+    "eb_enabled": True,
+    "eb_burnin_epochs": 3,
+}
 
 
 PRESETS = {
@@ -43,14 +65,14 @@ PRESETS = {
         "hidden_size": 64,
         "batch_size": 128,
         "window_size": 128,
-        "horizon": 500,
+        "horizon": 10,
     },
     "research": {
         "epochs": 500,
         "hidden_size": 512,
         "batch_size": 128,
         "window_size": 512,
-        "horizon": 2000,
+        "horizon": 10,
         "learning_rate": 0.0005,
     },
     "cma_optimized": {
@@ -59,7 +81,7 @@ PRESETS = {
         "batch_size": 200,
         "learning_rate": 0.0092,
         "gamma": 0.9998,
-        "horizon": 549,
+        "horizon": 10,
         "patience": 15,
         "likelihood": "gaussian",
         "window_size": 61,
@@ -70,7 +92,7 @@ PRESETS = {
         "batch_size": 512,
         "learning_rate": 0.003,
         "gamma": 1.0,
-        "horizon": 30,
+        "horizon": 5,
         "patience": 12,
         "likelihood": "gaussian",
         "window_size": 60,
@@ -85,7 +107,7 @@ PRESETS = {
         "batch_size": 256,
         "learning_rate": 0.0039,
         "gamma": 0.9004,
-        "horizon": 1426,
+        "horizon": 10,
         "patience": 20,
         "likelihood": "gaussian",
         "window_size": 60,
@@ -96,7 +118,7 @@ PRESETS = {
         "batch_size": 256,
         "learning_rate": 0.003,
         "gamma": 0.9992,
-        "horizon": 1905,
+        "horizon": 10,
         "patience": 25,
         "likelihood": "gaussian",
         "window_size": 134,
@@ -111,9 +133,9 @@ PRESETS = {
         },
         "fusion_sizes": [256, 128],
         "head_sizes": [64, 2],
-        "prior_std": 0.3,
+        "prior_std": 0.05,
         "gamma": 0.9996,
-        "horizon": 1710,
+        "horizon": 10,
         "window_size": 134,
         "batch_size": 32,
         "learning_rate": 0.0003,
@@ -192,6 +214,7 @@ PRESETS = {
         "num_features": 17,
         "beta_warmup_epochs": 3,
     },
+    "microstructure": MICROSTRUCTURE_CONFIG,
 }
 
 
@@ -227,7 +250,7 @@ def validate_config(config):
     merged = dict(defaults)
     merged.update(config)
     config = merged
-    config["prior_std"] = float(config.get("prior_std", 0.5))
+    config["prior_std"] = float(config.get("prior_std", 0.05))
     config["window_size"] = int(config["window_size"])
     config["batch_size"] = int(config["batch_size"])
     config["activation"] = config.get("activation", "leaky_relu")
