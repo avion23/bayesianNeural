@@ -17,6 +17,7 @@ from src.training import (
     validate_config,
     merge_configs,
 )
+from src.training.config import PRESETS
 from src.logging_utils import setup_logging
 
 def parse_asset_files(assets_arg: str) -> list[str]:
@@ -225,7 +226,7 @@ Examples:
     )
     train_parser.add_argument(
         "--preset",
-        choices=["fast", "research", "cma_optimized", "short_directional"],
+        choices=sorted(PRESETS),
         help="Configuration preset",
     )
     train_parser.add_argument("--epochs", type=int, help="Number of epochs")
