@@ -154,6 +154,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 horizon=config["horizon"],
                 target_mode=config.get("target_mode", "delayed_reward"),
                 target_price_col=config.get("target_price_col", "close"),
+                use_enhanced_features=config.get("use_enhanced_features", False),
             )
             preprocessor.fit_normalization_stats(train_df, config["window_size"])
         
@@ -181,21 +182,27 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
 
         if use_multiframe or use_multibranch:
             train_x, train_y = preprocessor.preprocess_for_training(data["train"], fit_stats=False)
+            # Save train masks before val preprocessing overwrites them
+            train_skip_mask = getattr(preprocessor, '_skip_mask', None)
+            train_mag_mask = getattr(preprocessor, '_magnitude_mask', None)
             val_x, val_y = preprocessor.preprocess_for_training(data["val"], fit_stats=False)
         else:
             train_x, train_y = preprocessor.preprocess_for_training(data["train"], config["window_size"], fit_stats=False)
+            # Save train masks before val preprocessing overwrites them
+            train_skip_mask = getattr(preprocessor, '_skip_mask', None)
+            train_mag_mask = getattr(preprocessor, '_magnitude_mask', None)
             val_x, val_y = preprocessor.preprocess_for_training(data["val"], config["window_size"], fit_stats=False)
 
         if len(train_x) > 0:
             if use_multiframe or use_multibranch:
                 # Filter skip/masked targets for new target modes
                 target_mode = config.get("target_mode", "delayed_reward")
-                if target_mode == "reversal" and hasattr(preprocessor, '_skip_mask'):
-                    valid = ~preprocessor._skip_mask
+                if target_mode == "reversal" and train_skip_mask is not None:
+                    valid = ~train_skip_mask
                     train_x = train_x[valid]
                     train_y = train_y[valid]
-                elif target_mode == "magnitude_reversal" and hasattr(preprocessor, '_magnitude_mask'):
-                    valid = preprocessor._magnitude_mask
+                elif target_mode == "magnitude_reversal" and train_mag_mask is not None:
+                    valid = train_mag_mask
                     train_x = train_x[valid]
                     train_y = train_y[valid]
                 all_train_x.append(train_x)
@@ -203,10 +210,10 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             else:
                 target_mode = config.get("target_mode", "delayed_reward")
                 train_mask = None
-                if target_mode == "reversal" and hasattr(preprocessor, '_skip_mask'):
-                    train_mask = preprocessor._skip_mask
-                elif target_mode == "magnitude_reversal" and hasattr(preprocessor, '_magnitude_mask'):
-                    train_mask = preprocessor._magnitude_mask
+                if target_mode == "reversal" and train_skip_mask is not None:
+                    train_mask = train_skip_mask
+                elif target_mode == "magnitude_reversal" and train_mag_mask is not None:
+                    train_mask = train_mag_mask
                 train_windows_x, train_windows_y = create_windows_from_features(
                     train_x, train_y, config["window_size"], stride=8, mask=train_mask
                 )

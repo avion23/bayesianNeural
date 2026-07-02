@@ -43,11 +43,13 @@ class BitcoinPreprocessor:
         horizon=1710,
         target_mode="delayed_reward",
         target_price_col="close",
+        use_enhanced_features=False,
     ):
         self.gamma = gamma
         self.horizon = horizon
         self.target_mode = target_mode
         self.target_price_col = target_price_col
+        self.use_enhanced_features = use_enhanced_features
         self.input_stats = None
         self.target_stats = None
         if target_mode not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal"}:
@@ -430,15 +432,25 @@ class BitcoinPreprocessor:
         targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
         if len(targets) == 0:
-            return np.zeros((0,5),dtype=np.float32), np.zeros((0,),dtype=np.float32)
+            n_cols = 17 if self.use_enhanced_features else 5
+            return np.zeros((0, n_cols), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 
         needed = len(targets)+window_size-1
         returns = returns[:needed]
 
+        if self.use_enhanced_features:
+            enhanced = self.compute_enhanced_features(returns)
+            returns = enhanced
+
         if fit_stats:
             self.fit_normalization_stats(data, window_size)
 
-        norm_x = self.normalize_features(returns)
+        if self.use_enhanced_features:
+            # Skip per-column normalization here; the z-score pass in
+            # prepare_tensors will normalize all 17 features consistently.
+            norm_x = returns.astype(np.float32)
+        else:
+            norm_x = self.normalize_features(returns)
         norm_y = self.normalize_targets(targets)
 
         return norm_x, norm_y

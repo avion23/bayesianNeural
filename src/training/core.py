@@ -47,7 +47,10 @@ def _batch_train_step(
     optimizer.zero_grad(set_to_none=True)
 
     with torch.autocast(device_type=x_price.device.type, enabled=(scaler is not None)):
-        outputs = model(x_price)
+        if getattr(model, "activation_name", None) == "npn":
+            outputs = model.forward_pfp_train(x_price)
+        else:
+            outputs = model(x_price)
         main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
         total_loss = main_loss + beta * kl_div / dataset_size
 
@@ -369,7 +372,7 @@ def run_training(
         ],
         prior_std=config["prior_std"],
         likelihood=config["likelihood"],
-        num_features=5,
+        num_features=config.get("num_features", 5),
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
     ).to(device)
@@ -472,6 +475,13 @@ def run_training(
             # Restore per-forward noise regeneration after training loop
             if hasattr(model, 'reset_noise_prefill'):
                 model.reset_noise_prefill()
+
+            # Empirical Bayes: update per-layer prior variance after burn-in
+            if config.get("eb_enabled", False):
+                eb_burnin = config.get("eb_burnin_epochs", 10)
+                if epoch >= eb_burnin:
+                    for layer in model.bnn_layers:
+                        layer.eb_update(beta=beta)
 
             # Eval interval: only evaluate validation set every N epochs
             # Always evaluate on last epoch

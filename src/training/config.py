@@ -222,7 +222,12 @@ def validate_config(config):
         if key not in config:
             raise ValueError(f"Missing required config key: {key}")
 
-    config = config.copy()
+    # Merge with defaults so all optional keys are present
+    defaults = get_default_config()
+    merged = dict(defaults)
+    merged.update(config)
+    config = merged
+    config["prior_std"] = float(config.get("prior_std", 0.5))
     config["window_size"] = int(config["window_size"])
     config["batch_size"] = int(config["batch_size"])
     config["activation"] = config.get("activation", "leaky_relu")

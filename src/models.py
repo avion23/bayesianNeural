@@ -2,9 +2,9 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Final, Optional
+from typing import Final, Optional, Tuple
 
-from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB
+from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB, EB_LAMBDA_MIN
 
 _EPS: Final = 1e-6
 _VAR_FLOOR: Final = 1e-4
@@ -44,8 +44,15 @@ class NPNActivation(nn.Module):
         return self.r - self.q * torch.exp(-self.tau * x.square() / 2.0)
 
 
-def npn_moments(mu, var, r=1.0, q=2.0, tau=1.0):
-    """Exact E[v(X)] and Var[v(X)] for X ~ N(mu, var), v = NPNActivation."""
+@torch.jit.script
+def npn_moments(
+    mu: torch.Tensor, var: torch.Tensor,
+    r: float = 1.0, q: float = 2.0, tau: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact E[v(X)] and Var[v(X)] for X ~ N(mu, var), v = NPNActivation.
+
+    JIT-compiled for kernel fusion on both Mac (BLAS) and ARM (NEON).
+    """
     log_q = math.log(q)
     tau_var = tau * var
     denom1 = 1.0 + tau_var
@@ -66,12 +73,26 @@ def npn_moments(mu, var, r=1.0, q=2.0, tau=1.0):
 class VariationalLayer(nn.Module):
     _DEFAULT_NOISE_BUF_ROWS = 4096
 
-    def __init__(self, in_features, out_features, prior_std=1.0, rho_init=-3.0):
+    def __init__(
+        self, in_features, out_features, prior_std=1.0, rho_init=-3.0,
+        # EB hyperprior parameters
+        eb_a0: float = 1.0,
+        eb_b0=None,
+        eb_alpha: float = 0.1,
+        eb_lambda_min: float = EB_LAMBDA_MIN,
+    ):
         super().__init__()
         self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
         self.weight_rho = nn.Parameter(torch.empty(out_features, in_features))
         self.bias_mu = nn.Parameter(torch.empty(out_features))
         self.bias_rho = nn.Parameter(torch.empty(out_features))
+
+        prior_var_init = prior_std ** 2
+
+        self.register_buffer(
+            "prior_var",
+            torch.tensor(prior_var_init, dtype=torch.float32),
+        )
         self.register_buffer(
             "prior_log_var",
             torch.tensor(2.0 * math.log(prior_std), dtype=torch.float32),
@@ -79,6 +100,13 @@ class VariationalLayer(nn.Module):
         self.register_buffer(
             "_inv_prior_var", torch.exp(-self.prior_log_var), persistent=False,
         )
+
+        # EB hyperprior: mode of IG(a0,b0) = b0/(a0+1).
+        self._eb_a0 = eb_a0
+        self._eb_b0 = eb_b0 if eb_b0 is not None else prior_var_init * (eb_a0 + 1.0)
+        self._eb_alpha = eb_alpha
+        self._eb_lambda_min = eb_lambda_min
+
         self.rho_init = rho_init
         self._tiny = torch.finfo(torch.float32).tiny
         # Pre-allocated noise buffer to avoid allocation per forward pass
@@ -97,6 +125,39 @@ class VariationalLayer(nn.Module):
         nn.init.normal_(self.bias_mu, 0.0, 0.05)
         nn.init.constant_(self.weight_rho, self.rho_init)
         nn.init.constant_(self.bias_rho, self.rho_init)
+
+    def eb_update(self, beta: float) -> float:
+        """Closed-form type-II MAP (empirical-Bayes) update of per-layer prior variance.
+
+        Computes the posterior second-moment sum S_l, then applies a single
+        damped update to λ_l = prior_var.  Called once per epoch (after burn-in)
+        by the trainer — NOT by SGD.
+
+        Returns new λ_l (float) for caller logging.
+        """
+        with torch.no_grad():
+            w_var, b_var = self._compute_var()
+            S_l = float(
+                (self.weight_mu.square() + w_var).sum()
+                + (self.bias_mu.square() + b_var).sum()
+            )
+            n_l = float(self.weight_mu.numel() + self.bias_mu.numel())
+
+            half_beta = 0.5 * beta
+            lambda_hat = (self._eb_b0 + half_beta * S_l) / (
+                self._eb_a0 + half_beta * n_l + 1.0
+            )
+            lambda_hat = max(lambda_hat, self._eb_lambda_min)
+
+            lam_old = float(self.prior_var)
+            lam_new = (1.0 - self._eb_alpha) * lam_old + self._eb_alpha * lambda_hat
+            lam_new = max(lam_new, self._eb_lambda_min)
+
+            self.prior_var.fill_(lam_new)
+            self.prior_log_var.fill_(math.log(lam_new))
+            self._inv_prior_var.fill_(1.0 / lam_new)
+
+            return lam_new
 
     def prefill_noise(self, max_batch_size: int) -> None:
         """Pre-generate noise for the entire epoch to avoid per-batch allocation."""
@@ -119,6 +180,7 @@ class VariationalLayer(nn.Module):
         """Compute posterior variance from rho (softplus + square).
 
         Caches std/var for reuse in add_kl_grads_single / kl_from_cached.
+        Also caches _inv_prior_var for KL computation.
         Uses object.__setattr__ for the non-Parameter cache tensors to bypass
         nn.Module.__setattr__ isinstance checks.
         """
@@ -130,12 +192,13 @@ class VariationalLayer(nn.Module):
         object.__setattr__(self, "_cached_b_std", b_std.detach())
         object.__setattr__(self, "_cached_w_var", w_var.detach())
         object.__setattr__(self, "_cached_b_var", b_var.detach())
+        object.__setattr__(self, "_inv_prior_var", torch.exp(-self.prior_log_var).detach())
         return w_var, b_var
 
     def kl_from_cached(self):
         """KL using cached var from last _compute_var() call (no recomputation)."""
         prior_log_var = self.prior_log_var
-        inv_pv = torch.exp(-prior_log_var)
+        inv_pv = self._inv_prior_var
         w_var = self._cached_w_var
         b_var = self._cached_b_var
         mu_sq_w = self.weight_mu.square()
@@ -154,7 +217,7 @@ class VariationalLayer(nn.Module):
         """Analytical KL(q||p). Standalone version for eval/external callers."""
         w_var, b_var = self._compute_var()
         prior_log_var = self.prior_log_var
-        inv_pv = torch.exp(-prior_log_var)
+        inv_pv = self._inv_prior_var
 
         kl_w = 0.5 * (
             prior_log_var - torch.log(w_var)
@@ -181,7 +244,7 @@ class VariationalLayer(nn.Module):
         Reuses cached std/var from _compute_var().
         """
         with torch.no_grad():
-            inv_pv = torch.exp(-self.prior_log_var)
+            inv_pv = self._inv_prior_var
 
             self._accum_grad(self.weight_mu, self.weight_mu * inv_pv * scale)
             self._accum_grad(self.bias_mu, self.bias_mu * inv_pv * scale)
@@ -378,6 +441,41 @@ class BNN(nn.Module):
             }
 
         self.train(was_training)
+        return result
+
+    def forward_pfp_train(self, x_features):
+        """Differentiable PFP forward for training with npn activation.
+
+        Propagates (mean, var) through layers, detaching variance at NPN
+        moments and before output transformation. Returns dict with mean,
+        log_var, and kl for use with compute_loss.
+        """
+        if self.activation_name != "npn":
+            raise ValueError("PFP training requires activation='npn'")
+        if x_features.shape[1:] != (self.window_size, self.num_features):
+            raise ValueError(f"Expected shape (_, {self.window_size}, {self.num_features})")
+
+        h_mean = x_features.flatten(1).to(torch.float32)
+        h_var = torch.zeros_like(h_mean)
+        act = self.activation
+
+        for i, layer in enumerate(self.bnn_layers):
+            h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
+            h_var = h_var.clamp(min=0.0)
+            if i < len(self.bnn_layers) - 1:
+                h_mean, h_var = npn_moments(h_mean, h_var.detach(), act.r, act.q, act.tau)
+                h_var = h_var.clamp(min=0.0)
+
+        result = {"kl": self.kl_divergence()}
+        if self.likelihood == "gaussian":
+            mean, raw_var = h_mean.chunk(2, dim=-1)
+            mean_var, _ = h_var.chunk(2, dim=-1)
+            log_var = _raw_variance_to_log_var(raw_var)
+            # Detach output variance from mean path (variance trains only via KL)
+            result.update({"mean": mean, "log_var": log_var, "epistemic_var": mean_var.detach()})
+        else:
+            result["mean"] = h_mean
+
         return result
 
     def reset_parameters(self):

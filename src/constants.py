@@ -27,6 +27,10 @@ RATIO_CEIL: Final = 1e12
 # Probability clamp: floor/ceiling for CDF outputs before log().
 EPS_PROB: Final = 1e-7
 
+# EB_LAMBDA_MIN: floor on the EB-updated prior variance λ_l.
+# A layer whose λ_l hits this floor is genuinely pruned/collapsed.
+EB_LAMBDA_MIN: Final = 1e-8
+
 
 def get_default_device() -> str:
     """Return best available device: mps > cuda > cpu."""
