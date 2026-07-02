@@ -31,7 +31,7 @@ def get_default_config():
             0.00036,
         ],
         "max_beta": 0.01,
-        "num_features": 5,
+        "num_features": 6,
         "grad_clip": 1.0,
         "volatility_window": 30,
     }
@@ -39,8 +39,8 @@ def get_default_config():
 
 MICROSTRUCTURE_CONFIG = {
     "window_size": 30,
-    "num_features": 5,
-    "hidden_sizes": [128, 64],
+    "num_features": 6,
+    "hidden_size": 128,
     "prior_std": 0.05,
     "rho_init": -3.0,
     "likelihood": "gaussian",
