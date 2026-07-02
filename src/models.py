@@ -262,21 +262,6 @@ class VariationalLayer(nn.Module):
                 (inv_pv * b_std - b_std.reciprocal()) * b_sig * scale,
             )
 
-    def prefill_noise(self, max_batch_size: int) -> None:
-        out_features = self.weight_mu.shape[0]
-        if (
-            self._noise_buf.size(0) < max_batch_size
-            or self._noise_buf.size(1) != out_features
-        ):
-            self._noise_buf = torch.empty(
-                max_batch_size, out_features, device=self.weight_mu.device,
-            )
-        self._noise_buf[:max_batch_size].normal_()
-        self._noise_prefilled = True
-
-    def reset_noise_prefill(self) -> None:
-        self._noise_prefilled = False
-
     def forward(self, x, sample=True, return_kl_grad=True):
         with torch.autocast(device_type=x.device.type, enabled=False):
             w_var, b_var = self._compute_var()

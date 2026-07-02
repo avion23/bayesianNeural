@@ -94,26 +94,38 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     with torch.no_grad():
         for x_price, target in loader:
             x_price, target = x_price.to(device_obj), target.to(device_obj)
-            # MC sampling: average over n_eval_samples stochastic forward passes
-            n_eval_samples = config.get("n_eval_samples", 5) if config else 5
-            if n_eval_samples > 1 and model.training is False:
-                mc_means = []
-                mc_log_vars = []
-                for _ in range(n_eval_samples):
-                    out = model(x_price, sample=True)
-                    mc_means.append(out["mean"])
-                    if "log_var" in out:
-                        mc_log_vars.append(out["log_var"])
-                mean_samples = torch.stack(mc_means)
-                outputs = {"mean": mean_samples.mean(dim=0), "kl": torch.tensor(0.0, device=device_obj)}
-                if mc_log_vars:
-                    var_samples = torch.stack(mc_log_vars).exp()
-                    pred_var = var_samples.mean(dim=0) + mean_samples.var(
-                        dim=0, unbiased=True
-                    )
-                    outputs["log_var"] = pred_var.clamp_min(1e-8).log()
+            if getattr(model, "activation_name", None) == "npn":
+                # PFP for NPN: deterministic, exact moments — no MC noise.
+                # Posterior variance is propagated analytically in a single
+                # forward pass, so there is no averaging noise to add.
+                pfp = model.predict_with_pfp(x_price)
+                outputs = {
+                    "mean": pfp["mean"],
+                    "log_var": pfp["total_var"].clamp_min(1e-8).log(),
+                    "kl": torch.tensor(0.0, device=device_obj),
+                }
             else:
-                outputs = model(x_price, sample=True)
+                # MC sampling fallback for non-NPN models: average over
+                # n_eval_samples stochastic forward passes.
+                n_eval_samples = config.get("n_eval_samples", 5) if config else 5
+                if n_eval_samples > 1 and model.training is False:
+                    mc_means = []
+                    mc_log_vars = []
+                    for _ in range(n_eval_samples):
+                        out = model(x_price, sample=True)
+                        mc_means.append(out["mean"])
+                        if "log_var" in out:
+                            mc_log_vars.append(out["log_var"])
+                    mean_samples = torch.stack(mc_means)
+                    outputs = {"mean": mean_samples.mean(dim=0), "kl": torch.tensor(0.0, device=device_obj)}
+                    if mc_log_vars:
+                        var_samples = torch.stack(mc_log_vars).exp()
+                        pred_var = var_samples.mean(dim=0) + mean_samples.var(
+                            dim=0, unbiased=True
+                        )
+                        outputs["log_var"] = pred_var.clamp_min(1e-8).log()
+                else:
+                    outputs = model(x_price, sample=True)
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
             )
@@ -477,7 +489,7 @@ def run_training(
                 model.reset_noise_prefill()
 
             # Empirical Bayes: update per-layer prior variance after burn-in
-            if config.get("eb_enabled", False):
+            if config.get("eb_enabled", True):
                 eb_burnin = config.get("eb_burnin_epochs", 10)
                 if epoch >= eb_burnin:
                     for layer in model.bnn_layers:
