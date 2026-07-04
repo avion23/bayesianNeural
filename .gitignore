@@ -69,3 +69,4 @@ Thumbs.db
 .preprocessing_cache/
 *.preprocessing_cache/
 docs/
+HANDOFF.md
