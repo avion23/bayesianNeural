@@ -52,8 +52,8 @@ class BitcoinPreprocessor:
         self.use_enhanced_features = use_enhanced_features
         self.input_stats = None
         self.target_stats = None
-        if target_mode not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal"}:
-            raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', or 'magnitude_reversal'")
+        if target_mode not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal", "volatility"}:
+            raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', 'magnitude_reversal', or 'volatility'")
         if target_price_col not in PRICE_COLUMN_TO_INDEX:
             raise ValueError(
                 "target_price_col must be one of "
@@ -299,6 +299,33 @@ class BitcoinPreprocessor:
         
         return targets.astype(np.float32), mask
 
+    def compute_volatility_targets(self, returns: np.ndarray, window_size):
+        """Realized variance of next `horizon` close returns.
+        
+        Volatility (variance) is autocorrelated and predictable even when
+        direction is not. This is the GLM-recommended target for 1-min data.
+        
+        Args:
+            returns: 1D array of close-to-close log returns
+            window_size: input window size
+        Returns:
+            1D float32 array of realized variance targets
+        """
+        n = len(returns) - window_size - self.horizon
+        if n <= 0:
+            return np.array([], dtype=np.float32)
+        
+        # Future returns matrix: (n, horizon)
+        future_matrix = np.lib.stride_tricks.as_strided(
+            returns[window_size:window_size + n + self.horizon],
+            shape=(n, self.horizon),
+            strides=(returns.strides[0], returns.strides[0]),
+            writeable=False,
+        )
+        # Realized variance = mean of squared future returns
+        realized_var = np.mean(future_matrix ** 2, axis=1).astype(np.float32)
+        return realized_var
+
     def compute_targets(self, returns: np.ndarray, window_size):
         if self.target_mode == "forward_return":
             return self.compute_forward_returns(returns, window_size)
@@ -312,6 +339,8 @@ class BitcoinPreprocessor:
             targets, mask = self.compute_magnitude_reversal_targets(returns, window_size, self.horizon)
             self._magnitude_mask = mask
             return targets
+        elif self.target_mode == "volatility":
+            return self.compute_volatility_targets(returns, window_size)
         return self.compute_delayed_rewards(returns, window_size)
 
     def fit_normalization_stats(
@@ -335,8 +364,8 @@ class BitcoinPreprocessor:
 
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
-        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal") else np.median(targets)
-        t_iqr = 1.0 if self.target_mode in ("direction", "reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else np.median(targets)
+        t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
 
         self.input_stats = (med, iqr)
         self.target_stats = (t_med, t_iqr)
@@ -423,8 +452,8 @@ class BitcoinPreprocessor:
             targets = self.compute_targets(returns, window_size)
             price_median = np.median(returns)
             price_iqr = np.percentile(returns, 75) - np.percentile(returns, 25) + 1e-8
-            target_median = 0.0 if self.target_mode in ("forward_return", "direction", "reversal") else np.median(targets)
-            target_iqr = 1.0 if self.target_mode in ("direction", "reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+            target_median = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else np.median(targets)
+            target_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
             self.input_stats = (price_median, price_iqr)
             self.target_stats = (target_median, target_iqr)
 
@@ -656,8 +685,8 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         combined_iqr[ohlcv_indices] = ohlcv_iqr
         combined_iqr[rsi_indices] = rsi_iqr
 
-        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal") else np.median(targets)
-        t_iqr = 1.0 if self.target_mode in ("direction", "reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else np.median(targets)
+        t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
 
         self.input_stats = (combined_med, combined_iqr)
         self.target_stats = (t_med, t_iqr)

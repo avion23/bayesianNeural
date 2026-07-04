@@ -106,6 +106,8 @@ class VariationalLayer(nn.Module):
         self._eb_b0 = eb_b0 if eb_b0 is not None else prior_var_init * (eb_a0 + 1.0)
         self._eb_alpha = eb_alpha
         self._eb_lambda_min = eb_lambda_min
+        self._prior_var_min = prior_var_init * 0.5
+        self._prior_var_max = prior_var_init * 2.0
 
         self.rho_init = rho_init
         self._tiny = torch.finfo(torch.float32).tiny
@@ -151,7 +153,8 @@ class VariationalLayer(nn.Module):
 
             lam_old = float(self.prior_var)
             lam_new = (1.0 - self._eb_alpha) * lam_old + self._eb_alpha * lambda_hat
-            lam_new = max(lam_new, self._eb_lambda_min)
+            lam_new = max(lam_new, self._prior_var_min)
+            lam_new = min(lam_new, self._prior_var_max)
 
             self.prior_var.fill_(lam_new)
             self.prior_log_var.fill_(math.log(lam_new))

@@ -387,14 +387,16 @@ def compute_metrics(
     directional_accuracy = ((raw_predictions * raw_targets) > 0).float().mean().item()
     long_short_edge = (pred_sign * raw_targets).mean().item()
 
-    # ECE on sigmoid-style up-probability derived from prediction magnitude.
-    # Maps |prediction| to a confidence in (0.5, 1] and the prediction sign to
-    # the predicted class. Cheap, fully vectorized, depends only on (p, y).
-    p_mag = torch.sigmoid(raw_predictions.abs()).cpu().numpy()
-    p_up = np.where(
-        raw_predictions.cpu().numpy() >= 0, p_mag, 1.0 - p_mag
-    )
-    ece = expected_calibration_error(p_up, raw_targets.cpu().numpy())
+    # Directional confidence: correlation between prediction magnitude and target magnitude
+    # This is more meaningful than the previous sigmoid-based ECE for regression targets.
+    abs_pred = raw_predictions.abs().cpu().numpy()
+    abs_target = raw_targets.abs().cpu().numpy()
+    if np.std(abs_pred) > 1e-10 and np.std(abs_target) > 1e-10:
+        directional_confidence = float(np.corrcoef(abs_pred, abs_target)[0, 1])
+        if np.isnan(directional_confidence):
+            directional_confidence = 0.0
+    else:
+        directional_confidence = 0.0
 
     strategy_metrics = _strategy_metrics_for_threshold(
         raw_predictions, raw_targets, fee_bps, trade_threshold
@@ -409,7 +411,7 @@ def compute_metrics(
         "mae": mae,
         "directional_accuracy": directional_accuracy,
         "long_short_edge": long_short_edge,
-        "ece": ece,
+        "directional_confidence": directional_confidence,
         "strategy_gross_return": strategy_metrics["strategy_gross_return"],
         "strategy_fee_return": strategy_metrics["strategy_fee_return"],
         "strategy_net_return": strategy_metrics["strategy_net_return"],

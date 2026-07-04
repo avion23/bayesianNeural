@@ -215,6 +215,29 @@ PRESETS = {
         "beta_warmup_epochs": 3,
     },
     "microstructure": MICROSTRUCTURE_CONFIG,
+    "volatility": {
+        "epochs": 50,
+        "hidden_size": 128,
+        "batch_size": 256,
+        "window_size": 30,
+        "horizon": 30,
+        "learning_rate": 0.001,
+        "gamma": 1.0,
+        "likelihood": "gaussian",
+        "activation": "npn",
+        "prior_std": 0.05,
+        "rho_init": -3.0,
+        "max_beta": 0.01,
+        "beta_warmup_epochs": 5,
+        "beta_schedule": "cosine",
+        "target_mode": "volatility",
+        "eb_enabled": True,
+        "eb_burnin_epochs": 3,
+        "num_features": 6,
+        "grad_clip": 1.0,
+        "fee_bps": 0.0,
+        "threshold_sweep": [0.0, 0.000036, 0.00009, 0.00018, 0.00027, 0.00036],
+    },
 }
 
 
@@ -257,8 +280,8 @@ def validate_config(config):
     if config["activation"] not in {"leaky_relu", "npn"}:
         raise ValueError("activation must be 'leaky_relu' or 'npn'")
     config["target_mode"] = config.get("target_mode", "delayed_reward")
-    if config["target_mode"] not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal"}:
-        raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', or 'magnitude_reversal'")
+    if config["target_mode"] not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal", "volatility"}:
+        raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', 'magnitude_reversal', or 'volatility'")
     config["target_price_col"] = config.get("target_price_col", "close")
     if config["target_price_col"] not in {"open", "high", "low", "close"}:
         raise ValueError("target_price_col must be one of: open, high, low, close")

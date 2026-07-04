@@ -330,6 +330,66 @@ def calibrate_uncertainty(model, val_loader, device):
     return scale, result.fun
 
 
+def compute_coverage_metrics(model, val_loader, device):
+    """Compute 1-sigma and 2-sigma coverage for PFP models.
+
+    Returns dict with coverage_1sigma, coverage_2sigma, crps, calibration_scale.
+    """
+    if not hasattr(model, 'predict_with_pfp'):
+        return {}
+
+    scale, crps = calibrate_uncertainty(model, val_loader, device)
+
+    device_obj = torch.device(device)
+    all_mean, all_std, all_target = [], [], []
+
+    with torch.no_grad():
+        for x_price, target in val_loader:
+            x_price = x_price.to(device_obj)
+            target = target.to(device_obj)
+            ws = model.window_size
+            nf = model.num_features
+            if x_price.dim() == 2:
+                x_price = x_price.reshape(-1, ws, nf)
+            pfp = model.predict_with_pfp(x_price)
+            all_mean.append(pfp["mean"].cpu())
+            all_std.append(pfp["total_std"].cpu())
+            all_target.append(target.cpu())
+
+    mean_np = torch.cat(all_mean).numpy().ravel()
+    std_np = torch.cat(all_std).numpy().ravel()
+    target_np = torch.cat(all_target).numpy().ravel()
+
+    valid = np.isfinite(mean_np) & np.isfinite(std_np) & np.isfinite(target_np) & (std_np > 1e-10)
+    if valid.sum() < 10:
+        return {"coverage_1sigma": 0.0, "coverage_2sigma": 0.0, "crps": crps, "calibration_scale": scale}
+
+    mean_np = mean_np[valid]
+    std_np = std_np[valid]
+    target_np = target_np[valid]
+
+    std_cal = std_np * scale
+    cov_1s = float(((target_np >= mean_np - std_cal) & (target_np <= mean_np + std_cal)).mean())
+    cov_2s = float(((target_np >= mean_np - 2 * std_cal) & (target_np <= mean_np + 2 * std_cal)).mean())
+
+    # Uncertainty informativeness: correlation between std and |error|
+    errors = np.abs(target_np - mean_np)
+    if np.std(std_np) > 1e-10 and np.std(errors) > 1e-10:
+        unc_err_corr = float(np.corrcoef(std_np, errors)[0, 1])
+        if np.isnan(unc_err_corr):
+            unc_err_corr = 0.0
+    else:
+        unc_err_corr = 0.0
+
+    return {
+        "coverage_1sigma": cov_1s,
+        "coverage_2sigma": cov_2s,
+        "crps": crps,
+        "calibration_scale": scale,
+        "uncertainty_error_correlation": unc_err_corr,
+    }
+
+
 def run_training(
     config,
     asset_files = None,
@@ -562,6 +622,24 @@ def run_training(
         "n_class_samples": final_val_metrics.get("n_class_samples"),
     }
 
+    # Persist eval artifacts to JSON
+    import json as _json
+    from pathlib import Path as _Path
+
+    output_dir = _Path("results") / f"train_{config.get('target_mode', 'unknown')}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with open(output_dir / "config.json", "w") as f:
+        _json.dump({k: v for k, v in config.items() if not callable(v)}, f, indent=2, default=str)
+
+    with open(output_dir / "final_metrics.json", "w") as f:
+        _json.dump(final_metrics, f, indent=2, default=str)
+
+    with open(output_dir / "history.json", "w") as f:
+        _json.dump(history, f, indent=2, default=str)
+
+    torch.save(model.state_dict(), output_dir / "model.pth")
+
     result = {
         "model": model,
         "config": config,
@@ -569,6 +647,7 @@ def run_training(
         "final_metrics": final_metrics,
         "asset_stats": asset_stats,
         "duration": time.time() - start_time,
+        "output_dir": str(output_dir),
     }
 
     del train_loader, val_loader

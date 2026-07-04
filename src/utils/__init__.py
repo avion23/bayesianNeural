@@ -10,7 +10,6 @@ from .general import (
     compute_metrics,
     compute_reversal_metrics,
     compute_threshold_sweep,
-    expected_calibration_error,
 )
 from .losses import (
     _finite_inputs,
@@ -34,7 +33,6 @@ __all__ = [
     "compute_metrics",
     "compute_reversal_metrics",
     "compute_threshold_sweep",
-    "expected_calibration_error",
     "_finite_inputs",
     "_weighted_mean",
     "qlike_loss_fast",
