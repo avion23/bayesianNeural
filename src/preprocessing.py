@@ -19,6 +19,11 @@ class NormalizationStats:
     median: np.ndarray
     iqr: np.ndarray
 
+    def __post_init__(self):
+        # Deep-copy arrays so external references can't corrupt internal state
+        object.__setattr__(self, 'median', np.array(self.median, copy=True))
+        object.__setattr__(self, 'iqr', np.array(self.iqr, copy=True))
+
     @classmethod
     def from_arrays(cls, median: np.ndarray, iqr: np.ndarray) -> "NormalizationStats":
         return cls(median=np.asarray(median, dtype=np.float32),
