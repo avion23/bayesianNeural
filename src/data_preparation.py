@@ -173,25 +173,31 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
 
     for asset, data in asset_data_map.items():
         preprocessor = data["preprocessor"]
+
+        if use_multiframe or use_multibranch:
+            train_result = preprocessor.preprocess_for_training(data["train"], fit_stats=False)
+            val_result = preprocessor.preprocess_for_training(data["val"], fit_stats=False)
+            train_x, train_y = train_result.features, train_result.targets
+            val_x, val_y = val_result.features, val_result.targets
+            # Masks from results
+            train_skip_mask = train_result.skip_mask
+            train_mag_mask = train_result.magnitude_mask
+        else:
+            train_result = preprocessor.preprocess_for_training(data["train"], config["window_size"], fit_stats=False)
+            val_result = preprocessor.preprocess_for_training(data["val"], config["window_size"], fit_stats=False)
+            train_x, train_y = train_result.features, train_result.targets
+            val_x, val_y = val_result.features, val_result.targets
+            # Masks from results
+            train_skip_mask = train_result.skip_mask
+            train_mag_mask = train_result.magnitude_mask
+
+        # Stats were fitted earlier; read from preprocessor's backward-compat properties
         asset_stats[asset] = {
             "input_stats": preprocessor.input_stats,
             "input_stats_robust": preprocessor.input_stats,
             "target_stats": preprocessor.target_stats,
             "target_stats_robust": preprocessor.target_stats,
         }
-
-        if use_multiframe or use_multibranch:
-            train_x, train_y = preprocessor.preprocess_for_training(data["train"], fit_stats=False)
-            # Save train masks before val preprocessing overwrites them
-            train_skip_mask = getattr(preprocessor, '_skip_mask', None)
-            train_mag_mask = getattr(preprocessor, '_magnitude_mask', None)
-            val_x, val_y = preprocessor.preprocess_for_training(data["val"], fit_stats=False)
-        else:
-            train_x, train_y = preprocessor.preprocess_for_training(data["train"], config["window_size"], fit_stats=False)
-            # Save train masks before val preprocessing overwrites them
-            train_skip_mask = getattr(preprocessor, '_skip_mask', None)
-            train_mag_mask = getattr(preprocessor, '_magnitude_mask', None)
-            val_x, val_y = preprocessor.preprocess_for_training(data["val"], config["window_size"], fit_stats=False)
 
         if len(train_x) > 0:
             if use_multiframe or use_multibranch:

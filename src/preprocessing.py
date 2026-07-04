@@ -3,9 +3,75 @@ import torch
 import hashlib
 import os
 import polars as pl
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 from src.features import compute_reversal_features
+
+
+# ---------------------------------------------------------------------------
+# Frozen dataclasses for immutable pipeline state
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class NormalizationStats:
+    """Immutable normalization statistics (median / IQR)."""
+    median: np.ndarray
+    iqr: np.ndarray
+
+    @classmethod
+    def from_arrays(cls, median: np.ndarray, iqr: np.ndarray) -> "NormalizationStats":
+        return cls(median=np.asarray(median, dtype=np.float32),
+                   iqr=np.asarray(iqr, dtype=np.float32))
+
+    def normalize(self, x: np.ndarray) -> np.ndarray:
+        return (x - self.median) / (self.iqr + 1e-8)
+
+    def denormalize(self, x: np.ndarray) -> np.ndarray:
+        return x * self.iqr + self.median
+
+
+@dataclass(frozen=True)
+class TargetNormalizationStats:
+    """Immutable target normalization statistics."""
+    median: float
+    iqr: float
+
+    def normalize(self, x: np.ndarray) -> np.ndarray:
+        return (x - self.median) / (self.iqr + 1e-8)
+
+    def denormalize(self, x: np.ndarray) -> np.ndarray:
+        return x * self.iqr + self.median
+
+
+@dataclass(frozen=True)
+class PreprocessingResult:
+    """Immutable result from preprocessing pipeline.
+
+    Supports tuple unpacking for backward compatibility:
+        features, targets = result
+    """
+    features: np.ndarray
+    targets: np.ndarray
+    input_stats: Optional[NormalizationStats] = None
+    target_stats: Optional[TargetNormalizationStats] = None
+    skip_mask: Optional[np.ndarray] = field(default=None, repr=False)
+    magnitude_mask: Optional[np.ndarray] = field(default=None, repr=False)
+
+    def __iter__(self):
+        """Backward-compat: allows `x, y = result`."""
+        return iter((self.features, self.targets))
+
+    def __getitem__(self, idx):
+        """Backward-compat: allows indexing like a tuple."""
+        if idx == 0:
+            return self.features
+        if idx == 1:
+            return self.targets
+        raise IndexError(f"PreprocessingResult index {idx} out of range (0-1)")
+
+    def __len__(self):
+        return 2
 
 
 def detect_gaps(timestamps, expected_interval_ms=60000, max_gap_multiplier=5):
@@ -50,8 +116,9 @@ class BitcoinPreprocessor:
         self.target_mode = target_mode
         self.target_price_col = target_price_col
         self.use_enhanced_features = use_enhanced_features
-        self.input_stats = None
-        self.target_stats = None
+        self._norm_stats: Optional[Tuple[NormalizationStats, TargetNormalizationStats]] = None
+        self._skip_mask: Optional[np.ndarray] = None
+        self._magnitude_mask: Optional[np.ndarray] = None
         if target_mode not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal", "volatility"}:
             raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', 'magnitude_reversal', or 'volatility'")
         if target_price_col not in PRICE_COLUMN_TO_INDEX:
@@ -60,6 +127,55 @@ class BitcoinPreprocessor:
                 f"{sorted(PRICE_COLUMN_TO_INDEX)}"
             )
         self.target_price_idx = PRICE_COLUMN_TO_INDEX[target_price_col]
+
+    # Backward-compat properties: delegate to _norm_stats
+    @property
+    def input_stats(self):
+        if self._norm_stats is None:
+            return None
+        ns = self._norm_stats[0]
+        return (ns.median, ns.iqr)
+
+    @input_stats.setter
+    def input_stats(self, value):
+        if value is None:
+            self._norm_stats = None
+        else:
+            median, iqr = value
+            if self._norm_stats is None or self._norm_stats[1] is None:
+                self._norm_stats = (
+                    NormalizationStats(median, iqr),
+                    TargetNormalizationStats(0.0, 1.0),
+                )
+            else:
+                self._norm_stats = (
+                    NormalizationStats(median, iqr),
+                    self._norm_stats[1],
+                )
+
+    @property
+    def target_stats(self):
+        if self._norm_stats is None:
+            return None
+        ts = self._norm_stats[1]
+        return (ts.median, ts.iqr)
+
+    @target_stats.setter
+    def target_stats(self, value):
+        if value is None:
+            self._norm_stats = None
+        else:
+            median, iqr = value
+            if self._norm_stats is None or self._norm_stats[0] is None:
+                self._norm_stats = (
+                    NormalizationStats(np.zeros(1), np.ones(1)),
+                    TargetNormalizationStats(median, iqr),
+                )
+            else:
+                self._norm_stats = (
+                    self._norm_stats[0],
+                    TargetNormalizationStats(median, iqr),
+                )
 
     def compute_log_returns(self, prices: np.ndarray):
         if len(prices) < 2:
@@ -327,25 +443,49 @@ class BitcoinPreprocessor:
         return realized_var
 
     def compute_targets(self, returns: np.ndarray, window_size):
+        """Compute targets for the configured mode.
+
+        Returns:
+            np.ndarray of target values.
+        """
         if self.target_mode == "forward_return":
             return self.compute_forward_returns(returns, window_size)
         elif self.target_mode == "direction":
             return self.compute_direction_targets(returns, window_size)
         elif self.target_mode == "reversal":
-            targets = self.compute_reversal_targets(returns, window_size, self.horizon)
-            self._skip_mask = (targets == -1.0)
-            return targets
+            return self.compute_reversal_targets(returns, window_size, self.horizon)
         elif self.target_mode == "magnitude_reversal":
-            targets, mask = self.compute_magnitude_reversal_targets(returns, window_size, self.horizon)
-            self._magnitude_mask = mask
+            targets, _mask = self.compute_magnitude_reversal_targets(returns, window_size, self.horizon)
             return targets
         elif self.target_mode == "volatility":
             return self.compute_volatility_targets(returns, window_size)
         return self.compute_delayed_rewards(returns, window_size)
 
+    def compute_target_masks(self, returns: np.ndarray, window_size):
+        """Compute skip/magnitude masks for target filtering.
+
+        Returns:
+            (skip_mask, magnitude_mask) tuple. Unused masks are None.
+        """
+        if self.target_mode == "reversal":
+            targets = self.compute_reversal_targets(returns, window_size, self.horizon)
+            return (targets == -1.0, None)
+        elif self.target_mode == "magnitude_reversal":
+            _targets, mag_mask = self.compute_magnitude_reversal_targets(
+                returns, window_size, self.horizon
+            )
+            return (None, mag_mask)
+        return (None, None)
+
     def fit_normalization_stats(
         self, data, window_size
-    ):
+    ) -> Tuple[NormalizationStats, TargetNormalizationStats]:
+        """Compute normalization statistics from data.
+
+        Returns:
+            (input_stats, target_stats) as frozen dataclasses.
+            Also stores them on self for backward compatibility.
+        """
         if hasattr(data, 'columns'):
             required_cols = ["open","high","low","close","volume"]
             if not all(c in data.columns for c in required_cols):
@@ -364,46 +504,52 @@ class BitcoinPreprocessor:
 
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
-        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else np.median(targets)
-        t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
+        t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else float(np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8)
 
-        self.input_stats = (med, iqr)
-        self.target_stats = (t_med, t_iqr)
+        input_stats = NormalizationStats.from_arrays(med, iqr)
+        target_stats = TargetNormalizationStats(median=t_med, iqr=t_iqr)
 
-        return self.input_stats, self.target_stats
+        # Store for backward compatibility
+        self._norm_stats = (input_stats, target_stats)
+
+        return input_stats, target_stats
 
     def normalize_features(
-        self, returns: np.ndarray, input_stats = None
+        self, returns: np.ndarray, input_stats=None
     ):
         if input_stats is None:
-            if self.input_stats is None:
+            if self._norm_stats is None:
                 raise ValueError("Must fit statistics first or provide input_stats")
-            input_stats = self.input_stats
+            input_stats = self._norm_stats[0]
+        elif isinstance(input_stats, tuple):
+            input_stats = NormalizationStats(input_stats[0], input_stats[1])
 
-        med, iqr = input_stats
-        return (returns - med) / (iqr + 1e-8)
+        return input_stats.normalize(returns)
 
     def normalize_targets(
-        self, targets: np.ndarray, target_stats = None
+        self, targets: np.ndarray, target_stats=None
     ):
         if target_stats is None:
-            if self.target_stats is None:
+            if self._norm_stats is None:
                 raise ValueError("Must fit statistics first or provide target_stats")
-            target_stats = self.target_stats
+            target_stats = self._norm_stats[1]
+        elif isinstance(target_stats, tuple):
+            target_stats = TargetNormalizationStats(target_stats[0], target_stats[1])
 
-        target_median, target_iqr = target_stats
-        return (targets - target_median) / (target_iqr + 1e-8)
+        return target_stats.normalize(targets)
 
     def denormalize_prediction(
-        self, normalized_pred, target_stats = None
+        self, normalized_pred, target_stats=None
     ):
         if target_stats is None:
-            if self.target_stats is None:
+            if self._norm_stats is None:
                 raise ValueError("Must fit statistics first or provide target_stats")
-            target_stats = self.target_stats
+            target_stats = self._norm_stats[1]
+        elif isinstance(target_stats, tuple):
+            target_stats = TargetNormalizationStats(target_stats[0], target_stats[1])
 
-        target_median, target_iqr = target_stats
-        return normalized_pred * target_iqr + target_median
+        return target_stats.denormalize(normalized_pred)
 
     def _get_preprocessing_cache_key(self, data, window_size, fit_stats: bool):
         prices = data["open"].to_numpy() if hasattr(data, 'columns') else data
@@ -422,9 +568,21 @@ class BitcoinPreprocessor:
             try:
                 cached = np.load(cache_file)
                 if fit_stats and 'input_median' in cached:
-                    self.input_stats = (float(cached['input_median']), float(cached['input_iqr']))
-                    self.target_stats = (float(cached['target_median']), float(cached['target_iqr']))
-                return cached['returns'], cached['targets']
+                    ns = NormalizationStats.from_arrays(
+                        float(cached['input_median']),
+                        float(cached['input_iqr']),
+                    )
+                    ts = TargetNormalizationStats(
+                        float(cached['target_median']),
+                        float(cached['target_iqr']),
+                    )
+                    self._norm_stats = (ns, ts)
+                return PreprocessingResult(
+                    features=cached['returns'],
+                    targets=cached['targets'],
+                    input_stats=self._norm_stats[0] if self._norm_stats else None,
+                    target_stats=self._norm_stats[1] if self._norm_stats else None,
+                )
             except (IOError, OSError, ValueError, KeyError) as e:
                 print(f"Warning: Failed to load preprocessing cache {cache_file}: {e}")
                 try:
@@ -442,44 +600,62 @@ class BitcoinPreprocessor:
         targets = self.compute_targets(returns, window_size)
 
         if len(targets) == 0:
-            return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+            return PreprocessingResult(
+                features=np.zeros((0, 5), dtype=np.float32),
+                targets=np.array([], dtype=np.float32),
+            )
 
         required_feature_len = len(targets) + window_size - 1
         returns = returns[:required_feature_len]
 
+        input_stats = None
+        target_stats = None
         if fit_stats:
             returns = self.compute_log_returns(prices)
             targets = self.compute_targets(returns, window_size)
             price_median = np.median(returns)
             price_iqr = np.percentile(returns, 75) - np.percentile(returns, 25) + 1e-8
-            target_median = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else np.median(targets)
-            target_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
-            self.input_stats = (price_median, price_iqr)
-            self.target_stats = (target_median, target_iqr)
+            target_median = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
+            target_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else float(np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8)
+            input_stats = NormalizationStats.from_arrays(price_median, price_iqr)
+            target_stats = TargetNormalizationStats(median=target_median, iqr=target_iqr)
+            self._norm_stats = (input_stats, target_stats)
 
-        normalized_returns = self.normalize_features(returns)
-        normalized_targets = self.normalize_targets(targets)
+        normalized_returns = self.normalize_features(returns, input_stats)
+        normalized_targets = self.normalize_targets(targets, target_stats)
 
         try:
             if fit_stats:
                 np.savez(cache_file,
                         returns=normalized_returns,
                         targets=normalized_targets,
-                        input_median=self.input_stats[0],
-                        input_iqr=self.input_stats[1],
-                        target_median=self.target_stats[0],
-                        target_iqr=self.target_stats[1])
+                        input_median=input_stats.median,
+                        input_iqr=input_stats.iqr,
+                        target_median=target_stats.median,
+                        target_iqr=target_stats.iqr)
             else:
                 np.savez(cache_file, returns=normalized_returns, targets=normalized_targets)
         except (IOError, OSError) as e:
             print(f"Warning: Failed to save preprocessing cache {cache_file}: {e}")
 
-        return normalized_returns, normalized_targets
+        return PreprocessingResult(
+            features=normalized_returns,
+            targets=normalized_targets,
+            input_stats=input_stats,
+            target_stats=target_stats,
+        )
 
     def preprocess_for_training(
-        self, data, window_size, fit_stats: bool = True
+        self, data, window_size=None, fit_stats: bool = True
     ):
-        required = window_size + self.horizon + 1
+        """Preprocess data for training.
+
+        Returns:
+            PreprocessingResult with features, targets, stats, and masks.
+            Supports tuple unpacking: norm_x, norm_y = result
+        """
+        ws = window_size
+        required = ws + self.horizon + 1
         if len(data) < required:
             raise ValueError(f"Need at least {required} data points")
 
@@ -489,40 +665,63 @@ class BitcoinPreprocessor:
             features = data
 
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
+        targets = self.compute_targets(returns[:, self.target_price_idx], ws)
+
+        # Compute masks for target filtering
+        skip_mask, magnitude_mask = self.compute_target_masks(
+            returns[:, self.target_price_idx], ws
+        )
 
         if len(targets) == 0:
-            # Derive column count from the data rather than hardcoding it.
             base_cols = 17 if self.use_enhanced_features else 6
-            return np.zeros((0, base_cols), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+            return PreprocessingResult(
+                features=np.zeros((0, base_cols), dtype=np.float32),
+                targets=np.zeros((0,), dtype=np.float32),
+                skip_mask=skip_mask,
+                magnitude_mask=magnitude_mask,
+            )
 
-        needed = len(targets)+window_size-1
+        needed = len(targets)+ws-1
         returns = returns[:needed]
 
         if self.use_enhanced_features:
             enhanced = self.compute_enhanced_features(returns)
             returns = enhanced
         else:
-            # Expose the lag-1 close return (strongest next-bar predictor) as
-            # an explicit 6th feature column alongside the OHLCV returns.
             returns = self._append_lag1_return(returns)
 
+        input_stats = None
+        target_stats = None
         if fit_stats:
-            self.fit_normalization_stats(data, window_size)
+            input_stats, target_stats = self.fit_normalization_stats(data, ws)
+        elif self._norm_stats is not None:
+            input_stats, target_stats = self._norm_stats
 
         if self.use_enhanced_features:
-            # Skip per-column normalization here; the z-score pass in
-            # prepare_tensors will normalize all 17 features consistently.
             norm_x = returns.astype(np.float32)
         else:
-            norm_x = self.normalize_features(returns)
-        norm_y = self.normalize_targets(targets)
+            norm_x = self.normalize_features(returns, input_stats)
+        norm_y = self.normalize_targets(targets, target_stats)
 
-        return norm_x, norm_y
+        return PreprocessingResult(
+            features=norm_x,
+            targets=norm_y,
+            input_stats=input_stats,
+            target_stats=target_stats,
+            skip_mask=skip_mask,
+            magnitude_mask=magnitude_mask,
+        )
 
     def preprocess_for_inference(
-        self, features: np.ndarray, window_size, input_stats
+        self, features: np.ndarray, window_size, input_stats=None
     ):
+        """Preprocess features for inference.
+
+        Args:
+            features: raw OHLCV data
+            window_size: model window size
+            input_stats: NormalizationStats, tuple, or None (uses self._norm_stats)
+        """
         returns = self.compute_log_returns_ohlcv(features)
         if not self.use_enhanced_features:
             returns = self._append_lag1_return(returns)
@@ -559,7 +758,7 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         super().__init__(gamma, horizon, target_mode, target_price_col)
         self.window_size = window_size
         self.timeframes = {"1m": 1, "15m": 15, "1h": 60}
-    
+
     def _resample_ohlcv(self, df: pl.DataFrame, minutes: int) -> pl.DataFrame:
         if minutes == 1:
             return df
@@ -619,7 +818,13 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         
         return features.to_numpy()
     
-    def preprocess_for_training(self, df: pl.DataFrame, fit_stats: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+    def preprocess_for_training(self, df: pl.DataFrame, fit_stats: bool = True):
+        """Preprocess multi-timeframe data for training.
+
+        Returns:
+            PreprocessingResult with features, targets, stats, and masks.
+            Supports tuple unpacking: norm_x, norm_y = result
+        """
         required = self.window_size + self.horizon + 1
         if len(df) < required:
             raise ValueError(f"Need at least {required} data points")
@@ -630,8 +835,16 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         returns = self.compute_log_returns_ohlcv(ohlcv_data)
         targets = self.compute_targets(returns[:, 0], self.window_size)
 
+        # Compute masks for target filtering
+        skip_mask, magnitude_mask = self.compute_target_masks(returns[:, 0], self.window_size)
+
         if len(targets) == 0:
-            return np.zeros((0, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+            return PreprocessingResult(
+                features=np.zeros((0, features.shape[1]), dtype=np.float32),
+                targets=np.zeros((0,), dtype=np.float32),
+                skip_mask=skip_mask,
+                magnitude_mask=magnitude_mask,
+            )
 
         needed = len(targets) + self.window_size - 1
 
@@ -656,20 +869,35 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         for idx in rsi_indices:
             processed_features[:, idx] = raw_features_needed[:, idx]
 
+        input_stats = None
+        target_stats = None
         if fit_stats:
-            self._fit_multi_stats(processed_features, targets)
+            input_stats, target_stats = self._fit_multi_stats(processed_features, targets)
+        elif self._norm_stats is not None:
+            input_stats, target_stats = self._norm_stats
 
-        norm_x = self.normalize_features(processed_features)
-        norm_y = self.normalize_targets(targets)
+        norm_x = self.normalize_features(processed_features, input_stats)
+        norm_y = self.normalize_targets(targets, target_stats)
         
-        return norm_x, norm_y
+        return PreprocessingResult(
+            features=norm_x,
+            targets=norm_y,
+            input_stats=input_stats,
+            target_stats=target_stats,
+            skip_mask=skip_mask,
+            magnitude_mask=magnitude_mask,
+        )
     
-    def _fit_multi_stats(self, features: np.ndarray, targets: np.ndarray):
+    def _fit_multi_stats(self, features: np.ndarray, targets: np.ndarray) -> Tuple[NormalizationStats, TargetNormalizationStats]:
+        """Compute normalization stats for multi-timeframe features.
+
+        Returns:
+            (input_stats, target_stats) frozen dataclasses.
+        """
         ohlcv_indices = list(range(5)) + list(range(6, 11)) + list(range(12, 17))
         ohlcv_features = features[:, ohlcv_indices]
 
         rsi_indices = [5, 11, 17]
-        rsi_features = features[:, rsi_indices]
 
         ohlcv_med = np.median(ohlcv_features, axis=0)
         ohlcv_iqr = np.percentile(ohlcv_features, 75, axis=0) - np.percentile(ohlcv_features, 25, axis=0) + 1e-8
@@ -685,13 +913,24 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         combined_iqr[ohlcv_indices] = ohlcv_iqr
         combined_iqr[rsi_indices] = rsi_iqr
 
-        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else np.median(targets)
-        t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8
+        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
+        t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else float(np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8)
 
-        self.input_stats = (combined_med, combined_iqr)
-        self.target_stats = (t_med, t_iqr)
+        input_stats = NormalizationStats.from_arrays(combined_med, combined_iqr)
+        target_stats = TargetNormalizationStats(median=t_med, iqr=t_iqr)
+
+        # Store for backward compatibility
+        self._norm_stats = (input_stats, target_stats)
+
+        return input_stats, target_stats
     
-    def preprocess_for_inference(self, df: pl.DataFrame, input_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> torch.Tensor:
+    def preprocess_for_inference(self, df: pl.DataFrame, input_stats=None) -> torch.Tensor:
+        """Preprocess multi-timeframe data for inference.
+
+        Args:
+            df: input DataFrame
+            input_stats: NormalizationStats, tuple, or None (uses self._norm_stats)
+        """
         features = self.create_features(df)
 
         # Mirror training: convert OHLCV to log returns per timeframe

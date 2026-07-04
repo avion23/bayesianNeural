@@ -16,8 +16,54 @@ def _apply_zscore(x, stats):
     return (x - mean) / (std + 1e-8)
 
 
+def resolve_robust_stats(asset_stats: dict) -> tuple:
+    """Extract robust (median, iqr) normalization stats from asset_stats dict.
+
+    Tries 'input_stats_robust' first, then falls back to 'input_stats' tuple,
+    then searches per-asset entries for a tuple.
+
+    Returns:
+        (median, iqr) tuple
+
+    Raises:
+        ValueError: if no robust stats found
+    """
+    robust_stats = asset_stats.get("input_stats_robust")
+    if robust_stats is not None:
+        return robust_stats
+
+    raw = asset_stats.get("input_stats")
+    if isinstance(raw, tuple):
+        return raw
+
+    for v in asset_stats.values():
+        if isinstance(v, dict) and "input_stats" in v and isinstance(v["input_stats"], tuple):
+            return v["input_stats"]
+
+    raise ValueError(
+        "No robust (median, iqr) stats found in asset_stats. "
+        "Expected 'input_stats_robust' key or a per-asset tuple."
+    )
+
+
+def build_preprocessor_from_config(config: dict) -> BitcoinPreprocessor:
+    """Construct a BitcoinPreprocessor matching a training config dict."""
+    return BitcoinPreprocessor(
+        gamma=config.get("gamma", 0.997),
+        horizon=config.get("horizon", 1710),
+        target_mode=config.get("target_mode", "delayed_reward"),
+    )
+
+
 class BNNInference:
-    def __init__(self, model, asset_stats, preprocessor=None):
+    def __init__(self, model, asset_stats, preprocessor):
+        """Thin inference wrapper. All dependencies are explicit.
+
+        Args:
+            model: loaded BNN model (in eval mode)
+            asset_stats: dict with normalization stats
+            preprocessor: BitcoinPreprocessor instance
+        """
         self.model = model.eval()
         self.asset_stats = asset_stats
         self.preprocessor = preprocessor
@@ -49,12 +95,7 @@ class BNNInference:
         model.load_state_dict(model_state_dict)
         model = model.to(device).eval()
 
-        # Build a preprocessor that matches training config
-        preprocessor = BitcoinPreprocessor(
-            gamma=config.get("gamma", 0.997),
-            horizon=config.get("horizon", 1710),
-            target_mode=config.get("target_mode", "delayed_reward"),
-        )
+        preprocessor = build_preprocessor_from_config(config)
 
         return cls(model, asset_stats, preprocessor)
 
@@ -93,26 +134,12 @@ class BNNInference:
             asset_stats = self.asset_stats
 
         if self.preprocessor is None:
-            self.preprocessor = BitcoinPreprocessor()
+            raise ValueError(
+                "No preprocessor provided. Pass preprocessor= to __init__ "
+                "or use from_checkpoint()."
+            )
 
-        # --- Pass 1: log-returns + robust normalization (median / IQR) ---
-        robust_stats = asset_stats.get("input_stats_robust")
-        if robust_stats is None:
-            # Backward compat: old checkpoints may still have the tuple under
-            # "input_stats" or inside a per-asset entry.
-            raw = asset_stats.get("input_stats")
-            if isinstance(raw, tuple):
-                robust_stats = raw
-            else:
-                for v in asset_stats.values():
-                    if isinstance(v, dict) and "input_stats" in v and isinstance(v["input_stats"], tuple):
-                        robust_stats = v["input_stats"]
-                        break
-            if robust_stats is None:
-                raise ValueError(
-                    "No robust (median, iqr) stats found in asset_stats. "
-                    "Expected 'input_stats_robust' key or a per-asset tuple."
-                )
+        robust_stats = resolve_robust_stats(asset_stats)
 
         x_tensor = self.preprocessor.preprocess_for_inference(
             prices, window_size, robust_stats
@@ -128,14 +155,11 @@ class BNNInference:
         return self.predict_with_uncertainty(x_tensor, n_samples)
 
     def batch_predict(self, batch_prices, window_size, asset_stats=None, n_samples=100):
-        results = []
-        for prices in batch_prices:
-            result = self.predict(prices, window_size, asset_stats, n_samples)
-            results.append(result)
-        return results
+        return [
+            self.predict(prices, window_size, asset_stats, n_samples)
+            for prices in batch_prices
+        ]
 
     def to_torchscript(self, window_size, num_features=5):
         example_input = torch.randn(1, window_size, num_features, device=self.device)
-
-        traced_model = torch.jit.trace(self.model, example_input, strict=False)
-        return traced_model
+        return torch.jit.trace(self.model, example_input, strict=False)

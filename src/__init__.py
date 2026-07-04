@@ -10,12 +10,16 @@ from .utils import (
     validate_data_schema,
 )
 from .inference import BNNInference
-from .preprocessing import BitcoinPreprocessor
+from .preprocessing import (
+    BitcoinPreprocessor,
+    NormalizationStats,
+    TargetNormalizationStats,
+    PreprocessingResult,
+)
 
 __all__ = [
     "BNN",
     "VariationalLayer",
-    # "SinglePassDataset", # Removed - using bulk data preparation now
     "set_seed",
     "setup_mps_device",
     "compute_loss",
@@ -25,4 +29,7 @@ __all__ = [
     "validate_data_schema",
     "BNNInference",
     "BitcoinPreprocessor",
+    "NormalizationStats",
+    "TargetNormalizationStats",
+    "PreprocessingResult",
 ]
