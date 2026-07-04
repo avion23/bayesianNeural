@@ -508,12 +508,6 @@ def run_training(
         for epoch in range(config["epochs"]):
             model.train()
 
-            # Pre-generate per-epoch noise for BNN layers: replaces a normal_()
-            # call per batch per layer with one call per epoch per layer.
-            max_bs = config["batch_size"]
-            if hasattr(model, 'prefill_noise'):
-                model.prefill_noise(max_bs)
-
             beta_warmup_epochs = config.get("beta_warmup_epochs", 10)
             warmup_ratio = (
                 beta_warmup_epochs / config["epochs"] if config["epochs"] > 0 else 0.0
@@ -543,10 +537,6 @@ def run_training(
                     config=config,
                 )
                 epoch_train_losses.append(loss_tensor)
-
-            # Restore per-forward noise regeneration after training loop
-            if hasattr(model, 'reset_noise_prefill'):
-                model.reset_noise_prefill()
 
             # Empirical Bayes: update per-layer prior variance after burn-in
             if config.get("eb_enabled", True):
