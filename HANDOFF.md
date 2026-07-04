@@ -1,8 +1,8 @@
 # Handoff: delayedRewards Volatility BNN
 
 ## Status
-- **Branch:** `main` (pushed up to `3f7ee00`)
-- **Uncommitted:** `scripts/cma_optimize.py` (volatility mode fixes), deleted duplicate scripts
+- **Branch:** `main` at `71e523c` (pushed)
+- **Working tree:** clean
 - **Tests:** 22/22 passing
 
 ## What We Found
