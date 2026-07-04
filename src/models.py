@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Final, Optional, Tuple
 
-from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB, EB_LAMBDA_MIN
+from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB, EB_LAMBDA_MIN, STD_FLOOR
 
 _EPS: Final = 1e-6
 _VAR_FLOOR: Final = 1e-4
@@ -71,10 +71,9 @@ def npn_moments(
 
 
 class VariationalLayer(nn.Module):
-    _DEFAULT_NOISE_BUF_ROWS = 4096
-
     def __init__(
-        self, in_features, out_features, prior_std=1.0, rho_init=-3.0,
+        self, in_features, out_features, prior_std=0.1, rho_init=-2.0,
+        std_floor: float = STD_FLOOR,
         # EB hyperprior parameters
         eb_a0: float = 1.0,
         eb_b0=None,
@@ -107,17 +106,9 @@ class VariationalLayer(nn.Module):
         self._eb_alpha = eb_alpha
         self._eb_lambda_min = eb_lambda_min
         self._prior_var_min = prior_var_init * 0.5
-        self._prior_var_max = prior_var_init * 2.0
 
         self.rho_init = rho_init
-        self._tiny = torch.finfo(torch.float32).tiny
-        # Pre-allocated noise buffer to avoid allocation per forward pass
-        self.register_buffer(
-            "_noise_buf",
-            torch.empty(self._DEFAULT_NOISE_BUF_ROWS, out_features),
-            persistent=False,
-        )
-        self._noise_prefilled = False
+        self.std_floor = float(std_floor)
         # Cached dummy KL returned by forward; registered so it follows .to(device/dtype).
         self.register_buffer("_zero_kl", torch.tensor(0.0, dtype=torch.float32), persistent=False)
         self.reset_parameters()
@@ -153,8 +144,7 @@ class VariationalLayer(nn.Module):
 
             lam_old = float(self.prior_var)
             lam_new = (1.0 - self._eb_alpha) * lam_old + self._eb_alpha * lambda_hat
-            lam_new = max(lam_new, self._prior_var_min)
-            lam_new = min(lam_new, self._prior_var_max)
+            lam_new = max(lam_new, self._eb_lambda_min)
 
             self.prior_var.fill_(lam_new)
             self.prior_log_var.fill_(math.log(lam_new))
@@ -162,33 +152,14 @@ class VariationalLayer(nn.Module):
 
             return lam_new
 
-    def prefill_noise(self, max_batch_size: int) -> None:
-        """Pre-generate noise for the entire epoch to avoid per-batch allocation."""
-        out_features = self.weight_mu.shape[0]
-        if (
-            self._noise_buf.size(0) < max_batch_size
-            or self._noise_buf.size(1) != out_features
-        ):
-            self._noise_buf = torch.empty(
-                max_batch_size, out_features, device=self.weight_mu.device,
-            )
-        self._noise_buf[:max_batch_size].normal_()
-        self._noise_prefilled = True
-
-    def reset_noise_prefill(self) -> None:
-        """Restore per-forward noise regeneration."""
-        self._noise_prefilled = False
-
     def _compute_var(self):
-        """Compute posterior variance from rho (softplus + square).
+        """Compute posterior variance from rho and refresh KL caches.
 
-        Caches std/var for reuse in add_kl_grads_single / kl_from_cached.
-        Also caches _inv_prior_var for KL computation.
-        Uses object.__setattr__ for the non-Parameter cache tensors to bypass
-        nn.Module.__setattr__ isinstance checks.
+        Cached tensors are not moved by .to(device); call _compute_var() after
+        moving the model. Live caches are consumed and nulled by kl_divergence().
         """
-        w_std = F.softplus(self.weight_rho) + self._tiny
-        b_std = F.softplus(self.bias_rho) + self._tiny
+        w_std = self.std_floor + F.softplus(self.weight_rho)
+        b_std = self.std_floor + F.softplus(self.bias_rho)
         w_var = w_std.square()
         b_var = b_std.square()
         object.__setattr__(self, "_cached_w_std", w_std.detach())
@@ -196,6 +167,9 @@ class VariationalLayer(nn.Module):
         object.__setattr__(self, "_cached_w_var", w_var.detach())
         object.__setattr__(self, "_cached_b_var", b_var.detach())
         object.__setattr__(self, "_inv_prior_var", torch.exp(-self.prior_log_var).detach())
+        if torch.is_grad_enabled():
+            object.__setattr__(self, "_live_w_var", w_var)
+            object.__setattr__(self, "_live_b_var", b_var)
         return w_var, b_var
 
     def kl_from_cached(self):
@@ -217,20 +191,25 @@ class VariationalLayer(nn.Module):
         return kl_w.sum() + kl_b.sum()
 
     def kl_divergence(self):
-        """Analytical KL(q||p). Standalone version for eval/external callers."""
-        w_var, b_var = self._compute_var()
+        """Analytical KL(q||p), consuming any live variance cache."""
+        live_w = getattr(self, "_live_w_var", None)
+        live_b = getattr(self, "_live_b_var", None)
+        if live_w is not None and live_b is not None:
+            w_var, b_var = live_w, live_b
+        else:
+            w_var, b_var = self._compute_var()
+        # Null after use to prevent stale cross-batch reuse.
+        object.__setattr__(self, "_live_w_var", None)
+        object.__setattr__(self, "_live_b_var", None)
         prior_log_var = self.prior_log_var
         inv_pv = self._inv_prior_var
-
         kl_w = 0.5 * (
             prior_log_var - torch.log(w_var)
-            + (w_var + self.weight_mu.square()) * inv_pv
-            - 1.0
+            + (w_var + self.weight_mu.square()) * inv_pv - 1.0
         )
         kl_b = 0.5 * (
             prior_log_var - torch.log(b_var)
-            + (b_var + self.bias_mu.square()) * inv_pv
-            - 1.0
+            + (b_var + self.bias_mu.square()) * inv_pv - 1.0
         )
         return kl_w.sum() + kl_b.sum()
 
@@ -274,15 +253,8 @@ class VariationalLayer(nn.Module):
                 return mean.to(x.dtype), self._zero_kl
 
             activation_var = F.linear(x.square(), w_var, b_var)
-            activation_std = torch.sqrt(activation_var + self._tiny)
-            # Reuse pre-allocated noise buffer when possible
-            bs = mean.size(0)
-            if self._noise_prefilled and bs <= self._noise_buf.size(0):
-                noise = self._noise_buf[:bs]
-            elif bs <= self._noise_buf.size(0):
-                noise = self._noise_buf[:bs, :].normal_()
-            else:
-                noise = torch.randn_like(mean)
+            activation_std = torch.sqrt(activation_var + self.std_floor)
+            noise = torch.randn_like(mean)
             out = mean + activation_std * noise
 
             if not return_kl_grad:
@@ -303,8 +275,7 @@ class VariationalLayer(nn.Module):
 
         out_mean = F.linear(m, self.weight_mu, self.bias_mu)
 
-        w_var = (F.softplus(self.weight_rho) + self._tiny).square()
-        b_var = (F.softplus(self.bias_rho) + self._tiny).square()
+        w_var, b_var = self._compute_var()
 
         out_var = (
             F.linear(v, w_var + self.weight_mu.square(), b_var)
@@ -495,16 +466,6 @@ class BNN(nn.Module):
             avg_post_std.append(w_std)
             avg_post_std.append(b_std)
         return sum(avg_post_std) / len(avg_post_std) if avg_post_std else 0.0
-
-    def prefill_noise(self, max_batch_size: int) -> None:
-        """Pre-generate noise for all BNN layers (call once per epoch)."""
-        for layer in self.bnn_layers:
-            layer.prefill_noise(max_batch_size)
-
-    def reset_noise_prefill(self) -> None:
-        """Restore per-forward noise regeneration for all BNN layers."""
-        for layer in self.bnn_layers:
-            layer.reset_noise_prefill()
 
 
 class MultiBranchBNN(nn.Module):
