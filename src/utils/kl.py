@@ -41,6 +41,9 @@ def add_kl_grads(layers: nn.ModuleList, scale: float) -> torch.Tensor:
     # tensors).
     total_kl = torch.tensor(0.0, device=layers[0].weight_mu.device)
     for layer in layers:
+        # Ensure caches are populated (forward() may not have called _compute_var)
+        if not hasattr(layer, '_cached_w_std'):
+            layer._compute_var()
         inv_pv = layer._inv_prior_var
         w_std = layer._cached_w_std
         b_std = layer._cached_b_std

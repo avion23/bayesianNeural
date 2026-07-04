@@ -223,9 +223,12 @@ class VariationalLayer(nn.Module):
     def add_kl_grads_single(self, scale):
         """Add analytical KL gradients scaled by scale (= beta/dataset_size).
 
-        Reuses cached std/var from _compute_var().
+        Reuses cached std/var from _compute_var(). Calls _compute_var() if caches are missing.
         """
         with torch.no_grad():
+            # Ensure caches are populated
+            if not hasattr(self, '_cached_w_std'):
+                self._compute_var()
             inv_pv = self._inv_prior_var
 
             self._accum_grad(self.weight_mu, self.weight_mu * inv_pv * scale)
@@ -245,28 +248,14 @@ class VariationalLayer(nn.Module):
             )
 
     def forward(self, x, sample=True, return_kl_grad=True):
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            w_var, b_var = self._compute_var()
-            mean = F.linear(x, self.weight_mu, self.bias_mu)
+        """Deterministic mean-weight forward. Returns (output, zero_kl).
 
-            if not sample:
-                return mean.to(x.dtype), self._zero_kl
-
-            activation_var = F.linear(x.square(), w_var, b_var)
-            activation_std = torch.sqrt(activation_var + self.std_floor)
-            noise = torch.randn_like(mean)
-            out = mean + activation_std * noise
-
-            if not return_kl_grad:
-                return out.to(x.dtype), self._zero_kl
-
-            # Inline KL(q||p) with gradients flowing through mu, rho
-            inv_pv = self._inv_prior_var
-            mu_sq_w = self.weight_mu.square()
-            mu_sq_b = self.bias_mu.square()
-            kl_w = 0.5 * (self.prior_log_var - torch.log(w_var) + (w_var + mu_sq_w) * inv_pv - 1.0)
-            kl_b = 0.5 * (self.prior_log_var - torch.log(b_var) + (b_var + mu_sq_b) * inv_pv - 1.0)
-            return out.to(x.dtype), kl_w.sum() + kl_b.sum()
+        Monte Carlo weight sampling is removed. The `sample` and
+        `return_kl_grad` kwargs are kept for API compatibility but are
+        ignored — use kl_divergence() to obtain the analytical KL with
+        gradients for training.
+        """
+        return F.linear(x, self.weight_mu, self.bias_mu), self._zero_kl
 
     def forward_probabilistic(self, input_mean, input_var):
         """Propagate independent Gaussian mean/variance through the linear layer."""
