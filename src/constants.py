@@ -31,9 +31,6 @@ EPS_PROB: Final = 1e-7
 # A layer whose λ_l hits this floor is genuinely pruned/collapsed.
 EB_LAMBDA_MIN: Final = 1e-8
 
-# STD_FLOOR: minimum posterior std for VariationalLayer (shifted softplus).
-STD_FLOOR: Final = 1e-4
-
 
 def get_default_device() -> str:
     """Return best available device: mps > cuda > cpu."""

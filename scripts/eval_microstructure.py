@@ -169,6 +169,7 @@ def main():
 
     for epoch in range(config["epochs"]):
         model.train()
+        model.prefill_noise(config["batch_size"])
 
         warmup_ratio = config["beta_warmup_epochs"] / config["epochs"]
         beta = beta_schedule(
@@ -196,6 +197,7 @@ def main():
 
             batch_main_losses.append(main_loss.detach().item())
 
+        model.reset_noise_prefill()
         avg_train_loss = float(np.mean(batch_main_losses))
 
         # EB update (per-layer) after burn-in

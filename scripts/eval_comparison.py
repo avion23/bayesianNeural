@@ -72,6 +72,8 @@ def run_single_experiment(name, config, train_tensors, val_tensors, asset_stats,
 
     for epoch in range(config["epochs"]):
         model.train()
+        if hasattr(model, 'prefill_noise'):
+            model.prefill_noise(config["batch_size"])
 
         warmup_ratio = config["beta_warmup_epochs"] / config["epochs"]
         beta = beta_schedule(
@@ -96,6 +98,9 @@ def run_single_experiment(name, config, train_tensors, val_tensors, asset_stats,
             torch.nn.utils.clip_grad_norm_(model.parameters(), config["grad_clip"])
             optimizer.step()
             epoch_losses.append(main_loss.detach().item())
+
+        if hasattr(model, 'reset_noise_prefill'):
+            model.reset_noise_prefill()
 
         # EB update
         if config.get("eb_enabled", False):

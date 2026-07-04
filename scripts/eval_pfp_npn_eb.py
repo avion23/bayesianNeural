@@ -213,6 +213,7 @@ def run_evaluation():
 
     for epoch in range(config["epochs"]):
         model.train()
+        model.prefill_noise(config["batch_size"])
 
         warmup_ratio = config["beta_warmup_epochs"] / config["epochs"]
         beta = beta_schedule(
@@ -242,6 +243,8 @@ def run_evaluation():
 
             epoch_losses.append(main_loss.detach().item())
             epoch_kls.append(kl_div.detach().item())
+
+        model.reset_noise_prefill()
 
         avg_train_loss = np.mean(epoch_losses)
         avg_kl = np.mean(epoch_kls)
