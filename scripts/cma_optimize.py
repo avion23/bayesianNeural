@@ -320,7 +320,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         ],
         prior_std=config["prior_std"],
         likelihood=config["likelihood"],
-        num_features=5,
+        num_features=config.get("num_features", 5),
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
     ).to(device_obj)
@@ -739,7 +739,7 @@ def _params_to_config_standalone(normalized_params, target_mode, activation):
         for i, param_name in enumerate(param_names):
             low, high = bounds[param_name]
             val = low + normalized_params[i] * (high - low)
-            if param_name in ["horizon", "hidden_size", "window_size"]:
+            if param_name in ["horizon", "hidden_size", "window_size", "volatility_window"]:
                 config[param_name] = int(round(val))
             else:
                 config[param_name] = float(val)
@@ -750,7 +750,7 @@ def _params_to_config_standalone(normalized_params, target_mode, activation):
     config["batch_size"] = 512
     config["likelihood"] = "gaussian"
     config["activation"] = activation
-    config["max_beta"] = 1.0
+    config["max_beta"] = config.get("max_beta", 1.0)
     config["beta_warmup_epochs"] = 2
     config["beta_schedule"] = "cosine"
     config["n_eval_samples"] = config.get("n_eval_samples", 5)
@@ -759,6 +759,14 @@ def _params_to_config_standalone(normalized_params, target_mode, activation):
         config["fee_bps"] = 4.0
         config["trade_threshold"] = 0.0
         config["threshold_sweep"] = [0.0, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005]
+    elif target_mode == "volatility":
+        config["num_features"] = 6
+        config["eb_enabled"] = True
+        config["eb_burnin_epochs"] = 3
+        config["volatility_window"] = config.get("volatility_window", 30)
+        config["max_beta"] = config.get("max_beta", 0.01)
+        config["fee_bps"] = 0.0
+        config["threshold_sweep"] = []
 
     return config
 
@@ -773,6 +781,16 @@ def _PARAM_BOUNDS_FOR_MODE(target_mode):
             "prior_std": (0.05, 3.0),
             "rho_init": (-5.0, 1.0),
             "window_size": (20, 240),
+        }
+    if target_mode == "volatility":
+        return {
+            "learning_rate": (0.0001, 0.01),
+            "horizon": (5, 120),
+            "hidden_size": (32, 256),
+            "prior_std": (0.01, 1.0),
+            "rho_init": (-5.0, 1.0),
+            "volatility_window": (10, 120),
+            "max_beta": (0.001, 0.1),
         }
     return {
         "learning_rate": (0.0001, 0.01),
@@ -842,6 +860,16 @@ class CMAOptimizer:
                 "rho_init": (-5.0, 1.0),
                 "window_size": (20, 240),
             }
+        elif target_mode == "volatility":
+            self.param_bounds = {
+                "learning_rate": (0.0001, 0.01),
+                "horizon": (5, 120),
+                "hidden_size": (32, 256),
+                "prior_std": (0.01, 1.0),
+                "rho_init": (-5.0, 1.0),
+                "volatility_window": (10, 120),
+                "max_beta": (0.001, 0.1),
+            }
         else:
             self.param_bounds = {
                 "learning_rate": (0.0001, 0.01),
@@ -903,6 +931,16 @@ class CMAOptimizer:
                 "prior_std": 0.1,
                 "rho_init": -3.0,
                 "window_size": 120,
+            }
+        elif self.target_mode == "volatility":
+            best_params = {
+                "learning_rate": 0.001,
+                "horizon": 30,
+                "hidden_size": 128,
+                "prior_std": 0.05,
+                "rho_init": -3.0,
+                "volatility_window": 30,
+                "max_beta": 0.01,
             }
         else:
             best_params = {
@@ -1032,7 +1070,7 @@ class CMAOptimizer:
             for i, param_name in enumerate(self.param_names):
                 low, high = self.param_bounds[param_name]
                 val = low + normalized_params[i] * (high - low)
-                if param_name in ["horizon", "hidden_size", "window_size"]:
+                if param_name in ["horizon", "hidden_size", "window_size", "volatility_window"]:
                     config[param_name] = int(round(val))
                 else:
                     config[param_name] = float(val)
@@ -1043,7 +1081,7 @@ class CMAOptimizer:
         config["batch_size"] = 512
         config["likelihood"] = "gaussian"
         config["activation"] = self.activation
-        config["max_beta"] = 1.0
+        config["max_beta"] = config.get("max_beta", 1.0)
         config["beta_warmup_epochs"] = 2
         config["beta_schedule"] = "cosine"
         config["n_eval_samples"] = config.get("n_eval_samples", 5)
@@ -1054,6 +1092,14 @@ class CMAOptimizer:
             config["threshold_sweep"] = [
                 0.0, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005,
             ]
+        elif self.target_mode == "volatility":
+            config["num_features"] = 6
+            config["eb_enabled"] = True
+            config["eb_burnin_epochs"] = 3
+            config["volatility_window"] = config.get("volatility_window", 30)
+            config["max_beta"] = config.get("max_beta", 0.01)
+            config["fee_bps"] = 0.0
+            config["threshold_sweep"] = []
 
         return config
 
