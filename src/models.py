@@ -247,92 +247,6 @@ class VariationalLayer(nn.Module):
                 (inv_pv * b_std - b_std.reciprocal()) * b_sig * scale,
             )
 
-    def alpha_divergence(self, alpha=0.0):
-        """Compute alpha-divergence D_alpha(q || p) for diagonal Gaussians.
-
-        When alpha=0, this reduces to KL(q || p) (the current default).
-        When alpha=0.5, this is Hellinger distance (up to constant).
-        When alpha=-1, this is reverse KL (mass-covering).
-        """
-        if abs(alpha) < 1e-6:
-            return self.kl_divergence()
-
-        w_var, b_var = self._compute_var()
-        mu_sq_w = self.weight_mu.square()
-        mu_sq_b = self.bias_mu.square()
-        prior_var = self.prior_var
-
-        coeff = 1.0 / (alpha * (alpha - 1.0))
-
-        ratio_w = w_var / prior_var
-        log_ratio_w = torch.log(ratio_w.clamp(min=1e-12))
-        exp_w = torch.exp(alpha * (alpha - 1.0) * mu_sq_w / (2.0 * prior_var))
-        div_w = coeff * (
-            torch.exp(alpha * log_ratio_w + (1.0 - alpha) * 0.5 * log_ratio_w) * exp_w
-            - 1.0
-        )
-
-        ratio_b = b_var / prior_var
-        log_ratio_b = torch.log(ratio_b.clamp(min=1e-12))
-        exp_b = torch.exp(alpha * (alpha - 1.0) * mu_sq_b / (2.0 * prior_var))
-        div_b = coeff * (
-            torch.exp(alpha * log_ratio_b + (1.0 - alpha) * 0.5 * log_ratio_b) * exp_b
-            - 1.0
-        )
-
-        return div_w.sum() + div_b.sum()
-
-    def add_alpha_grads_single(self, alpha, scale):
-        """Add analytical alpha-divergence gradients scaled by scale.
-
-        Falls back to KL gradients when alpha is near 0 or 1.
-        """
-        if abs(alpha) < 1e-6 or abs(alpha - 1.0) < 1e-6:
-            return self.add_kl_grads_single(scale)
-
-        with torch.no_grad():
-            inv_pv = self._inv_prior_var
-            w_var, b_var = self._compute_var()
-            mu_sq_w = self.weight_mu.square()
-            mu_sq_b = self.bias_mu.square()
-            prior_var = self.prior_var
-
-            w_std = self._cached_w_std
-            b_std = self._cached_b_std
-            w_sig = torch.sigmoid(self.weight_rho)
-            b_sig = torch.sigmoid(self.bias_rho)
-
-            coeff = 1.0 / (alpha * (alpha - 1.0))
-
-            ratio_w = w_var / prior_var
-            log_ratio_w = torch.log(ratio_w.clamp(min=1e-12))
-            exp_w = torch.exp(alpha * (alpha - 1.0) * mu_sq_w / (2.0 * prior_var))
-            base_w = coeff * torch.exp(
-                alpha * log_ratio_w + (1.0 - alpha) * 0.5 * log_ratio_w
-            )
-
-            grad_mu_w = base_w * exp_w * alpha * (alpha - 1.0) * self.weight_mu / prior_var
-            grad_rho_w = base_w * exp_w * (
-                alpha * w_var / prior_var - (1.0 - alpha) / (2.0 * w_var.clamp(min=1e-12))
-            ) * 2.0 * w_std * w_sig
-
-            ratio_b = b_var / prior_var
-            log_ratio_b = torch.log(ratio_b.clamp(min=1e-12))
-            exp_b = torch.exp(alpha * (alpha - 1.0) * mu_sq_b / (2.0 * prior_var))
-            base_b = coeff * torch.exp(
-                alpha * log_ratio_b + (1.0 - alpha) * 0.5 * log_ratio_b
-            )
-
-            grad_mu_b = base_b * exp_b * alpha * (alpha - 1.0) * self.bias_mu / prior_var
-            grad_rho_b = base_b * exp_b * (
-                alpha * b_var / prior_var - (1.0 - alpha) / (2.0 * b_var.clamp(min=1e-12))
-            ) * 2.0 * b_std * b_sig
-
-            self._accum_grad(self.weight_mu, grad_mu_w * scale)
-            self._accum_grad(self.bias_mu, grad_mu_b * scale)
-            self._accum_grad(self.weight_rho, grad_rho_w * scale)
-            self._accum_grad(self.bias_rho, grad_rho_b * scale)
-
     def forward(self, x):
         """Deterministic mean-weight forward. Returns (output, zero_kl)."""
         return F.linear(x, self.weight_mu, self.bias_mu), self._zero_kl
@@ -521,14 +435,6 @@ class BNN(nn.Module):
     def kl_divergence(self):
         return sum(layer.kl_divergence() for layer in self.bnn_layers)
 
-    def alpha_divergence(self, alpha=0.0):
-        """Compute alpha-divergence D_alpha(q || p). alpha=0 reduces to KL."""
-        if abs(alpha) < 1e-6 or abs(alpha - 1.0) < 1e-6:
-            return self.kl_divergence()
-        return sum(
-            layer.alpha_divergence(alpha) for layer in self.bnn_layers
-        )
-
     def add_kl_grads(self, scale):
         """Inject analytical KL-divergence gradients into all BNN layer parameters.
 
@@ -641,14 +547,6 @@ class MultiBranchBNN(nn.Module):
         all_layers.extend(self.fusion_layers)
         all_layers.extend(self.head_layers)
         return _add_kl_grads(nn.ModuleList(all_layers), scale)
-
-    def alpha_divergence(self, alpha=0.0):
-        """Compute alpha-divergence D_alpha(q || p). alpha=0 reduces to KL."""
-        if abs(alpha) < 1e-6:
-            return sum(l.kl_divergence() for l in self.bnn_layers)
-        return sum(
-            l.alpha_divergence(alpha) for l in self.bnn_layers
-        )
 
     def posterior_width_diagnostics(self):
         """Return average posterior std across all layers."""

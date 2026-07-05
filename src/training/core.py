@@ -42,8 +42,7 @@ def _detect_physical_cores() -> int:
 
 
 def _batch_train_step(
-    model, optimizer, x_price, target, dataset_size, beta, scaler=None, config=None,
-    alpha=0.0,
+    model, optimizer, x_price, target, dataset_size, beta, scaler=None, config=None
 ):
     optimizer.zero_grad(set_to_none=True)
 
@@ -53,9 +52,6 @@ def _batch_train_step(
         else:
             outputs = model(x_price)
         main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
-        # Use alpha-divergence instead of KL when alpha != 0
-        if alpha != 0.0 and hasattr(model, "alpha_divergence"):
-            kl_div = model.alpha_divergence(alpha)
         total_loss = main_loss + beta * kl_div / dataset_size
 
     if scaler is not None:
@@ -539,7 +535,6 @@ def run_training(
                     beta,
                     scaler=scaler,
                     config=config,
-                    alpha=config.get("alpha", 0.0),
                 )
                 epoch_train_losses.append(loss_tensor)
 
