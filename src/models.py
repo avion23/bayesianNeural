@@ -418,9 +418,13 @@ class BNN(nn.Module):
         if self.likelihood == "gaussian":
             mean, raw_var = h_mean.chunk(2, dim=-1)
             mean_var, _ = h_var.chunk(2, dim=-1)
-            log_var = _raw_variance_to_log_var(raw_var)
-            # Detach output variance from mean path (variance trains only via KL)
-            result.update({"mean": mean, "log_var": log_var, "epistemic_var": mean_var.detach()})
+            aleatoric_log_var = _raw_variance_to_log_var(raw_var)
+            # Total variance = aleatoric + epistemic, both differentiable.
+            # The NLL loss trains the model to properly partition uncertainty.
+            aleatoric_var = torch.exp(aleatoric_log_var)
+            total_var = aleatoric_var + mean_var.clamp(min=0.0)
+            log_var = torch.log(total_var + 1e-8)
+            result.update({"mean": mean, "log_var": log_var, "epistemic_var": mean_var})
         else:
             result["mean"] = h_mean
 
