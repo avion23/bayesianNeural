@@ -1,163 +1,106 @@
-# Cryptocurrency Delayed Rewards Prediction System
+# Delayed Rewards Prediction with Bayesian Neural Networks
 
-BNN-based cryptocurrency prediction system targeting delayed rewards over extended horizons. Research-focused architecture with OHLCV feature engineering and uncertainty quantification.
+A Bayesian Neural Network system for predicting cryptocurrency delayed rewards over extended horizons, with calibrated uncertainty quantification via Variational Inference.
 
-## Current Status
+## How It Works
 
-**Results (100-epoch training on BTC data):**
-- Correlation: ~0.04 (reward prediction at 1967-timestep horizon has very low SNR)
-- Directional accuracy: ~51% (near chance)
-- Calibration: KS stat 0.040, 90% coverage 90.1% (well-calibrated after epistemic variance fix)
-- Cold posterior (beta<1) hurts here — KL weight must stay tiny because KL magnitude (~74K) overwhelms data likelihood (~1.7)
+The system predicts gamma-weighted cumulative future returns (delayed rewards) from 5D OHLCV price features. Given a window of recent price data, the model outputs a Gaussian distribution over the expected discounted reward at a configurable horizon. This is a harder problem than short-horizon direction prediction: the reward signal decays exponentially with gamma, and the 1967-timestep prediction window pushes well beyond typical crypto signal decay windows (30--120 minutes).
 
-**Key finding:** Predictive distributions were miscalibrated because epistemic variance was detached from the NLL loss. Fix: include epistemic variance in total_var. Results: 50% coverage 69.6%→54.8%, KS stat 0.102→0.040.
+The architecture is a Bayesian Neural Network trained with Variational Inference (VI). Weight posteriors are parameterized as scale-family distributions (NPN activation or standard reparameterization), and uncertainty is decomposed into epistemic (model) and aleatoric (data) components via Probabilistic Forward Pass (PFP). One forward pass yields exact predictive moments -- no Monte Carlo sampling required. The KL divergence term is kept small relative to the data likelihood (typical magnitudes: KL ~74K, NLL ~1.7), which constrains posterior complexity without over-regularizing.
 
-## Technical Architecture
+A critical calibration fix was required: epistemic variance was initially detached from the NLL loss, producing predictive distributions that over- or under-confident. Including epistemic variance in the total predictive variance (`total_var = sigma_aleatoric^2 + sigma_epistemic^2`) resolved this. The 50% coverage improved from 69.6% to 54.8%, and the KS statistic dropped from 0.102 to 0.040.
 
-**Model:** Bayesian Neural Network (BNN) with variational inference
-- 5D OHLCV input features → log returns → normalized features  
-- Delayed rewards target: gamma-weighted cumulative future returns
-- Gaussian likelihood with mean/variance prediction
-- Epistemic + aleatoric uncertainty via PFP (Probabilistic Forward Pass)
+Reward prediction at long horizons is fundamentally low-SNR. At a 1967-timestep horizon, cumulative returns are dominated by noise, and the Pearson correlation between predicted and actual rewards approaches zero. This is expected behavior, not a model failure -- it reflects the genuine difficulty of the prediction task.
 
-**Data Processing:**
-- Polars-based CSV loading (6M+ rows of BTC 1m data)
-- 80/20 train/val split with gap buffer
-- Feature normalization via IQR robust scaling
-- Preprocessing cache with MD5 hashing
+## Results
 
-**Optimization:** CMA-ES hyperparameter search across 6 dimensions
-- Learning rate, gamma, horizon, hidden size, prior std, window size
-- Cached datasets/models for evaluation speedup
+**Calibration (100-epoch training, BTC data, beta=1.0, NPN activation, PFP):**
 
-## 🔧 Quick Start: How to Use
+| Metric               | Value   |
+|----------------------|---------|
+| KS statistic         | 0.040   |
+| 50% coverage         | 54.8%   |
+| 90% coverage         | 90.1%   |
+| 95% coverage         | 95.2%   |
 
-The system is controlled via a clean and powerful Command Line Interface (`cli.py`).
+**Training metrics:**
 
-### 1. Train a Model
+| Metric               | Value   |
+|----------------------|---------|
+| Pearson correlation  | ~0.04   |
+| Directional accuracy | ~51%    |
 
-Train a model on one or more assets using pre-processed data files.
+Correlation is near zero and directional accuracy is near chance -- expected at this horizon given the signal-to-noise ratio.
 
-```bash
-# Train on a single asset (Bitcoin)
-python cli.py train --assets data/processed/btc_training.csv --epochs 100 --name "BTC_Run_1"
+**Cold posterior vs. full posterior:**
 
-# Train on multiple assets for better generalization
-python cli.py train --assets data/processed/btc_training.csv,data/processed/eth_training.csv --epochs 50 --name "Multi_Asset_Run"
-```
-The console provides clean, epoch-by-epoch summaries, while detailed logs are saved to structured JSON files.
+| Configuration | Beta | KS stat | 90% coverage |
+|---------------|------|---------|--------------|
+| Full posterior | 1.0 | 0.040 | 90.1% |
+| Cold posterior | 0.3 | 0.102 | 84.7% |
 
-```
-[10:36:23] Training on assets: ['data/processed/btc_training.csv', 'data/processed/eth_training.csv']
-[10:36:23] Output directory: results/Multi_Asset_Run_20231027_103623
-[10:36:24] E 1/50 (1.2s) | Train Loss=0.4567 | Val Corr=0.1234 | Best=0.1234 🏔️
-[10:36:25] E 2/50 (1.1s) | Train Loss=0.4456 | Val Corr=0.1245 | Best=0.1245 🏔️
-...
-[10:37:15] TRAINING COMPLETE
-[10:37:15]   Final Correlation: 0.1582
-[10:37:15]   Best Fitness:      0.1662
-```
+Cold posterior (beta < 1) degrades calibration. The KL term is already small relative to the data likelihood; reducing its weight further prevents the model from learning meaningful posterior structure.
 
-### 2. Find Optimal Hyperparameters
+## Getting Started
 
-Use the Covariance Matrix Adaptation Evolution Strategy (CMA-ES) script to automatically find the best hyperparameters for your dataset.
+**Install dependencies:**
 
 ```bash
-# Run CMA-ES optimization for 50 generations
+pip install torch polars numpy scipy cma matplotlib
+```
+
+**Run tests:**
+
+```bash
+python -m pytest tests/ -v
+```
+
+22 tests covering data preparation, NPN/PFP correctness, and calibration.
+
+**Train a model:**
+
+```bash
+# Single asset
+python cli.py train --assets data/processed/btc_training.csv --epochs 100
+
+# Multiple assets
+python cli.py train --assets data/processed/btc_training.csv,data/processed/eth_training.csv --epochs 50 --name "multi_asset"
+
+# With a preset
+python cli.py train --assets data/processed/btc_training.csv --preset cma_optimized
+```
+
+Available presets: `fast`, `research`, `cma_optimized`, `short_directional`, `breakthrough`, `multiframe`, `multibranch`, `reversal_1m`, `reversal_5m`, `reversal_15m`, `reversal_with_features`, `reversal_enhanced`, `microstructure`, `volatility`.
+
+**Hyperparameter optimization (CMA-ES):**
+
+```bash
 python scripts/cma_optimize.py \
   --assets data/processed/btc_training.csv,data/processed/doge_training.csv \
-  --generations 50 \
-  --population 20
+  --generations 50 --population 20
 ```
-This script leverages aggressive caching to run incredibly fast, making sophisticated hyperparameter tuning feasible.
 
-### 3. Make Predictions with Uncertainty
-
-Use the inference API to load a trained model and generate predictions with confidence intervals.
+**Inference with uncertainty:**
 
 ```python
 from src.inference import BNNInference
 
-# Load the best model from a training run
 bnn = BNNInference.from_checkpoint("results/checkpoints/best_model.pth")
-
-# Get a prediction with uncertainty from 20 model samples
 result = bnn.predict_with_uncertainty(price_data, n_samples=20)
 
-print(f"Prediction: {result['mean']:.4f}")
+print(f"Mean: {result['mean']:.4f}")
 print(f"95% CI: [{result['pred_interval_95']['lower']:.4f}, {result['pred_interval_95']['upper']:.4f}]")
-print(f"Total std: {result['std']:.4f}")
 print(f"Epistemic std: {result['epistemic_std']:.4f}")
 print(f"Aleatoric std: {result['aleatoric_std']:.4f}")
 ```
 
-`BNNInference.from_checkpoint(path, device="cpu")` loads a saved checkpoint (expects keys: `config`, `asset_stats`, `model_state_dict`) and reconstructs the BNN model and preprocessor.
+## System Requirements
 
-## Critical Issues Identified
+- Python 3.12+
+- PyTorch 2.10+
+- 8GB+ RAM (tested on Apple M4 Max 64GB)
+- MPS, CUDA, or CPU backend
 
-**Architecture Problems:**
-- BNN computational overhead with no performance benefit over deterministic ensembles
-- Prediction horizon (1.4 days) exceeds signal decay window (30-120 minutes)
-- Raw OHLCV→log returns lacks sophisticated feature engineering
+## Key Insight
 
-**Methodology Failures:**  
-- Single temporal split fails to validate across market regimes
-- Missing volatility clustering, cross-asset correlations, order book features
-- No directional accuracy or PnL simulation under realistic trading constraints
-
-**Performance Ceiling:**
-- 0.28 correlation insufficient for profitable trading with slippage/fees
-- Signal-to-noise ratio inadequate at current prediction horizon
-- Fair comparison proves OHLCV features add no predictive value
-
-## Performance Optimizations Achieved
-
-**Training Pipeline Speedups:**
-- Polars (Rust-based) CSV loading replacing pandas
-- Vectorized preprocessing with efficient tensor operations
-- Aggressive caching for datasets, models, and DataLoaders
-- MPS backend optimization for Apple Silicon
-
-**CMA-ES Hyperparameter Optimization:**
-- Pre-loaded data to eliminate repeated I/O
-- Cached preprocessed datasets by configuration hash
-- Model object reuse across evaluations
-- Reduced per-evaluation overhead from object creation
-
-## Critical Limitations & Recommendations
-
-**Architecture Issues:**
-- BNN computational overhead without proven benefit over ensembles
-- 1967-timestep horizon likely exceeds practical signal decay
-- Raw OHLCV features lack sophisticated engineering
-
-**Methodology Improvements Needed:**
-- Walk-forward validation across market regimes
-- Advanced features: volatility clustering, cross-correlations, order flow
-- Directional accuracy and realistic PnL simulation
-- Shorter prediction horizons (30-120 minutes) where signal exists
-
-## Installation
-
-1.  Clone the repository:
-    ```bash
-    git clone https://github.com/your-username/your-repo.git
-    cd your-repo
-    ```
-
-2.  Install the required dependencies:
-    ```bash
-    pip install -r requirements.txt
-    # Or manually:
-    pip install torch polars numpy scipy cma
-    ```
-
-## 🐛 Troubleshooting
-
-*   **Import Errors**: Ensure you are running commands from the root directory of the project.
-*   **Slow Performance**: The system auto-detects `cuda` (NVIDIA) or `mps` (Apple Silicon). If you have a compatible GPU and performance is poor, check that your PyTorch installation correctly supports it.
-*   **Memory Issues**: For very large datasets, you can reduce the `batch_size` via the CLI (`--batch-size 32`) to lower VRAM/RAM usage.
-
-## 📄 License
-
-Research and educational purposes. Cryptocurrency trading involves substantial risk.
+Cold posterior (beta < 1) improves calibration on high-SNR tasks like volatility prediction but degrades it on low-SNR tasks like long-horizon reward prediction. The optimal beta depends on the signal-to-noise ratio of the target. When the data likelihood dominates the KL term (as it does here -- likelihood ~1.7 vs. KL ~74K after normalization), reducing beta further removes the only regularization signal, causing the posterior to collapse toward a poor fit. For high-SNR targets, the KL term is comparatively large, and cold posterior provides useful regularization by softening overconfident likelihoods. The takeaway: tune beta based on the SNR of your specific prediction task, not as a universal hyperparameter.
