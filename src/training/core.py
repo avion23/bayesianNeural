@@ -628,6 +628,13 @@ def run_training(
     with open(output_dir / "history.json", "w") as f:
         _json.dump(history, f, indent=2, default=str)
 
+    # Save training history plot
+    try:
+        from src.utils.plot_history import plot_training_history
+        plot_training_history(history, save_path=str(output_dir / "training_history.png"))
+    except Exception:
+        pass  # matplotlib not available or plot failed
+
     torch.save(model.state_dict(), output_dir / "model.pth")
 
     result = {
