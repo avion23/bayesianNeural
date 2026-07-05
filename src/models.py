@@ -4,10 +4,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Final, Optional, Tuple
 
-from .constants import EPS_LOG, EPS_TIGHT, EPS_PROB, EB_LAMBDA_MIN, STD_FLOOR
+from .constants import EB_LAMBDA_MIN, STD_FLOOR
 
 _EPS: Final = 1e-6
-_VAR_FLOOR: Final = 1e-4
 _LOG_SIGMA_MIN: Final = -10.0
 _LOG_SIGMA_MAX: Final = 2.0
 _LOG_SIGMA_RANGE: Final = _LOG_SIGMA_MAX - _LOG_SIGMA_MIN
@@ -25,10 +24,6 @@ _ACTIVATIONS = {
 def _raw_variance_to_log_var(raw_var):
     """Monotone bounded mapping: log_sigma = MIN + RANGE * sigmoid(h)."""
     return _LOG_SIGMA_MIN + _LOG_SIGMA_RANGE * torch.sigmoid(raw_var)
-
-
-def _inverse_softplus(value: float) -> float:
-    return math.log(math.expm1(value))
 
 
 class NPNActivation(nn.Module):
@@ -99,6 +94,10 @@ class VariationalLayer(nn.Module):
         self.register_buffer(
             "_inv_prior_var", torch.exp(-self.prior_log_var), persistent=False,
         )
+
+        def _sync_inv_prior_var(*_):
+            self._inv_prior_var.fill_(torch.exp(-self.prior_log_var).item())
+        self.register_load_state_dict_post_hook(_sync_inv_prior_var)
 
         # EB hyperprior: mode of IG(a0,b0) = b0/(a0+1).
         self._eb_a0 = eb_a0

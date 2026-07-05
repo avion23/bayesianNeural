@@ -368,9 +368,8 @@ def compute_coverage_metrics(model, val_loader, device):
     std_np = std_np[valid]
     target_np = target_np[valid]
 
-    std_cal = std_np * scale
-    cov_1s = float(((target_np >= mean_np - std_cal) & (target_np <= mean_np + std_cal)).mean())
-    cov_2s = float(((target_np >= mean_np - 2 * std_cal) & (target_np <= mean_np + 2 * std_cal)).mean())
+    cov_1s = float(((target_np >= mean_np - std_np) & (target_np <= mean_np + std_np)).mean())
+    cov_2s = float(((target_np >= mean_np - 2 * std_np) & (target_np <= mean_np + 2 * std_np)).mean())
 
     # Uncertainty informativeness: correlation between std and |error|
     errors = np.abs(target_np - mean_np)
