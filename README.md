@@ -55,7 +55,7 @@ pip install torch polars numpy scipy cma matplotlib
 python -m pytest tests/ -v
 ```
 
-22 tests covering data preparation, NPN/PFP correctness, and calibration.
+22 tests covering data preparation and NPN/PFP correctness.
 
 **Train a model:**
 
