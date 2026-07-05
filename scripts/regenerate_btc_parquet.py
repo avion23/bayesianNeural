@@ -5,7 +5,12 @@ The parquet schema is the raw OHLCV rows plus exchange/symbol/timeframe
 metadata and a (currently unused by training) `reward` column computed via
 BitcoinPreprocessor.compute_delayed_rewards. Training pipelines recompute
 returns/targets from OHLCV directly, so the reward column is informational.
+
+Usage:
+    python scripts/regenerate_btc_parquet.py --raw-csv /path/to/binance_BTC_USDT_1m.csv
+    RAW_CSV_PATH=/path/to/binance_BTC_USDT_1m.csv python scripts/regenerate_btc_parquet.py
 """
+import argparse
 import os
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -24,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.preprocessing import BitcoinPreprocessor
 
-RAW_CSV = ROOT / "data" / "raw" / "btc_minute_data" / "binance_BTC_USDT_1m.csv"
+DEFAULT_RAW_CSV = ROOT / "data" / "raw" / "btc_minute_data" / "binance_BTC_USDT_1m.csv"
 OUT_PARQUET = ROOT / "data" / "processed" / "btc_training.parquet"
 
 # Match process_raw_data.py data-generation defaults.
@@ -34,8 +39,19 @@ WINDOW_SIZE = 61
 
 
 def main():
-    print(f"Reading {RAW_CSV} ...")
-    df = pl.read_csv(RAW_CSV)
+    parser = argparse.ArgumentParser(description="Regenerate BTC training parquet from raw 1m CSV")
+    parser.add_argument("--raw-csv", type=Path,
+                        help="Path to raw Binance 1m CSV (default: $RAW_CSV_PATH or data/raw/btc_minute_data/binance_BTC_USDT_1m.csv)")
+    args = parser.parse_args()
+
+    raw_csv = args.raw_csv or Path(os.environ.get("RAW_CSV_PATH", str(DEFAULT_RAW_CSV)))
+    if not raw_csv.exists():
+        print(f"Error: raw CSV not found: {raw_csv}")
+        print("Provide via --raw-csv or RAW_CSV_PATH env variable")
+        sys.exit(1)
+
+    print(f"Reading {raw_csv} ...")
+    df = pl.read_csv(raw_csv)
     print(f"Raw rows: {len(df)}")
 
     expected_cols = {"timestamp", "open", "high", "low", "close", "volume"}
