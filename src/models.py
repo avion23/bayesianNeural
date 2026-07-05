@@ -2,7 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Final, Optional, Tuple
+from typing import Final, Tuple
 
 from .constants import EB_LAMBDA_MIN, STD_FLOOR
 
@@ -12,11 +12,6 @@ _LOG_SIGMA_MAX: Final = 2.0
 _LOG_SIGMA_RANGE: Final = _LOG_SIGMA_MAX - _LOG_SIGMA_MIN
 
 _ACTIVATIONS = {
-    "leaky_relu": lambda: nn.LeakyReLU(0.01),
-    "gelu": nn.GELU,
-    "silu": nn.SiLU,
-    "relu": nn.ReLU,
-    "tanh": nn.Tanh,
     "npn": lambda: NPNActivation(1.0, 2.0, 1.0),
 }
 
@@ -273,7 +268,7 @@ class BNN(nn.Module):
         likelihood="gaussian",
         num_features=5,
         dataset_size=1,
-        activation="leaky_relu",
+        activation="npn",
         rho_init=-3.0,
     ):
         super().__init__()
@@ -291,12 +286,8 @@ class BNN(nn.Module):
         self.num_features = num_features
         self.likelihood = likelihood
         self.dataset_size = float(dataset_size)
-        self.activation_name = activation
-        if activation not in _ACTIVATIONS:
-            raise ValueError(
-                f"activation must be one of {list(_ACTIVATIONS)}, got '{activation}'"
-            )
-        self.activation = _ACTIVATIONS[activation]()
+        self.activation_name = "npn"
+        self.activation = _ACTIVATIONS["npn"]()
         in_dim = window_size * num_features
         layers = []
         for out_dim in bnn_sizes:
@@ -305,14 +296,13 @@ class BNN(nn.Module):
         self.bnn_layers = nn.ModuleList(layers)
         # Uncertainty calibration scale (set by calibrate_uncertainty)
         self.register_buffer("uncertainty_scale", torch.tensor(1.0))
-        if activation == "npn":
-            with torch.no_grad():
-                for layer in self.bnn_layers[:-1]:
-                    layer.weight_mu.mul_(2.0)
-                final_bias = self.bnn_layers[-1].bias_mu
-                final_bias.zero_()
-                if self.likelihood == "gaussian" and final_bias.numel() >= 2:
-                    final_bias[1].fill_(math.log(5.0))  # sigmoid(log(5)) = 5/6 → log_var = -10 + 12*(5/6) = 0 → σ² = 1.0
+        with torch.no_grad():
+            for layer in self.bnn_layers[:-1]:
+                layer.weight_mu.mul_(2.0)
+            final_bias = self.bnn_layers[-1].bias_mu
+            final_bias.zero_()
+            if self.likelihood == "gaussian" and final_bias.numel() >= 2:
+                final_bias[1].fill_(math.log(5.0))  # sigmoid(log(5)) = 5/6 → log_var = -10 + 12*(5/6) = 0 → σ² = 1.0
 
     def forward(self, x_features):
         if x_features.shape[1:] != (self.window_size, self.num_features):
@@ -445,115 +435,6 @@ class BNN(nn.Module):
         """Return average posterior std across all layers for diagnostics."""
         avg_post_std = []
         for layer in self.bnn_layers:
-            w_std = F.softplus(layer.weight_rho).mean().item()
-            b_std = F.softplus(layer.bias_rho).mean().item()
-            avg_post_std.append(w_std)
-            avg_post_std.append(b_std)
-        return sum(avg_post_std) / len(avg_post_std) if avg_post_std else 0.0
-
-
-class MultiBranchBNN(nn.Module):
-    def __init__(self, branch_configs=None, fusion_sizes=None, head_sizes=None, prior_std=0.3, likelihood="gaussian", dataset_size=1):
-        super().__init__()
-        output_dim = 2 if likelihood == "gaussian" else 1
-        if branch_configs is None:
-            branch_configs = {
-                "1m": {"input_size": 134 * 6, "sizes": [512, 256, 128]},
-                "15m": {"input_size": 9 * 6, "sizes": [256, 128, 64]},
-                "1h": {"input_size": 3 * 6, "sizes": [128, 64, 32]},
-            }
-        if fusion_sizes is None:
-            fusion_sizes = [256, 128]
-        if head_sizes is None:
-            head_sizes = [64, output_dim]
-        elif head_sizes[-1] != output_dim:
-            raise ValueError("Head output dimension mismatch")
-        self.likelihood = likelihood
-        self.dataset_size = float(dataset_size)
-        self.encoders = nn.ModuleDict()
-        for name, cfg in branch_configs.items():
-            layers = []
-            in_size = cfg["input_size"]
-            for out_size in cfg["sizes"]:
-                layers.append(VariationalLayer(in_size, out_size, prior_std))
-                in_size = out_size
-            self.encoders[name] = nn.ModuleList(layers)
-        fusion_input = sum(cfg["sizes"][-1] for cfg in branch_configs.values())
-        fusion_dims = [fusion_input] + fusion_sizes
-        self.fusion_layers = nn.ModuleList([VariationalLayer(i, o, prior_std) for i, o in zip(fusion_dims[:-1], fusion_dims[1:])])
-        head_dims = [fusion_sizes[-1]] + head_sizes
-        self.head_layers = nn.ModuleList([VariationalLayer(i, o, prior_std) for i, o in zip(head_dims[:-1], head_dims[1:])])
-        self.register_buffer("uncertainty_scale", torch.tensor(1.0))
-
-    def _process_branch(self, x, layers):
-        h = x.flatten(1)
-        kl = 0.0
-        for i, layer in enumerate(layers):
-            h, layer_kl = layer(h)
-            kl = kl + layer_kl
-            if i < len(layers) - 1:
-                h = F.leaky_relu(h, 0.01)
-        return h, kl
-
-    def forward(self, x_1m, x_15m, x_1h):
-        inputs = {"1m": x_1m, "15m": x_15m, "1h": x_1h}
-        total_kl = 0.0
-        branch_outputs = []
-        for name, layers in self.encoders.items():
-            h, kl = self._process_branch(inputs[name], layers)
-            branch_outputs.append(h)
-            total_kl = total_kl + kl
-        h = torch.cat(branch_outputs, dim=1)
-        for i, layer in enumerate(self.fusion_layers):
-            h, kl = layer(h)
-            total_kl = total_kl + kl
-            if i < len(self.fusion_layers) - 1:
-                h = F.leaky_relu(h, 0.01)
-        for i, layer in enumerate(self.head_layers):
-            h, kl = layer(h)
-            total_kl = total_kl + kl
-            if i < len(self.head_layers) - 1:
-                h = F.leaky_relu(h, 0.01)
-        result = {"kl": total_kl}
-        if self.likelihood == "gaussian":
-            mean, raw_var = h.chunk(2, dim=-1)
-            log_var = _raw_variance_to_log_var(raw_var)
-            result.update({"mean": mean, "log_var": log_var})
-        else:
-            result["mean"] = h
-        return result
-
-    def count_parameters(self):
-        return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-    def reset_parameters(self):
-        for m in self.modules():
-            if isinstance(m, VariationalLayer):
-                m.reset_parameters()
-
-    def add_kl_grads(self, scale):
-        """Inject analytical KL-divergence gradients into all layers.
-
-        Delegates to src.utils.kl.add_kl_grads. Returns total KL divergence
-        (scalar tensor) for stats tracking.
-        """
-        from src.utils.kl import add_kl_grads as _add_kl_grads
-        all_layers = []
-        for layers in self.encoders.values():
-            all_layers.extend(layers)
-        all_layers.extend(self.fusion_layers)
-        all_layers.extend(self.head_layers)
-        return _add_kl_grads(nn.ModuleList(all_layers), scale)
-
-    def posterior_width_diagnostics(self):
-        """Return average posterior std across all layers."""
-        all_layers = []
-        for layers in self.encoders.values():
-            all_layers.extend(layers)
-        all_layers.extend(self.fusion_layers)
-        all_layers.extend(self.head_layers)
-        avg_post_std = []
-        for layer in all_layers:
             w_std = F.softplus(layer.weight_rho).mean().item()
             b_std = F.softplus(layer.bias_rho).mean().item()
             avg_post_std.append(w_std)

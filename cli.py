@@ -242,7 +242,7 @@ Examples:
     )
     train_parser.add_argument(
         "--activation",
-        choices=["leaky_relu", "npn"],
+        choices=["npn"],
         help="Hidden activation function",
     )
     train_parser.add_argument(
@@ -293,8 +293,8 @@ Examples:
     )
     opt_parser.add_argument(
         "--activation",
-        choices=["leaky_relu", "npn"],
-        default="leaky_relu",
+        choices=["npn"],
+        default="npn",
         help="Hidden activation function",
     )
     opt_parser.add_argument("--seed", type=int, default=42, help="CMA/training seed")

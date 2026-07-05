@@ -1,5 +1,4 @@
 import torch
-import numpy as np
 from .models import BNN
 from .preprocessing import BitcoinPreprocessor
 from .utils.general import sample_predictions
@@ -89,7 +88,7 @@ class BNNInference:
             prior_std=config.get("prior_std", 0.5),
             likelihood=config.get("likelihood", "mse"),
             num_features=config.get("num_features", 5),
-            activation=config.get("activation", "leaky_relu"),
+            activation=config.get("activation", "npn"),
             rho_init=config.get("rho_init", -3.0),
         )
         model.load_state_dict(model_state_dict)

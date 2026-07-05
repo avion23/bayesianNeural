@@ -62,7 +62,7 @@ class LinearBaseline:
     @torch.no_grad()
     def evaluate(self, val_loader, device="cpu"):
         """Evaluate and return metrics dict matching BNN format."""
-        from src.utils import compute_metrics, compute_threshold_sweep
+        from src.utils import compute_metrics
         
         all_preds, all_targets = [], []
         for x_price, target in val_loader:

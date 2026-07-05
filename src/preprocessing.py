@@ -372,7 +372,6 @@ class BitcoinPreprocessor:
         current_returns = close_returns[window_size - 1 : window_size - 1 + n]
         
         # Build future cumulative returns using stride tricks
-        future_starts = np.arange(window_size, window_size + n)
         future_matrix = np.lib.stride_tricks.as_strided(
             close_returns,
             shape=(n, horizon),
@@ -855,7 +854,6 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
 
         processed_features = np.zeros((needed, features.shape[1]), dtype=np.float32)
 
-        ohlcv_indices = list(range(5)) + list(range(6, 11)) + list(range(12, 17))
         rsi_indices = [5, 11, 17]
 
         ohlcv_1m = features[:, :5]

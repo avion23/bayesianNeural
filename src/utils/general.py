@@ -1,65 +1,9 @@
 import torch
 
 import numpy as np
-import json
 import logging
-from datetime import datetime
-
-from ..constants import EPS_PROB
 
 PI = torch.pi
-
-
-def expected_calibration_error(p_up, y, n_bins=15):
-    """Vectorized Expected Calibration Error for binary predictions.
-
-    Args:
-        p_up: 1-D array of predicted probabilities of "up".
-        y:    1-D array of binary targets (any values; thresholded at 0.5).
-        n_bins: number of equal-width bins over [0, 1].
-
-    Returns:
-        ECE in [0, 1]. Returns ``nan`` if inputs are empty.
-    """
-    p = np.asarray(p_up, dtype=np.float64).reshape(-1)
-    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
-    valid = np.isfinite(p) & np.isfinite(y_arr)
-    p = p[valid]
-    y_arr = y_arr[valid]
-    if p.size == 0:
-        return float("nan")
-    p = np.clip(p, EPS_PROB, 1.0 - EPS_PROB)
-    y_bin = (y_arr >= 0.5).astype(np.float64)
-
-    edges = np.linspace(0.0, 1.0, n_bins + 1)
-    bin_idx = np.clip(np.digitize(p, edges) - 1, 0, n_bins - 1)
-    n = len(y_bin)
-    counts = np.bincount(bin_idx, minlength=n_bins)[:n_bins].astype(np.float64)
-    sum_y = np.bincount(bin_idx, weights=y_bin, minlength=n_bins)[:n_bins]
-    sum_p = np.bincount(bin_idx, weights=p, minlength=n_bins)[:n_bins]
-    nz = counts > 0
-    bin_acc = np.zeros(n_bins)
-    bin_conf = np.zeros(n_bins)
-    bin_acc[nz] = sum_y[nz] / counts[nz]
-    bin_conf[nz] = sum_p[nz] / counts[nz]
-    return float(np.sum(counts[nz] / n * np.abs(bin_acc[nz] - bin_conf[nz])))
-
-
-def set_seed(seed=42):
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-
-
-def setup_mps_device():
-    if torch.backends.mps.is_available():
-        device = torch.device("mps")
-        return device
-    else:
-        raise RuntimeError("MPS not available. This system requires Apple Silicon.")
-
-
-def add_kl_term(loss, kl_div, dataset_size, beta):
-    return loss + beta * kl_div / dataset_size
 
 
 def compute_loss(outputs, targets, likelihood="gaussian"):
@@ -83,14 +27,6 @@ def compute_loss(outputs, targets, likelihood="gaussian"):
 
     kl_div = outputs["kl"]
     return main_loss, kl_div
-
-
-def log_config(config, log_file="progress.json"):
-    try:
-        with open(log_file, "w") as f:
-            json.dump({**config, "start_time": datetime.now().isoformat()}, f, indent=2)
-    except Exception as e:
-        logging.warning(f"Could not save config: {e}")
 
 
 def beta_schedule(
@@ -138,68 +74,12 @@ def beta_schedule(
 def sample_predictions(model, x_price, n_samples=10, return_samples=False):
     model.eval()
 
-    if (
-        getattr(model, "activation_name", None) == "npn"
-        and hasattr(model, "predict_with_pfp")
-        and not return_samples
-    ):
+    if hasattr(model, "predict_with_pfp"):
         return model.predict_with_pfp(x_price)
 
-    samples, aleatoric_vars = [], []
-
-    with torch.no_grad():
-        for _ in range(n_samples):
-            outputs = model(x_price)
-            pred_mean = outputs["mean"]
-
-            if model.likelihood == "gaussian":
-                aleatoric_var = outputs["log_var"].exp().clamp_min(1e-8)
-            else:
-                aleatoric_var = torch.zeros_like(pred_mean)
-
-            samples.append(pred_mean)
-            aleatoric_vars.append(aleatoric_var)
-
-    samples = torch.stack(samples)
-    aleatoric_vars = torch.stack(aleatoric_vars)
-
-    mean_pred = samples.mean(dim=0)
-    epistemic_var = samples.var(dim=0, unbiased=True)
-    aleatoric_var = aleatoric_vars.mean(dim=0)
-    total_var = epistemic_var + aleatoric_var
-    total_std = torch.sqrt(total_var + 1e-8)
-
-    result = {
-        "mean": mean_pred,
-        "epistemic_var": epistemic_var,
-        "aleatoric_var": aleatoric_var,
-        "total_var": total_var,
-        "total_std": total_std,
-        "pred_interval_95": {
-            "lower": mean_pred - 1.96 * total_std,
-            "upper": mean_pred + 1.96 * total_std,
-        },
-        "pred_interval_80": {
-            "lower": mean_pred - 1.28 * total_std,
-            "upper": mean_pred + 1.28 * total_std,
-        },
-    }
-
-    if return_samples:
-        result["samples"] = samples
-    return result
-
-
-def validate_data_schema(data):
-    required_cols = ["open"]
-    missing_cols = [col for col in required_cols if col not in data.columns]
-    if missing_cols:
-        raise ValueError(f"Missing required columns: {missing_cols}")
-
-    if data["open"].isna().any():
-        raise ValueError("Open price contains NaN values")
-    if (data["open"] <= 0).any():
-        raise ValueError("Open price contains non-positive values")
+    raise ValueError(
+        "sample_predictions requires an NPN/PFP model with predict_with_pfp"
+    )
 
 
 def _as_flat_tensor(values, device=None):
@@ -421,68 +301,3 @@ def compute_metrics(
 
     return result
 
-
-def compute_reversal_metrics(predictions, targets, current_returns, confidence_threshold=0.5):
-    """Compute metrics for reversal/direction classification tasks.
-    
-    Args:
-        predictions: model output (continuous, threshold at 0.5 for binary)
-        targets: ground truth (0/1, or -1 for skip)
-        current_returns: the current bar's return (for conditioning)
-        confidence_threshold: decision threshold on model output
-    Returns:
-        dict of metrics
-    """
-    # Filter out skip targets
-    valid = targets >= 0
-    if valid.sum() == 0:
-        return {"error": "no valid samples"}
-    
-    preds_valid = predictions[valid]
-    targets_valid = targets[valid]
-    current_valid = current_returns[valid]
-    
-    # Binary predictions via threshold
-    binary_preds = (preds_valid > confidence_threshold).astype(float)
-    
-    # Overall hit rate
-    hit_rate = (binary_preds == targets_valid).mean()
-    
-    # Base rate
-    base_rate = targets_valid.mean()
-    
-    # Conditioned hit rates by move magnitude
-    sigma = np.std(current_valid)
-    metrics = {
-        "hit_rate": float(hit_rate),
-        "base_rate": float(base_rate),
-        "n_samples": int(valid.sum()),
-        "lift": float(hit_rate - base_rate),
-    }
-    
-    for label, low, high in [
-        ("small", 0, 1.0),
-        ("medium", 1.0, 2.0),
-        ("large", 2.0, 3.0),
-        ("extreme", 3.0, float("inf")),
-    ]:
-        mask = (np.abs(current_valid) >= low * sigma) & (np.abs(current_valid) < high * sigma)
-        if mask.sum() > 10:
-            metrics[f"hit_rate_{label}"] = float((binary_preds[mask] == targets_valid[mask]).mean())
-            metrics[f"n_{label}"] = int(mask.sum())
-    
-    # Profit factor for a simple reversal strategy
-    # If prediction says reversal: bet against current move
-    positions = np.zeros(len(preds_valid))
-    positions[binary_preds == 1] = np.where(current_valid[binary_preds == 1] > 0, -1, 1)
-    
-    strategy_returns = positions * current_valid  # returns from next bar
-    if strategy_returns.std() > 0:
-        gross = strategy_returns.sum()
-        wins = strategy_returns[strategy_returns > 0].sum()
-        losses = abs(strategy_returns[strategy_returns < 0].sum())
-        metrics["profit_factor"] = float(wins / (losses + 1e-10))
-        metrics["total_return"] = float(gross)
-        metrics["n_trades"] = int((positions != 0).sum())
-    
-    return metrics

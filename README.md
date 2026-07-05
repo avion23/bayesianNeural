@@ -70,7 +70,7 @@ python cli.py train --assets data/processed/btc_training.csv,data/processed/eth_
 python cli.py train --assets data/processed/btc_training.csv --preset cma_optimized
 ```
 
-Available presets: `fast`, `research`, `cma_optimized`, `short_directional`, `breakthrough`, `multiframe`, `multibranch`, `reversal_1m`, `reversal_5m`, `reversal_15m`, `reversal_with_features`, `reversal_enhanced`, `microstructure`, `volatility`.
+Available presets: `fast`, `research`, `cma_optimized`, `short_directional`, `breakthrough`, `multiframe`, `reversal_1m`, `reversal_5m`, `reversal_15m`, `reversal_with_features`, `reversal_enhanced`, `microstructure`, `volatility`.
 
 **Hyperparameter optimization (CMA-ES):**
 
@@ -86,7 +86,7 @@ python scripts/cma_optimize.py \
 from src.inference import BNNInference
 
 bnn = BNNInference.from_checkpoint("results/checkpoints/best_model.pth")
-result = bnn.predict_with_uncertainty(price_data, n_samples=20)
+result = bnn.predict_with_uncertainty(price_data)
 
 print(f"Mean: {result['mean']:.4f}")
 print(f"95% CI: [{result['pred_interval_95']['lower']:.4f}, {result['pred_interval_95']['upper']:.4f}]")

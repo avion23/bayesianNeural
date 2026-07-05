@@ -2,7 +2,6 @@ import numpy as np
 import polars as pl
 
 from src.data_preparation import (
-    create_multibranch_windows,
     create_windows_from_features,
     prepare_tensors,
 )
@@ -47,20 +46,6 @@ def test_create_windows_requires_enough_features():
 
     assert win_x.shape == (0, 3, 2)
     assert win_y.shape == (0,)
-
-
-def test_multibranch_targets_start_index():
-    features = np.random.default_rng(42).normal(size=(220, 18)).astype(np.float32)
-    targets = np.arange(220, dtype=np.float32) + 1000
-
-    w1m, w15m, w1h, win_y = create_multibranch_windows(
-        features, targets, stride=46
-    )
-
-    assert w1m.shape[0] == win_y.shape[0]
-    assert w15m.shape[0] == win_y.shape[0]
-    assert w1h.shape[0] == win_y.shape[0]
-    assert win_y[0] == targets[46]
 
 
 def test_forward_return_target_mode_preserves_sign():

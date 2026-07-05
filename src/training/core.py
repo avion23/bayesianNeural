@@ -1,9 +1,8 @@
 import torch
-import polars as pl
 import numpy as np
 import os
 import subprocess
-from torch.utils.data import DataLoader, ConcatDataset
+from torch.utils.data import DataLoader
 
 from ..models import BNN
 from ..data_preparation import prepare_tensors
@@ -13,7 +12,6 @@ from ..utils import (
     compute_loss,
     compute_metrics,
     compute_threshold_sweep,
-    compute_reversal_metrics,
 )
 
 from .config import validate_config
@@ -47,10 +45,7 @@ def _batch_train_step(
     optimizer.zero_grad(set_to_none=True)
 
     with torch.autocast(device_type=x_price.device.type, enabled=(scaler is not None)):
-        if getattr(model, "activation_name", None) == "npn":
-            outputs = model.forward_pfp_train(x_price)
-        else:
-            outputs = model(x_price)
+        outputs = model.forward_pfp_train(x_price)
         main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
         total_loss = main_loss + beta * kl_div / dataset_size
 
@@ -94,38 +89,15 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     with torch.no_grad():
         for x_price, target in loader:
             x_price, target = x_price.to(device_obj), target.to(device_obj)
-            if getattr(model, "activation_name", None) == "npn":
-                # PFP for NPN: deterministic, exact moments — no MC noise.
-                # Posterior variance is propagated analytically in a single
-                # forward pass, so there is no averaging noise to add.
-                pfp = model.predict_with_pfp(x_price)
-                outputs = {
-                    "mean": pfp["mean"],
-                    "log_var": pfp["total_var"].clamp_min(1e-8).log(),
-                    "kl": torch.tensor(0.0, device=device_obj),
-                }
-            else:
-                # MC sampling fallback for non-NPN models: average over
-                # n_eval_samples stochastic forward passes.
-                n_eval_samples = config.get("n_eval_samples", 5) if config else 5
-                if n_eval_samples > 1 and model.training is False:
-                    mc_means = []
-                    mc_log_vars = []
-                    for _ in range(n_eval_samples):
-                        out = model(x_price)
-                        mc_means.append(out["mean"])
-                        if "log_var" in out:
-                            mc_log_vars.append(out["log_var"])
-                    mean_samples = torch.stack(mc_means)
-                    outputs = {"mean": mean_samples.mean(dim=0), "kl": torch.tensor(0.0, device=device_obj)}
-                    if mc_log_vars:
-                        var_samples = torch.stack(mc_log_vars).exp()
-                        pred_var = var_samples.mean(dim=0) + mean_samples.var(
-                            dim=0, unbiased=True
-                        )
-                        outputs["log_var"] = pred_var.clamp_min(1e-8).log()
-                else:
-                    outputs = model(x_price)
+            # PFP: deterministic, exact moments — no MC noise.
+            # Posterior variance is propagated analytically in a single
+            # forward pass, so there is no averaging noise to add.
+            pfp = model.predict_with_pfp(x_price)
+            outputs = {
+                "mean": pfp["mean"],
+                "log_var": pfp["total_var"].clamp_min(1e-8).log(),
+                "kl": torch.tensor(0.0, device=device_obj),
+            }
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
             )
@@ -319,11 +291,6 @@ def calibrate_uncertainty(model, val_loader, device):
     scale = float(result.x)
     model.uncertainty_scale.fill_(scale)
 
-    # Compute coverage diagnostics
-    std_cal = std_np * scale
-    cov1 = float(((target_np >= mean_np - std_cal) & (target_np <= mean_np + std_cal)).mean())
-    cov2 = float(((target_np >= mean_np - 2 * std_cal) & (target_np <= mean_np + 2 * std_cal)).mean())
-
     if was_training:
         model.train()
 
@@ -444,7 +411,7 @@ def run_training(
         prior_std=config["prior_std"],
         likelihood=config["likelihood"],
         num_features=config.get("num_features", 5),
-        activation=config.get("activation", "leaky_relu"),
+        activation=config.get("activation", "npn"),
         rho_init=config.get("rho_init", -3.0),
     ).to(device)
 

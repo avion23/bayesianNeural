@@ -17,7 +17,7 @@ def get_default_config():
         "beta_schedule": "cosine",
         "min_epochs": 5,
         "likelihood": "mse",
-        "activation": "leaky_relu",
+        "activation": "npn",
         "target_mode": "delayed_reward",
         "target_price_col": "close",
         "fee_bps": 0.0,
@@ -123,27 +123,6 @@ PRESETS = {
         "likelihood": "gaussian",
         "window_size": 134,
         "num_features": 18,
-    },
-    "multibranch": {
-        "model_type": "multibranch",
-        "branch_configs": {
-            "1m": {"input_size": 134 * 6, "sizes": [512, 256, 128]},
-            "15m": {"input_size": 9 * 6, "sizes": [256, 128, 64]},
-            "1h": {"input_size": 3 * 6, "sizes": [128, 64, 32]}
-        },
-        "fusion_sizes": [256, 128],
-        "head_sizes": [64, 2],
-        "prior_std": 0.05,
-        "gamma": 0.9996,
-        "horizon": 10,
-        "window_size": 134,
-        "batch_size": 32,
-        "learning_rate": 0.0003,
-        "weight_decay": 1e-5,
-        "beta_schedule": "adaptive",
-        "likelihood": "gaussian",
-        "epochs": 80,
-        "patience": 25,
     },
     "reversal_1m": {
         "epochs": 50,
@@ -276,9 +255,9 @@ def validate_config(config):
     config["prior_std"] = float(config.get("prior_std", 0.05))
     config["window_size"] = int(config["window_size"])
     config["batch_size"] = int(config["batch_size"])
-    config["activation"] = config.get("activation", "leaky_relu")
-    if config["activation"] not in {"leaky_relu", "npn"}:
-        raise ValueError("activation must be 'leaky_relu' or 'npn'")
+    config["activation"] = config.get("activation", "npn")
+    if config["activation"] != "npn":
+        raise ValueError("activation must be 'npn'")
     config["target_mode"] = config.get("target_mode", "delayed_reward")
     if config["target_mode"] not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal", "volatility"}:
         raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', 'magnitude_reversal', or 'volatility'")

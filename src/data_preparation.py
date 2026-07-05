@@ -40,45 +40,7 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
     return windowed_features, windowed_targets
 
 
-def create_multibranch_windows(features: np.ndarray, targets: np.ndarray, stride: int):
-    empty_1m = np.zeros((0, 134, 6), dtype=np.float32)
-    empty_15m = np.zeros((0, 9, 6), dtype=np.float32)
-    empty_1h = np.zeros((0, 3, 6), dtype=np.float32)
-    empty_targets = np.zeros((0,), dtype=np.float32)
-
-    if features.shape[0] < 180 or targets.size == 0:
-        return empty_1m, empty_15m, empty_1h, empty_targets
-
-    max_start = min(features.shape[0] - 134, targets.shape[0] - 1)
-    if max_start < 46:
-        return empty_1m, empty_15m, empty_1h, empty_targets
-
-    starts = np.arange(0, max_start + 1, stride)
-    valid_mask = starts >= 46
-    valid_starts = starts[valid_mask]
-
-    if valid_starts.size == 0:
-        return empty_1m, empty_15m, empty_1h, empty_targets
-
-    idx_1m = valid_starts[:, None] + np.arange(134)
-    windows_1m = features[idx_1m][:, :, :6]
-
-    base_15m = valid_starts - 1
-    idx_15m = base_15m[:, None] + np.arange(0, 135, 15)
-    windows_15m = features[idx_15m][:, :, 6:12]
-
-    base_1h = valid_starts - 46
-    idx_1h = base_1h[:, None] + np.arange(0, 180, 60)
-    windows_1h = features[idx_1h][:, :, 12:18]
-
-    target_indices = valid_starts
-    window_targets = targets[target_indices]
-
-    return (windows_1m.astype(np.float32), windows_15m.astype(np.float32),
-            windows_1h.astype(np.float32), window_targets.astype(np.float32))
-
-
-def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_multiframe=False, use_multibranch=False):
+def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_multiframe=False):
     
     asset_data_map = {}
     
@@ -139,7 +101,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         gap = config["horizon"] + config["window_size"] + 100
         train_df, val_df = df[: split_point - gap], df[split_point:]
         
-        if use_multiframe or use_multibranch:
+        if use_multiframe:
             preprocessor = MultiTimeframePreprocessor(
                 gamma=config["gamma"], 
                 horizon=config["horizon"],
@@ -174,7 +136,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     for asset, data in asset_data_map.items():
         preprocessor = data["preprocessor"]
 
-        if use_multiframe or use_multibranch:
+        if use_multiframe:
             train_result = preprocessor.preprocess_for_training(data["train"], fit_stats=False)
             val_result = preprocessor.preprocess_for_training(data["val"], fit_stats=False)
             train_x, train_y = train_result.features, train_result.targets
@@ -200,7 +162,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         }
 
         if len(train_x) > 0:
-            if use_multiframe or use_multibranch:
+            if use_multiframe:
                 # Filter skip/masked targets for new target modes
                 target_mode = config.get("target_mode", "delayed_reward")
                 if target_mode == "reversal" and train_skip_mask is not None:
@@ -227,7 +189,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                     all_train_win_x.append(train_windows_x)
                     all_train_win_y.append(train_windows_y)
         if len(val_x) > 0:
-            if use_multiframe or use_multibranch:
+            if use_multiframe:
                 all_val_x.append(val_x)
                 all_val_y.append(val_y)
             else:
@@ -249,100 +211,65 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     if not (all_train_x or all_train_win_x):
         raise ValueError("No valid training data after preprocessing")
 
-    if use_multibranch:
-        final_train_x = np.concatenate(all_train_x, axis=0)
-        final_train_y = np.concatenate(all_train_y, axis=0)
-
-        if all_val_x:
-            final_val_x = np.concatenate(all_val_x, axis=0)
-            final_val_y = np.concatenate(all_val_y, axis=0)
-        else:
-            final_val_x = np.zeros((0, 18), dtype=np.float32)
-            final_val_y = np.zeros((0,), dtype=np.float32)
-
-        train_1m, train_15m, train_1h, train_y_mb = create_multibranch_windows(
-            final_train_x, final_train_y, stride=8
-        )
-        val_stride_mb = 50  # Reduce overlap for multibranch validation
-        val_1m, val_15m, val_1h, val_y_mb = create_multibranch_windows(
-            final_val_x, final_val_y, stride=val_stride_mb
-        )
-        
-        train_dataset = (
-            torch.from_numpy(train_1m).float(),
-            torch.from_numpy(train_15m).float(), 
-            torch.from_numpy(train_1h).float(),
-            torch.from_numpy(train_y_mb).float()
-        )
-        val_dataset = (
-            torch.from_numpy(val_1m).float(),
-            torch.from_numpy(val_15m).float(),
-            torch.from_numpy(val_1h).float(), 
-            torch.from_numpy(val_y_mb).float()
-        )
+    train_windows_x = np.concatenate(all_train_win_x, axis=0)
+    train_windows_y = np.concatenate(all_train_win_y, axis=0)
+    # Feature count is derived from the actual preprocessed data, not
+    # hardcoded — it now includes the explicit lag-1 return column.
+    n_features = train_windows_x.shape[-1]
+    if all_val_win_x:
+        val_windows_x = np.concatenate(all_val_win_x, axis=0)
+        val_windows_y = np.concatenate(all_val_win_y, axis=0)
+        val_target_medians = np.concatenate(all_val_win_target_medians, axis=0)
+        val_target_iqrs = np.concatenate(all_val_win_target_iqrs, axis=0)
     else:
-        train_windows_x = np.concatenate(all_train_win_x, axis=0)
-        train_windows_y = np.concatenate(all_train_win_y, axis=0)
-        # Feature count is derived from the actual preprocessed data, not
-        # hardcoded — it now includes the explicit lag-1 return column.
-        n_features = train_windows_x.shape[-1]
-        if all_val_win_x:
-            val_windows_x = np.concatenate(all_val_win_x, axis=0)
-            val_windows_y = np.concatenate(all_val_win_y, axis=0)
-            val_target_medians = np.concatenate(all_val_win_target_medians, axis=0)
-            val_target_iqrs = np.concatenate(all_val_win_target_iqrs, axis=0)
-        else:
-            val_windows_x = np.zeros(
-                (0, config["window_size"], n_features), dtype=np.float32
-            )
-            val_windows_y = np.zeros((0,), dtype=np.float32)
-            val_target_medians = np.zeros((0,), dtype=np.float32)
-            val_target_iqrs = np.zeros((0,), dtype=np.float32)
+        val_windows_x = np.zeros(
+            (0, config["window_size"], n_features), dtype=np.float32
+        )
+        val_windows_y = np.zeros((0,), dtype=np.float32)
+        val_target_medians = np.zeros((0,), dtype=np.float32)
+        val_target_iqrs = np.zeros((0,), dtype=np.float32)
 
-        # Per-feature standardization. Stats computed from train only to avoid
-        # leakage; applied to both train and val. Features are 3D
-        # (n_samples, window_size, n_features); statistics are reduced over the
-        # first two axes to give per-feature mean/std of shape (n_features,).
-        feat_mean = train_windows_x.reshape(-1, train_windows_x.shape[-1]).mean(axis=0)
-        feat_std = train_windows_x.reshape(-1, train_windows_x.shape[-1]).std(axis=0)
-        train_windows_x = ((train_windows_x - feat_mean) / (feat_std + 1e-8)).astype(
+    # Per-feature standardization. Stats computed from train only to avoid
+    # leakage; applied to both train and val. Features are 3D
+    # (n_samples, window_size, n_features); statistics are reduced over the
+    # first two axes to give per-feature mean/std of shape (n_features,).
+    feat_mean = train_windows_x.reshape(-1, train_windows_x.shape[-1]).mean(axis=0)
+    feat_std = train_windows_x.reshape(-1, train_windows_x.shape[-1]).std(axis=0)
+    train_windows_x = ((train_windows_x - feat_mean) / (feat_std + 1e-8)).astype(
+        np.float32
+    )
+    if val_windows_x.shape[0] > 0:
+        val_windows_x = ((val_windows_x - feat_mean) / (feat_std + 1e-8)).astype(
             np.float32
         )
-        if val_windows_x.shape[0] > 0:
-            val_windows_x = ((val_windows_x - feat_mean) / (feat_std + 1e-8)).astype(
-                np.float32
-            )
-        # Preserve the original robust (median, iqr) normalization stats from
-        # the preprocessor so inference can apply the two-pass pipeline.
-        _ref_key = next(iter(asset_stats))
-        asset_stats["input_stats_robust"] = asset_stats[_ref_key]["input_stats"]
+    # Preserve the original robust (median, iqr) normalization stats from
+    # the preprocessor so inference can apply the two-pass pipeline.
+    _ref_key = next(iter(asset_stats))
+    asset_stats["input_stats_robust"] = asset_stats[_ref_key]["input_stats"]
 
-        asset_stats["input_stats_zscore"] = {
-            "mean": feat_mean.astype(np.float32),
-            "std": feat_std.astype(np.float32),
-        }
-        # Backward compat: keep "input_stats" pointing to z-score stats
-        asset_stats["input_stats"] = asset_stats["input_stats_zscore"]
+    asset_stats["input_stats_zscore"] = {
+        "mean": feat_mean.astype(np.float32),
+        "std": feat_std.astype(np.float32),
+    }
+    # Backward compat: keep "input_stats" pointing to z-score stats
+    asset_stats["input_stats"] = asset_stats["input_stats_zscore"]
 
-        asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
-        asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
-        
-        train_dataset = (
-            torch.from_numpy(train_windows_x).float(),
-            torch.from_numpy(train_windows_y).float()
-        )
-        val_dataset = (
-            torch.from_numpy(val_windows_x).float(),
-            torch.from_numpy(val_windows_y).float()
-        )
+    asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
+    asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
+    
+    train_dataset = (
+        torch.from_numpy(train_windows_x).float(),
+        torch.from_numpy(train_windows_y).float()
+    )
+    val_dataset = (
+        torch.from_numpy(val_windows_x).float(),
+        torch.from_numpy(val_windows_y).float()
+    )
     
     return train_dataset, val_dataset, asset_stats
 
 
-from torch.utils.data import TensorDataset
-
-
-def load_and_preprocess_once(asset_files, config, use_multiframe=False, use_multibranch=False):
+def load_and_preprocess_once(asset_files, config, use_multiframe=False):
     """Load and preprocess data once, return cached datasets for repeated training runs"""
     cache_path = f"cached_data_{hash(str(sorted(asset_files)) + str(config))}.pt"
 
@@ -351,7 +278,7 @@ def load_and_preprocess_once(asset_files, config, use_multiframe=False, use_mult
     except (FileNotFoundError, RuntimeError):
         print(f"Preprocessing data for first time...")
         train_dataset, val_dataset, asset_stats = prepare_tensors(
-            asset_files, config, use_multiframe=use_multiframe, use_multibranch=use_multibranch
+            asset_files, config, use_multiframe=use_multiframe
         )
 
         cached_data = (train_dataset, val_dataset, asset_stats)
