@@ -134,31 +134,7 @@ print(f"Aleatoric std: {result['aleatoric_std']:.4f}")
 - Directional accuracy and realistic PnL simulation
 - Shorter prediction horizons (30-120 minutes) where signal exists
 
-## 📁 Project Structure
-
-The codebase is organized according to clean architecture principles, separating concerns for maintainability and clarity.
-
-```
-data/
-├── raw/                # Raw, immutable exchange data
-└── processed/          # Cleaned, pre-processed training data
-src/
-├── training/           # Core training system
-│   ├── core.py         # Pure, reusable training and evaluation functions
-│   ├── config.py       # Configuration models and validation
-│   └── results.py      # Data containers for training results
-├── utils/              # General utilities (math, schedules)
-├── models.py           # BNN model definition
-├── datasets.py         # PyTorch dataset and data loading logic
-├── preprocessing.py    # Feature engineering and data preparation
-└── inference.py        # Production inference API
-scripts/
-└── cma_optimize.py     # Standalone CMA-ES hyperparameter optimization script
-cli.py                  # Main entry point: Command Line Interface
-results/                # Default directory for training outputs
-```
-
-## 🛠️ Installation
+## Installation
 
 1.  Clone the repository:
     ```bash
