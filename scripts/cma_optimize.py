@@ -144,7 +144,7 @@ def _atomic_json_write(data, filepath, indent=2):
         with os.fdopen(tmp_fd, "w") as f:
             json.dump(data, f, indent=indent)
         os.replace(tmp_path, filepath)
-    except BaseException:
+    except Exception:
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -1159,7 +1159,7 @@ class CMAOptimizer:
             with os.fdopen(tmp_fd, "wb") as f:
                 pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
             os.replace(tmp_path, out_file)
-        except BaseException:
+        except Exception:
             try:
                 os.unlink(tmp_path)
             except OSError:

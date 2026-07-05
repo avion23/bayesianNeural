@@ -112,7 +112,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
                     mc_means = []
                     mc_log_vars = []
                     for _ in range(n_eval_samples):
-                        out = model(x_price, sample=True)
+                        out = model(x_price)
                         mc_means.append(out["mean"])
                         if "log_var" in out:
                             mc_log_vars.append(out["log_var"])
@@ -125,7 +125,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
                         )
                         outputs["log_var"] = pred_var.clamp_min(1e-8).log()
                 else:
-                    outputs = model(x_price, sample=True)
+                    outputs = model(x_price)
             main_loss, kl_div = compute_loss(
                 outputs, target, likelihood=model.likelihood
             )

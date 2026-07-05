@@ -156,7 +156,7 @@ def run_diagnostics():
             x_price, target = x_price.to(device), target.to(device)
             optimizer.zero_grad(set_to_none=True)
 
-            # Forward pass (stochastic: sample=True by default)
+            # Forward pass
             outputs = model(x_price)
             main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
             total_loss = main_loss + beta * kl_div / len(train_loader.dataset)
@@ -264,13 +264,13 @@ def run_diagnostics():
                 # Run multiple stochastic passes
                 mc_means = []
                 for _ in range(20):
-                    out = model(x_price, sample=True)
+                    out = model(x_price)
                     mc_means.append(out["mean"])
                 mc_means = torch.stack(mc_means)
                 mean_pred = mc_means.mean(dim=0)
                 epistemic_var = mc_means.var(dim=0, unbiased=True)
                 # Also get aleatoric from one pass
-                out = model(x_price, sample=True)
+                out = model(x_price)
                 if "log_var" in out:
                     aleatoric_var = out["log_var"].exp()
                 else:
@@ -338,7 +338,7 @@ def run_diagnostics():
 
     # Stochastic forward path analysis
     print("\n--- Stochastic Forward Path Analysis ---")
-    print("The training loop in core.py calls model(x_price) with sample=True (default).")
+    print("The training loop in core.py calls model(x_price).")
     print("This means each training forward pass samples different weights via:")
     print("  out = mean + activation_std * noise")
     print("This is MC-style weight noise, NOT the deterministic PFP path.")

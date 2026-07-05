@@ -39,7 +39,7 @@ def test_variational_layer_forward_returns_zero_kl():
     layer = VariationalLayer(10, 4)
     x = torch.randn(6, 10)
 
-    _, forward_kl = layer(x, sample=True)
+    _, forward_kl = layer(x)
     posterior_kl = layer.kl_divergence()
 
     # forward() returns _zero_kl (MC sampling removed, deterministic only)

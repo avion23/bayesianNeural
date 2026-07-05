@@ -149,7 +149,7 @@ def sample_predictions(model, x_price, n_samples=10, return_samples=False):
 
     with torch.no_grad():
         for _ in range(n_samples):
-            outputs = model(x_price, sample=True)
+            outputs = model(x_price)
             pred_mean = outputs["mean"]
 
             if model.likelihood == "gaussian":

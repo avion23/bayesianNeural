@@ -174,7 +174,7 @@ def test_bnn_large_moves(features, reversal, current_returns):
         xb = X_train[idx_t].unsqueeze(1)
         yb = y_train[idx_t]
 
-        out = model(xb, sample=True)
+        out = model(xb)
         loss = torch.nn.functional.mse_loss(out['mean'].squeeze(-1), yb)
         kl = model.kl_divergence()
         total_loss = loss + 0.001 * kl / len(X_train)
@@ -187,7 +187,7 @@ def test_bnn_large_moves(features, reversal, current_returns):
         if (epoch + 1) % 10 == 0:
             model.eval()
             with torch.no_grad():
-                out_t = model(X_test.unsqueeze(1), sample=True)
+                out_t = model(X_test.unsqueeze(1))
                 preds = (out_t['mean'].squeeze() > 0.5).float()
                 acc = (preds == y_test).float().mean().item()
                 if acc > best_acc:
@@ -198,7 +198,7 @@ def test_bnn_large_moves(features, reversal, current_returns):
     # Final evaluation
     model.eval()
     with torch.no_grad():
-        out_t = model(X_test.unsqueeze(1), sample=True)
+        out_t = model(X_test.unsqueeze(1))
         preds = (out_t['mean'].squeeze() > 0.5).float()
         final_acc = (preds == y_test).float().mean().item()
 

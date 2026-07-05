@@ -252,7 +252,7 @@ def get_predictions(model, test_t, device, config):
         # MC sampling for uncertainty
         mc_means = []
         for _ in range(n_eval):
-            out = model(x_price, sample=True)
+            out = model(x_price)
             mc_means.append(out["mean"])
         mean_pred = torch.stack(mc_means).mean(dim=0)
         all_preds.append(mean_pred.cpu())

@@ -191,7 +191,7 @@ def main():
         f"val_corr={result['final_metrics']['main_correlation']:.4f}"
     )
 
-    # ---- Held-out test evaluation (sample=False) ----
+    # ---- Held-out test evaluation ----
     print("\n=== Held-out test evaluation (BNN) ===")
     test_x_tensor = torch.from_numpy(test_win_x).float()
     test_y_tensor = torch.from_numpy(test_win_y).float()

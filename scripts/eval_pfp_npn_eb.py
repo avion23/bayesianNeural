@@ -66,12 +66,12 @@ def evaluate_calibration_mc(model, val_loader, device, n_samples=20):
             x_price = x_price.to(device)
             mc_means = []
             for _ in range(n_samples):
-                out = model(x_price, sample=True)
+                out = model(x_price)
                 mc_means.append(out["mean"])
             mc_means = torch.stack(mc_means)
             mean_pred = mc_means.mean(dim=0)
             epistemic_var = mc_means.var(dim=0, unbiased=True)
-            out = model(x_price, sample=True)
+            out = model(x_price)
             if "log_var" in out:
                 aleatoric_var = out["log_var"].exp()
             else:

@@ -247,14 +247,8 @@ class VariationalLayer(nn.Module):
                 (inv_pv * b_std - b_std.reciprocal()) * b_sig * scale,
             )
 
-    def forward(self, x, sample=True, return_kl_grad=True):
-        """Deterministic mean-weight forward. Returns (output, zero_kl).
-
-        Monte Carlo weight sampling is removed. The `sample` and
-        `return_kl_grad` kwargs are kept for API compatibility but are
-        ignored — use kl_divergence() to obtain the analytical KL with
-        gradients for training.
-        """
+    def forward(self, x):
+        """Deterministic mean-weight forward. Returns (output, zero_kl)."""
         return F.linear(x, self.weight_mu, self.bias_mu), self._zero_kl
 
     def forward_probabilistic(self, input_mean, input_var):
@@ -323,13 +317,13 @@ class BNN(nn.Module):
                 if self.likelihood == "gaussian" and final_bias.numel() >= 2:
                     final_bias[1].fill_(math.log(5.0))  # sigmoid(log(5)) = 5/6 → log_var = -10 + 12*(5/6) = 0 → σ² = 1.0
 
-    def forward(self, x_features, sample=True, return_kl_grad=True):
+    def forward(self, x_features):
         if x_features.shape[1:] != (self.window_size, self.num_features):
             raise ValueError(f"Expected shape (_, {self.window_size}, {self.num_features})")
         h = x_features.flatten(1)
         total_kl = 0.0
         for i, layer in enumerate(self.bnn_layers):
-            h, kl = layer(h, sample, return_kl_grad=return_kl_grad)
+            h, kl = layer(h)
             total_kl = total_kl + kl
             if i < len(self.bnn_layers) - 1:
                 h = self.activation(h)
@@ -494,32 +488,32 @@ class MultiBranchBNN(nn.Module):
         self.head_layers = nn.ModuleList([VariationalLayer(i, o, prior_std) for i, o in zip(head_dims[:-1], head_dims[1:])])
         self.register_buffer("uncertainty_scale", torch.tensor(1.0))
 
-    def _process_branch(self, x, layers, sample):
+    def _process_branch(self, x, layers):
         h = x.flatten(1)
         kl = 0.0
         for i, layer in enumerate(layers):
-            h, layer_kl = layer(h, sample)
+            h, layer_kl = layer(h)
             kl = kl + layer_kl
             if i < len(layers) - 1:
                 h = F.leaky_relu(h, 0.01)
         return h, kl
 
-    def forward(self, x_1m, x_15m, x_1h, sample=True):
+    def forward(self, x_1m, x_15m, x_1h):
         inputs = {"1m": x_1m, "15m": x_15m, "1h": x_1h}
         total_kl = 0.0
         branch_outputs = []
         for name, layers in self.encoders.items():
-            h, kl = self._process_branch(inputs[name], layers, sample)
+            h, kl = self._process_branch(inputs[name], layers)
             branch_outputs.append(h)
             total_kl = total_kl + kl
         h = torch.cat(branch_outputs, dim=1)
         for i, layer in enumerate(self.fusion_layers):
-            h, kl = layer(h, sample)
+            h, kl = layer(h)
             total_kl = total_kl + kl
             if i < len(self.fusion_layers) - 1:
                 h = F.leaky_relu(h, 0.01)
         for i, layer in enumerate(self.head_layers):
-            h, kl = layer(h, sample)
+            h, kl = layer(h)
             total_kl = total_kl + kl
             if i < len(self.head_layers) - 1:
                 h = F.leaky_relu(h, 0.01)

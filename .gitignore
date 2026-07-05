@@ -42,6 +42,10 @@ venv.bak/
 # Results and outputs
 results/
 *.pth
+*.prof
+*.npy
+*.bin
+*.onnx
 *.log
 *.png
 *.jpg
