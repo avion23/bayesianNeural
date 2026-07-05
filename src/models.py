@@ -105,7 +105,6 @@ class VariationalLayer(nn.Module):
         self._eb_b0 = eb_b0 if eb_b0 is not None else prior_var_init * (eb_a0 + 1.0)
         self._eb_alpha = eb_alpha
         self._eb_lambda_min = eb_lambda_min
-        self._prior_var_min = prior_var_init * 0.5
 
         self.rho_init = rho_init
         self.std_floor = float(std_floor)
@@ -166,7 +165,6 @@ class VariationalLayer(nn.Module):
         object.__setattr__(self, "_cached_b_std", b_std.detach())
         object.__setattr__(self, "_cached_w_var", w_var.detach())
         object.__setattr__(self, "_cached_b_var", b_var.detach())
-        object.__setattr__(self, "_inv_prior_var", torch.exp(-self.prior_log_var).detach())
         if torch.is_grad_enabled():
             object.__setattr__(self, "_live_w_var", w_var)
             object.__setattr__(self, "_live_b_var", b_var)
