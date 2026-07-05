@@ -2,13 +2,15 @@
 
 BNN-based cryptocurrency prediction system targeting delayed rewards over extended horizons. Research-focused architecture with OHLCV feature engineering and uncertainty quantification.
 
-## Current Status: Limited Practical Utility
+## Current Status
 
-**Brutal Reality Check:**
-- Correlation ceiling: ~0.28 on delayed rewards prediction
-- 1967-timestep (~1.4 day) horizon likely predicts noise beyond signal decay
-- OHLCV features provide no advantage over price-only (fair comparison: 0.26 vs 0.28)
-- Single temporal split validation insufficient for regime robustness
+**Results (100-epoch training on BTC data):**
+- Correlation: ~0.04 (reward prediction at 1967-timestep horizon has very low SNR)
+- Directional accuracy: ~51% (near chance)
+- Calibration: KS stat 0.040, 90% coverage 90.1% (well-calibrated after epistemic variance fix)
+- Cold posterior (beta<1) hurts here — KL weight must stay tiny because KL magnitude (~74K) overwhelms data likelihood (~1.7)
+
+**Key finding:** Predictive distributions were miscalibrated because epistemic variance was detached from the NLL loss. Fix: include epistemic variance in total_var. Results: 50% coverage 69.6%→54.8%, KS stat 0.102→0.040.
 
 ## Technical Architecture
 
@@ -16,9 +18,10 @@ BNN-based cryptocurrency prediction system targeting delayed rewards over extend
 - 5D OHLCV input features → log returns → normalized features  
 - Delayed rewards target: gamma-weighted cumulative future returns
 - Gaussian likelihood with mean/variance prediction
+- Epistemic + aleatoric uncertainty via PFP (Probabilistic Forward Pass)
 
 **Data Processing:**
-- Polars-based CSV loading (150K+ samples)
+- Polars-based CSV loading (6M+ rows of BTC 1m data)
 - 80/20 train/val split with gap buffer
 - Feature normalization via IQR robust scaling
 - Preprocessing cache with MD5 hashing
