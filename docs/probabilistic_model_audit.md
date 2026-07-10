@@ -2,28 +2,26 @@
 
 ## Predictive contract and units
 
-The repository models a scalar normalized training target, not an option-price
-event and not a Student-t return distribution. `mean` has units of normalized
-target. All `*_var` values have squared normalized-target units and all
-`*_std` values have normalized-target units. Denormalization by target IQR must
-multiply standard deviation by `abs(IQR)` and variance by `IQR ** 2`; location
-also receives the target median shift.
+The repository models a horizon return with a learned Student-t distribution.
+The location head is in normalized per-step return units and the scale head is
+in normalized per-step standard-deviation units. Conditional location is
+`T * mu`; aleatoric variance is `T * sigma**2`; epistemic location variance is
+`T**2 * Var(mu)`. Variances have squared normalized-target units and standard
+deviations and Student-t scales have normalized-target units. Denormalization
+multiplies scale/std by `abs(IQR)`, variance by `IQR**2`, and shifts location by
+the target median.
 
-For the Gaussian likelihood, the second output is mapped to aleatoric log
-variance in `[-10, 2]`. The Bayesian location output has propagated marginal
-variance `epistemic_var`. Their sum is a moment-matched predictive variance.
-Post-hoc CRPS calibration multiplies the total standard deviation by a single
-positive scalar. It does not identify or separately calibrate aleatoric and
-epistemic components. `uncalibrated_total_var` preserves the raw moment sum;
-`total_var` and `total_std` consistently include calibration.
+The legacy `likelihood="gaussian"` name is retained for checkpoint output-shape
+compatibility. Its second head maps smoothly to aleatoric log variance in
+`[-10, 2]`; training and evaluation nevertheless use the unified Student-t NLL.
+Post-hoc CRPS calibration multiplies total standard deviation by one positive
+scalar and does not identify a unique aleatoric/epistemic partition.
 
-This model does not currently expose `P(up)` or `P(down)`. Direction/reversal
-training treats a 0/1 target as Gaussian regression and thresholding its mean at
-0.5; that value must not be described as a calibrated Bernoulli probability.
-Likewise, there is no time-to-expiry, strike, log-moneyness, horizon-scaled
-conditional Student-t location, Student-t scale, or degrees-of-freedom
-parameterization in this repository. Student-t scale-versus-standard-deviation
-claims therefore do not apply and must not be inferred from these outputs.
+`student_t_df = 2.0001 + softplus(nu_raw)` is learned. Gaussian epistemic noise
+convolved with Student-t aleatoric noise is not Student-t, so the exposed
+`student_t_scale` is explicitly moment matched:
+`scale**2 = total_variance * (nu-2)/nu`. `P(up)=P(return>0)` is evaluated by the
+same Student-t CDF and `P(down)` is constructed exactly as `1-P(up)`.
 
 ## Closed-form propagation
 
@@ -62,10 +60,10 @@ The Gaussian KL for each factorized posterior parameter is
 
 The test suite compares the summed implementation with
 `torch.distributions.kl_divergence`. Training uses batch-mean predictive
-Gaussian NLL plus `beta * KL / dataset_size`. Because NLL consumes the
+Student-t NLL plus `beta * KL / dataset_size`. Because NLL consumes the
 moment-matched total predictive variance rather than an exact expectation of
 conditional log likelihood, this is not a mathematically exact ELBO. It is a
-proper Gaussian score for the ADF moment approximation plus a KL penalty.
+proper Student-t score for the ADF moment approximation plus a KL penalty.
 
 Empirical-Bayes updates optimize a damped type-II MAP layerwise prior variance
 using posterior second moments and an inverse-gamma hyperprior. Since priors

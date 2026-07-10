@@ -1,0 +1,55 @@
+"""Canonical analytical Student-t return distribution primitives."""
+from __future__ import annotations
+import math
+import torch
+import torch.nn as nn
+from .student_t_math import _student_t_cdf_general
+
+EPS_PROB = 1e-7
+EPS_LOG = 1e-6
+
+class StudentTPricer(nn.Module):
+    """Canonical differentiable Student-t probability transform.
+
+    ``sigma`` and optional ``mu`` are per five-minute return units. Location
+    accumulates linearly and scale in square-root time. ``sigma`` denotes
+    standard deviation, so it is converted to Student-t scale internally.
+    """
+    def __init__(self, nu: float = 3.0):
+        super().__init__()
+        if nu <= 2.0:
+            raise ValueError("nu must be > 2 for finite variance")
+        self.nu = float(nu)
+        self.register_buffer("scale", torch.tensor(math.sqrt(nu / (nu - 2.0))))
+
+    def _cdf(self, arg: torch.Tensor, nu: torch.Tensor | None = None):
+        if nu is None and self.nu == 3.0:
+            sqrt3 = math.sqrt(3.0)
+            return 0.5 + (1.0 / math.pi) * (
+                torch.atan(arg / sqrt3) + sqrt3 * arg / (3.0 + arg.square())
+            )
+        return _student_t_cdf_general(arg, self.nu if nu is None else nu)
+
+    def forward(self, sigma, log_moneyness, tte_minutes, mu=None, nu=None):
+        tte_minutes = tte_minutes.clamp(min=1e-6)
+        sigma_cond = sigma * torch.sqrt(tte_minutes / 5.0)
+        sigma_cond = torch.sqrt(sigma_cond.square() + EPS_LOG**2)
+        effective_lm = log_moneyness
+        if mu is not None:
+            effective_lm = log_moneyness + mu * (tte_minutes / 5.0)
+        z = effective_lm / sigma_cond
+        scale = self.scale if nu is None else torch.sqrt(nu / (nu - 2.0))
+        p_up = self._cdf(z * scale, nu=nu)
+        return EPS_PROB + (1.0 - 2.0 * EPS_PROB) * p_up
+
+
+def student_t_nll(location, scale, df, target):
+    """Mean Student-t negative log likelihood; ``scale`` is scale, not std."""
+    scale = scale.clamp_min(torch.finfo(scale.dtype).tiny)
+    z2 = ((target - location) / scale).square()
+    per = (
+        torch.lgamma(df / 2.0) - torch.lgamma((df + 1.0) / 2.0)
+        + 0.5 * torch.log(df * torch.pi) + torch.log(scale)
+        + 0.5 * (df + 1.0) * torch.log1p(z2 / df)
+    )
+    return per.mean()

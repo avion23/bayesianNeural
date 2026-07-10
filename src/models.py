@@ -5,6 +5,8 @@ import torch.nn.functional as F
 from typing import Final, Tuple
 
 from .constants import EB_LAMBDA_MIN, STD_FLOOR
+from .probabilistic import EPS_PROB
+from .student_t_math import _student_t_cdf_general
 
 _EPS: Final = 1e-6
 _LOG_SIGMA_MIN: Final = -10.0
@@ -279,6 +281,9 @@ class BNN(nn.Module):
         dataset_size=1,
         activation="npn",
         rho_init=-3.0,
+        horizon_steps=1.0,
+        student_t_df=3.0,
+        predict_mu=True,
     ):
         super().__init__()
         if likelihood == "mse":
@@ -295,6 +300,12 @@ class BNN(nn.Module):
         self.num_features = num_features
         self.likelihood = likelihood
         self.dataset_size = float(dataset_size)
+        self.horizon_steps = float(horizon_steps)
+        if self.horizon_steps <= 0:
+            raise ValueError("horizon_steps must be positive")
+        if not predict_mu:
+            raise ValueError("Unified Student-t directional BNN requires predict_mu=True")
+        self.predict_mu = True
         self.activation_name = "npn"
         self.activation = _ACTIVATIONS["npn"]()
         in_dim = window_size * num_features
@@ -305,13 +316,23 @@ class BNN(nn.Module):
         self.bnn_layers = nn.ModuleList(layers)
         # Uncertainty calibration scale (set by calibrate_uncertainty)
         self.register_buffer("uncertainty_scale", torch.tensor(1.0))
+        if student_t_df <= 2.0001:
+            raise ValueError("student_t_df must be greater than 2.0001")
+        self.nu_raw = nn.Parameter(torch.tensor(
+            math.log(math.expm1(student_t_df - 2.0001)), dtype=torch.float32,
+        ))
         with torch.no_grad():
             for layer in self.bnn_layers[:-1]:
                 layer.weight_mu.mul_(2.0)
             final_bias = self.bnn_layers[-1].bias_mu
             final_bias.zero_()
             if self.likelihood == "gaussian" and final_bias.numel() >= 2:
-                final_bias[1].fill_(math.log(5.0))  # sigmoid(log(5)) = 5/6 → log_var = -10 + 12*(5/6) = 0 → σ² = 1.0
+                # Initialize conditional variance near one normalized target
+                # unit: per-step variance is 1/T.
+                init_log_var = max(_LOG_SIGMA_MIN, min(_LOG_SIGMA_MAX, -math.log(self.horizon_steps)))
+                probability = (init_log_var - _LOG_SIGMA_MIN) / _LOG_SIGMA_RANGE
+                probability = max(1e-6, min(1.0 - 1e-6, probability))
+                final_bias[1].fill_(math.log(probability / (1.0 - probability)))
 
     def forward(self, x_features):
         if x_features.shape[1:] != (self.window_size, self.num_features):
@@ -331,6 +352,45 @@ class BNN(nn.Module):
         else:
             result["mean"] = h
         return result
+
+    def student_t_df(self):
+        """Learned degrees of freedom, smoothly constrained above two."""
+        return 2.0001 + F.softplus(self.nu_raw)
+
+    def _return_distribution(self, mean, mean_var, raw_var):
+        """Moment-matched conditional Student-t return distribution.
+
+        The heads are in normalized per-step log-return units. Conditional
+        location scales with T and aleatoric standard deviation with sqrt(T).
+        Gaussian epistemic location variance scales with T^2. Its convolution
+        with Student-t noise is not Student-t; ``total_scale`` is the explicit
+        moment-matched Student-t approximation.
+        """
+        df = self.student_t_df()
+        horizon = mean.new_tensor(self.horizon_steps)
+        location = mean * horizon
+        aleatoric_var = torch.exp(_raw_variance_to_log_var(raw_var)) * horizon
+        epistemic_var = mean_var.clamp(min=0.0) * horizon.square()
+        total_var_raw = (aleatoric_var + epistemic_var).clamp_min(_EPS)
+        calibration2 = self.uncertainty_scale.square()
+        total_var = total_var_raw * calibration2
+        total_scale = torch.sqrt(total_var * (df - 2.0) / df)
+        standardized = location / total_scale.clamp_min(_EPS)
+        raw_p_up = _student_t_cdf_general(standardized, df)
+        p_up = EPS_PROB + (1.0 - 2.0 * EPS_PROB) * raw_p_up
+        return {
+            "mean": location,
+            "location": location,
+            "student_t_df": df,
+            "student_t_scale": total_scale,
+            "epistemic_var": epistemic_var,
+            "aleatoric_var": aleatoric_var,
+            "uncalibrated_total_var": total_var_raw,
+            "total_var": total_var,
+            "total_std": torch.sqrt(total_var),
+            "p_up": p_up,
+            "p_down": 1.0 - p_up,
+        }
 
     def predict_with_pfp(self, x_features):
         """Single-pass deterministic diagonal assumed-density propagation.
@@ -360,32 +420,19 @@ class BNN(nn.Module):
             if self.likelihood == "gaussian":
                 mean, raw_var_mean = h_mean.chunk(2, dim=-1)
                 mean_var, _ = h_var.chunk(2, dim=-1)
-                aleatoric_var = torch.exp(_raw_variance_to_log_var(raw_var_mean))
+                result = self._return_distribution(mean, mean_var, raw_var_mean)
             else:
                 mean = h_mean
                 mean_var = h_var
-                aleatoric_var = torch.zeros_like(mean)
-
-            uncalibrated_total_var = (
-                mean_var.clamp(min=0.0) + aleatoric_var.clamp(min=0.0)
-            ).clamp_min(_EPS)
-            total_var = uncalibrated_total_var * self.uncertainty_scale.square()
-            total_std = torch.sqrt(total_var)
-            result = {
-                "mean": mean,
-                "epistemic_var": mean_var.clamp(min=0.0),
-                "aleatoric_var": aleatoric_var.clamp(min=0.0),
-                "uncalibrated_total_var": uncalibrated_total_var,
-                "total_var": total_var,
-                "total_std": total_std,
-            }
+                zero = torch.zeros_like(mean)
+                result = self._return_distribution(mean, mean_var, zero)
             result["pred_interval_95"] = {
-                "lower": mean - 1.96 * result["total_std"],
-                "upper": mean + 1.96 * result["total_std"],
+                "lower": result["mean"] - 1.96 * result["total_std"],
+                "upper": result["mean"] + 1.96 * result["total_std"],
             }
             result["pred_interval_80"] = {
-                "lower": mean - 1.28 * result["total_std"],
-                "upper": mean + 1.28 * result["total_std"],
+                "lower": result["mean"] - 1.28 * result["total_std"],
+                "upper": result["mean"] + 1.28 * result["total_std"],
             }
 
         self.train(was_training)
@@ -420,13 +467,9 @@ class BNN(nn.Module):
         if self.likelihood == "gaussian":
             mean, raw_var = h_mean.chunk(2, dim=-1)
             mean_var, _ = h_var.chunk(2, dim=-1)
-            aleatoric_log_var = _raw_variance_to_log_var(raw_var)
-            # Moment-matched total variance; the score alone does not identify
-            # a unique aleatoric/epistemic partition.
-            aleatoric_var = torch.exp(aleatoric_log_var)
-            total_var = aleatoric_var + mean_var.clamp(min=0.0)
-            log_var = torch.log(total_var + 1e-8)
-            result.update({"mean": mean, "log_var": log_var, "epistemic_var": mean_var})
+            distribution = self._return_distribution(mean, mean_var, raw_var)
+            distribution["log_var"] = distribution["total_var"].log()
+            result.update(distribution)
         else:
             result["mean"] = h_mean
 
@@ -436,6 +479,12 @@ class BNN(nn.Module):
         for m in self.modules():
             if isinstance(m, VariationalLayer):
                 m.reset_parameters()
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        """Load legacy Gaussian checkpoints while adding learned Student-t df."""
+        state_dict = dict(state_dict)
+        state_dict.setdefault("nu_raw", self.nu_raw.detach().clone())
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)

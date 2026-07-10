@@ -16,7 +16,7 @@ def get_default_config():
         "rho_grad_clip": 0.0,
         "beta_schedule": "cosine",
         "min_epochs": 5,
-        "likelihood": "mse",
+        "likelihood": "gaussian",
         "activation": "npn",
         "target_mode": "delayed_reward",
         "target_price_col": "close",
@@ -34,6 +34,8 @@ def get_default_config():
         "num_features": 6,
         "grad_clip": 1.0,
         "volatility_window": 30,
+        "student_t_df": 3.0,
+        "predict_mu": True,
     }
 
 
@@ -268,6 +270,11 @@ def validate_config(config):
     config["hidden_size"] = int(config["hidden_size"])
     config["horizon"] = int(config["horizon"])
     config["rho_init"] = float(config.get("rho_init", -3.0))
+    config["student_t_df"] = float(config.get("student_t_df", 3.0))
+    if config["student_t_df"] <= 2.0001:
+        raise ValueError("student_t_df must be greater than 2.0001")
+    if config.get("predict_mu", True) is not True:
+        raise ValueError("unified Student-t directional BNN requires predict_mu=True")
     config["eval_interval"] = int(config.get("eval_interval", 1))
     config["num_threads"] = int(config.get("num_threads", 1))
     config["rho_grad_clip"] = float(config.get("rho_grad_clip", 0.0))

@@ -1,8 +1,25 @@
 import torch
 import warnings
+import torch.nn as nn
 from .models import BNN
 from .preprocessing import BitcoinPreprocessor
 from .utils.general import sample_predictions
+
+
+class PFPExportWrapper(nn.Module):
+    """Stable tuple contract for analytical exported inference."""
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        result = self.model.predict_with_pfp(x)
+        df = result["student_t_df"].expand_as(result["mean"])
+        return (
+            result["mean"], result["p_up"], result["p_down"],
+            result["total_std"], result["aleatoric_var"],
+            result["epistemic_var"], result["student_t_scale"], df,
+        )
 
 
 def _apply_zscore(x, stats):
@@ -109,6 +126,13 @@ class BNNInference:
             num_features=config.get("num_features", 5),
             activation=config.get("activation", "npn"),
             rho_init=config.get("rho_init", -3.0),
+            horizon_steps=(
+                config.get("horizon", 1)
+                if config.get("target_mode") in ("forward_return", "direction")
+                else 1
+            ),
+            student_t_df=config.get("student_t_df", 3.0),
+            predict_mu=config.get("predict_mu", True),
         )
         model.load_state_dict(model_state_dict)
         model = model.to(device).eval()
@@ -129,7 +153,7 @@ class BNNInference:
 
         return x_price
 
-    def predict_with_uncertainty(self, x_price, n_samples=100):
+    def predict_with_uncertainty(self, x_price, n_samples=None):
         x_price = self._prepare_inputs(x_price)
 
         result = sample_predictions(
@@ -139,6 +163,10 @@ class BNNInference:
         return {
             "mean": result["mean"].item(),
             "std": result["total_std"].item(),
+            "p_up": result["p_up"].item(),
+            "p_down": result["p_down"].item(),
+            "student_t_df": result["student_t_df"].item(),
+            "student_t_scale": result["student_t_scale"].item(),
             "epistemic_std": result["epistemic_var"].sqrt().item(),
             "aleatoric_std": result["aleatoric_var"].sqrt().item(),
             "pred_interval_95": {
@@ -147,7 +175,7 @@ class BNNInference:
             }
         }
 
-    def predict(self, prices, window_size, asset_stats=None, n_samples=100):
+    def predict(self, prices, window_size, asset_stats=None, n_samples=None):
         if asset_stats is None:
             asset_stats = self.asset_stats
 
@@ -172,7 +200,7 @@ class BNNInference:
 
         return self.predict_with_uncertainty(x_tensor, n_samples)
 
-    def batch_predict(self, batch_prices, window_size, asset_stats=None, n_samples=100):
+    def batch_predict(self, batch_prices, window_size, asset_stats=None, n_samples=None):
         return [
             self.predict(prices, window_size, asset_stats, n_samples)
             for prices in batch_prices
@@ -180,4 +208,4 @@ class BNNInference:
 
     def to_torchscript(self, window_size, num_features=5):
         example_input = torch.randn(1, window_size, num_features, device=self.device)
-        return torch.jit.trace(self.model, example_input, strict=False)
+        return torch.jit.trace(PFPExportWrapper(self.model), example_input, strict=False)

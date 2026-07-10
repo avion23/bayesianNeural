@@ -2,6 +2,8 @@ import torch
 
 import numpy as np
 import logging
+import warnings
+from ..probabilistic import student_t_nll
 
 PI = torch.pi
 
@@ -12,7 +14,11 @@ def compute_loss(outputs, targets, likelihood="gaussian"):
     For Gaussian: use negative log likelihood
     For MSE: use mean squared error
     """
-    if likelihood == "gaussian":
+    if "student_t_scale" in outputs:
+        mean = outputs["location"].squeeze(-1)
+        scale = outputs["student_t_scale"].squeeze(-1)
+        main_loss = student_t_nll(mean, scale, outputs["student_t_df"], targets)
+    elif likelihood == "gaussian":
         mean = outputs["mean"].squeeze(-1)
         log_var = outputs["log_var"].squeeze(-1)
 
@@ -67,12 +73,18 @@ def beta_schedule(
     return min_beta + (max_beta - min_beta) * beta_factor
 
 
-def sample_predictions(model, x_price, n_samples=10, return_samples=False):
+def sample_predictions(model, x_price, n_samples=None, return_samples=False):
     """Compatibility wrapper for one deterministic probabilistic forward pass.
 
-    ``n_samples`` and ``return_samples`` are ignored legacy arguments. They do
-    not cause weight draws or repeated model evaluation.
+    ``n_samples`` and ``return_samples`` are deprecated legacy arguments. They
+    never cause weight draws or repeated model evaluation.
     """
+    if n_samples is not None or return_samples:
+        warnings.warn(
+            "n_samples/return_samples are deprecated; analytical PFP always "
+            "uses exactly one deterministic pass",
+            DeprecationWarning, stacklevel=2,
+        )
     model.eval()
 
     if hasattr(model, "predict_with_pfp"):

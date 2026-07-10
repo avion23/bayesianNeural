@@ -2,6 +2,7 @@ import ast
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -178,6 +179,11 @@ def test_bnn_pfp_output_contract():
         "total_std",
         "pred_interval_95",
         "pred_interval_80",
+        "location",
+        "student_t_df",
+        "student_t_scale",
+        "p_up",
+        "p_down",
     }
     assert result["mean"].shape == (3, 1)
     assert result["total_std"].shape == (3, 1)
@@ -216,7 +222,8 @@ def test_sample_predictions_uses_pfp_for_npn():
     )
     x = torch.randn(2, 5, 5)
 
-    result = sample_predictions(model, x, n_samples=3)
+    with pytest.warns(DeprecationWarning, match="exactly one deterministic pass"):
+        result = sample_predictions(model, x, n_samples=3)
 
     assert result["mean"].shape == (2, 1)
     assert "samples" not in result

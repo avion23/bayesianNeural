@@ -106,6 +106,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     losses = []
     predictions_main = []
     actuals_main = []
+    probabilities_up = []
 
     device_obj = torch.device(device)
     with torch.no_grad():
@@ -117,6 +118,9 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
             outputs = {
                 "mean": pfp["mean"],
                 "log_var": pfp["total_var"].clamp_min(1e-8).log(),
+                "location": pfp["location"],
+                "student_t_scale": pfp["student_t_scale"],
+                "student_t_df": pfp["student_t_df"],
                 "kl": torch.tensor(0.0, device=device_obj),
             }
             main_loss, kl_div = compute_loss(
@@ -126,9 +130,11 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
             losses.append(main_loss)
             predictions_main.append(outputs["mean"])
             actuals_main.append(target)
+            probabilities_up.append(pfp["p_up"].reshape(-1))
 
     predictions_main = torch.cat(predictions_main)
     actuals_main = torch.cat(actuals_main)
+    probabilities_up = torch.cat(probabilities_up)
 
     target_medians = None
     target_iqrs = None
@@ -137,6 +143,15 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         target_iqrs = asset_stats.get("_val_target_iqrs")
 
     config = config or {}
+    target_mode = config.get("target_mode", "delayed_reward")
+    if target_mode in ("direction", "reversal"):
+        binary_target = actuals_main.float()
+    else:
+        binary_target = (actuals_main > 0).float()
+    directional_log_loss = torch.nn.functional.binary_cross_entropy(
+        probabilities_up.clamp(1e-7, 1.0 - 1e-7), binary_target
+    ).item()
+    brier_score = torch.mean((probabilities_up - binary_target).square()).item()
     val_metrics_dict = compute_metrics(
         predictions_main,
         actuals_main,
@@ -145,7 +160,6 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         fee_bps=config.get("fee_bps", 0.0),
         trade_threshold=config.get("trade_threshold", 0.0),
     )
-    target_mode = config.get("target_mode", "delayed_reward")
     if target_mode in ("direction", "reversal"):
         preds_np = predictions_main.cpu().numpy()
         targets_np = actuals_main.cpu().numpy()
@@ -221,6 +235,8 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         "lift": val_metrics_dict.get("lift", None),
         "n_class_samples": val_metrics_dict.get("n_class_samples", None),
         "n_samples": int(actuals_main.numel()),
+        "directional_log_loss": directional_log_loss,
+        "brier_score": brier_score,
     }
 
 
@@ -436,6 +452,13 @@ def run_training(
         num_features=config.get("num_features", 5),
         activation=config.get("activation", "npn"),
         rho_init=config.get("rho_init", -3.0),
+        horizon_steps=(
+            config.get("horizon", 1)
+            if config.get("target_mode") in ("forward_return", "direction")
+            else 1
+        ),
+        student_t_df=config.get("student_t_df", 3.0),
+        predict_mu=config.get("predict_mu", True),
     ).to(device)
 
     mu_params = [p for n, p in model.named_parameters() if "mu" in n]

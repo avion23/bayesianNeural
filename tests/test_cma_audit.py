@@ -10,6 +10,7 @@ from scripts.cma_optimize import (
 from src.training import get_default_config
 from src.inference import BNNInference
 from src.models import BNN
+from src.preprocessing import BitcoinPreprocessor
 from src.utils.general import compute_metrics
 from src.utils.general import beta_schedule
 
@@ -116,7 +117,7 @@ def test_checkpoint_inference_matches_pytorch_pfp(tmp_path):
     torch.manual_seed(11)
     model = BNN(
         window_size=4, bnn_sizes=[6, 3, 2], prior_std=0.1,
-        likelihood="gaussian", num_features=6, activation="npn",
+        likelihood="gaussian", num_features=6, activation="npn", horizon_steps=5,
     )
     config = {
         "window_size": 4, "hidden_size": 6, "prior_std": 0.1,
@@ -177,6 +178,28 @@ def test_checkpoint_restores_train_fitted_clipping_for_raw_inference(tmp_path):
         inference, 4, preprocessor.input_stats
     )
     torch.testing.assert_close(actual_x, expected_x)
+
+
+def test_torchscript_export_matches_analytical_pfp_contract():
+    model = BNN(
+        window_size=3, bnn_sizes=[5, 2], num_features=2,
+        horizon_steps=7, student_t_df=4.5,
+    ).eval()
+    inference = BNNInference(
+        model, {"return_clip_bounds": (np.zeros(5), np.ones(5))},
+        BitcoinPreprocessor(horizon=7, target_mode="forward_return"),
+    )
+    exported = inference.to_torchscript(3, 2)
+    x = torch.randn(4, 3, 2)
+    expected = model.predict_with_pfp(x)
+    actual = exported(x)
+    keys = (
+        "mean", "p_up", "p_down", "total_std", "aleatoric_var",
+        "epistemic_var", "student_t_scale",
+    )
+    for value, key in zip(actual[:7], keys):
+        torch.testing.assert_close(value, expected[key])
+    torch.testing.assert_close(actual[7], expected["student_t_df"].expand_as(expected["mean"]))
 
 
 def test_integrated_training_restores_weights_from_best_validation_epoch(

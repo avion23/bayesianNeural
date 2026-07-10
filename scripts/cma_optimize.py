@@ -361,6 +361,13 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         num_features=num_features,
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
+        horizon_steps=(
+            config.get("horizon", 1)
+            if config.get("target_mode") in ("forward_return", "direction")
+            else 1
+        ),
+        student_t_df=config.get("student_t_df", 3.0),
+        predict_mu=config.get("predict_mu", True),
     ).to(device_obj)
 
     mu_params = [p for n, p in model.named_parameters() if "mu" in n]
@@ -824,12 +831,14 @@ def _params_to_config_standalone(normalized_params, target_mode, activation, epo
     config["beta_schedule"] = "cosine"
     config["target_mode"] = target_mode
     config["num_features"] = 6
+    config["predict_mu"] = True
     if target_mode == "forward_return":
         config["fee_bps"] = 4.0
         config["trade_threshold"] = 0.0
         config["threshold_sweep"] = [0.0, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005]
     elif target_mode == "volatility":
         config["num_features"] = 6
+        config["predict_mu"] = True
         config["eb_enabled"] = True
         config["eb_burnin_epochs"] = 3
         config["volatility_window"] = config.get("volatility_window", 30)
@@ -1194,6 +1203,7 @@ class CMAOptimizer:
         config["beta_schedule"] = "cosine"
         config["target_mode"] = self.target_mode
         config["num_features"] = 6
+        config["predict_mu"] = True
         if self.target_mode == "forward_return":
             config["fee_bps"] = 4.0
             config["trade_threshold"] = 0.0
@@ -1602,7 +1612,8 @@ class CMAOptimizer:
         from src.utils.general import compute_metrics, compute_threshold_sweep
 
         def _pfp_arrays(loader):
-            means, variances, targets = [], [], []
+            means, variances, scales, targets = [], [], [], []
+            df = None
             model.eval()
             with torch.inference_mode():
                 for flat_x, target in loader:
@@ -1610,23 +1621,31 @@ class CMAOptimizer:
                     pfp = model.predict_with_pfp(x3)
                     means.append(pfp["mean"].detach().cpu().numpy().reshape(-1))
                     variances.append(pfp["total_var"].detach().cpu().numpy().reshape(-1))
+                    scales.append(pfp["student_t_scale"].detach().cpu().numpy().reshape(-1))
                     targets.append(target.numpy().reshape(-1))
-            return np.concatenate(means), np.concatenate(variances), np.concatenate(targets)
+                    df = float(pfp["student_t_df"].detach().cpu())
+            return (
+                np.concatenate(means), np.concatenate(variances),
+                np.concatenate(scales), np.concatenate(targets), df,
+            )
 
-        bnn_mean_n, bnn_var_n, test_target_n = _pfp_arrays(test_loader)
+        bnn_mean_n, bnn_var_n, bnn_scale_n, test_target_n, bnn_df = _pfp_arrays(test_loader)
         target_median = np.concatenate(all_test_target_medians)
         target_iqr = np.concatenate(all_test_target_iqrs)
         test_target_raw = test_target_n * target_iqr + target_median
         bnn_mean_raw = bnn_mean_n * target_iqr + target_median
         bnn_var_raw = np.maximum(bnn_var_n * target_iqr**2, 1e-12)
-        bnn_nll = 0.5 * np.mean(
-            np.log(2.0 * np.pi * bnn_var_raw)
-            + (test_target_raw - bnn_mean_raw) ** 2 / bnn_var_raw
+        bnn_scale_raw = np.maximum(bnn_scale_n * np.abs(target_iqr), 1e-12)
+        from scipy.special import gammaln
+        residual2 = ((test_target_raw - bnn_mean_raw) / bnn_scale_raw) ** 2
+        bnn_nll = np.mean(
+            gammaln(bnn_df / 2.0) - gammaln((bnn_df + 1.0) / 2.0)
+            + 0.5 * np.log(bnn_df * np.pi) + np.log(bnn_scale_raw)
+            + 0.5 * (bnn_df + 1.0) * np.log1p(residual2 / bnn_df)
         )
-        from scipy.special import ndtr
-        from scipy.stats import kstest
-        standardized = (test_target_raw - bnn_mean_raw) / np.sqrt(bnn_var_raw)
-        pit = ndtr(standardized)
+        from scipy.stats import kstest, t as scipy_t
+        standardized = (test_target_raw - bnn_mean_raw) / bnn_scale_raw
+        pit = scipy_t.cdf(standardized, df=bnn_df)
 
         ridge_x = train_x[:train_n].reshape(train_n, -1).astype(np.float64)
         ridge_y = train_y[:train_n].astype(np.float64)
@@ -1681,6 +1700,7 @@ class CMAOptimizer:
             "pit_mean": float(pit.mean()),
             "pit_ks_statistic": float(kstest(pit, "uniform").statistic),
             "pit_ks_pvalue": float(kstest(pit, "uniform").pvalue),
+            "student_t_df": float(bnn_df),
         }
         test_metrics["baselines"] = {
             "constant_train_mean": {
