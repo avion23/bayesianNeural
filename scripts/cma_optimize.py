@@ -9,9 +9,9 @@ import os
 
 # Prevent cma/BLAS from corrupting PyTorch's BLAS state on macOS ARM.
 # Must be set before any BLAS-linked library is imported.
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "True")
 
 import sys
@@ -21,8 +21,12 @@ import math
 import pickle
 import tempfile
 import hashlib
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+import cProfile
+import io
+import pstats
+from collections import OrderedDict, deque
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
 
 import cma
 import numpy as np
@@ -64,16 +68,14 @@ COVERAGE_PENALTY_2SIGMA = 0.25
 # ---------------------------------------------------------------------------
 _WORKER_PRELOADED_DATA = None
 _WORKER_N_FOLDS = None
-_FOLD_CACHE_KEY = None
-_FOLD_CACHE_VALUE = None
+_WORKER_FOLD_CACHE = OrderedDict()
+FOLD_CACHE_SIZE = 2
 
 
-def _set_worker_preloaded_data(data, n_folds):
-    global _WORKER_PRELOADED_DATA, _WORKER_N_FOLDS
-    global _FOLD_CACHE_KEY, _FOLD_CACHE_VALUE
-    if data is not _WORKER_PRELOADED_DATA:
-        _FOLD_CACHE_KEY = None
-        _FOLD_CACHE_VALUE = None
+def _set_worker_preloaded_data(data, n_folds, reset_cache=False):
+    global _WORKER_PRELOADED_DATA, _WORKER_N_FOLDS, _WORKER_FOLD_CACHE
+    if reset_cache or data is not _WORKER_PRELOADED_DATA:
+        _WORKER_FOLD_CACHE = OrderedDict()
     _WORKER_PRELOADED_DATA = data
     _WORKER_N_FOLDS = n_folds
 
@@ -82,11 +84,22 @@ def _get_worker_preloaded_data():
     return _WORKER_PRELOADED_DATA, _WORKER_N_FOLDS
 
 
+def _configure_worker_threads():
+    """Use one numerical thread per candidate process to avoid oversubscription."""
+    for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[variable] = "1"
+    torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        # PyTorch only permits setting inter-op threads before parallel work.
+        pass
+
+
 def _worker_init(preloaded_data, n_folds):
     """ProcessPoolExecutor initializer: send preloaded data + fold count once."""
-    _set_worker_preloaded_data(preloaded_data, n_folds)
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
+    _configure_worker_threads()
+    _set_worker_preloaded_data(preloaded_data, n_folds, reset_cache=True)
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +201,40 @@ def _atomic_json_write(data, filepath, indent=2):
         except OSError:
             pass
         raise
+
+
+def _objective_trace_hash(trace):
+    """Hash objective inputs/outputs while excluding nondeterministic timings."""
+    canonical = [
+        {
+            "candidate": item["candidate"],
+            "cost": item["cost"],
+            "rejected": item["rejected"],
+            "reason": item["reason"],
+        }
+        for item in trace
+    ]
+    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _profile_summary(profiler, limit=30):
+    stream = io.StringIO()
+    stats = pstats.Stats(profiler, stream=stream).strip_dirs().sort_stats("cumulative")
+    stats.print_stats(limit)
+    return stream.getvalue()
+
+
+@contextmanager
+def _preserve_parent_rng_state():
+    """Prevent in-process candidate seeding from perturbing CMA's RNG stream."""
+    numpy_state = np.random.get_state()
+    torch_state = torch.random.get_rng_state()
+    try:
+        yield
+    finally:
+        np.random.set_state(numpy_state)
+        torch.random.set_rng_state(torch_state)
 
 
 # ---------------------------------------------------------------------------
@@ -332,28 +379,43 @@ def _make_fold_from_slices_standalone(
 
 
 def _fold_cache_key(config, preloaded_data, n_folds):
-    preprocessing_keys = (
-        "gamma", "horizon", "window_size", "target_mode", "target_price_col",
-        "batch_size", "use_enhanced_features",
+    """Return every input that determines prepared fold tensors and loaders."""
+    target_mode = config.get("target_mode", "forward_return")
+    data_key = tuple(
+        (name, id(df), len(df) if hasattr(df, "__len__") else None)
+        for name, df in preloaded_data.items()
     )
-    config_key = tuple((key, config.get(key)) for key in preprocessing_keys)
-    data_key = tuple((name, id(df), len(df)) for name, df in preloaded_data.items())
-    return n_folds, data_key, config_key
+    return (
+        int(n_folds), data_key, target_mode,
+        config.get("target_price_col", "close"),
+        int(config["window_size"]), int(config["horizon"]),
+        float(config.get("gamma", 1.0)) if target_mode == "delayed_reward" else None,
+        int(config["batch_size"]),
+        bool(config.get("use_enhanced_features", False)),
+    )
 
 
 def clear_fold_cache():
-    """Release the process-local last-candidate fold cache."""
-    global _FOLD_CACHE_KEY, _FOLD_CACHE_VALUE
-    _FOLD_CACHE_KEY = None
-    _FOLD_CACHE_VALUE = None
+    """Release the process-local prepared-fold LRU cache."""
+    global _WORKER_FOLD_CACHE
+    _WORKER_FOLD_CACHE = OrderedDict()
+
+
+def _cache_folds(key, folds):
+    _WORKER_FOLD_CACHE[key] = folds
+    _WORKER_FOLD_CACHE.move_to_end(key)
+    while len(_WORKER_FOLD_CACHE) > FOLD_CACHE_SIZE:
+        _WORKER_FOLD_CACHE.popitem(last=False)
+    return folds
 
 
 def _build_wf_folds_standalone(config, preloaded_data, n_folds, *, use_cache=True):
     """Build walk-forward CV folds from preloaded data."""
-    global _FOLD_CACHE_KEY, _FOLD_CACHE_VALUE
+    global _WORKER_FOLD_CACHE
     cache_key = _fold_cache_key(config, preloaded_data, n_folds)
-    if use_cache and cache_key == _FOLD_CACHE_KEY:
-        return _FOLD_CACHE_VALUE
+    if use_cache and cache_key in _WORKER_FOLD_CACHE:
+        _WORKER_FOLD_CACHE.move_to_end(cache_key)
+        return _WORKER_FOLD_CACHE[cache_key]
     gap = config["horizon"] + config["window_size"] + 100
     min_len = min(len(df) for df in preloaded_data.values())
 
@@ -374,9 +436,23 @@ def _build_wf_folds_standalone(config, preloaded_data, n_folds, *, use_cache=Tru
             folds.append(fold)
 
     if use_cache:
-        _FOLD_CACHE_KEY = cache_key
-        _FOLD_CACHE_VALUE = folds
+        _cache_folds(cache_key, folds)
     return folds
+
+
+def _get_or_build_worker_folds(config, preloaded_data, n_folds):
+    """Reuse immutable prepared folds for candidates with identical data shape."""
+    key = _fold_cache_key(config, preloaded_data, n_folds)
+    cached = _WORKER_FOLD_CACHE.get(key)
+    if cached is not None:
+        _WORKER_FOLD_CACHE.move_to_end(key)
+        return cached, True
+    folds = _build_wf_folds_standalone(config, preloaded_data, n_folds)
+    # A monkeypatched or alternative builder may not populate the shared cache.
+    # Centralize LRU policy here rather than duplicating its implementation.
+    if _WORKER_FOLD_CACHE.get(key) is not folds:
+        _cache_folds(key, folds)
+    return folds, False
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +631,24 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
 # Module-level candidate evaluation (picklable for multiprocessing)
 # ---------------------------------------------------------------------------
 
+def _failed_candidate(config, target_mode, reason, error=None, timing=None):
+    return {
+        "fitness": CMA_FAILURE_PENALTY,
+        "rejected": True,
+        "reject_reason": reason,
+        "error": error,
+        "target_mode": target_mode,
+        "config": config,
+        "mean_fitness": 0.0,
+        "fold_std": 0.0,
+        "coverage_penalty": 0.0,
+        "crps": None,
+        "coverage_1sigma": None,
+        "coverage_2sigma": None,
+        "timing": timing or {},
+    }
+
+
 def _eval_candidate_standalone(args_tuple):
     """Module-level candidate evaluation. Picklable for multiprocessing.
 
@@ -576,29 +670,28 @@ def _eval_candidate_standalone(args_tuple):
     if n_folds is None:
         n_folds = worker_n_folds
 
+    candidate_started = time.perf_counter()
+
     # Build config from normalized params
     config = _params_to_config_static(
         normalized_params, target_mode, activation, epochs=candidate_epochs,
     )
     config = validate_config(config)
 
-    # Build WF folds
-    folds = _build_wf_folds_standalone(config, preloaded_data, n_folds)
+    fold_started = time.perf_counter()
+    folds, fold_cache_hit = _get_or_build_worker_folds(
+        config, preloaded_data, n_folds
+    )
+    fold_seconds = time.perf_counter() - fold_started
     if not folds:
-        return {
-            "fitness": CMA_FAILURE_PENALTY,
-            "rejected": True,
-            "reject_reason": "no_valid_folds",
-            "error": None,
-            "target_mode": target_mode,
-            "config": config,
-            "mean_fitness": 0.0,
-            "fold_std": 0.0,
-            "coverage_penalty": 0.0,
-            "crps": None,
-            "coverage_1sigma": None,
-            "coverage_2sigma": None,
-        }
+        return _failed_candidate(
+            config, target_mode, "no_valid_folds",
+            timing={
+                "total_seconds": time.perf_counter() - candidate_started,
+                "fold_build_seconds": fold_seconds,
+                "fold_cache_hit": fold_cache_hit,
+            },
+        )
 
     # Set seeds per-candidate for reproducibility
     param_hash = hashlib.blake2b(
@@ -612,57 +705,57 @@ def _eval_candidate_standalone(args_tuple):
     fold_metrics_list = []
     fold_fitnesses = []
     fold_coverage = []
+    training_seconds = 0.0
+    coverage_seconds = 0.0
 
     for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
         torch.manual_seed(candidate_seed + fold_idx)
         np.random.seed((candidate_seed + fold_idx) % (2**31))
         try:
+            train_started = time.perf_counter()
             metrics, model = _train_on_fold_standalone(
                 config, train_loader, val_loader, fold_stats,
                 device_str, scaler, candidate_seed, eval_num,
             )
+            training_seconds += time.perf_counter() - train_started
         except Exception as e:
-            return {
-                "fitness": CMA_FAILURE_PENALTY,
-                "rejected": True,
-                "reject_reason": f"fold_{fold_idx}_error: {type(e).__name__}: {e}",
-                "error": f"{type(e).__name__}: {e}",
-                "target_mode": target_mode,
-                "config": config,
-                "mean_fitness": 0.0,
-                "fold_std": 0.0,
-                "coverage_penalty": 0.0,
-                "crps": None,
-                "coverage_1sigma": None,
-                "coverage_2sigma": None,
-            }
+            return _failed_candidate(
+                config, target_mode,
+                f"fold_{fold_idx}_error: {type(e).__name__}: {e}",
+                error=f"{type(e).__name__}: {e}",
+                timing={
+                    "total_seconds": time.perf_counter() - candidate_started,
+                    "fold_build_seconds": fold_seconds,
+                    "training_seconds": training_seconds,
+                    "coverage_seconds": coverage_seconds,
+                    "fold_cache_hit": fold_cache_hit,
+                },
+            )
 
         rejected, reason = _metrics_rejected_standalone(metrics, target_mode)
         if rejected:
-            return {
-                "fitness": CMA_FAILURE_PENALTY,
-                "rejected": True,
-                "reject_reason": reason,
-                "error": None,
-                "target_mode": target_mode,
-                "config": config,
-                "mean_fitness": 0.0,
-                "fold_std": 0.0,
-                "coverage_penalty": 0.0,
-                "crps": None,
-                "coverage_1sigma": None,
-                "coverage_2sigma": None,
-            }
+            return _failed_candidate(
+                config, target_mode, reason,
+                timing={
+                    "total_seconds": time.perf_counter() - candidate_started,
+                    "fold_build_seconds": fold_seconds,
+                    "training_seconds": training_seconds,
+                    "coverage_seconds": coverage_seconds,
+                    "fold_cache_hit": fold_cache_hit,
+                },
+            )
 
         fold_fit = score_metrics(metrics, target_mode)
         fold_fitnesses.append(fold_fit)
         fold_metrics_list.append(metrics)
         if activation == "npn":
+            coverage_started = time.perf_counter()
             coverage = _evaluate_coverage_standalone(
                 model, [(train_loader, val_loader, fold_stats)], device_str,
             )
             if coverage is not None:
                 fold_coverage.append(coverage)
+            coverage_seconds += time.perf_counter() - coverage_started
 
         # Free non-last-fold models
         if fold_idx < len(folds) - 1:
@@ -698,10 +791,12 @@ def _eval_candidate_standalone(args_tuple):
                 torch.manual_seed(seed_candidate_seed + fold_idx)
                 np.random.seed((seed_candidate_seed + fold_idx) % (2**31))
                 try:
+                    train_started = time.perf_counter()
                     seed_metrics, seed_model = _train_on_fold_standalone(
                         config, train_loader, val_loader, fold_stats,
                         device_str, scaler, seed_candidate_seed, eval_num,
                     )
+                    training_seconds += time.perf_counter() - train_started
                 except Exception:
                     break
                 rejected, _ = _metrics_rejected_standalone(seed_metrics, target_mode)
@@ -711,6 +806,7 @@ def _eval_candidate_standalone(args_tuple):
                     score_metrics(seed_metrics, target_mode)
                 )
                 if activation == "npn":
+                    coverage_started = time.perf_counter()
                     seed_coverage = _evaluate_coverage_standalone(
                         seed_model,
                         [(train_loader, val_loader, fold_stats)],
@@ -718,6 +814,7 @@ def _eval_candidate_standalone(args_tuple):
                     )
                     if seed_coverage is not None:
                         seed_fold_coverage.append(seed_coverage)
+                    coverage_seconds += time.perf_counter() - coverage_started
                 del seed_model
             if not seed_fold_fitnesses:
                 fitness = CMA_FAILURE_PENALTY
@@ -773,6 +870,13 @@ def _eval_candidate_standalone(args_tuple):
         "coverage_1sigma": cov1,
         "coverage_2sigma": cov2,
         "avg_posterior_std": agg.get("avg_posterior_std", 0.0),
+        "timing": {
+            "total_seconds": time.perf_counter() - candidate_started,
+            "fold_build_seconds": fold_seconds,
+            "training_seconds": training_seconds,
+            "coverage_seconds": coverage_seconds,
+            "fold_cache_hit": fold_cache_hit,
+        },
     }
 
 
@@ -954,6 +1058,7 @@ class CMAOptimizer:
         symbol=None,
         max_rows=150000,
         candidate_epochs=50,
+        device="auto",
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -982,6 +1087,7 @@ class CMAOptimizer:
         self.start_config = (
             self._read_config_file(start_config) if start_config else None
         )
+        self.device_request = device
 
         import logging
 
@@ -1033,13 +1139,31 @@ class CMAOptimizer:
         self.output_dir = None
         self.results_log = deque(maxlen=250)
         self._executor = None
+        self._candidate_cache = OrderedDict()
+        self._objective_trace = []
+        self._generation_timings = []
+        self._serialization_seconds = 0.0
 
-        if torch.backends.mps.is_available():
-            self.device = torch.device("mps")
-        elif torch.cuda.is_available():
-            self.device = torch.device("cuda")
+        if device == "auto":
+            if torch.backends.mps.is_available():
+                self.device = torch.device("mps")
+            elif torch.cuda.is_available():
+                self.device = torch.device("cuda")
+            else:
+                self.device = torch.device("cpu")
         else:
-            self.device = torch.device("cpu")
+            self.device = torch.device(device)
+            if self.device.type == "cuda" and not torch.cuda.is_available():
+                raise ValueError("CUDA requested but unavailable")
+            if self.device.type == "mps" and not torch.backends.mps.is_available():
+                raise ValueError("MPS requested but unavailable")
+        if self.n_workers > 1 and self.device.type != "cpu":
+            self.logger.warning(
+                "n_workers=%d disabled on %s; accelerator candidates must run "
+                "in one process", self.n_workers, self.device,
+            )
+            self.n_workers = 1
+        _configure_worker_threads()
 
         self.preloaded_data, self.held_out_data = self._preload_data()
         self.scaler = (
@@ -1325,6 +1449,8 @@ class CMAOptimizer:
             "best_metrics": self.best_metrics,
             "best_entry": self.best_entry,
             "evaluation_count": self.evaluation_count,
+            "numpy_rng_state": np.random.get_state(),
+            "torch_rng_state": torch.random.get_rng_state(),
         }
         out_file = os.path.join(self.output_dir, "cma_state.pkl")
         tmp_fd, tmp_path = tempfile.mkstemp(
@@ -1365,6 +1491,31 @@ class CMAOptimizer:
             self.candidate_epochs,
         )
 
+    def _candidate_cache_key(self, normalized_params):
+        values = np.ascontiguousarray(normalized_params, dtype=np.float64)
+        return hashlib.sha256(values.tobytes()).hexdigest()
+
+    def _cache_candidate_result(self, key, result):
+        self._candidate_cache[key] = result
+        self._candidate_cache.move_to_end(key)
+        while len(self._candidate_cache) > 2048:
+            self._candidate_cache.popitem(last=False)
+
+    def _candidate_result(self, solution, eval_num):
+        key = self._candidate_cache_key(solution)
+        cached = self._candidate_cache.get(key)
+        if cached is not None:
+            self._candidate_cache.move_to_end(key)
+            result = dict(cached)
+            timing = dict(result.get("timing", {}))
+            timing["result_cache_hit"] = True
+            timing["total_seconds"] = 0.0
+            result["timing"] = timing
+            return result
+        result = _eval_candidate_standalone(self._build_payload(solution, eval_num))
+        self._cache_candidate_result(key, result)
+        return result
+
     def _maybe_start_executor(self):
         """Create a ProcessPoolExecutor if n_workers > 1; fall back to sequential."""
         if self.n_workers <= 1:
@@ -1401,33 +1552,73 @@ class CMAOptimizer:
         if self._executor is None:
             _set_worker_preloaded_data(self.preloaded_data, self.n_folds)
             fitnesses = []
-            for solution in solutions:
-                eval_num = self.evaluation_count + 1
-                result = _eval_candidate_standalone(
-                    self._build_payload(solution, eval_num)
-                )
-                fitnesses.append(self._record_result(eval_num, solution, result))
+            with _preserve_parent_rng_state():
+                for solution in solutions:
+                    eval_num = self.evaluation_count + 1
+                    result = self._candidate_result(solution, eval_num)
+                    fitnesses.append(self._record_result(eval_num, solution, result))
             return fitnesses
         return self._eval_generation_parallel(solutions)
 
     def _eval_generation_parallel(self, solutions):
         """Parallel candidate evaluation via ProcessPoolExecutor."""
-        payloads = [self._build_payload(s, self.evaluation_count + i + 1)
-                    for i, s in enumerate(solutions)]
         executor = self._executor
         assert executor is not None
-        try:
-            results = list(executor.map(_eval_candidate_standalone, payloads))
-        except Exception as e:
+        base_eval = self.evaluation_count
+        results = [None] * len(solutions)
+        missing = OrderedDict()
+        for index, solution in enumerate(solutions):
+            key = self._candidate_cache_key(solution)
+            cached = self._candidate_cache.get(key)
+            if cached is not None:
+                result = dict(cached)
+                timing = dict(result.get("timing", {}))
+                timing["result_cache_hit"] = True
+                timing["total_seconds"] = 0.0
+                result["timing"] = timing
+                results[index] = result
+            else:
+                missing.setdefault(key, []).append(index)
+
+        future_items = {}
+        for indexes in missing.values():
+            index = indexes[0]
+            payload = self._build_payload(solutions[index], base_eval + index + 1)
+            future = executor.submit(_eval_candidate_standalone, payload)
+            future_items[future] = indexes
+
+        failure = None
+        for future in as_completed(future_items):
+            indexes = future_items[future]
+            try:
+                result = future.result()
+                key = self._candidate_cache_key(solutions[indexes[0]])
+                self._cache_candidate_result(key, result)
+                results[indexes[0]] = result
+                for index in indexes[1:]:
+                    duplicate = dict(result)
+                    timing = dict(duplicate.get("timing", {}))
+                    timing["result_cache_hit"] = True
+                    timing["total_seconds"] = 0.0
+                    duplicate["timing"] = timing
+                    results[index] = duplicate
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
             self.logger.warning(
                 "Parallel generation failed (%s: %s); falling back to sequential.",
-                type(e).__name__, e,
+                type(failure).__name__, failure,
             )
             self._shutdown_executor()
             self.n_workers = 1
-            return self._eval_generation(solutions)
+            _set_worker_preloaded_data(self.preloaded_data, self.n_folds)
+            for index, result in enumerate(results):
+                if result is None:
+                    results[index] = self._candidate_result(
+                        solutions[index], base_eval + index + 1
+                    )
 
-        base_eval = self.evaluation_count
         fitnesses = []
         for i, (sol, res) in enumerate(zip(solutions, results)):
             eval_num = base_eval + i + 1
@@ -1443,15 +1634,25 @@ class CMAOptimizer:
         """Evaluate one candidate through the same isolated worker path as CMA."""
         _set_worker_preloaded_data(self.preloaded_data, self.n_folds)
         eval_num = self.evaluation_count + 1
-        result = _eval_candidate_standalone(
-            self._build_payload(normalized_params, eval_num)
-        )
+        with _preserve_parent_rng_state():
+            result = _eval_candidate_standalone(
+                self._build_payload(normalized_params, eval_num)
+            )
         return self._record_result(eval_num, normalized_params, result)
 
     def _record_result(self, eval_num, x, result):
         """Record a candidate result from parallel evaluation."""
         self.evaluation_count = eval_num
         fitness = result["fitness"]
+        cost = CMA_FAILURE_PENALTY if result.get("error") or result["rejected"] else -fitness
+        self._objective_trace.append({
+            "evaluation": eval_num,
+            "candidate": self._candidate_cache_key(x),
+            "cost": float(cost),
+            "rejected": bool(result["rejected"]),
+            "reason": result.get("reject_reason", ""),
+            "timing": result.get("timing", {}),
+        })
 
         if result.get("error"):
             self.logger.warning("Eval %d runtime error: %s", eval_num, result["error"])
@@ -1510,6 +1711,58 @@ class CMAOptimizer:
             config["horizon"], config["hidden_size"],
         )
         return -fitness
+
+    def _performance_report(self, search_wall_seconds):
+        timings = [item.get("timing", {}) for item in self._objective_trace]
+        candidate_seconds = sum(float(item.get("total_seconds", 0.0)) for item in timings)
+        measured = len(self._objective_trace)
+        throughput = measured / search_wall_seconds if search_wall_seconds > 0 else 0.0
+        default_evaluations = 50 * 40
+        completed_generations = len(self._generation_timings)
+        steady_evaluations = max(0, measured - self.population)
+        steady_seconds = sum(self._generation_timings[1:])
+        steady_throughput = (
+            steady_evaluations / steady_seconds
+            if steady_evaluations > 0 and steady_seconds > 0
+            else throughput
+        )
+        projection_basis = (
+            "post-first-generation throughput plus measured worker startup"
+            if completed_generations > 1
+            else "single measured generation throughput (worker startup not amortized)"
+        )
+        startup_seconds = 0.0
+        if self._generation_timings and steady_throughput > 0:
+            startup_seconds = max(
+                0.0,
+                self._generation_timings[0] - self.population / steady_throughput,
+            )
+        return {
+            "measured_evaluations": measured,
+            "search_wall_seconds": float(search_wall_seconds),
+            "candidate_process_seconds": candidate_seconds,
+            "effective_parallelism": (
+                candidate_seconds / search_wall_seconds if search_wall_seconds > 0 else 0.0
+            ),
+            "candidates_per_second": throughput,
+            "steady_state_candidates_per_second": steady_throughput,
+            "fold_cache_hits": sum(bool(item.get("fold_cache_hit")) for item in timings),
+            "result_cache_hits": sum(bool(item.get("result_cache_hit")) for item in timings),
+            "generation_seconds": list(self._generation_timings),
+            "state_serialization_seconds": float(self._serialization_seconds),
+            "default_budget": {"generations": 50, "population": 40,
+                               "evaluations": default_evaluations},
+            "projected_default_search_seconds": (
+                startup_seconds + default_evaluations / steady_throughput
+                if steady_throughput > 0 else None
+            ),
+            "projection_assumption": (
+                f"linear scaling at {projection_basis}; excludes one final held-out "
+                "retraining and is not a completed default-budget run"
+            ),
+            "completed_generations": completed_generations,
+            "objective_trace_sha256": _objective_trace_hash(self._objective_trace),
+        }
 
     # ------------------------------------------------------------------ #
     # Held-out test evaluation
@@ -1821,14 +2074,9 @@ class CMAOptimizer:
         os.makedirs(output_dir, exist_ok=True)
         self.output_dir = output_dir
 
-        if torch.backends.mps.is_available():
-            self.device = torch.device("mps")
-        elif torch.cuda.is_available():
-            self.device = torch.device("cuda")
+        if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
-        else:
-            self.device = torch.device("cpu")
 
         if resume_state is not None:
             es = resume_state["es"]
@@ -1841,6 +2089,10 @@ class CMAOptimizer:
             self.best_metrics = resume_state["best_metrics"]
             self.best_entry = resume_state.get("best_entry")
             self.evaluation_count = resume_state["evaluation_count"]
+            if resume_state.get("numpy_rng_state") is not None:
+                np.random.set_state(resume_state["numpy_rng_state"])
+            if resume_state.get("torch_rng_state") is not None:
+                torch.random.set_rng_state(resume_state["torch_rng_state"])
             self.logger.info(
                 "CMA-ES RESUMED from gen %d, best=%.4f, %d evals so far",
                 gen, self.best_fitness, self.evaluation_count,
@@ -1881,6 +2133,7 @@ class CMAOptimizer:
 
                 best_gen = -min(fitnesses)
                 dt = time.time() - t0
+                self._generation_timings.append(float(dt))
                 self.logger.info(
                     "Gen %d/%d: best_gen=%.4f overall_best=%.4f (%.1fs)",
                     gen, self.generations, best_gen, self.best_fitness, dt,
@@ -1893,7 +2146,9 @@ class CMAOptimizer:
                     stale += 1
 
                 # Save CMA state after every generation for resume
+                serialization_started = time.perf_counter()
                 self._save_cma_state(es, gen, stale, prev_overall_best)
+                self._serialization_seconds += time.perf_counter() - serialization_started
 
                 if stale >= 6:
                     self.logger.info(
@@ -1904,6 +2159,7 @@ class CMAOptimizer:
             self._shutdown_executor()
 
         total_time = time.time() - start_time
+        performance = self._performance_report(total_time)
 
         # Held-out test evaluation
         test_metrics = None
@@ -1936,6 +2192,7 @@ class CMAOptimizer:
             "uncertainty_metrics": uncertainty_metrics,
             "total_evaluations": self.evaluation_count,
             "total_time": total_time,
+            "performance": performance,
             "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "output_dir": output_dir,
             "asset_files": self.asset_files,
@@ -2021,6 +2278,8 @@ def run_cma_optimization(
     symbol=None,
     max_rows=150000,
     candidate_epochs=50,
+    device="auto",
+    profile=False,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
@@ -2041,10 +2300,35 @@ def run_cma_optimization(
         symbol=symbol,
         max_rows=max_rows,
         candidate_epochs=candidate_epochs,
+        device=device,
     )
-    if evaluate_config:
-        return optimizer.evaluate_config(evaluate_config, full_output_dir)
-    return optimizer.optimize(full_output_dir, resume_state=resume_state)
+    profiler = cProfile.Profile() if profile else None
+    if profiler is not None:
+        profiler.enable()
+    try:
+        if evaluate_config:
+            result = optimizer.evaluate_config(evaluate_config, full_output_dir)
+        else:
+            result = optimizer.optimize(full_output_dir, resume_state=resume_state)
+    finally:
+        if profiler is not None:
+            profiler.disable()
+    if profiler is not None:
+        profile_path = os.path.join(full_output_dir, "cma_profile.prof")
+        profiler.dump_stats(profile_path)
+        profile_report = {
+            "profile_path": profile_path,
+            "scope": (
+                "end-to-end parent process; child candidate durations are reported "
+                "in performance when n_workers > 1"
+            ),
+            "top_cumulative": _profile_summary(profiler),
+        }
+        _atomic_json_write(
+            profile_report, os.path.join(full_output_dir, "cma_profile.json")
+        )
+        result["profile"] = profile_report
+    return result
 
 
 def main():
@@ -2111,6 +2395,14 @@ def main():
                         help="Use the most recent N selected rows")
     parser.add_argument("--candidate-epochs", type=int, default=50,
                         help="Training epochs per CMA candidate/fold")
+    parser.add_argument(
+        "--device", choices=["auto", "cpu", "cuda", "mps"], default="auto",
+        help="Candidate device; multiprocessing is supported on CPU only",
+    )
+    parser.add_argument(
+        "--profile", action="store_true",
+        help="Write cProfile and measured default-budget scaling reports",
+    )
 
     args = parser.parse_args()
 
@@ -2139,7 +2431,19 @@ def main():
         symbol=args.symbol,
         max_rows=args.max_rows,
         candidate_epochs=args.candidate_epochs,
+        device=args.device,
+        profile=args.profile,
     )
+    performance = result.get("performance")
+    if performance:
+        projected = performance["projected_default_search_seconds"]
+        projected_text = f"{projected:.1f}s" if projected is not None else "unavailable"
+        print(
+            "CMA performance: "
+            f"{performance['candidates_per_second']:.3f} candidates/s, "
+            f"projected default search {projected_text}, "
+            f"objective hash {performance['objective_trace_sha256']}"
+        )
 
 
 if __name__ == "__main__":

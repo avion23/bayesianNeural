@@ -2,10 +2,14 @@ import numpy as np
 import polars as pl
 import pytest
 import torch
+import logging
+from collections import OrderedDict
+from concurrent.futures import Future
 
+import scripts.cma_optimize as cma_module
 from scripts.cma_optimize import (
-    CMAOptimizer, _build_wf_folds_standalone, _paired_block_ci,
-    _train_on_fold_standalone,
+    CMAOptimizer, _build_wf_folds_standalone, _objective_trace_hash,
+    _paired_block_ci, _train_on_fold_standalone,
 )
 from src.training import get_default_config
 from src.inference import BNNInference
@@ -253,3 +257,110 @@ def test_integrated_training_restores_weights_from_best_validation_epoch(
     assert len(observed) == 2
     assert not torch.equal(observed[0], observed[1])
     torch.testing.assert_close(next(result["model"].parameters()), observed[0])
+
+
+def test_worker_fold_cache_reuses_only_identical_preprocessing(monkeypatch):
+    built = []
+
+    def fake_build(config, data, n_folds):
+        result = [object()]
+        built.append(result)
+        return result
+
+    monkeypatch.setattr(cma_module, "_build_wf_folds_standalone", fake_build)
+    data = {"btc": object()}
+    cma_module._set_worker_preloaded_data(data, 2, reset_cache=True)
+    config = _config()
+    first, hit = cma_module._get_or_build_worker_folds(config, data, 2)
+    second, hit_again = cma_module._get_or_build_worker_folds(config, data, 2)
+    assert not hit and hit_again and first is second
+    changed = dict(config, horizon=config["horizon"] + 1)
+    third, changed_hit = cma_module._get_or_build_worker_folds(changed, data, 2)
+    assert not changed_hit and third is not first
+    assert len(built) == 2
+
+
+class _ImmediateExecutor:
+    def __init__(self):
+        self.calls = 0
+
+    def submit(self, function, payload):
+        self.calls += 1
+        state = np.random.get_state()
+        try:
+            future = Future()
+            future.set_result(function(payload))
+            return future
+        finally:
+            np.random.set_state(state)
+
+
+def _orchestration_optimizer(executor):
+    optimizer = CMAOptimizer.__new__(CMAOptimizer)
+    optimizer._executor = executor
+    optimizer._candidate_cache = OrderedDict()
+    optimizer._objective_trace = []
+    optimizer.evaluation_count = 0
+    optimizer.preloaded_data = {}
+    optimizer.n_folds = 1
+    optimizer.seed = 7
+    optimizer.target_mode = "forward_return"
+    optimizer.activation = "npn"
+    optimizer.n_seeds = 1
+    optimizer.candidate_epochs = 1
+    optimizer.device = torch.device("cpu")
+    optimizer.logger = logging.getLogger("test_cma_orchestration")
+    return optimizer
+
+
+def test_parallel_generation_deduplicates_and_preserves_objective_hash(monkeypatch):
+    def fake_candidate(payload):
+        candidate = payload[0]
+        np.random.seed(int(candidate.sum()) + 123)
+        return {
+            "fitness": cma_module.CMA_FAILURE_PENALTY,
+            "rejected": True,
+            "reject_reason": f"sum={candidate.sum():.1f}",
+            "error": None,
+            "timing": {"total_seconds": 1.0},
+        }
+
+    monkeypatch.setattr(cma_module, "_eval_candidate_standalone", fake_candidate)
+    solutions = [np.zeros(7), np.ones(7), np.zeros(7)]
+
+    np.random.seed(99)
+    sequential = _orchestration_optimizer(None)
+    sequential_costs = sequential._eval_generation(solutions)
+    sequential_next_random = np.random.standard_normal(4)
+    np.random.seed(99)
+    parallel_executor = _ImmediateExecutor()
+    parallel = _orchestration_optimizer(parallel_executor)
+    parallel_costs = parallel._eval_generation(solutions)
+    parallel_next_random = np.random.standard_normal(4)
+
+    assert sequential_costs == parallel_costs
+    assert parallel_executor.calls == 2
+    assert parallel._objective_trace[-1]["timing"]["result_cache_hit"]
+    np.testing.assert_array_equal(sequential_next_random, parallel_next_random)
+    assert _objective_trace_hash(sequential._objective_trace) == _objective_trace_hash(
+        parallel._objective_trace
+    )
+
+
+def test_cma_resume_state_serializes_parent_rng(tmp_path):
+    optimizer = CMAOptimizer.__new__(CMAOptimizer)
+    optimizer.output_dir = str(tmp_path)
+    optimizer.best_fitness = 1.0
+    optimizer.best_params = np.array([0.1])
+    optimizer.best_config = {"window_size": 20}
+    optimizer.best_metrics = {"fitness": 1.0}
+    optimizer.best_entry = {"evaluation": 1}
+    optimizer.evaluation_count = 3
+    np.random.seed(81)
+    expected_numpy = np.random.get_state()
+    expected_torch = torch.random.get_rng_state().clone()
+    optimizer._save_cma_state({}, 2, 0, 1.0)
+    state = optimizer._load_cma_state(tmp_path / "cma_state.pkl")
+    assert state["numpy_rng_state"][0] == expected_numpy[0]
+    np.testing.assert_array_equal(state["numpy_rng_state"][1], expected_numpy[1])
+    torch.testing.assert_close(state["torch_rng_state"], expected_torch)

@@ -65,4 +65,5 @@ do not treat the PFP BNN as deployable based only on its uncertainty output.
 
 See `docs/audits/unified_bnn_migration_audit.md` for the architecture and
 mathematical audit and `docs/audits/bitcoin_data_audit.md` for data-quality and
-leakage findings.
+leakage findings. CMA profiling, deterministic multiprocessing, and bounded
+scaling measurements are documented in `docs/audits/cma_performance.md`.

@@ -183,11 +183,23 @@ def cmd_optimize(args: argparse.Namespace) -> None:
             symbol=args.symbol,
             max_rows=args.max_rows,
             candidate_epochs=args.candidate_epochs,
+            device=args.device,
+            profile=args.profile,
         )
 
         if args.evaluate_config:
             logger.info("Config evaluation completed successfully")
             logger.info(f"Fitness: {result['fitness']:.4f}")
+        elif result.get("performance"):
+            performance = result["performance"]
+            projected = performance["projected_default_search_seconds"]
+            logger.info(
+                "CMA throughput %.3f candidates/s; projected default search %s; "
+                "objective hash %s",
+                performance["candidates_per_second"],
+                f"{projected:.1f}s" if projected is not None else "unavailable",
+                performance["objective_trace_sha256"],
+            )
         else:
             logger.info("CMA-ES optimization completed successfully")
             logger.info(f"Best fitness: {result['best_fitness']:.4f}")
@@ -232,7 +244,7 @@ Examples:
 
     train_parser = subparsers.add_parser("train", help="Run training")
     train_parser.add_argument(
-        "--assets", required=True, help="CSV files (comma-separated)"
+        "--assets", required=True, help="Parquet files (comma-separated)"
     )
     train_parser.add_argument(
         "--preset",
@@ -284,7 +296,7 @@ Examples:
 
     opt_parser = subparsers.add_parser("optimize", help="CMA-ES optimization")
     opt_parser.add_argument(
-        "--assets", required=True, help="CSV files (comma-separated)"
+        "--assets", required=True, help="Parquet files (comma-separated)"
     )
     opt_parser.add_argument(
         "--generations", type=int, default=50, help="CMA-ES generations"
@@ -324,6 +336,10 @@ Examples:
     opt_parser.add_argument("--symbol", default=None)
     opt_parser.add_argument("--max-rows", type=int, default=150000)
     opt_parser.add_argument("--candidate-epochs", type=int, default=50)
+    opt_parser.add_argument(
+        "--device", choices=["auto", "cpu", "cuda", "mps"], default="auto"
+    )
+    opt_parser.add_argument("--profile", action="store_true")
     opt_parser.set_defaults(func=cmd_optimize)
 
     analyze_parser = subparsers.add_parser("analyze", help="Analyze results")

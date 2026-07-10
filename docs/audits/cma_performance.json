@@ -1,0 +1,63 @@
+{
+  "benchmark": {
+    "python": "3.12",
+    "device": "cpu",
+    "dataset": "btc_training.parquet",
+    "selection": {
+      "exchange": "binance",
+      "symbol": "BTC_USDT",
+      "max_rows": 30000,
+      "held_out_frac": 0.1
+    },
+    "seed": 2304,
+    "generations": 4,
+    "population": 4,
+    "n_folds": 2,
+    "n_seeds": 1,
+    "candidate_epochs": 5
+  },
+  "objective_trace_sha256": "ae478f6ad4effd04b2f24ec956ce761a0ac3b49fa81ae7cc5d1168a667d73aa6",
+  "sequential": {
+    "workers": 1,
+    "search_wall_seconds": 4.145063161849976,
+    "generation_seconds": [
+      1.460387945175171,
+      0.7915122509002686,
+      0.9776289463043213,
+      0.9128830432891846
+    ],
+    "steady_candidates_per_second": 4.474232491571642,
+    "projected_default_search_seconds": 447.5704199473063,
+    "state_serialization_seconds": 0.0023249160149134696
+  },
+  "parallel": {
+    "workers": 2,
+    "start_method": "spawn",
+    "search_wall_seconds": 4.236936807632446,
+    "generation_seconds": [
+      2.5629491806030273,
+      0.4286339282989502,
+      0.47006702423095703,
+      0.49086999893188477
+    ],
+    "steady_candidates_per_second": 8.63575910778526,
+    "projected_default_search_seconds": 233.69491744041443,
+    "state_serialization_seconds": 0.0019816249259747565
+  },
+  "speedup": {
+    "four_generation_wall": 0.978316011774862,
+    "steady_state": 1.9301096051787465,
+    "projected_default_budget": 1.915196632955086
+  },
+  "projection": {
+    "default_generations": 50,
+    "default_population": 40,
+    "default_evaluations": 2000,
+    "assumption": "measured post-first-generation throughput plus measured startup; excludes final held-out retraining"
+  },
+  "fold_cache_probe": {
+    "first_build_seconds": 0.012512291024904698,
+    "cache_hit_seconds": 0.0000025840126909315586,
+    "scope": "prepared-fold lookup only; identical preprocessing key with a different learning rate"
+  }
+}
