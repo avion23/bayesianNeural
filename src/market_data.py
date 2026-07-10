@@ -48,7 +48,7 @@ def canonicalize_market_data(
 
     if df.schema[ts_col] == pl.String:
         df = df.with_columns(
-            pl.col(ts_col).str.to_datetime(strict=True).alias(ts_col)
+            pl.col(ts_col).str.to_datetime(strict=True, time_zone="UTC").alias(ts_col)
         )
     elif not isinstance(df.schema[ts_col], pl.datatypes.Datetime):
         if df.schema[ts_col].is_integer():
