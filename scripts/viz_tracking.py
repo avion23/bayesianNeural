@@ -96,10 +96,9 @@ def preprocess_data(data_path: str, config: dict, seed: int = 42):
 
     Returns dict with everything needed for inference and plotting.
     """
-    if data_path.endswith(".parquet"):
-        df = pl.read_parquet(data_path)
-    else:
-        df = pl.read_csv(data_path)
+    if not data_path.lower().endswith(".parquet"):
+        raise ValueError(f"Production inference requires Parquet input, got: {data_path}")
+    df = pl.read_parquet(data_path)
 
     window_size = config["window_size"]
     gamma = config["gamma"]

@@ -1,6 +1,6 @@
 # Bitcoin asset configuration
 asset_name: "bitcoin"
-data_file: "data/processed/btc_training.csv"
+data_file: "data/processed/btc_training.parquet"
 
 # Preprocessing parameters
 preprocessing:

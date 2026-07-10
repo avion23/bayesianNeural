@@ -1081,7 +1081,11 @@ class CMAOptimizer:
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
-            df = pl.read_parquet(asset_file) if asset_file.endswith(".parquet") else pl.read_csv(asset_file)
+            if not str(asset_file).lower().endswith(".parquet"):
+                raise ValueError(
+                    f"CMA-ES production training accepts Parquet inputs only, got: {asset_file}"
+                )
+            df = pl.read_parquet(asset_file)
             df = canonicalize_market_data(
                 df, exchange=self.exchange, symbol=self.symbol
             )

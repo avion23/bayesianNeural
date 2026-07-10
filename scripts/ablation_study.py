@@ -63,7 +63,7 @@ CONFIGS = {
 }
 
 DATA_FILE = os.path.join(
-    os.path.dirname(__file__), "..", "data", "processed", "btc_training.csv"
+    os.path.dirname(__file__), "..", "data", "processed", "btc_training.parquet"
 )
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 RESULTS_FILE = os.path.join(RESULTS_DIR, "ablation_study.json")

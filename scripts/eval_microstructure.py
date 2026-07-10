@@ -67,7 +67,7 @@ def main():
     )
     print(f"Device: {device}")
 
-    btc_file = "data/processed/btc_training.csv"
+    btc_file = "data/processed/btc_training.parquet"
     if not os.path.exists(btc_file):
         print(f"ERROR: BTC data not found at {btc_file}")
         sys.exit(1)

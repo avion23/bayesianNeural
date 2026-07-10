@@ -11,7 +11,10 @@
 5. CMA state and fitness are not portable. delayedRewards tunes window/horizon/target regression and selects by correlation/post-fee return plus coverage (`scripts/cma_optimize.py:517-715,801-886`). Canonical sigma CMA tunes a Student-t RV/directional objective and canonical direct CMA uses Brier-based market folds (`crypto-updown-predictor/scripts/cma_optimize.py:426-504`, `scripts/cma_direct.py:201-268`). Resume pickle, normalized parameter vector, checkpoint JSON, and best-fitness values are all model-specific.
 6. `BNNInference.predict_with_uncertainty(..., n_samples=100)` and `sample_predictions(..., n_samples=...)` retain sampling-shaped APIs even though execution is one PFP call (`src/inference.py:132-148`, `src/utils/general.py:70-83`). There is no MC today, but migration must delete or explicitly deprecate these ignored arguments so a consumer cannot infer repeated sampling semantics.
 7. Normalization is not equivalent. delayedRewards uses train-fitted robust median/IQR for six return features and target normalization, with a backward-compatible z-score view in `asset_stats` (`src/data_preparation.py:48-285`). Canonical market features use their own feature vector and train mean/std; log-moneyness and time are separate inputs. Statistics must be regenerated from the canonical train partition, not algebraically reused.
-8. The raw-data interfaces are only partially aligned. The primary Parquet is a single Binance `BTC_USDT` 1m stream with string timestamps and an informational future-derived `reward`. Both repositories can now read Parquet, select a single stream, sort timestamps, and ignore `reward`, but their CLI help still calls inputs CSV/kline paths. The 6,053,626-row CSV contains multiple streams and must never be passed without exchange/symbol selection. Timestamp timezone and bar-open/bar-close meaning remain unproven.
+8. The canonical processed data is now a single Parquet-only Binance
+   `BTC_USDT` 1m stream with explicit UTC timestamps and no `reward` column.
+   Production training rejects CSV paths. Binance repairs use bar-open
+   timestamps; the original-source bar-boundary semantics remain unproven.
 9. The canonical mathematical core is more complete than its current sigma CMA orchestration. Every `BNNSigmaBase` construction in `crypto-updown-predictor/scripts/cma_optimize.py:168-174,1070-1076,1280-1286` leaves `predict_mu=False`, including the `--loss bce` path. That path can tune a zero-location, volatility/moneyness probability, but it cannot validate learned conditional location. Treat the canonical layer/pricer/loss equations as the specification; do not treat the current sigma CMA result as an end-to-end location-model golden result until its constructor and market loss mode expose `predict_mu=True`.
 
 ## Interface map
@@ -110,7 +113,6 @@ cd /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/.worktr
 
 /opt/homebrew/bin/python3.12 scripts/audit_btc_data.py \
   --primary /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/data/processed/btc_training.parquet \
-  --compare /Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/data/processed/btc_training.csv \
   --exchange binance --symbol BTC_USDT --rows 50000 --horizon 15 \
   --output /tmp/unified_btc_data_audit.json
 ```

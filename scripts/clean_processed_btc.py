@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atomically canonicalize processed BTC datasets and repair Binance gaps."""
+"""Atomically canonicalize the canonical BTC Parquet dataset."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import tempfile
 import time
 import urllib.parse
@@ -28,6 +27,13 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(8 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def require_parquet_path(path: Path) -> Path:
+    """Reject legacy CSV inputs rather than silently creating two data truths."""
+    if path.suffix.lower() != ".parquet":
+        raise ValueError(f"BTC production data must be Parquet, got: {path}")
+    return path
 
 
 def normalize(df: pl.DataFrame) -> pl.DataFrame:
@@ -137,10 +143,8 @@ def atomic_write(df: pl.DataFrame, path: Path):
     os.close(fd)
     tmp = Path(tmp_name)
     try:
-        if path.suffix == ".parquet":
-            df.write_parquet(tmp)
-        else:
-            df.write_csv(tmp, datetime_format="%Y-%m-%dT%H:%M:%SZ")
+        require_parquet_path(path)
+        df.write_parquet(tmp)
         os.chmod(tmp, 0o644)
         with tmp.open("rb") as f:
             os.fsync(f.fileno())
@@ -162,25 +166,28 @@ def atomic_write(df: pl.DataFrame, path: Path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", type=Path, required=True)
+    ap.add_argument("--input", type=Path, help="canonical Parquet path (defaults under --data-dir)")
     ap.add_argument("--apply", action="store_true")
     args = ap.parse_args()
-    parquet = args.data_dir / "btc_training.parquet"
-    csv = args.data_dir / "btc_training.csv"
+    parquet = require_parquet_path(args.input or args.data_dir / "btc_training.parquet")
+    manifest_path = args.data_dir / "btc_training.audit.json"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = args.data_dir / "backups" / f"btc_clean_{stamp}"
-
-    before_hashes = {p.name: sha256(p) for p in (parquet, csv)}
-    p_raw, c_raw = pl.read_parquet(parquet), pl.read_csv(csv)
-    before = {"parquet": report_frame(normalize(p_raw)), "csv": report_frame(normalize(c_raw))}
-    p, p_conflicts, p_exact = split_duplicates(normalize(p_raw))
-    c, c_conflicts, c_exact = split_duplicates(normalize(c_raw))
-    conflicts = pl.concat([p_conflicts, c_conflicts]).unique()
-
-    p_binance = p.filter((pl.col("exchange") == "binance") & (pl.col("symbol") == "BTC_USDT"))
-    c_binance = c.filter((pl.col("exchange") == "binance") & (pl.col("symbol") == "BTC_USDT"))
-    binance, cross_conflicts, _ = split_duplicates(pl.concat([p_binance, c_binance]))
-    if len(cross_conflicts):
-        raise ValueError("Parquet/CSV Binance rows conflict; refusing automatic repair")
+    before_hash = sha256(parquet)
+    raw = normalize(pl.read_parquet(parquet))
+    before = report_frame(raw)
+    clean, conflicts, exact_removed = split_duplicates(raw)
+    if len(conflicts):
+        raise ValueError(
+            f"{len(conflicts)} conflicting duplicate rows; refusing replacement "
+            "because production cleaning does not retain a quarantine copy"
+        )
+    unexpected = clean.filter(
+        (pl.col("exchange") != "binance") | (pl.col("symbol") != "BTC_USDT")
+        | (pl.col("timeframe") != "1m")
+    )
+    if len(unexpected):
+        raise ValueError("canonical BTC Parquet contains an unexpected market")
+    binance = clean
     requested = gap_ranges(binance.sort("timestamp"))
     fetched = [fetch_binance(a, b) for a, b in requested]
     fetched = pl.concat([x for x in fetched if len(x)], how="vertical") if any(len(x) for x in fetched) else binance.head(0)
@@ -190,10 +197,8 @@ def main():
     repaired = repaired.sort("timestamp")
     remaining = gap_ranges(repaired)
 
-    other = c.filter(~((pl.col("exchange") == "binance") & (pl.col("symbol") == "BTC_USDT")))
-    out_p = repaired.select(KEY + OHLCV)
-    out_c = pl.concat([repaired, other]).sort(KEY).select(KEY + OHLCV)
-    after = {"parquet": report_frame(out_p), "csv": report_frame(out_c)}
+    output = repaired.select(KEY + OHLCV)
+    after = report_frame(output)
     manifest = {
         "created_utc": stamp,
         "timestamp_semantics": (
@@ -201,13 +206,9 @@ def main():
             "original-source bar-boundary semantics remain unverified"
         ),
         "reward_policy": "removed: derived from future returns and prohibited as a causal input",
-        "before_sha256": before_hashes, "before": before,
-        "exact_duplicate_rows_removed": {"parquet": p_exact, "csv": c_exact},
-        "conflicting_rows_quarantined": len(conflicts),
-        "conflicting_keys_quarantined": conflicts.select(pl.struct(KEY).n_unique()).item(),
-        "conflicts_by_market": conflicts.group_by(KEY[:3]).agg(
-            pl.len().alias("rows"), pl.struct(KEY).n_unique().alias("keys")
-        ).sort(KEY[:3]).to_dicts(),
+        "dataset": str(parquet),
+        "before_sha256": before_hash, "before": before,
+        "exact_duplicate_rows_removed": exact_removed,
         "binance_source": API,
         "binance_gap_ranges_requested": len(requested), "binance_rows_fetched": len(fetched),
         "binance_requested_ranges": format_ranges(requested),
@@ -219,25 +220,12 @@ def main():
     if not args.apply:
         print(json.dumps(manifest, indent=2))
         return
-    backup.mkdir(parents=True)
-    for path in (parquet, csv):
-        os.link(path, backup / path.name)
-    backup_hashes = {
-        path.name: sha256(backup / path.name) for path in (parquet, csv)
-    }
-    if backup_hashes != before_hashes:
-        raise RuntimeError("backup hashes differ from originals; refusing replacement")
-    manifest["backup_sha256"] = backup_hashes
-    if len(conflicts):
-        quarantine = backup / "conflicting_duplicates.parquet"
-        conflicts.sort(KEY).write_parquet(quarantine)
-        manifest["quarantine_sha256"] = sha256(quarantine)
-    atomic_write(out_p, parquet)
-    atomic_write(out_c, csv)
-    manifest["after_sha256"] = {p.name: sha256(p) for p in (parquet, csv)}
-    manifest["backup_dir"] = str(backup)
-    (backup / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(backup / "manifest.json")
+    atomic_write(output, parquet)
+    manifest["after_sha256"] = sha256(parquet)
+    # The Parquet rename is atomic. The compact manifest is deliberately a
+    # separate audit record, not a claim of two-file transactional atomicity.
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    print(manifest_path)
 
 
 if __name__ == "__main__":

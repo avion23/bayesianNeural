@@ -211,7 +211,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     if not any([cma_run, checkpoint]):
         print("Usage examples:")
         print("  python scripts/viz_cma_convergence.py --cma-run results/cma_full_data/cma_opt_20260625_102734")
-        print("  python scripts/viz_tracking.py --checkpoint path/to/checkpoint.pth --data data/processed/btc_training.csv")
+        print("  python scripts/viz_tracking.py --checkpoint path/to/checkpoint.pth --data data/processed/btc_training.parquet")
 
 
 def main():

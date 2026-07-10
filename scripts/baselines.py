@@ -21,7 +21,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def load_data(path):
     """Load BTC data and compute forward returns."""
-    df = pl.read_csv(path)
+    if not str(path).lower().endswith(".parquet"):
+        raise ValueError(f"BTC baselines require Parquet input, got: {path}")
+    df = pl.read_parquet(path)
     prices = df["close"].to_numpy().astype(np.float32)
     returns = np.diff(np.log(prices))
     return prices, returns
@@ -253,7 +255,7 @@ def run_baselines(data_path, fee_bps=4.0):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", default="data/processed/btc_training.csv")
+    parser.add_argument("--data", default="data/processed/btc_training.parquet")
     parser.add_argument("--fee-bps", type=float, default=4.0)
     args = parser.parse_args()
 

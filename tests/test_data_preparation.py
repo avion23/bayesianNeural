@@ -1,5 +1,6 @@
 import numpy as np
 import polars as pl
+import pytest
 
 from src.data_preparation import (
     create_windows_from_features,
@@ -13,6 +14,13 @@ from src.market_data import (
 )
 from src.training.core import score_metrics
 from src.utils.general import compute_metrics, compute_threshold_sweep
+
+
+def test_prepare_tensors_rejects_csv_production_input(tmp_path):
+    csv = tmp_path / "btc_training.csv"
+    csv.write_text("close\n1\n")
+    with pytest.raises(ValueError, match="Parquet inputs only"):
+        prepare_tensors(asset_files=[str(csv)], config={})
 
 
 def test_create_windows_targets_start_index():

@@ -61,13 +61,13 @@ python -m pytest tests/ -v
 
 ```bash
 # Single asset
-python cli.py train --assets data/processed/btc_training.csv --epochs 100
+python cli.py train --assets data/processed/btc_training.parquet --epochs 100
 
 # Multiple assets
-python cli.py train --assets data/processed/btc_training.csv,data/processed/eth_training.csv --epochs 50 --name "multi_asset"
+python cli.py train --assets data/processed/btc_training.parquet,data/processed/eth_training.parquet --epochs 50 --name "multi_asset"
 
 # With a preset
-python cli.py train --assets data/processed/btc_training.csv --preset cma_optimized
+python cli.py train --assets data/processed/btc_training.parquet --preset cma_optimized
 ```
 
 Available presets: `fast`, `research`, `cma_optimized`, `short_directional`, `breakthrough`, `multiframe`, `reversal_1m`, `reversal_5m`, `reversal_15m`, `reversal_with_features`, `reversal_enhanced`, `microstructure`, `volatility`.
@@ -76,7 +76,7 @@ Available presets: `fast`, `research`, `cma_optimized`, `short_directional`, `br
 
 ```bash
 python scripts/cma_optimize.py \
-  --assets data/processed/btc_training.csv,data/processed/doge_training.csv \
+  --assets data/processed/btc_training.parquet,data/processed/doge_training.parquet \
   --generations 50 --population 20
 ```
 

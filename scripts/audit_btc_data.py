@@ -10,8 +10,9 @@ import polars as pl
 
 
 def quality(path: Path) -> dict:
-    scan = pl.scan_parquet if path.suffix == ".parquet" else pl.scan_csv
-    lf = scan(path)
+    if path.suffix.lower() != ".parquet":
+        raise ValueError(f"BTC audit requires Parquet input, got: {path}")
+    lf = pl.scan_parquet(path)
     schema = {k: str(v) for k, v in lf.collect_schema().items()}
     keys = [c for c in ("exchange", "symbol", "timeframe", "timestamp") if c in schema]
     row = lf.select(
@@ -31,9 +32,12 @@ def quality(path: Path) -> dict:
         pl.col("timestamp").max().alias("end"),
     ).sort([c for c in ("exchange", "symbol") if c in schema]).collect().to_dicts()
     groups = [c for c in ("exchange", "symbol", "timeframe") if c in schema]
-    temporal = lf.with_columns(
-        pl.col("timestamp").str.to_datetime(strict=True).alias("_timestamp")
+    timestamp_dtype = lf.collect_schema()["timestamp"]
+    timestamp = (
+        pl.col("timestamp").str.to_datetime(strict=True, time_zone="UTC")
+        if timestamp_dtype == pl.String else pl.col("timestamp")
     )
+    temporal = lf.with_columns(timestamp.alias("_timestamp"))
     order_violations = temporal.select(
         (pl.col("_timestamp").diff().over(groups).dt.total_seconds() < 0).sum()
     ).collect().item()
@@ -103,8 +107,9 @@ def _metrics(y, p):
 
 
 def baselines(path: Path, exchange: str, symbol: str, rows: int, horizon: int, seed: int):
-    read = pl.read_parquet if path.suffix == ".parquet" else pl.read_csv
-    df = read(path).filter((pl.col("exchange") == exchange) & (pl.col("symbol") == symbol)).tail(rows)
+    if path.suffix.lower() != ".parquet":
+        raise ValueError(f"BTC baselines require Parquet input, got: {path}")
+    df = pl.read_parquet(path).filter((pl.col("exchange") == exchange) & (pl.col("symbol") == symbol)).tail(rows)
     df = df.sort("timestamp").unique(subset=["exchange", "symbol", "timeframe", "timestamp"], keep="none")
     x, y = _features(df, horizon)
     folds = []
@@ -132,7 +137,6 @@ def baselines(path: Path, exchange: str, symbol: str, rows: int, horizon: int, s
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--primary", type=Path, required=True)
-    p.add_argument("--compare", type=Path)
     p.add_argument("--exchange", default="binance")
     p.add_argument("--symbol", default="BTC_USDT")
     p.add_argument("--rows", type=int, default=50000)
@@ -142,8 +146,6 @@ def main():
     a = p.parse_args()
     result = {"quality": [quality(a.primary)], "reward_policy":
               "Prohibited: generated from future returns and not a causal input."}
-    if a.compare:
-        result["quality"].append(quality(a.compare))
     result["bounded_walk_forward"] = baselines(
         a.primary, a.exchange, a.symbol, a.rows, a.horizon, a.seed
     )

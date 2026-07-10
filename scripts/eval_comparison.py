@@ -190,7 +190,7 @@ def main():
     device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    btc_file = "data/processed/btc_training.csv"
+    btc_file = "data/processed/btc_training.parquet"
     if not os.path.exists(btc_file):
         print(f"BTC data not found at {btc_file}")
         sys.exit(1)

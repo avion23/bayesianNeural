@@ -5,21 +5,19 @@ The machine-readable result is `bitcoin_data_audit.json`, generated with:
 ```bash
 python3.12 scripts/audit_btc_data.py \
   --primary data/processed/btc_training.parquet \
-  --compare data/processed/btc_training.csv \
   --rows 50000 --horizon 15 \
   --output docs/audits/bitcoin_data_audit.json
 ```
 
 ## Findings
 
-- The Parquet is one Binance `BTC_USDT` stream with 3,952,865 unique bars from
-  2018-01-01 through 2025-07-14. The CSV is not an alternative encoding: it has
-  6,053,626 rows, seven exchange/symbol streams, and 558 duplicate market keys.
-  Pooling it by timestamp or selecting the highest-volume exchange is invalid.
-- Neither file declares timezone or whether timestamps denote bar open or close.
-  Code treats naive timestamps as UTC, but this remains an unverified source
-  assumption. Cross-exchange lead/lag features are prohibited until semantics
-  are independently established.
+- The canonical Parquet is one Binance `BTC_USDT` stream with 3,953,512 unique
+  bars from 2018-01-01 through 2025-07-14. Its timestamp dtype explicitly
+  declares UTC. Binance repairs use bar-open timestamps; the original-source
+  bar-boundary semantics remain unverified.
+- Legacy processed BTC CSV data and full backups were removed. Production BTC
+  loading fails closed for CSV paths, preventing exchange mixing and parallel
+  sources of truth.
 - `reward` is constructed from future returns by `scripts/regenerate_btc_parquet.py`.
   It is explicitly prohibited as an input. Training constructs targets from OHLCV.
 - Raw bars pass finite-OHLCV, positive-price, non-negative-volume,
