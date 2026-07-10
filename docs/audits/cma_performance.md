@@ -102,3 +102,24 @@ and the same held-out metrics as one worker. Its one-generation search took
 2.381 seconds versus 0.823 profiled seconds for one worker, so process startup
 is not worthwhile for this tiny budget; the multi-generation steady-state
 measurements above are the appropriate basis for worker scaling.
+
+## Apple Silicon worker scaling
+
+The host reports 16 physical and logical CPUs. A 150,000-row, two-generation,
+population-16 run with two folds and ten epochs measured 28.43, 18.85, 13.91,
+and 13.65 seconds at one, two, four, and eight workers. Eight workers were
+2.08x faster end to end than one; improvement beyond four workers was only
+1.9%, consistent with memory-bandwidth saturation. All runs produced objective
+trace hash `47ea319fce4c7248d2e0ae994127f1971ac78583d96af0247cb9043563bd8e08`.
+
+Twelve workers were also tested on a smaller 30,000-row workload and were
+slower than four because process spawn and memory pressure dominated. Automatic
+selection therefore uses half the available CPUs, capped at eight and at the
+population size. Explicit `--n-workers 12` remains supported. The public API
+and CLI now default to `auto`; each candidate process remains single-threaded,
+so probabilistic computation and the CMA objective are unchanged.
+
+A fresh single-worker cProfile of the bounded 150,000-row reference run recorded
+3.765 seconds total and 1.310 seconds in 319 training steps. This confirms that
+candidate training, rather than Parquet input, is the remaining serial hotspot;
+process-level candidate scheduling is the accuracy-preserving parallel boundary.

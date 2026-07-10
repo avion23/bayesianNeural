@@ -72,6 +72,20 @@ _WORKER_N_FOLDS = None
 _WORKER_FOLD_CACHE = OrderedDict()
 _THREADPOOL_LIMITER = None
 FOLD_CACHE_SIZE = 1
+MAX_AUTO_WORKERS = 8
+
+
+def _resolve_worker_count(requested, population, cpu_count=None):
+    """Resolve candidate processes without oversubscribing numerical kernels."""
+    if requested not in (None, "auto", 0, "0"):
+        workers = int(requested)
+        if workers < 1:
+            raise ValueError("n_workers must be positive or 'auto'")
+        return min(workers, int(population))
+    available = int(cpu_count if cpu_count is not None else (os.cpu_count() or 1))
+    # Each process is single-threaded. Half the logical CPUs was the measured
+    # saturation point on Apple Silicon and leaves bandwidth for the parent.
+    return max(1, min(int(population), MAX_AUTO_WORKERS, available // 2))
 
 
 def _set_worker_preloaded_data(data, n_folds, reset_cache=False):
@@ -1087,7 +1101,7 @@ class CMAOptimizer:
         n_folds=N_FOLDS,
         n_seeds=1,
         held_out_frac=0.10,
-        n_workers=1,
+        n_workers="auto",
         exchange=None,
         symbol=None,
         max_rows=150000,
@@ -1103,7 +1117,7 @@ class CMAOptimizer:
         self.n_folds = n_folds
         self.n_seeds = n_seeds
         self.held_out_frac = held_out_frac
-        self.n_workers = max(1, int(n_workers))
+        self.n_workers = _resolve_worker_count(n_workers, population)
         self.exchange = exchange
         self.symbol = symbol
         self.max_rows = None if max_rows is None else int(max_rows)
@@ -2307,7 +2321,7 @@ def run_cma_optimization(
     n_folds=N_FOLDS,
     n_seeds=1,
     held_out_frac=0.10,
-    n_workers=1,
+    n_workers="auto",
     resume_state=None,
     exchange=None,
     symbol=None,
@@ -2417,8 +2431,8 @@ def main():
         help="Resume from a pickled CMA state file (cma_state.pkl)",
     )
     parser.add_argument(
-        "--n-workers", type=int, default=1,
-        help="Number of parallel worker processes for candidate evaluation (default: 1)",
+        "--n-workers", default="auto",
+        help="Candidate processes: positive integer or auto (default: auto)",
     )
     parser.add_argument(
         "--held-out-frac", type=float, default=0.10,

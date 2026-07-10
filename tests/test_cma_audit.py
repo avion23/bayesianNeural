@@ -412,3 +412,17 @@ def test_auto_device_prefers_measured_faster_cpu_over_mps(monkeypatch, tmp_path)
         device="auto",
     )
     assert optimizer.device.type == "cpu"
+
+
+def test_auto_worker_count_uses_measured_bandwidth_cap():
+    assert cma_module._resolve_worker_count("auto", 40, cpu_count=16) == 8
+    assert cma_module._resolve_worker_count("auto", 4, cpu_count=16) == 4
+    assert cma_module._resolve_worker_count("auto", 40, cpu_count=6) == 3
+    assert cma_module._resolve_worker_count("auto", 40, cpu_count=1) == 1
+
+
+def test_explicit_worker_count_is_validated_and_population_capped():
+    assert cma_module._resolve_worker_count("12", 40, cpu_count=16) == 12
+    assert cma_module._resolve_worker_count(12, 4, cpu_count=16) == 4
+    with pytest.raises(ValueError, match="positive or 'auto'"):
+        cma_module._resolve_worker_count(-1, 40, cpu_count=16)
