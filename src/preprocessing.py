@@ -124,6 +124,7 @@ class BitcoinPreprocessor:
         self._norm_stats: Optional[Tuple[NormalizationStats, TargetNormalizationStats]] = None
         self._skip_mask: Optional[np.ndarray] = None
         self._magnitude_mask: Optional[np.ndarray] = None
+        self._return_clip_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
         if target_mode not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal", "volatility"}:
             raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', 'magnitude_reversal', or 'volatility'")
         if target_price_col not in PRICE_COLUMN_TO_INDEX:
@@ -194,7 +195,7 @@ class BitcoinPreprocessor:
 
         return np.diff(np.log(prices))
     
-    def compute_log_returns_ohlcv(self, data: np.ndarray):
+    def compute_log_returns_ohlcv(self, data: np.ndarray, fit_clip: bool = False):
         if data.shape[0] < 2:
             return np.zeros((0, data.shape[1]), dtype=np.float32)
 
@@ -216,14 +217,21 @@ class BitcoinPreprocessor:
 
         returns = np.diff(np.log(data_clean), axis=0).astype(np.float32)
 
-        # Robust sigma-clipping of extreme OHLCV returns
-        returns = clip_returns(returns)
-
-        # Winsorize volume log-returns to handle extreme outliers
-        if returns.shape[1] > volume_col:
-            vol_returns = returns[:, volume_col]
-            p1, p99 = np.percentile(vol_returns, [1, 99])
-            returns[:, volume_col] = np.clip(vol_returns, p1, p99)
+        if fit_clip or self._return_clip_bounds is None:
+            median = np.median(returns, axis=0)
+            mad = np.median(np.abs(returns - median), axis=0) * 1.4826
+            mad = np.maximum(mad, 1e-10)
+            lower = median - 10.0 * mad
+            upper = median + 10.0 * mad
+            if returns.shape[1] > volume_col:
+                lower[volume_col], upper[volume_col] = np.percentile(
+                    returns[:, volume_col], [1, 99]
+                )
+            if fit_clip:
+                self._return_clip_bounds = (lower.copy(), upper.copy())
+        else:
+            lower, upper = self._return_clip_bounds
+        np.clip(returns, lower, upper, out=returns)
 
         return returns
 
@@ -337,7 +345,7 @@ class BitcoinPreprocessor:
         return future_returns_matrix.sum(axis=1).astype(np.float32)
 
     def compute_direction_targets(self, close_returns, window_size):
-        """Binary classification: 1 if next-bar return > 0, else 0.
+        """Binary classification: 1 if cumulative horizon return > 0, else 0.
         
         Args:
             close_returns: 1D array of close-to-close log returns
@@ -345,14 +353,16 @@ class BitcoinPreprocessor:
         Returns:
             1D float32 array of binary targets, aligned with windows
         """
-        n = len(close_returns) - window_size - 1
+        n = len(close_returns) - window_size - self.horizon + 1
         if n <= 0:
             return np.array([], dtype=np.float32)
-        future_returns = close_returns[window_size:window_size + n]
-        return (future_returns > 0).astype(np.float32)
+        future = np.lib.stride_tricks.sliding_window_view(
+            close_returns[window_size:], self.horizon
+        )[:n]
+        return (future.sum(axis=1) > 0).astype(np.float32)
 
 
-    def compute_reversal_targets(self, close_returns, window_size, horizon=5):
+    def compute_reversal_targets(self, close_returns, window_size, horizon=None):
         """Binary classification: 1 if price reverses direction within next `horizon` bars.
         
         Reversal = sign of cumulative future return opposes sign of current bar's return.
@@ -365,7 +375,8 @@ class BitcoinPreprocessor:
         Returns:
             1D float32 array: 0/1 for reversal, -1 for skip
         """
-        n = len(close_returns) - window_size - horizon
+        horizon = self.horizon if horizon is None else horizon
+        n = len(close_returns) - window_size - horizon + 1
         if n <= 0:
             return np.array([], dtype=np.float32)
         
@@ -373,7 +384,7 @@ class BitcoinPreprocessor:
         
         # Build future cumulative returns using stride tricks
         future_matrix = np.lib.stride_tricks.as_strided(
-            close_returns,
+            close_returns[window_size:],
             shape=(n, horizon),
             strides=(close_returns.strides[0], close_returns.strides[0]),
         )
@@ -389,11 +400,11 @@ class BitcoinPreprocessor:
         return reversal
 
 
-    def compute_magnitude_reversal_targets(self, close_returns, window_size, horizon=5, move_threshold_sigma=1.0):
+    def compute_magnitude_reversal_targets(self, close_returns, window_size, horizon=None, move_threshold_sigma=1.0):
         """Predict reversal magnitude conditional on large moves.
         
-        For each bar where |current_return| > threshold:
-            target = -current_return (expected reversal magnitude)
+        For each bar where |current_return| > threshold, the target is the
+        cumulative return over the following horizon.
         For bars below threshold:
             target = 0, mask = False
         
@@ -405,7 +416,8 @@ class BitcoinPreprocessor:
         Returns:
             (targets, mask) both 1D float32
         """
-        n = len(close_returns) - window_size - horizon
+        horizon = self.horizon if horizon is None else horizon
+        n = len(close_returns) - window_size - horizon + 1
         if n <= 0:
             return np.array([], dtype=np.float32), np.array([], dtype=bool)
         
@@ -414,7 +426,10 @@ class BitcoinPreprocessor:
         sigma = np.std(current_returns)
         threshold = move_threshold_sigma * sigma
         
-        targets = -current_returns  # reversal magnitude
+        future_matrix = np.lib.stride_tricks.sliding_window_view(
+            close_returns[window_size:], horizon
+        )[:n]
+        targets = future_matrix.sum(axis=1)
         mask = np.abs(current_returns) > threshold
         
         return targets.astype(np.float32), mask
@@ -431,7 +446,7 @@ class BitcoinPreprocessor:
         Returns:
             1D float32 array of realized variance targets
         """
-        n = len(returns) - window_size - self.horizon
+        n = len(returns) - window_size - self.horizon + 1
         if n <= 0:
             return np.array([], dtype=np.float32)
         
@@ -498,7 +513,7 @@ class BitcoinPreprocessor:
         else:
             features = data
         
-        returns = self.compute_log_returns_ohlcv(features)
+        returns = self.compute_log_returns_ohlcv(features, fit_clip=True)
         targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
         # Match the feature columns produced by preprocess_for_training:

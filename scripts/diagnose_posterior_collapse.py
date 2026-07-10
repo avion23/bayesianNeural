@@ -285,15 +285,7 @@ def run_diagnostics():
     print("Training and inference use one deterministic diagonal-ADF pass.")
     print("No weight draws or repeated inference passes are performed.")
 
-    # Check if forward_pfp_train is used anywhere
-    import inspect
-    from src.training import core as training_core
-    source = inspect.getsource(training_core)
-    if "forward_pfp_train" in source:
-        print("=> forward_pfp_train IS referenced in training core")
-    else:
-        print("=> forward_pfp_train is NOT referenced in training core")
-        print("   Only the stochastic forward() path is used for training.")
+
 
     return {
         "kl_trajectory": kl_trajectory,

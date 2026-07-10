@@ -2,6 +2,11 @@ import polars as pl
 import numpy as np
 import torch
 from .preprocessing import BitcoinPreprocessor, MultiTimeframePreprocessor
+from .market_data import (
+    canonicalize_market_data,
+    contiguous_target_mask,
+    purged_chronological_split,
+)
 
 
 def create_windows_from_features(features: np.ndarray, targets: np.ndarray, window_size: int, stride: int, mask: np.ndarray = None):
@@ -41,7 +46,12 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
 
 
 def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_multiframe=False):
-    
+    if use_multiframe:
+        raise ValueError(
+            "Multi-timeframe preprocessing is disabled until per-timeframe "
+            "train-only clipping and gap masks are implemented"
+        )
+
     asset_data_map = {}
     
     if preloaded_data:
@@ -60,14 +70,11 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     for asset_name, asset_info in asset_data_map.items():
         df = asset_info["df"]
 
-        # Deduplicate multi-exchange data: keep highest-volume row per timestamp
-        if "exchange" in df.columns and "volume" in df.columns:
-            n_before = len(df)
-            df = df.sort("volume", descending=True).unique(subset="timestamp", keep="first")
-            n_after = len(df)
-            if n_before != n_after:
-                print(f"Dedup: {n_before} -> {n_after} rows (removed {n_before - n_after} duplicates)")
-            df = df.sort("timestamp")
+        df = canonicalize_market_data(
+            df,
+            exchange=config.get("exchange"),
+            symbol=config.get("symbol"),
+        )
 
         # Detect gaps in timestamps before splitting
         if "time" in df.columns:
@@ -87,7 +94,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 elif ts.dtype.kind in ('U', 'S', 'O'):  # string or object timestamps
                     ts_ms = ts.astype('datetime64[ms]').astype(np.int64)
                 else:
-                    ts_ms = ts.astype(np.int64)
+                    ts_ms = ts.astype('datetime64[ms]').astype(np.int64)
                 gap_mask = detect_gaps(ts_ms)
                 n_gaps = int(gap_mask.sum())
                 if n_gaps > 0:
@@ -97,9 +104,13 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                         f"timestamps — values may contain outliers from missing bars"
                     )
 
-        split_point = int(len(df) * 0.8)
-        gap = config["horizon"] + config["window_size"] + 100
-        train_df, val_df = df[: split_point - gap], df[split_point:]
+        train_df, val_df = purged_chronological_split(
+            df,
+            train_fraction=config.get("train_fraction", 0.8),
+            lookback=config["window_size"],
+            horizon=config["horizon"],
+            embargo=config.get("embargo", 0),
+        )
         
         if use_multiframe:
             preprocessor = MultiTimeframePreprocessor(
@@ -144,6 +155,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             # Masks from results
             train_skip_mask = train_result.skip_mask
             train_mag_mask = train_result.magnitude_mask
+
         else:
             train_result = preprocessor.preprocess_for_training(data["train"], config["window_size"], fit_stats=False)
             val_result = preprocessor.preprocess_for_training(data["val"], config["window_size"], fit_stats=False)
@@ -152,6 +164,14 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             # Masks from results
             train_skip_mask = train_result.skip_mask
             train_mag_mask = train_result.magnitude_mask
+            train_gap_mask = contiguous_target_mask(
+                data["train"], lookback=config["window_size"],
+                horizon=config["horizon"], target_count=len(train_y),
+            )
+            val_gap_mask = contiguous_target_mask(
+                data["val"], lookback=config["window_size"],
+                horizon=config["horizon"], target_count=len(val_y),
+            )
 
         # Stats were fitted earlier; read from preprocessor's backward-compat properties
         asset_stats[asset] = {
@@ -179,9 +199,10 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 target_mode = config.get("target_mode", "delayed_reward")
                 train_mask = None
                 if target_mode == "reversal" and train_skip_mask is not None:
-                    train_mask = train_skip_mask
+                    train_mask = ~train_skip_mask
                 elif target_mode == "magnitude_reversal" and train_mag_mask is not None:
                     train_mask = train_mag_mask
+                train_mask = train_gap_mask if train_mask is None else (train_mask & train_gap_mask)
                 train_windows_x, train_windows_y = create_windows_from_features(
                     train_x, train_y, config["window_size"], stride=8, mask=train_mask
                 )
@@ -194,8 +215,15 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 all_val_y.append(val_y)
             else:
                 val_stride = config["window_size"]  # No overlap for unbiased metrics
+                target_mode = config.get("target_mode", "delayed_reward")
+                val_mask = val_gap_mask
+                if target_mode == "reversal" and val_result.skip_mask is not None:
+                    val_mask = val_mask & ~val_result.skip_mask
+                elif target_mode == "magnitude_reversal" and val_result.magnitude_mask is not None:
+                    val_mask = val_mask & val_result.magnitude_mask
                 val_windows_x, val_windows_y = create_windows_from_features(
-                    val_x, val_y, config["window_size"], stride=val_stride
+                    val_x, val_y, config["window_size"], stride=val_stride,
+                    mask=val_mask,
                 )
                 if len(val_windows_x) > 0:
                     all_val_win_x.append(val_windows_x)

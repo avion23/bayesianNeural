@@ -1,0 +1,9 @@
+{
+  "command": "python3.12 scripts/cma_optimize.py --assets btc_training.parquet --generations 1 --population 2 --n-folds 1 --n-seeds 1 --held-out-frac 0.1 --target-mode forward_return --activation npn --seed 42",
+  "data": "primary parquet, final 150000 rows, Binance BTC_USDT",
+  "validation_selected_threshold": 0.0005,
+  "best_config": {"window_size": 25, "horizon": 107, "hidden_size": 97, "learning_rate": 0.0032792811455841387, "prior_std": 0.14797479143815245, "rho_init": -2.5644523561859147},
+  "validation": {"n": 1780, "directional_accuracy": 0.4977528154850006, "correlation": 0.024125893384610613, "net_return": -0.000044074746256228536},
+  "held_out": {"n": 595, "directional_accuracy": 0.5159664154052734, "correlation": 0.0448, "net_return": -0.000121, "coverage_1sigma": 0.689, "coverage_2sigma": 0.908},
+  "interpretation": "Smoke test only; no improvement claim and no final-test tuning."
+}

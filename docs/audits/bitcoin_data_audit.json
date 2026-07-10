@@ -1,0 +1,206 @@
+{
+  "quality": [
+    {
+      "path": "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/data/processed/btc_training.parquet",
+      "schema": {
+        "timestamp": "String",
+        "open": "Float64",
+        "high": "Float64",
+        "low": "Float64",
+        "close": "Float64",
+        "volume": "Float64",
+        "exchange": "String",
+        "symbol": "String",
+        "timeframe": "String",
+        "reward": "Float64"
+      },
+      "rows": 3952865,
+      "start": "2018-01-01 00:00:00",
+      "end": "2025-07-14 02:37:00",
+      "duplicate_market_bars": 0,
+      "nonpositive_prices": 0,
+      "negative_volume": 0,
+      "invalid_high": 0,
+      "invalid_low": 0,
+      "markets": [
+        {
+          "exchange": "binance",
+          "symbol": "BTC_USDT",
+          "rows": 3952865,
+          "start": "2018-01-01 00:00:00",
+          "end": "2025-07-14 02:37:00"
+        }
+      ],
+      "out_of_order_within_market": 0,
+      "missing_intervals": 39,
+      "max_gap_seconds": 120720,
+      "max_abs_log_return": 0.07510581597867372,
+      "p9999_abs_log_return": 0.01825601125991838
+    },
+    {
+      "path": "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/data/processed/btc_training.csv",
+      "schema": {
+        "timestamp": "String",
+        "open": "Float64",
+        "high": "Float64",
+        "low": "Float64",
+        "close": "Float64",
+        "volume": "Float64",
+        "exchange": "String",
+        "symbol": "String",
+        "timeframe": "String",
+        "reward": "Float64"
+      },
+      "rows": 6053626,
+      "start": "2018-01-01 00:00:00",
+      "end": "2025-07-15 01:03:00",
+      "duplicate_market_bars": 558,
+      "nonpositive_prices": 0,
+      "negative_volume": 0,
+      "invalid_high": 0,
+      "invalid_low": 0,
+      "markets": [
+        {
+          "exchange": "binance",
+          "symbol": "BTC_USDT",
+          "rows": 3952863,
+          "start": "2018-01-01 00:00:00",
+          "end": "2025-07-14 02:39:00"
+        },
+        {
+          "exchange": "coinbase",
+          "symbol": "BTC_USD",
+          "rows": 1187304,
+          "start": "2018-01-01 11:40:00",
+          "end": "2025-07-13 15:39:00"
+        },
+        {
+          "exchange": "coinbase",
+          "symbol": "BTC_USDT",
+          "rows": 500202,
+          "start": "2021-05-04 04:40:00",
+          "end": "2025-07-13 15:40:00"
+        },
+        {
+          "exchange": "kraken",
+          "symbol": "BTC_USD",
+          "rows": 1333,
+          "start": "2025-07-14 11:48:00",
+          "end": "2025-07-15 01:03:00"
+        },
+        {
+          "exchange": "kraken",
+          "symbol": "BTC_USDT",
+          "rows": 599,
+          "start": "2025-07-14 10:32:00",
+          "end": "2025-07-14 23:46:00"
+        },
+        {
+          "exchange": "okx",
+          "symbol": "BTC_USD",
+          "rows": 17016,
+          "start": "2024-12-06 09:13:00",
+          "end": "2025-07-13 18:55:00"
+        },
+        {
+          "exchange": "okx",
+          "symbol": "BTC_USDT",
+          "rows": 394309,
+          "start": "2018-01-11 11:40:00",
+          "end": "2025-07-13 18:59:00"
+        }
+      ],
+      "out_of_order_within_market": 0,
+      "missing_intervals": 109845,
+      "max_gap_seconds": 120720,
+      "max_abs_log_return": 0.32735714783274084,
+      "p9999_abs_log_return": 0.049616388160309555
+    }
+  ],
+  "reward_policy": "Prohibited: generated from future returns and not a causal input.",
+  "bounded_walk_forward": {
+    "selection": {
+      "exchange": "binance",
+      "symbol": "BTC_USDT",
+      "tail_rows": 50000,
+      "horizon_minutes": 15,
+      "max_lookback_minutes": 60,
+      "purge_minutes": 75,
+      "seed": 42
+    },
+    "folds": [
+      {
+        "fold": 1,
+        "constant_prior": {
+          "n": 9985,
+          "accuracy": 0.5230846269404106,
+          "log_loss": 0.6926274903911098,
+          "brier": 0.24974016859039186,
+          "ece_10": 0.01652478718077116
+        },
+        "lag_sign": {
+          "n": 9985,
+          "accuracy": 0.5015523284927391,
+          "log_loss": 2.300477125449881,
+          "brier": 0.48857871807711567,
+          "ece_10": 0.48844767150726076
+        },
+        "ridge_logistic": {
+          "n": 9985,
+          "accuracy": 0.5172759138708062,
+          "log_loss": 0.6928626524384,
+          "brier": 0.24985413291358644,
+          "ece_10": 0.01906067484584265
+        }
+      },
+      {
+        "fold": 2,
+        "constant_prior": {
+          "n": 9985,
+          "accuracy": 0.49424136204306457,
+          "log_loss": 0.693965835960858,
+          "brier": 0.2504091640715956,
+          "ece_10": 0.021031547320981503
+        },
+        "lag_sign": {
+          "n": 9985,
+          "accuracy": 0.5033550325488232,
+          "log_loss": 2.292193484257851,
+          "brier": 0.4868120681021533,
+          "ece_10": 0.4866449674511768
+        },
+        "ridge_logistic": {
+          "n": 9985,
+          "accuracy": 0.5022533800701051,
+          "log_loss": 0.6933763978193529,
+          "brier": 0.25011328366134905,
+          "ece_10": 0.023843041665039064
+        }
+      },
+      {
+        "fold": 3,
+        "constant_prior": {
+          "n": 9985,
+          "accuracy": 0.5051577366049074,
+          "log_loss": 0.6931078883953313,
+          "brier": 0.24998035304779342,
+          "ece_10": 0.0026372892672341663
+        },
+        "lag_sign": {
+          "n": 9985,
+          "accuracy": 0.5120681021532298,
+          "log_loss": 2.2521558851630377,
+          "brier": 0.47827325988983477,
+          "ece_10": 0.47793189784677015
+        },
+        "ridge_logistic": {
+          "n": 9985,
+          "accuracy": 0.5015523284927391,
+          "log_loss": 0.6930446561961557,
+          "brier": 0.24994915106452434,
+          "ece_10": 0.011835852698185365
+        }
+      }
+    ]
+  }
+}

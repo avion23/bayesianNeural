@@ -6,6 +6,11 @@ from src.data_preparation import (
     prepare_tensors,
 )
 from src.preprocessing import BitcoinPreprocessor
+from src.market_data import (
+    canonicalize_market_data,
+    contiguous_target_mask,
+    purged_chronological_split,
+)
 from src.training.core import score_metrics
 from src.utils.general import compute_metrics, compute_threshold_sweep
 
@@ -199,6 +204,11 @@ def test_prepare_tensors_windows_each_asset_before_concat():
                 "low": base * 0.999,
                 "close": base * 1.0005,
                 "volume": np.linspace(1000.0, 2000.0, n),
+                "timestamp": pl.datetime_range(
+                    pl.datetime(2024, 1, 1),
+                    pl.datetime(2024, 1, 1) + pl.duration(minutes=n - 1),
+                    interval="1m", eager=True,
+                ),
             }
         )
 
@@ -222,9 +232,129 @@ def test_prepare_tensors_windows_each_asset_before_concat():
         config=config,
     )
 
-    assert train_tensors[0].shape[0] == 6
-    assert train_tensors[1].shape[0] == 6
+    assert train_tensors[0].shape[0] == 30
+    assert train_tensors[1].shape[0] == 30
     assert val_tensors[0].shape[0] == 20
     assert val_tensors[1].shape[0] == 20
     assert asset_stats["_val_target_medians"].shape[0] == val_tensors[1].shape[0]
     assert asset_stats["_val_target_iqrs"].shape[0] == val_tensors[1].shape[0]
+
+
+def _bars(timestamps):
+    n = len(timestamps)
+    close = np.linspace(100.0, 101.0, n)
+    return pl.DataFrame({
+        "timestamp": timestamps,
+        "open": close,
+        "high": close + 1.0,
+        "low": close - 1.0,
+        "close": close,
+        "volume": np.ones(n),
+        "exchange": ["binance"] * n,
+        "symbol": ["BTC_USDT"] * n,
+        "timeframe": ["1m"] * n,
+    })
+
+
+def test_market_data_rejects_mixed_markets_and_duplicates():
+    times = pl.datetime_range(
+        pl.datetime(2024, 1, 1), pl.datetime(2024, 1, 1, 0, 2),
+        interval="1m", eager=True,
+    )
+    bars = _bars(times)
+    mixed = pl.concat([bars, bars.with_columns(pl.lit("kraken").alias("exchange"))])
+    with np.testing.assert_raises_regex(ValueError, "market streams"):
+        canonicalize_market_data(mixed)
+    with np.testing.assert_raises_regex(ValueError, "duplicate"):
+        canonicalize_market_data(pl.concat([bars, bars.tail(1)]))
+
+
+def test_timestamp_split_purges_full_lookback_and_horizon():
+    times = pl.datetime_range(
+        pl.datetime(2024, 1, 1), pl.datetime(2024, 1, 1, 1, 39),
+        interval="1m", eager=True,
+    )
+    bars = _bars(times)
+    train, val = purged_chronological_split(
+        bars, train_fraction=0.8, lookback=10, horizon=5, embargo=2
+    )
+    assert len(train) == 63
+    assert len(val) == 20
+    assert (val["timestamp"].min() - train["timestamp"].max()).total_seconds() == 18 * 60
+
+
+def test_gap_crossing_targets_are_excluded():
+    minutes = [0, 1, 2, 3, 5, 6, 7, 8]
+    from datetime import datetime, timedelta
+    times = pl.Series([datetime(2024, 1, 1) + timedelta(minutes=i) for i in minutes])
+    mask = contiguous_target_mask(
+        _bars(times), lookback=2, horizon=1, target_count=5
+    )
+    assert mask.tolist() == [True, False, False, False, True]
+
+
+def test_validation_clipping_uses_training_bounds_only():
+    train = np.column_stack([np.exp(np.arange(20) * 0.001)] * 5)
+    validation = train.copy()
+    validation[-1] *= 1000
+    p = BitcoinPreprocessor(horizon=1, target_mode="forward_return")
+    p.compute_log_returns_ohlcv(train, fit_clip=True)
+    bounds = tuple(x.copy() for x in p._return_clip_bounds)
+    clipped = p.compute_log_returns_ohlcv(validation)
+    assert np.array_equal(bounds[0], p._return_clip_bounds[0])
+    assert np.array_equal(bounds[1], p._return_clip_bounds[1])
+    assert np.all(clipped[-1] <= bounds[1])
+
+
+def test_reversal_target_uses_future_after_feature_window():
+    p = BitcoinPreprocessor(horizon=2, target_mode="reversal")
+    returns = np.array([0.1, 0.2, -0.3, -0.4, 0.5], dtype=np.float32)
+    # Current feature-end return is +0.2; future sum is -0.7.
+    assert p.compute_reversal_targets(returns, window_size=2).tolist()[0] == 1.0
+
+
+def test_cma_config_uses_actual_six_preprocessed_features():
+    from scripts.cma_optimize import _params_to_config_standalone
+
+    config = _params_to_config_standalone(None, "forward_return", "npn")
+    assert config["num_features"] == 6
+
+
+def test_repository_has_no_dropout_or_repeated_inference_guards():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    forbidden = ["nn." + "Dropout", "F." + "dropout", "sample" + "=True", "mc_" + "means"]
+    offenders = []
+    for path in [*root.joinpath("src").rglob("*.py"), *root.joinpath("scripts").rglob("*.py")]:
+        text = path.read_text()
+        for token in forbidden:
+            if token in text:
+                offenders.append(f"{path.relative_to(root)}: {token}")
+    assert not offenders, offenders
+
+
+def test_direction_target_is_cumulative_configured_horizon():
+    p = BitcoinPreprocessor(horizon=2, target_mode="direction")
+    returns = np.array([0.0, 0.1, -0.2, 0.05, 0.2], dtype=np.float32)
+    # Windows end at indices 1 and 2; following two-return sums are negative/positive.
+    assert p.compute_direction_targets(returns, window_size=2).tolist() == [0.0, 1.0]
+
+
+def test_volatility_target_includes_last_complete_horizon():
+    p = BitcoinPreprocessor(horizon=2, target_mode="volatility")
+    returns = np.array([1, 2, 3, 4, 5], dtype=np.float32)
+    targets = p.compute_volatility_targets(returns, window_size=2)
+    assert np.allclose(targets, [(3**2 + 4**2) / 2, (4**2 + 5**2) / 2])
+
+
+def test_magnitude_reversal_target_is_future_not_feature_return():
+    p = BitcoinPreprocessor(horizon=2, target_mode="magnitude_reversal")
+    returns = np.array([0.1, 0.2, -0.3, -0.4, 0.5], dtype=np.float32)
+    targets, _ = p.compute_magnitude_reversal_targets(returns, window_size=2)
+    assert np.allclose(targets, [-0.7, 0.1])
+
+
+def test_multiframe_path_fails_closed_instead_of_leaking_gap_or_clip_stats():
+    with np.testing.assert_raises_regex(ValueError, "Multi-timeframe preprocessing is disabled"):
+        prepare_tensors(asset_files=[], config={}, use_multiframe=True)

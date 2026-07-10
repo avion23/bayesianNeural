@@ -35,6 +35,7 @@ from src.training import run_training, get_default_config, validate_config, merg
 from src.training.core import score_metrics
 from src.preprocessing import BitcoinPreprocessor
 from src.batch_loader import TensorBatchLoader
+from src.market_data import canonicalize_market_data, contiguous_target_mask
 
 # Walk-forward CV
 N_FOLDS = 3
@@ -210,6 +211,7 @@ def _make_fold_from_slices_standalone(
         asset_stats[asset_name] = {
             "input_stats": preprocessor.input_stats,
             "target_stats": preprocessor.target_stats,
+            "return_clip_bounds": preprocessor._return_clip_bounds,
         }
 
         train_x, train_y = preprocessor.preprocess_for_training(
@@ -220,16 +222,25 @@ def _make_fold_from_slices_standalone(
         )
 
         if len(train_x) > 0:
+            mask = contiguous_target_mask(
+                train_df, lookback=config["window_size"],
+                horizon=config["horizon"], target_count=len(train_y),
+            )
             win_x, win_y = create_windows_from_features(
-                train_x, train_y, config["window_size"], stride=8
+                train_x, train_y, config["window_size"], stride=8, mask=mask
             )
             if len(win_x) > 0:
                 all_train_x.append(win_x)
                 all_train_y.append(win_y)
 
         if len(val_x) > 0:
+            mask = contiguous_target_mask(
+                val_df, lookback=config["window_size"],
+                horizon=config["horizon"], target_count=len(val_y),
+            )
             win_x, win_y = create_windows_from_features(
-                val_x, val_y, config["window_size"], stride=config["window_size"]
+                val_x, val_y, config["window_size"], stride=config["window_size"],
+                mask=mask,
             )
             if len(win_x) > 0:
                 all_val_x.append(win_x)
@@ -348,7 +359,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
     last_vm = None
 
     ws = config["window_size"]
-    nf = 5
+    nf = config["num_features"]
     val_loader_3d = _Reshape3DLoader(val_loader, ws, nf)
     eval_interval = config.get("eval_interval", 1)
 
@@ -753,8 +764,8 @@ def _params_to_config_standalone(normalized_params, target_mode, activation):
     config["max_beta"] = config.get("max_beta", 1.0)
     config["beta_warmup_epochs"] = 2
     config["beta_schedule"] = "cosine"
-    config["n_eval_samples"] = config.get("n_eval_samples", 5)
     config["target_mode"] = target_mode
+    config["num_features"] = 6
     if target_mode == "forward_return":
         config["fee_bps"] = 4.0
         config["trade_threshold"] = 0.0
@@ -830,6 +841,8 @@ class CMAOptimizer:
         n_seeds=1,
         held_out_frac=0.10,
         n_workers=1,
+        exchange=None,
+        symbol=None,
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -841,6 +854,8 @@ class CMAOptimizer:
         self.n_seeds = n_seeds
         self.held_out_frac = held_out_frac
         self.n_workers = max(1, int(n_workers))
+        self.exchange = exchange
+        self.symbol = symbol
         self.start_config = (
             self._read_config_file(start_config) if start_config else None
         )
@@ -984,13 +999,20 @@ class CMAOptimizer:
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
-            df = (
-                pl.read_csv(asset_file)
-                .tail(150000 if "btc" in asset_file.lower() else 200000)
-            )
+            df = pl.read_parquet(asset_file) if asset_file.endswith(".parquet") else pl.read_csv(asset_file)
+            df = canonicalize_market_data(
+                df, exchange=self.exchange, symbol=self.symbol
+            ).tail(150000 if "btc" in asset_file.lower() else 200000)
             n = len(df)
             held_out_n = max(1, int(n * self.held_out_frac))
-            gap = 1440  # gap between train_val and test to prevent leakage
+            defaults = get_default_config()
+            max_horizon = self.param_bounds.get(
+                "horizon", (defaults["horizon"], defaults["horizon"])
+            )[1]
+            max_window = self.param_bounds.get(
+                "window_size", (defaults["window_size"], defaults["window_size"])
+            )[1]
+            gap = int(max_horizon + max_window)
             train_val_n = n - held_out_n - gap
             if train_val_n <= 0:
                 raise ValueError(
@@ -1084,8 +1106,8 @@ class CMAOptimizer:
         config["max_beta"] = config.get("max_beta", 1.0)
         config["beta_warmup_epochs"] = 2
         config["beta_schedule"] = "cosine"
-        config["n_eval_samples"] = config.get("n_eval_samples", 5)
         config["target_mode"] = self.target_mode
+        config["num_features"] = 6
         if self.target_mode == "forward_return":
             config["fee_bps"] = 4.0
             config["trade_threshold"] = 0.0
@@ -1519,76 +1541,23 @@ class CMAOptimizer:
         config = best_config.copy()
         config["epochs"] = config.get("epochs", 50)
         config["patience"] = config.get("patience", 15)
+        selected_threshold = _finite_float(
+            (self.best_metrics or {}).get("strategy_threshold"),
+            config.get("trade_threshold", 0.0),
+        )
+        config["trade_threshold"] = selected_threshold
+        config["threshold_sweep"] = [selected_threshold]
 
-        # Build train_val loader (all train_val data)
-        all_train_x, all_train_y = [], []
-        all_train_target_medians, all_train_target_iqrs = [], []
-        asset_stats = {}
-
-        for asset_name, df in self.preloaded_data.items():
-            preprocessor = BitcoinPreprocessor(
-                gamma=config["gamma"],
-                horizon=config["horizon"],
-                target_mode=config.get("target_mode", "delayed_reward"),
-                target_price_col=config.get("target_price_col", "close"),
-            )
-            preprocessor.fit_normalization_stats(df, config["window_size"])
-            asset_stats[asset_name] = {
-                "input_stats": preprocessor.input_stats,
-                "target_stats": preprocessor.target_stats,
-            }
-            tx, ty = preprocessor.preprocess_for_training(
-                df, config["window_size"], fit_stats=False
-            )
-            if len(tx) > 0:
-                from src.data_preparation import create_windows_from_features
-                win_x, win_y = create_windows_from_features(
-                    tx, ty, config["window_size"], stride=8
-                )
-                if len(win_x) > 0:
-                    all_train_x.append(win_x)
-                    all_train_y.append(win_y)
-                    target_median, target_iqr = preprocessor.target_stats
-                    all_train_target_medians.append(
-                        np.full(len(win_y), target_median, dtype=np.float32)
-                    )
-                    all_train_target_iqrs.append(
-                        np.full(len(win_y), target_iqr, dtype=np.float32)
-                    )
-
-        if not all_train_x:
-            self.logger.warning("No train data for held-out retrain.")
+        min_len = min(len(df) for df in self.preloaded_data.values())
+        split = int(min_len * 0.85)
+        purge = config["window_size"] + config["horizon"]
+        fold = _make_fold_from_slices_standalone(
+            config, 0, split - purge, split, min_len, self.preloaded_data
+        )
+        if fold is None:
+            self.logger.warning("No purged train/validation data for held-out retrain.")
             return None, None
-
-        train_x = np.concatenate(all_train_x, axis=0)
-        train_y = np.concatenate(all_train_y, axis=0)
-        n = len(train_x)
-        val_n = max(1, int(n * 0.15))
-        train_n = n - val_n
-
-        train_N, train_W, train_F = train_x.shape
-
-        # Per-sample stats for val split (last 15% of concatenated train data)
-        all_train_medians_flat = np.concatenate(all_train_target_medians)
-        all_train_iqrs_flat = np.concatenate(all_train_target_iqrs)
-        val_medians = torch.from_numpy(all_train_medians_flat[train_n:]).float()
-        val_iqrs = torch.from_numpy(all_train_iqrs_flat[train_n:]).float()
-
-        # Val split from end of train_val
-        train_loader = TensorBatchLoader(
-            train_x[:train_n].reshape(train_n, train_W * train_F).astype(np.float32),
-            train_y[:train_n].astype(np.float32),
-            batch_size=config["batch_size"], shuffle=True,
-        )
-        val_loader = TensorBatchLoader(
-            train_x[train_n:].reshape(val_n, train_W * train_F).astype(np.float32),
-            train_y[train_n:].astype(np.float32),
-            batch_size=config["batch_size"], shuffle=False,
-        )
-
-        # Attach per-sample val stats for validation evaluation during retrain
-        asset_stats["_val_target_medians"] = val_medians
-        asset_stats["_val_target_iqrs"] = val_iqrs
+        train_loader, val_loader, asset_stats = fold
 
         # Build test loader from held-out data
         all_test_x, all_test_y = [], []
@@ -1605,6 +1574,7 @@ class CMAOptimizer:
             if asset_name in asset_stats:
                 preprocessor.input_stats = asset_stats[asset_name]["input_stats"]
                 preprocessor.target_stats = asset_stats[asset_name]["target_stats"]
+                preprocessor._return_clip_bounds = asset_stats[asset_name]["return_clip_bounds"]
             else:
                 preprocessor.fit_normalization_stats(df, config["window_size"])
             test_asset_stats[asset_name] = {
@@ -1616,8 +1586,13 @@ class CMAOptimizer:
             )
             if len(tx) > 0:
                 from src.data_preparation import create_windows_from_features
+                mask = contiguous_target_mask(
+                    df, lookback=config["window_size"], horizon=config["horizon"],
+                    target_count=len(ty),
+                )
                 win_x, win_y = create_windows_from_features(
-                    tx, ty, config["window_size"], stride=config["window_size"]
+                    tx, ty, config["window_size"], stride=config["window_size"],
+                    mask=mask,
                 )
                 if len(win_x) > 0:
                     all_test_x.append(win_x)
@@ -1662,7 +1637,7 @@ class CMAOptimizer:
 
         # Evaluate on test
         from src.training.core import evaluate_model
-        test_loader_3d = _Reshape3DLoader(test_loader, config["window_size"], 5)
+        test_loader_3d = _Reshape3DLoader(test_loader, config["window_size"], test_F)
         test_metrics = evaluate_model(
             model, test_loader_3d, str(self.device), test_asset_stats, config,
         )
@@ -1899,6 +1874,8 @@ def run_cma_optimization(
     n_seeds=1,
     held_out_frac=0.10,
     n_workers=1,
+    exchange=None,
+    symbol=None,
     resume_state=None,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -1916,6 +1893,8 @@ def run_cma_optimization(
         n_seeds=n_seeds,
         held_out_frac=held_out_frac,
         n_workers=n_workers,
+        exchange=exchange,
+        symbol=symbol,
     )
     if evaluate_config:
         return optimizer.evaluate_config(evaluate_config, full_output_dir)
@@ -1980,6 +1959,8 @@ def main():
         "--held-out-frac", type=float, default=0.10,
         help="Fraction of data held out for final test evaluation (default: 0.10)",
     )
+    parser.add_argument("--exchange", help="Required exchange filter for mixed-market files")
+    parser.add_argument("--symbol", help="Required symbol filter for mixed-market files")
 
     args = parser.parse_args()
 
@@ -2003,6 +1984,8 @@ def main():
         n_seeds=args.n_seeds,
         held_out_frac=args.held_out_frac,
         n_workers=args.n_workers,
+        exchange=args.exchange,
+        symbol=args.symbol,
         resume_state=resume_state,
     )
 
