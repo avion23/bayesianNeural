@@ -41,13 +41,11 @@ diagnostics, not final-test model-selection results.
 
 ## Bounded CMA-ES smoke experiment
 
-A one-generation, two-candidate CMA-ES smoke run used the primary Parquet tail,
-one expanding validation fold, a separately purged held-out tail, seed 42, and
-single-pass NPN propagation. The selected validation configuration had horizon
-107, window 25, hidden width 97, and validation directional accuracy 0.4978.
-Its threshold was selected on validation and then frozen at 0.0005. On 595
-held-out windows it achieved directional accuracy 0.5160, correlation 0.0448,
-and post-fee mean return -0.000121. Predictive interval coverage was 0.689 at
-one reported sigma and 0.908 at two. A two-candidate smoke run has no tuning or
-statistical power; it only verifies the corrected CMA path and provides no BNN
-improvement claim.
+After integrating the corrected deterministic PFP equations, a one-generation,
+two-candidate CMA-ES smoke run used the primary Parquet tail, one expanding
+validation fold, seed 42, and single-pass propagation. One candidate produced
+finite validation loss 5.1313, directional accuracy 0.5381, and post-fee mean
+return 0.000156, but its posterior-width diagnostic was non-finite. The other
+candidate produced non-finite validation loss. Both are now rejected, so no
+configuration proceeds to held-out evaluation and no BNN improvement claim is
+made. This tiny run is a numerical integration check, not a tuning study.

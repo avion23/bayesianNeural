@@ -358,3 +358,21 @@ def test_magnitude_reversal_target_is_future_not_feature_return():
 def test_multiframe_path_fails_closed_instead_of_leaking_gap_or_clip_stats():
     with np.testing.assert_raises_regex(ValueError, "Multi-timeframe preprocessing is disabled"):
         prepare_tensors(asset_files=[], config={}, use_multiframe=True)
+
+
+def test_cma_rejects_nonfinite_posterior_diagnostics():
+    from scripts.cma_optimize import _metrics_rejected_standalone
+
+    rejected, reason = _metrics_rejected_standalone(
+        {
+            "val_loss": 1.0,
+            "strategy_net_return": 0.001,
+            "avg_posterior_std": float("nan"),
+            "trade_coverage": 1.0,
+            "active_trade_count": 10,
+            "active_directional_accuracy": 0.6,
+        },
+        "forward_return",
+    )
+    assert rejected
+    assert reason.startswith("avg_posterior_std=")

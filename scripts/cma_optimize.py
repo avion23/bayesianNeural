@@ -112,11 +112,14 @@ def _metrics_rejected_standalone(metrics, target_mode):
     """Module-level metric rejection gate."""
     vl = metrics.get("val_loss", float("inf"))
     nr = metrics.get("strategy_net_return", float("nan"))
+    posterior_std = metrics.get("avg_posterior_std")
 
     if not math.isfinite(vl) or vl > VAL_LOSS_REJECT:
         return True, f"val_loss={vl:.4g}"
     if not math.isfinite(nr):
         return True, f"net_return={nr}"
+    if posterior_std is not None and not math.isfinite(float(posterior_std)):
+        return True, f"avg_posterior_std={posterior_std}"
     if target_mode == "forward_return":
         coverage = metrics.get("trade_coverage", 0.0)
         active_count = metrics.get("active_trade_count", 0)
