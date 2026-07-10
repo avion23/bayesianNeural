@@ -7,6 +7,8 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.models import BNN, NPNActivation, VariationalLayer, npn_moments
+import src.models as models_module
+from src.probabilistic import student_t_nll
 from src.training.core import _batch_train_step, calibrate_uncertainty
 from src.utils.general import sample_predictions
 
@@ -283,3 +285,45 @@ def test_batch_step_names_nonfinite_gradient_parameter():
             )
     finally:
         handle.remove()
+
+
+def test_training_forward_skips_unused_student_t_cdf(monkeypatch):
+    model = BNN(window_size=2, bnn_sizes=[4, 2], num_features=2)
+
+    def unexpected_cdf(*_args, **_kwargs):
+        raise AssertionError("training density loss must not evaluate the CDF")
+
+    monkeypatch.setattr(models_module, "_student_t_cdf_general", unexpected_cdf)
+    output = model.forward_pfp_train(torch.randn(8, 2, 2))
+    assert "p_up" not in output
+    assert torch.isfinite(output["student_t_scale"]).all()
+
+
+def test_probability_free_distribution_preserves_density_and_gradients():
+    model = BNN(window_size=1, bnn_sizes=[2], num_features=1)
+    target = torch.tensor([-0.2, 0.3])
+
+    def density(include_probabilities):
+        mean = torch.tensor([[-0.1], [0.2]], requires_grad=True)
+        mean_var = torch.tensor([[0.02], [0.03]], requires_grad=True)
+        raw_var = torch.tensor([[0.4], [-0.5]], requires_grad=True)
+        result = model._return_distribution(
+            mean, mean_var, raw_var,
+            include_probabilities=include_probabilities,
+        )
+        loss = student_t_nll(
+            result["location"].squeeze(-1),
+            result["student_t_scale"].squeeze(-1),
+            result["student_t_df"], target,
+        )
+        return result, torch.autograd.grad(loss, (mean, mean_var, raw_var))
+
+    full, full_grads = density(True)
+    fast, fast_grads = density(False)
+    for key in (
+        "location", "student_t_scale", "aleatoric_var", "epistemic_var",
+        "total_var", "total_std",
+    ):
+        torch.testing.assert_close(fast[key], full[key], rtol=0.0, atol=0.0)
+    for fast_grad, full_grad in zip(fast_grads, full_grads):
+        torch.testing.assert_close(fast_grad, full_grad, rtol=0.0, atol=0.0)

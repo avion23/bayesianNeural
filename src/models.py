@@ -310,6 +310,16 @@ class BNN(nn.Module):
         )
         if self.horizon_variance_steps <= 0:
             raise ValueError("horizon_variance_steps must be positive")
+        self.register_buffer(
+            "_horizon_location_factor",
+            torch.tensor(self.horizon_steps, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_horizon_variance_factor",
+            torch.tensor(self.horizon_variance_steps, dtype=torch.float32),
+            persistent=False,
+        )
         if not predict_mu:
             raise ValueError("Unified Student-t directional BNN requires predict_mu=True")
         self.predict_mu = True
@@ -367,7 +377,9 @@ class BNN(nn.Module):
         """Learned degrees of freedom, smoothly constrained above two."""
         return 2.0001 + F.softplus(self.nu_raw)
 
-    def _return_distribution(self, mean, mean_var, raw_var):
+    def _return_distribution(
+        self, mean, mean_var, raw_var, *, include_probabilities=True
+    ):
         """Moment-matched conditional Student-t return distribution.
 
         The heads are in normalized per-step log-return units. Conditional
@@ -377,8 +389,8 @@ class BNN(nn.Module):
         moment-matched Student-t approximation.
         """
         df = self.student_t_df()
-        location_factor = mean.new_tensor(self.horizon_steps)
-        variance_factor = mean.new_tensor(self.horizon_variance_steps)
+        location_factor = self._horizon_location_factor
+        variance_factor = self._horizon_variance_factor
         location = mean * location_factor
         aleatoric_var = (
             torch.exp(_raw_variance_to_log_var(raw_var)) * variance_factor
@@ -388,10 +400,7 @@ class BNN(nn.Module):
         calibration2 = self.uncertainty_scale.square()
         total_var = total_var_raw * calibration2
         total_scale = torch.sqrt(total_var * (df - 2.0) / df)
-        standardized = location / total_scale.clamp_min(_EPS)
-        raw_p_up = _student_t_cdf_general(standardized, df)
-        p_up = EPS_PROB + (1.0 - 2.0 * EPS_PROB) * raw_p_up
-        return {
+        result = {
             "mean": location,
             "location": location,
             "student_t_df": df,
@@ -401,9 +410,14 @@ class BNN(nn.Module):
             "uncalibrated_total_var": total_var_raw,
             "total_var": total_var,
             "total_std": torch.sqrt(total_var),
-            "p_up": p_up,
-            "p_down": 1.0 - p_up,
         }
+        if include_probabilities:
+            standardized = location / total_scale.clamp_min(_EPS)
+            raw_p_up = _student_t_cdf_general(standardized, df)
+            p_up = EPS_PROB + (1.0 - 2.0 * EPS_PROB) * raw_p_up
+            result["p_up"] = p_up
+            result["p_down"] = 1.0 - p_up
+        return result
 
     def predict_with_pfp(self, x_features):
         """Single-pass deterministic diagonal assumed-density propagation.
@@ -482,7 +496,12 @@ class BNN(nn.Module):
         if self.likelihood == "gaussian":
             mean, raw_var = h_mean.chunk(2, dim=-1)
             mean_var, _ = h_var.chunk(2, dim=-1)
-            distribution = self._return_distribution(mean, mean_var, raw_var)
+            # Student-t probabilities require an iterative incomplete-beta CDF.
+            # The density objective needs only location, scale, and df, so avoid
+            # constructing that unused graph during every training batch.
+            distribution = self._return_distribution(
+                mean, mean_var, raw_var, include_probabilities=False
+            )
             distribution["log_var"] = distribution["total_var"].log()
             result.update(distribution)
         else:
