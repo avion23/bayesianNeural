@@ -23,6 +23,8 @@ def quality(path: Path) -> dict:
         (pl.col("volume") < 0).sum().alias("negative_volume"),
         (pl.col("high") < pl.max_horizontal("open", "close", "low")).sum().alias("invalid_high"),
         (pl.col("low") > pl.min_horizontal("open", "close", "high")).sum().alias("invalid_low"),
+        (~pl.all_horizontal(*(pl.col(c).is_finite() for c in ("open", "high", "low", "close", "volume")))).sum().alias("nonfinite_ohlcv"),
+        (pl.col("volume") == 0).sum().alias("zero_volume"),
     ).collect().to_dicts()[0]
     markets = lf.group_by([c for c in ("exchange", "symbol") if c in schema]).agg(
         pl.len().alias("rows"), pl.col("timestamp").min().alias("start"),

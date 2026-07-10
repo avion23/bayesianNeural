@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.models import BNN, NPNActivation, VariationalLayer, npn_moments
-from src.training.core import calibrate_uncertainty
+from src.training.core import _batch_train_step, calibrate_uncertainty
 from src.utils.general import sample_predictions
 
 
@@ -248,3 +248,31 @@ def test_repository_forbids_dropout_and_repeated_model_inference():
                             f"{path.relative_to(root)}: model call in anonymous repetition loop"
                         )
     assert not violations, "\n".join(violations)
+
+
+def test_batch_step_fails_fast_with_nonfinite_diagnostics():
+    model = BNN(window_size=2, bnn_sizes=[4, 2], num_features=2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+    x = torch.randn(3, 2, 2)
+    target = torch.tensor([0.0, float("nan"), 1.0])
+    with np.testing.assert_raises_regex(FloatingPointError, "likelihood=.*kl=.*beta"):
+        _batch_train_step(
+            model, optimizer, x, target, dataset_size=3, beta=0.25,
+        )
+
+
+def test_batch_step_names_nonfinite_gradient_parameter():
+    model = BNN(window_size=2, bnn_sizes=[4, 2], num_features=2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+    parameter = model.bnn_layers[0].weight_mu
+    handle = parameter.register_hook(lambda gradient: gradient * float("nan"))
+    try:
+        with np.testing.assert_raises_regex(
+            FloatingPointError, "bnn_layers.0.weight_mu"
+        ):
+            _batch_train_step(
+                model, optimizer, torch.randn(3, 2, 2), torch.randn(3),
+                dataset_size=3, beta=0.25,
+            )
+    finally:
+        handle.remove()

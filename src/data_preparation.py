@@ -179,6 +179,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             "input_stats_robust": preprocessor.input_stats,
             "target_stats": preprocessor.target_stats,
             "target_stats_robust": preprocessor.target_stats,
+            "return_clip_bounds": preprocessor._return_clip_bounds,
         }
 
         if len(train_x) > 0:
@@ -274,6 +275,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     # the preprocessor so inference can apply the two-pass pipeline.
     _ref_key = next(iter(asset_stats))
     asset_stats["input_stats_robust"] = asset_stats[_ref_key]["input_stats"]
+    asset_stats["return_clip_bounds"] = asset_stats[_ref_key]["return_clip_bounds"]
 
     asset_stats["input_stats_zscore"] = {
         "mean": feat_mean.astype(np.float32),
@@ -281,6 +283,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
     }
     # Backward compat: keep "input_stats" pointing to z-score stats
     asset_stats["input_stats"] = asset_stats["input_stats_zscore"]
+    asset_stats["_window_shape"] = (config["window_size"], n_features)
 
     asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
     asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()

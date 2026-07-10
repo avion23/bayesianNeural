@@ -1,4 +1,5 @@
 import torch
+import warnings
 from .models import BNN
 from .preprocessing import BitcoinPreprocessor
 from .utils.general import sample_predictions
@@ -66,6 +67,24 @@ class BNNInference:
         self.model = model.eval()
         self.asset_stats = asset_stats
         self.preprocessor = preprocessor
+        clip_bounds = asset_stats.get("return_clip_bounds")
+        if clip_bounds is None:
+            for value in asset_stats.values():
+                if isinstance(value, dict) and value.get("return_clip_bounds") is not None:
+                    clip_bounds = value["return_clip_bounds"]
+                    break
+        if clip_bounds is not None:
+            self.preprocessor._return_clip_bounds = tuple(
+                value.copy() if hasattr(value, "copy") else value
+                for value in clip_bounds
+            )
+        else:
+            warnings.warn(
+                "Checkpoint lacks train-fitted return clipping bounds; raw-price "
+                "inference will retain legacy window-fitted clipping semantics.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.device = next(model.parameters()).device
 
     @classmethod

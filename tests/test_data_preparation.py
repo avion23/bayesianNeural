@@ -238,6 +238,7 @@ def test_prepare_tensors_windows_each_asset_before_concat():
     assert val_tensors[1].shape[0] == 20
     assert asset_stats["_val_target_medians"].shape[0] == val_tensors[1].shape[0]
     assert asset_stats["_val_target_iqrs"].shape[0] == val_tensors[1].shape[0]
+    assert asset_stats["_window_shape"] == (config["window_size"], 6)
 
 
 def _bars(timestamps):

@@ -22,6 +22,8 @@
       "negative_volume": 0,
       "invalid_high": 0,
       "invalid_low": 0,
+      "nonfinite_ohlcv": 0,
+      "zero_volume": 0,
       "markets": [
         {
           "exchange": "binance",
@@ -59,6 +61,8 @@
       "negative_volume": 0,
       "invalid_high": 0,
       "invalid_low": 0,
+      "nonfinite_ohlcv": 0,
+      "zero_volume": 0,
       "markets": [
         {
           "exchange": "binance",

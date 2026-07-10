@@ -49,18 +49,40 @@ def _batch_train_step(
         main_loss, kl_div = compute_loss(outputs, target, likelihood=model.likelihood)
         total_loss = main_loss + beta * kl_div / dataset_size
 
+    if not torch.isfinite(total_loss):
+        raise FloatingPointError(
+            "Non-finite training loss: "
+            f"total={total_loss.detach().item()}, "
+            f"likelihood={main_loss.detach().item()}, "
+            f"kl={kl_div.detach().item()}, beta={beta}, "
+            f"dataset_size={dataset_size}"
+        )
+
     if scaler is not None:
         scaler.scale(total_loss).backward()
         scaler.unscale_(optimizer)
+        _assert_finite_gradients(model)
         _apply_grad_clipping(model, config)
         scaler.step(optimizer)
         scaler.update()
     else:
         total_loss.backward()
+        _assert_finite_gradients(model)
         _apply_grad_clipping(model, config)
         optimizer.step()
 
     return total_loss.detach()
+
+
+def _assert_finite_gradients(model):
+    invalid = [
+        name for name, parameter in model.named_parameters()
+        if parameter.grad is not None and not torch.isfinite(parameter.grad).all()
+    ]
+    if invalid:
+        raise FloatingPointError(
+            "Non-finite gradients in parameters: " + ", ".join(invalid[:8])
+        )
 
 
 def _apply_grad_clipping(model, config):
@@ -450,6 +472,7 @@ def run_training(
     best_fitness = -float("inf")
     best_val_metrics = None
     best_train_loss = None
+    best_state = None
     plateau_counter = 0
     last_val_metrics = None
     import time
@@ -481,7 +504,7 @@ def run_training(
             )
 
             beta = beta_schedule(
-                epoch,
+                epoch + 1,
                 config["epochs"],
                 len(train_loader.dataset),
                 by="epoch",
@@ -542,6 +565,10 @@ def run_training(
                     best_fitness = current_fitness
                     best_val_metrics = val_metrics.copy()
                     best_train_loss = avg_train_loss
+                    best_state = {
+                        key: value.detach().cpu().clone()
+                        for key, value in model.state_dict().items()
+                    }
                     plateau_counter = 0
                 else:
                     plateau_counter += 1
@@ -552,6 +579,9 @@ def run_training(
     finally:
         if restore_threads is not None:
             torch.set_num_threads(restore_threads)
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
 
     final_val_metrics = best_val_metrics if best_val_metrics is not None else (
         val_metrics if "val_metrics" in locals() else {}

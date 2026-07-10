@@ -109,16 +109,21 @@ def _json_safe(value):
 
 
 def _paired_block_ci(differences, block_size, reps=500, seed=2304):
-    """Deterministic moving-block bootstrap CI for a paired loss difference."""
+    """Deterministic circular moving-block bootstrap CI for paired differences."""
     values = np.asarray(differences, dtype=np.float64)
     if values.size == 0:
         return {"mean": None, "ci95": [None, None], "block_size": block_size}
-    blocks = [values[i:i + block_size] for i in range(0, len(values), block_size)]
+    if not np.isfinite(values).all():
+        raise ValueError("paired differences must be finite")
+    block_size = max(1, min(int(block_size), len(values)))
     rng = np.random.default_rng(seed)
     draws = np.empty(reps, dtype=np.float64)
+    offsets = np.arange(block_size)
+    n_blocks = math.ceil(len(values) / block_size)
     for rep in range(reps):
-        selected = rng.integers(0, len(blocks), len(blocks))
-        draws[rep] = np.concatenate([blocks[i] for i in selected]).mean()
+        starts = rng.integers(0, len(values), n_blocks)
+        indices = (starts[:, None] + offsets[None, :]).reshape(-1)[:len(values)]
+        draws[rep] = values[indices % len(values)].mean()
     return {
         "mean": float(values.mean()),
         "ci95": np.quantile(draws, [0.025, 0.975]).tolist(),
@@ -643,11 +648,12 @@ def _eval_candidate_standalone(args_tuple):
         for s in range(1, n_seeds):
             seed_candidate_seed = (candidate_seed + s * 1000) % (2**31)
             seed_fold_fitnesses = []
+            seed_fold_coverage = []
             for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
                 torch.manual_seed(seed_candidate_seed + fold_idx)
                 np.random.seed((seed_candidate_seed + fold_idx) % (2**31))
                 try:
-                    seed_metrics, _ = _train_on_fold_standalone(
+                    seed_metrics, seed_model = _train_on_fold_standalone(
                         config, train_loader, val_loader, fold_stats,
                         device_str, scaler, seed_candidate_seed, eval_num,
                     )
@@ -659,14 +665,35 @@ def _eval_candidate_standalone(args_tuple):
                 seed_fold_fitnesses.append(
                     score_metrics(seed_metrics, target_mode)
                 )
+                if activation == "npn":
+                    seed_coverage = _evaluate_coverage_standalone(
+                        seed_model,
+                        [(train_loader, val_loader, fold_stats)],
+                        device_str,
+                    )
+                    if seed_coverage is not None:
+                        seed_fold_coverage.append(seed_coverage)
+                del seed_model
             if not seed_fold_fitnesses:
                 fitness = CMA_FAILURE_PENALTY
                 break
             seed_mean = float(np.mean(seed_fold_fitnesses))
             seed_std = float(np.std(seed_fold_fitnesses))
-            seed_objectives.append(
-                seed_mean - FOLD_STD_PENALTY * seed_std
-            )
+            seed_objective = seed_mean - FOLD_STD_PENALTY * seed_std
+            if seed_fold_coverage:
+                seed_cov1 = float(np.mean([
+                    item["coverage_1sigma"] for item in seed_fold_coverage
+                ]))
+                seed_cov2 = float(np.mean([
+                    item["coverage_2sigma"] for item in seed_fold_coverage
+                ]))
+                seed_objective -= (
+                    COVERAGE_PENALTY_1SIGMA
+                    * abs(seed_cov1 - COVERAGE_TARGET_1SIGMA)
+                    + COVERAGE_PENALTY_2SIGMA
+                    * abs(seed_cov2 - COVERAGE_TARGET_2SIGMA)
+                )
+            seed_objectives.append(seed_objective)
         if fitness != CMA_FAILURE_PENALTY:
             fitness = float(np.mean(seed_objectives))
 
@@ -1340,7 +1367,7 @@ class CMAOptimizer:
             )
             self._shutdown_executor()
             self.n_workers = 1
-            return [self.objective(s) for s in solutions]
+            return self._eval_generation(solutions)
 
         base_eval = self.evaluation_count
         fitnesses = []
@@ -1355,189 +1382,13 @@ class CMAOptimizer:
     # ------------------------------------------------------------------ #
 
     def objective(self, normalized_params):
-        self.evaluation_count += 1
-        self._set_eval_seed(normalized_params)
-
-        try:
-            config = self._params_to_config(normalized_params)
-            config = validate_config(config)
-
-            # Walk-forward CV
-            folds = self._build_wf_folds(config)
-            if not folds:
-                self.logger.warning("No valid folds for this config.")
-                return CMA_FAILURE_PENALTY
-
-            fold_fitnesses = []
-            fold_metrics_list = []
-            last_model = None
-            for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
-                metrics, model = _train_on_fold_standalone(
-                    config, train_loader, val_loader, fold_stats,
-                    str(self.device), self.scaler, self.seed, self.evaluation_count,
-                )
-
-                rejected, reason = self._metrics_rejected(
-                    metrics, config.get("target_mode")
-                )
-                if rejected:
-                    self.logger.info(f"  Fold {fold_idx}: REJECTED ({reason})")
-                    del model
-                    return CMA_FAILURE_PENALTY
-
-                fold_fit = score_metrics(metrics, config.get("target_mode"))
-                fold_fitnesses.append(fold_fit)
-                fold_metrics_list.append(metrics)
-                last_model = model
-                if fold_idx < len(folds) - 1:
-                    del model
-
-            # Aggregate: mean fitness minus fold-variance penalty
-            mean_fitness = float(np.mean(fold_fitnesses))
-            std_fitness = float(np.std(fold_fitnesses))
-            fitness = mean_fitness - FOLD_STD_PENALTY * std_fitness
-
-            # Coverage penalty: evaluate PFP uncertainty on all val data
-            coverage_penalty = 0.0
-            crps = None
-            cov1 = cov2 = None
-            if self.activation == "npn" and last_model is not None:
-                cov_result = _evaluate_coverage_standalone(
-                    last_model, folds, str(self.device),
-                )
-                if cov_result is not None:
-                    crps = cov_result["crps"]
-                    cov1 = cov_result["coverage_1sigma"]
-                    cov2 = cov_result["coverage_2sigma"]
-                    coverage_penalty = (
-                        COVERAGE_PENALTY_1SIGMA * abs(cov1 - COVERAGE_TARGET_1SIGMA)
-                        + COVERAGE_PENALTY_2SIGMA * abs(cov2 - COVERAGE_TARGET_2SIGMA)
-                    )
-                    fitness -= coverage_penalty
-            del last_model
-
-            # Multi-seed averaging
-            if self.n_seeds > 1 and fitness > FITNESS_WORST:
-                seed_objectives = [fitness]
-                orig_seed = self.seed
-                for s in range(1, self.n_seeds):
-                    self.seed = orig_seed + s * 1000
-                    self._set_eval_seed()
-                    seed_fold_fitnesses = []
-                    for train_loader, val_loader, fold_stats in folds:
-                        seed_metrics, _ = _train_on_fold_standalone(
-                            config, train_loader, val_loader, fold_stats,
-                            str(self.device), self.scaler, self.seed, self.evaluation_count,
-                        )
-                        rejected, reason = self._metrics_rejected(
-                            seed_metrics, config.get("target_mode")
-                        )
-                        if rejected:
-                            break
-                        seed_fold_fitnesses.append(
-                            score_metrics(seed_metrics, config.get("target_mode"))
-                        )
-                    if not seed_fold_fitnesses:
-                        self.seed = orig_seed
-                        self._set_eval_seed()
-                        fitness = CMA_FAILURE_PENALTY
-                        break
-                    seed_mean = float(np.mean(seed_fold_fitnesses))
-                    seed_std = float(np.std(seed_fold_fitnesses))
-                    seed_objectives.append(
-                        seed_mean - FOLD_STD_PENALTY * seed_std
-                    )
-                self.seed = orig_seed
-                self._set_eval_seed()
-                if fitness != CMA_FAILURE_PENALTY:
-                    fitness = float(np.mean(seed_objectives))
-
-            # Aggregate metrics
-            agg = {}
-            for key in fold_metrics_list[0]:
-                vals = [fm[key] for fm in fold_metrics_list]
-                if isinstance(vals[0], (int, float)):
-                    agg[key] = float(np.mean(vals))
-                else:
-                    agg[key] = vals[-1]
-            agg["fold_std"] = std_fitness
-
-            last_metrics = fold_metrics_list[-1]
-            correlation = agg["main_correlation"]
-            directional_accuracy = agg["directional_accuracy"]
-            long_short_edge = agg["long_short_edge"]
-            strategy_net_return = agg["strategy_net_return"]
-            strategy_threshold = last_metrics.get("strategy_threshold", 0.0)
-            trade_coverage = agg["trade_coverage"]
-            val_loss = agg["val_loss"]
-
-            result_entry = {
-                "evaluation": self.evaluation_count,
-                "fitness": fitness,
-                "mean_fold_fitness": mean_fitness,
-                "fold_std": std_fitness,
-                "main_correlation": correlation,
-                "directional_accuracy": directional_accuracy,
-                "long_short_edge": long_short_edge,
-                "strategy_net_return": strategy_net_return,
-                "strategy_threshold": strategy_threshold,
-                "trade_coverage": trade_coverage,
-                "val_loss": val_loss,
-                "lr": config["learning_rate"],
-                "gamma": config["gamma"],
-                "horizon": config["horizon"],
-                "hidden_size": config["hidden_size"],
-                "prior_std": config["prior_std"],
-                "rho_init": config["rho_init"],
-                "window_size": config["window_size"],
-                "coverage_penalty": coverage_penalty,
-                "crps": crps,
-                "coverage_1sigma": cov1,
-                "coverage_2sigma": cov2,
-            }
-
-            self.results_log.append(result_entry)
-
-            self.logger.info(
-                f"Eval {self.evaluation_count:3d}: fitness={fitness:.4f} "
-                f"(mean={mean_fitness:.4f} std={std_fitness:.4f}) | "
-                f"corr={correlation:.4f} | dir={directional_accuracy:.4f} | "
-                f"edge={long_short_edge:.6f} | net={strategy_net_return:.6f} | "
-                f"thr={strategy_threshold:.6f} | cov={trade_coverage:.3f} | "
-                f"val_loss={val_loss:.4f} | "
-                f"lr={config['learning_rate']:.4f} | "
-                f"gamma={config['gamma']:.4f} | "
-                f"horizon={config['horizon']:4d} | "
-                f"hidden={config['hidden_size']:3d} | "
-                f"prior={config['prior_std']:.3f} | "
-                f"rho={config['rho_init']:.2f} | "
-                f"window={config['window_size']:3d} | "
-                f"post_std={agg.get('avg_posterior_std', 0.0):.4f}"
-                + (f" | CRPS={crps:.4f} cov1={cov1:.3f} cov2={cov2:.3f}" if crps is not None else "")
-            )
-
-            if fitness > self.best_fitness:
-                self.best_fitness = fitness
-                self.best_params = normalized_params.copy()
-                self.best_config = config.copy()
-                self.best_metrics = agg
-                self.best_entry = result_entry.copy()
-                self._write_best_checkpoint(result_entry)
-                self.logger.info(f"*** NEW BEST: fitness={fitness:.4f} ***")
-
-            del fold_metrics_list, fold_fitnesses
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            elif torch.backends.mps.is_available():
-                torch.mps.empty_cache()
-
-            return -fitness
-
-        except Exception as e:
-            self.logger.warning(
-                f"Eval {self.evaluation_count} failed: {str(e)[:100]}"
-            )
-            return CMA_FAILURE_PENALTY
+        """Evaluate one candidate through the same isolated worker path as CMA."""
+        _set_worker_preloaded_data(self.preloaded_data, self.n_folds)
+        eval_num = self.evaluation_count + 1
+        result = _eval_candidate_standalone(
+            self._build_payload(normalized_params, eval_num)
+        )
+        return self._record_result(eval_num, normalized_params, result)
 
     def _record_result(self, eval_num, x, result):
         """Record a candidate result from parallel evaluation."""

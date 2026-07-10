@@ -1,5 +1,6 @@
 import numpy as np
 import polars as pl
+import pytest
 import torch
 
 from scripts.cma_optimize import (
@@ -10,6 +11,7 @@ from src.training import get_default_config
 from src.inference import BNNInference
 from src.models import BNN
 from src.utils.general import compute_metrics
+from src.utils.general import beta_schedule
 
 
 def _bars(n=6000):
@@ -89,6 +91,27 @@ def test_paired_block_ci_is_deterministic():
     )
 
 
+def test_paired_block_ci_uses_fixed_sample_size_and_rejects_nonfinite():
+    result = _paired_block_ci(np.arange(5.0), block_size=100, reps=20, seed=2)
+    assert result["block_size"] == 5
+    with pytest.raises(ValueError, match="finite"):
+        _paired_block_ci([0.0, np.nan], block_size=1)
+
+
+def test_two_epoch_kl_warmup_reaches_configured_beta():
+    assert beta_schedule(
+        1, 2, 100, by="epoch", schedule_type="cosine",
+        warmup_ratio=1.0, max_beta=0.01,
+    ) == pytest.approx(0.005)
+    assert beta_schedule(
+        2, 2, 100, by="epoch", schedule_type="cosine",
+        warmup_ratio=1.0, max_beta=0.01,
+    ) == pytest.approx(0.01)
+    assert beta_schedule(
+        1, 10, 100, by="step", warmup_ratio=0.0, max_beta=0.01,
+    ) == pytest.approx(0.01)
+
+
 def test_checkpoint_inference_matches_pytorch_pfp(tmp_path):
     torch.manual_seed(11)
     model = BNN(
@@ -106,10 +129,103 @@ def test_checkpoint_inference_matches_pytorch_pfp(tmp_path):
         "config": config, "asset_stats": {},
         "model_state_dict": model.state_dict(),
     }, path)
-    loaded = BNNInference.from_checkpoint(path)
+    with pytest.warns(RuntimeWarning, match="clipping bounds"):
+        loaded = BNNInference.from_checkpoint(path)
     x = torch.randn(1, 4, 6)
     with torch.inference_mode():
         expected = model.predict_with_pfp(x)
         actual = loaded.model.predict_with_pfp(x)
     torch.testing.assert_close(actual["mean"], expected["mean"])
     torch.testing.assert_close(actual["total_std"], expected["total_std"])
+
+
+def test_checkpoint_restores_train_fitted_clipping_for_raw_inference(tmp_path):
+    from src.preprocessing import BitcoinPreprocessor
+
+    base = np.linspace(100.0, 101.0, 20)
+    train_ohlcv = np.column_stack([base, base + .1, base - .1, base, np.ones(20)])
+    preprocessor = BitcoinPreprocessor(horizon=2, target_mode="forward_return")
+    preprocessor.fit_normalization_stats(train_ohlcv, window_size=4)
+    clip_bounds = tuple(value.copy() for value in preprocessor._return_clip_bounds)
+    model = BNN(
+        window_size=4, bnn_sizes=[6, 3, 2], prior_std=.1,
+        likelihood="gaussian", num_features=6,
+    )
+    path = tmp_path / "checkpoint.pt"
+    torch.save({
+        "config": {
+            "window_size": 4, "hidden_size": 6, "prior_std": .1,
+            "likelihood": "gaussian", "num_features": 6, "horizon": 2,
+            "target_mode": "forward_return",
+        },
+        "asset_stats": {
+            "input_stats_robust": preprocessor.input_stats,
+            "return_clip_bounds": clip_bounds,
+        },
+        "model_state_dict": model.state_dict(),
+    }, path)
+    loaded = BNNInference.from_checkpoint(path)
+    for actual, expected in zip(loaded.preprocessor._return_clip_bounds, clip_bounds):
+        np.testing.assert_array_equal(actual, expected)
+
+    inference = train_ohlcv[-8:].copy()
+    inference[-1, :4] *= 1000.0
+    expected_x = preprocessor.preprocess_for_inference(
+        inference, 4, preprocessor.input_stats
+    )
+    actual_x = loaded.preprocessor.preprocess_for_inference(
+        inference, 4, preprocessor.input_stats
+    )
+    torch.testing.assert_close(actual_x, expected_x)
+
+
+def test_integrated_training_restores_weights_from_best_validation_epoch(
+    monkeypatch, tmp_path,
+):
+    import src.training.core as core
+    from torch.utils.data import TensorDataset
+
+    observed = []
+
+    def fake_batch_step(model, optimizer, *args, **kwargs):
+        with torch.no_grad():
+            next(model.parameters()).add_(1.0)
+        return torch.tensor(1.0)
+
+    def fake_evaluate(model, *args, **kwargs):
+        observed.append(next(model.parameters()).detach().clone())
+        first = len(observed) == 1
+        return {
+            "val_loss": 1.0 if first else 2.0,
+            "main_correlation": 0.1 if first else -0.1,
+            "directional_accuracy": 0.6 if first else 0.4,
+            "long_short_edge": 0.0,
+            "strategy_gross_return": 0.01 if first else -0.01,
+            "strategy_fee_return": 0.0,
+            "strategy_net_return": 0.01 if first else -0.01,
+            "strategy_turnover": 1.0,
+            "trade_coverage": 1.0,
+            "strategy_threshold": 0.0,
+            "active_directional_accuracy": 1.0 if first else 0.0,
+            "active_trade_count": 8,
+            "threshold_sweep": [],
+        }
+
+    monkeypatch.setattr(core, "_batch_train_step", fake_batch_step)
+    monkeypatch.setattr(core, "evaluate_model", fake_evaluate)
+    monkeypatch.chdir(tmp_path)
+    x = torch.randn(8, 2, 2)
+    y = torch.randn(8)
+    dataset = TensorDataset(x, y)
+    config = _config()
+    config.update({
+        "window_size": 2, "num_features": 2, "batch_size": 8,
+        "epochs": 2, "min_epochs": 2, "patience": 2,
+        "hidden_size": 4, "eb_enabled": False,
+    })
+    result = core.run_training(
+        config, device="cpu", preloaded_data=(dataset, dataset, {}),
+    )
+    assert len(observed) == 2
+    assert not torch.equal(observed[0], observed[1])
+    torch.testing.assert_close(next(result["model"].parameters()), observed[0])

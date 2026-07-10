@@ -22,7 +22,8 @@ python3.12 scripts/audit_btc_data.py \
   are independently established.
 - `reward` is constructed from future returns by `scripts/regenerate_btc_parquet.py`.
   It is explicitly prohibited as an input. Training constructs targets from OHLCV.
-- Raw bars pass positive-price, non-negative-volume, and OHLC-envelope checks.
+- Raw bars pass finite-OHLCV, positive-price, non-negative-volume,
+  zero-volume, and OHLC-envelope checks.
   Gaps exist and are not interpolated. Any candidate whose complete lookback and
   forecast horizon crosses a non-one-minute interval is now excluded.
 - Splits are made on unique timestamps before feature windows. Purge length is

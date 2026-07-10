@@ -41,18 +41,14 @@ def beta_schedule(
     smooth=False,
 ):
     warmup_threshold = (
-        int(total_steps_or_epochs * warmup_ratio)
+        max(1, int(total_steps_or_epochs * warmup_ratio))
         if by == "step"
         else max(1, int(total_steps_or_epochs * warmup_ratio))
     )
 
-    if step_or_epoch < warmup_threshold:
-        return min_beta
-
-    progress = (step_or_epoch - warmup_threshold) / max(
-        1, total_steps_or_epochs - warmup_threshold
-    )
-    progress = min(1.0, progress)
+    # ``warmup_ratio`` is the fraction over which beta rises from min to max,
+    # not a zero-beta delay followed by a second annealing phase.
+    progress = min(1.0, max(0.0, step_or_epoch / warmup_threshold))
 
     if smooth and schedule_type == "sigmoid":
         import math
