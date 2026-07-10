@@ -123,3 +123,38 @@ A fresh single-worker cProfile of the bounded 150,000-row reference run recorded
 3.765 seconds total and 1.310 seconds in 319 training steps. This confirms that
 candidate training, rather than Parquet input, is the remaining serial hotspot;
 process-level candidate scheduling is the accuracy-preserving parallel boundary.
+
+### Small-workload and intra-op scaling
+
+## Apple core and intra-op scaling
+
+The development machine has 16 physical/logical cores: 12 performance cores
+and four efficiency cores (`hw.perflevel0.logicalcpu=12`,
+`hw.perflevel1.logicalcpu=4`). More cores do not imply that one small BNN
+candidate should use all of them. A 150,000-row analytical PFP step benchmark
+with batch size 2,048 measured 5.34, 4.64, 4.08, 5.92, 8.12, and 6.86 ms at
+1, 2, 4, 8, 12, and 16 intra-op threads respectively. Four threads were 1.31x
+faster than one; 12 threads were 1.52x slower. The matrices are too small to
+amortize broad intra-op scheduling.
+
+Candidate-process scaling was measured end to end on 30,000 rows, 3
+generations, population 16, two folds, and three epochs. Wall times at 1, 2, 4,
+8, 12, and 16 workers were 6.49, 6.77, 7.85, 11.45, 11.39, and 11.98 seconds.
+All produced objective hash
+`291a7a2cee07ceaf8df18a00af5326f9e35a0ede7f3ab14ed3dd3b257b1077e6`.
+For this bounded job, macOS spawn and per-process imports dominate, so one
+worker is correct. Parallel workers benefit only longer candidate workloads
+where startup is amortized; the scheduler intentionally keeps one numerical
+thread per worker to avoid oversubscription and preserve cross-worker results.
+
+A cProfile run of 714 training steps attributed 1.823 seconds to backward,
+1.621 seconds to analytical PFP forward, and 0.734 seconds to the separate
+per-parameter finite-gradient scan. Gradient clipping already computes the
+global norm, so clipped training now requests PyTorch's non-finite check in
+that same operation instead of scanning every gradient twice. Unclipped
+training retains the parameter-naming diagnostic. The bounded CMA wall time
+fell from 6.49 to 6.16 seconds while retaining the exact objective hash.
+
+`scripts/benchmark_pfp.py` accepts `--cpu-threads`, `--batch-sizes`, and
+`--profile` so the topology conclusion can be reproduced without changing the
+training configuration.

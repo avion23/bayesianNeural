@@ -61,14 +61,12 @@ def _batch_train_step(
     if scaler is not None:
         scaler.scale(total_loss).backward()
         scaler.unscale_(optimizer)
-        _assert_finite_gradients(model)
-        _apply_grad_clipping(model, config)
+        _validate_and_clip_gradients(model, config)
         scaler.step(optimizer)
         scaler.update()
     else:
         total_loss.backward()
-        _assert_finite_gradients(model)
-        _apply_grad_clipping(model, config)
+        _validate_and_clip_gradients(model, config)
         optimizer.step()
 
     return total_loss.detach()
@@ -85,17 +83,29 @@ def _assert_finite_gradients(model):
         )
 
 
-def _apply_grad_clipping(model, config):
-    if config is None:
-        return
-    grad_clip = config.get("grad_clip", 0.0)
+def _validate_and_clip_gradients(model, config):
+    grad_clip = 0.0 if config is None else config.get("grad_clip", 0.0)
     if grad_clip > 0:
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-    rho_grad_clip = config.get("rho_grad_clip", 0.0)
+        try:
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), grad_clip, error_if_nonfinite=True
+            )
+        except RuntimeError as error:
+            raise FloatingPointError("Non-finite gradients") from error
+    else:
+        _assert_finite_gradients(model)
+    rho_grad_clip = 0.0 if config is None else config.get("rho_grad_clip", 0.0)
     if rho_grad_clip > 0:
         rho_params = [p for n, p in model.named_parameters() if "rho" in n]
         if rho_params:
-            torch.nn.utils.clip_grad_norm_(rho_params, rho_grad_clip)
+            try:
+                torch.nn.utils.clip_grad_norm_(
+                    rho_params, rho_grad_clip, error_if_nonfinite=True
+                )
+            except RuntimeError as error:
+                raise FloatingPointError(
+                    "Non-finite gradients in rho parameters"
+                ) from error
 
 
 

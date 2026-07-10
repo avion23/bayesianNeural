@@ -287,6 +287,23 @@ def test_batch_step_names_nonfinite_gradient_parameter():
         handle.remove()
 
 
+def test_batch_step_rejects_nonfinite_gradient_during_fused_clipping():
+    model = BNN(window_size=2, bnn_sizes=[4, 2], num_features=2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+    parameter = model.bnn_layers[0].weight_mu
+    handle = parameter.register_hook(lambda gradient: gradient * float("nan"))
+    try:
+        with np.testing.assert_raises_regex(
+            FloatingPointError, "Non-finite gradients"
+        ):
+            _batch_train_step(
+                model, optimizer, torch.randn(3, 2, 2), torch.randn(3),
+                dataset_size=3, beta=0.25, config={"grad_clip": 1.0},
+            )
+    finally:
+        handle.remove()
+
+
 def test_training_forward_skips_unused_student_t_cdf(monkeypatch):
     model = BNN(window_size=2, bnn_sizes=[4, 2], num_features=2)
 

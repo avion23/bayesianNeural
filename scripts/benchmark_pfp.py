@@ -1,7 +1,9 @@
 #!/usr/bin/env python3.12
 """Wall-clock benchmark for one analytical PFP training step."""
 import argparse
+import cProfile
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -51,15 +53,35 @@ def main():
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--rows", type=int, default=20_000)
     parser.add_argument("--output")
+    parser.add_argument(
+        "--cpu-threads", default="1,2,4,8,12,16",
+        help="Comma-separated intra-op thread counts to benchmark",
+    )
+    parser.add_argument(
+        "--batch-sizes", default="128,512,2048",
+        help="Comma-separated batch sizes to benchmark",
+    )
+    parser.add_argument(
+        "--profile", help="Write cProfile data for the full benchmark",
+    )
     args = parser.parse_args()
+    cpu_threads = tuple(int(value) for value in args.cpu_threads.split(","))
+    batch_sizes = tuple(int(value) for value in args.batch_sizes.split(","))
+    if not cpu_threads or min(cpu_threads) < 1:
+        parser.error("--cpu-threads values must be positive")
+    if not batch_sizes or min(batch_sizes) < 1:
+        parser.error("--batch-sizes values must be positive")
+    profiler = cProfile.Profile() if args.profile else None
+    if profiler is not None:
+        profiler.enable()
     results = []
     devices = ["cpu"]
     if torch.backends.mps.is_available():
         devices.append("mps")
     for device_name in devices:
-        threads_values = (1, 4) if device_name == "cpu" else (1,)
+        threads_values = cpu_threads if device_name == "cpu" else (1,)
         for threads in threads_values:
-            for batch_size in (128, 512, 2048):
+            for batch_size in batch_sizes:
                 result = benchmark(
                     torch.device(device_name), batch_size, threads,
                     args.steps, args.rows,
@@ -72,9 +94,14 @@ def main():
                 results.append(result)
     payload = {
         "torch_version": torch.__version__,
+        "cpu_count": os.cpu_count(),
         "analytical_single_pass": True,
         "results": results,
     }
+    if profiler is not None:
+        profiler.disable()
+        profiler.dump_stats(args.profile)
+        payload["profile"] = args.profile
     rendered = json.dumps(payload, indent=2)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as handle:
