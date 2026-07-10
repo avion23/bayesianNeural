@@ -9,9 +9,9 @@ import os
 
 # Prevent cma/BLAS from corrupting PyTorch's BLAS state on macOS ARM.
 # Must be set before any BLAS-linked library is imported.
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["OMP_NUM_THREADS"] = "1"
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "True")
 
 import sys
@@ -24,6 +24,7 @@ import hashlib
 import cProfile
 import io
 import pstats
+import weakref
 from collections import OrderedDict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -69,7 +70,8 @@ COVERAGE_PENALTY_2SIGMA = 0.25
 _WORKER_PRELOADED_DATA = None
 _WORKER_N_FOLDS = None
 _WORKER_FOLD_CACHE = OrderedDict()
-FOLD_CACHE_SIZE = 2
+_THREADPOOL_LIMITER = None
+FOLD_CACHE_SIZE = 1
 
 
 def _set_worker_preloaded_data(data, n_folds, reset_cache=False):
@@ -86,6 +88,7 @@ def _get_worker_preloaded_data():
 
 def _configure_worker_threads():
     """Use one numerical thread per candidate process to avoid oversubscription."""
+    global _THREADPOOL_LIMITER
     for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[variable] = "1"
     torch.set_num_threads(1)
@@ -94,6 +97,12 @@ def _configure_worker_threads():
     except RuntimeError:
         # PyTorch only permits setting inter-op threads before parallel work.
         pass
+    try:
+        from threadpoolctl import threadpool_limits
+        _THREADPOOL_LIMITER = threadpool_limits(limits=1)
+    except ImportError:
+        # Environment variables still constrain libraries loaded by workers.
+        _THREADPOOL_LIMITER = None
 
 
 def _worker_init(preloaded_data, n_folds):
@@ -401,8 +410,33 @@ def clear_fold_cache():
     _WORKER_FOLD_CACHE = OrderedDict()
 
 
-def _cache_folds(key, folds):
-    _WORKER_FOLD_CACHE[key] = folds
+def _cached_folds(key, preloaded_data):
+    entry = _WORKER_FOLD_CACHE.get(key)
+    if entry is None:
+        return None
+    references, folds = entry
+    current = tuple(preloaded_data.items())
+    if len(references) != len(current) or any(
+        cached_name != name or reference() is not frame
+        for (cached_name, reference), (name, frame) in zip(references, current)
+    ):
+        _WORKER_FOLD_CACHE.pop(key, None)
+        return None
+    _WORKER_FOLD_CACHE.move_to_end(key)
+    return folds
+
+
+def _cache_folds(key, preloaded_data, folds):
+    def identity_reference(frame):
+        try:
+            return weakref.ref(frame)
+        except TypeError:
+            return lambda: frame
+
+    references = tuple(
+        (name, identity_reference(frame)) for name, frame in preloaded_data.items()
+    )
+    _WORKER_FOLD_CACHE[key] = (references, folds)
     _WORKER_FOLD_CACHE.move_to_end(key)
     while len(_WORKER_FOLD_CACHE) > FOLD_CACHE_SIZE:
         _WORKER_FOLD_CACHE.popitem(last=False)
@@ -413,9 +447,10 @@ def _build_wf_folds_standalone(config, preloaded_data, n_folds, *, use_cache=Tru
     """Build walk-forward CV folds from preloaded data."""
     global _WORKER_FOLD_CACHE
     cache_key = _fold_cache_key(config, preloaded_data, n_folds)
-    if use_cache and cache_key in _WORKER_FOLD_CACHE:
-        _WORKER_FOLD_CACHE.move_to_end(cache_key)
-        return _WORKER_FOLD_CACHE[cache_key]
+    if use_cache:
+        cached = _cached_folds(cache_key, preloaded_data)
+        if cached is not None:
+            return cached
     gap = config["horizon"] + config["window_size"] + 100
     min_len = min(len(df) for df in preloaded_data.values())
 
@@ -436,22 +471,21 @@ def _build_wf_folds_standalone(config, preloaded_data, n_folds, *, use_cache=Tru
             folds.append(fold)
 
     if use_cache:
-        _cache_folds(cache_key, folds)
+        _cache_folds(cache_key, preloaded_data, folds)
     return folds
 
 
 def _get_or_build_worker_folds(config, preloaded_data, n_folds):
     """Reuse immutable prepared folds for candidates with identical data shape."""
     key = _fold_cache_key(config, preloaded_data, n_folds)
-    cached = _WORKER_FOLD_CACHE.get(key)
+    cached = _cached_folds(key, preloaded_data)
     if cached is not None:
-        _WORKER_FOLD_CACHE.move_to_end(key)
         return cached, True
     folds = _build_wf_folds_standalone(config, preloaded_data, n_folds)
     # A monkeypatched or alternative builder may not populate the shared cache.
     # Centralize LRU policy here rather than duplicating its implementation.
-    if _WORKER_FOLD_CACHE.get(key) is not folds:
-        _cache_folds(key, folds)
+    if _cached_folds(key, preloaded_data) is not folds:
+        _cache_folds(key, preloaded_data, folds)
     return folds, False
 
 
@@ -1145,11 +1179,11 @@ class CMAOptimizer:
         self._serialization_seconds = 0.0
 
         if device == "auto":
-            if torch.backends.mps.is_available():
-                self.device = torch.device("mps")
-            elif torch.cuda.is_available():
+            if torch.cuda.is_available():
                 self.device = torch.device("cuda")
             else:
+                # The bounded benchmark is consistently faster on Apple CPU
+                # than MPS; keep MPS available as an explicit request.
                 self.device = torch.device("cpu")
         else:
             self.device = torch.device(device)
@@ -1613,11 +1647,12 @@ class CMAOptimizer:
             self._shutdown_executor()
             self.n_workers = 1
             _set_worker_preloaded_data(self.preloaded_data, self.n_folds)
-            for index, result in enumerate(results):
-                if result is None:
-                    results[index] = self._candidate_result(
-                        solutions[index], base_eval + index + 1
-                    )
+            with _preserve_parent_rng_state():
+                for index, result in enumerate(results):
+                    if result is None:
+                        results[index] = self._candidate_result(
+                            solutions[index], base_eval + index + 1
+                        )
 
         fitnesses = []
         for i, (sol, res) in enumerate(zip(solutions, results)):

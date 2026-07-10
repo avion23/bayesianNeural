@@ -13,11 +13,12 @@ def read_parquet_market_data(
     path, *, tail_rows: int | None = None,
     exchange: str | None = None, symbol: str | None = None,
 ) -> pl.DataFrame:
-    """Read canonical market data, pushing an optional tail into the scan.
+    """Read canonical market data with a validated bounded tail.
 
     Eagerly reading the complete Parquet before taking a bounded CMA subset
-    needlessly materializes every row. Polars can prune leading row groups when
-    the tail is part of the lazy plan.
+    needlessly materializes every OHLCV row. Identity columns are scanned first
+    to prove the filtered plan contains one market; the tail is then applied
+    before OHLCV materialization.
     """
     path = str(path)
     if not path.lower().endswith(".parquet"):
@@ -32,6 +33,16 @@ def read_parquet_market_data(
                 raise ValueError(f"{column} filter requested but column is absent")
             scan = scan.filter(pl.col(column) == value)
     if tail_rows is not None:
+        market_columns = [column for column in MARKET_COLUMNS if column in schema]
+        if market_columns:
+            counts = scan.select(
+                *(pl.col(column).n_unique().alias(column) for column in market_columns)
+            ).collect(engine="streaming").row(0)
+            if any(count != 1 for count in counts):
+                raise ValueError(
+                    "Bounded tail selection requires one market stream; "
+                    "filter exchange/symbol before applying tail_rows"
+                )
         scan = scan.tail(tail_rows)
     return scan.collect()
 

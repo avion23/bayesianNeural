@@ -8,481 +8,481 @@
       "stages": {
         "ingestion_before_eager_full_then_tail": {
           "label": "ingestion_before_eager_full_then_tail",
-          "wall_seconds": 0.025926832982804626,
-          "rss_before_bytes": 290209792,
-          "rss_after_bytes": 721518592,
-          "rss_delta_bytes": 431308800,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.024229959002695978,
+          "rss_before_bytes": 290308096,
+          "rss_after_bytes": 721780736,
+          "rss_delta_bytes": 431472640,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:106(<lambda>)",
               "calls": 1,
-              "self_seconds": 0.000117583,
-              "cumulative_seconds": 0.025876833000000002
+              "self_seconds": 0.00011200000000000001,
+              "cumulative_seconds": 0.024155667000000002
             },
             {
               "function": "deprecation.py:123(wrapper)",
               "calls": 4,
-              "self_seconds": 2.9874000000000002e-05,
-              "cumulative_seconds": 0.025737458
+              "self_seconds": 3.0832e-05,
+              "cumulative_seconds": 0.024019375000000003
             },
             {
               "function": "functions.py:53(read_parquet)",
               "calls": 1,
-              "self_seconds": 1.375e-05,
-              "cumulative_seconds": 0.025713417000000002
+              "self_seconds": 1.9375e-05,
+              "cumulative_seconds": 0.023993459
             },
             {
               "function": "deprecation.py:84(wrapper)",
               "calls": 1,
-              "self_seconds": 3.6670000000000002e-06,
-              "cumulative_seconds": 0.025424167
+              "self_seconds": 4.3750000000000005e-06,
+              "cumulative_seconds": 0.023753042000000002
             },
             {
               "function": "opt_flags.py:328(wrapper)",
               "calls": 1,
-              "self_seconds": 1.4791000000000001e-05,
-              "cumulative_seconds": 0.025420500000000002
+              "self_seconds": 1.1458000000000001e-05,
+              "cumulative_seconds": 0.023748667
             },
             {
               "function": "frame.py:2404(collect)",
               "calls": 1,
-              "self_seconds": 1.1499000000000001e-05,
-              "cumulative_seconds": 0.025396709
+              "self_seconds": 1.3711000000000001e-05,
+              "cumulative_seconds": 0.023731834
             },
             {
               "function": "~:0(<method 'collect' of 'builtins.PyLazyFrame' objects>)",
               "calls": 1,
-              "self_seconds": 0.025352625,
-              "cumulative_seconds": 0.025352625
+              "self_seconds": 0.023682083000000003,
+              "cumulative_seconds": 0.023682083000000003
             },
             {
               "function": "functions.py:465(scan_parquet)",
               "calls": 1,
-              "self_seconds": 2.7082000000000003e-05,
-              "cumulative_seconds": 0.00026925
+              "self_seconds": 1.6417000000000002e-05,
+              "cumulative_seconds": 0.000215667
             },
             {
               "function": "_utils.py:324(get_sources)",
               "calls": 1,
-              "self_seconds": 1.025e-05,
-              "cumulative_seconds": 9.3292e-05
+              "self_seconds": 7.124000000000001e-06,
+              "cumulative_seconds": 7.445800000000001e-05
             },
             {
               "function": "_builder.py:345(_init_credential_provider_builder)",
               "calls": 1,
-              "self_seconds": 7.875e-06,
-              "cumulative_seconds": 7.075e-05
+              "self_seconds": 6.751e-06,
+              "cumulative_seconds": 5.6459e-05
             },
             {
               "function": "~:0(<built-in method new_from_parquet>)",
               "calls": 1,
-              "self_seconds": 5.475e-05,
-              "cumulative_seconds": 5.9708000000000005e-05
+              "self_seconds": 5.225e-05,
+              "cumulative_seconds": 5.5666000000000005e-05
             },
             {
-              "function": "_builder.py:354(f)",
+              "function": "various.py:253(normalize_filepath)",
               "calls": 1,
-              "self_seconds": 7.292000000000001e-06,
-              "cumulative_seconds": 5.6209000000000003e-05
+              "self_seconds": 4.959e-06,
+              "cumulative_seconds": 5.2542000000000006e-05
             }
           ]
         },
         "ingestion_after_lazy_tail_pushdown": {
           "label": "ingestion_after_lazy_tail_pushdown",
-          "wall_seconds": 0.002000250038690865,
-          "rss_before_bytes": 721600512,
-          "rss_after_bytes": 721862656,
-          "rss_delta_bytes": 262144,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.013610624999273568,
+          "rss_before_bytes": 721846272,
+          "rss_after_bytes": 740884480,
+          "rss_delta_bytes": 19038208,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:111(<lambda>)",
               "calls": 1,
-              "self_seconds": 1.0833000000000001e-05,
-              "cumulative_seconds": 0.0019542080000000002
+              "self_seconds": 1.4208e-05,
+              "cumulative_seconds": 0.013547708
             },
             {
               "function": "market_data.py:12(read_parquet_market_data)",
               "calls": 1,
-              "self_seconds": 2.7289000000000002e-05,
-              "cumulative_seconds": 0.0019433750000000002
+              "self_seconds": 4.4208e-05,
+              "cumulative_seconds": 0.0135335
             },
             {
               "function": "deprecation.py:84(wrapper)",
-              "calls": 1,
-              "self_seconds": 1.2080000000000001e-06,
-              "cumulative_seconds": 0.0015294170000000001
+              "calls": 2,
+              "self_seconds": 3.0830000000000004e-06,
+              "cumulative_seconds": 0.01300775
             },
             {
               "function": "opt_flags.py:328(wrapper)",
-              "calls": 1,
-              "self_seconds": 5.043000000000001e-06,
-              "cumulative_seconds": 0.001528209
+              "calls": 2,
+              "self_seconds": 1.1040000000000001e-05,
+              "cumulative_seconds": 0.013004667000000001
             },
             {
               "function": "frame.py:2404(collect)",
-              "calls": 1,
-              "self_seconds": 1.3541000000000001e-05,
-              "cumulative_seconds": 0.0015200830000000002
+              "calls": 2,
+              "self_seconds": 1.1334e-05,
+              "cumulative_seconds": 0.012988042
             },
             {
               "function": "~:0(<method 'collect' of 'builtins.PyLazyFrame' objects>)",
-              "calls": 1,
-              "self_seconds": 0.0014933330000000001,
-              "cumulative_seconds": 0.0014933330000000001
+              "calls": 2,
+              "self_seconds": 0.012950834000000001,
+              "cumulative_seconds": 0.012950834000000001
             },
             {
               "function": "frame.py:2765(collect_schema)",
               "calls": 1,
-              "self_seconds": 8.042e-06,
-              "cumulative_seconds": 0.00025833400000000004
+              "self_seconds": 6.875e-06,
+              "cumulative_seconds": 0.0002685
             },
             {
               "function": "~:0(<method 'collect_schema' of 'builtins.PyLazyFrame' objects>)",
               "calls": 1,
-              "self_seconds": 0.000227667,
-              "cumulative_seconds": 0.000229167
+              "self_seconds": 0.00024425,
+              "cumulative_seconds": 0.000245584
             },
             {
               "function": "deprecation.py:123(wrapper)",
               "calls": 2,
-              "self_seconds": 6.001000000000001e-06,
-              "cumulative_seconds": 0.000123959
+              "self_seconds": 5.125e-06,
+              "cumulative_seconds": 0.000121083
             },
             {
               "function": "functions.py:465(scan_parquet)",
               "calls": 1,
-              "self_seconds": 1.4751000000000002e-05,
-              "cumulative_seconds": 0.00011766700000000001
+              "self_seconds": 1.1459e-05,
+              "cumulative_seconds": 0.000115625
             },
             {
-              "function": "_utils.py:324(get_sources)",
-              "calls": 1,
-              "self_seconds": 1.8417e-05,
-              "cumulative_seconds": 3.6208e-05
+              "function": "market_data.py:38(<genexpr>)",
+              "calls": 4,
+              "self_seconds": 8.125000000000001e-06,
+              "cumulative_seconds": 4.8750000000000006e-05
             },
             {
-              "function": "_builder.py:345(_init_credential_provider_builder)",
+              "function": "~:0(<built-in method new_from_parquet>)",
               "calls": 1,
-              "self_seconds": 3.6680000000000003e-06,
-              "cumulative_seconds": 3.1542000000000004e-05
+              "self_seconds": 3.9167e-05,
+              "cumulative_seconds": 3.9167e-05
             }
           ]
         },
         "canonicalization": {
           "label": "canonicalization",
-          "wall_seconds": 0.004314417019486427,
-          "rss_before_bytes": 721862656,
-          "rss_after_bytes": 735477760,
-          "rss_delta_bytes": 13615104,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.003880834032315761,
+          "rss_before_bytes": 740900864,
+          "rss_after_bytes": 751697920,
+          "rss_delta_bytes": 10797056,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:115(<lambda>)",
               "calls": 1,
-              "self_seconds": 8.333000000000001e-06,
-              "cumulative_seconds": 0.004265208
+              "self_seconds": 7.583e-06,
+              "cumulative_seconds": 0.003833458
             },
             {
-              "function": "market_data.py:46(canonicalize_market_data)",
+              "function": "market_data.py:56(canonicalize_market_data)",
               "calls": 1,
-              "self_seconds": 9.2961e-05,
-              "cumulative_seconds": 0.004256875
+              "self_seconds": 7.3167e-05,
+              "cumulative_seconds": 0.0038258750000000003
             },
             {
               "function": "deprecation.py:84(wrapper)",
               "calls": 6,
-              "self_seconds": 7.415e-06,
-              "cumulative_seconds": 0.003208584
+              "self_seconds": 6.667000000000001e-06,
+              "cumulative_seconds": 0.0029395420000000003
             },
             {
               "function": "opt_flags.py:328(wrapper)",
               "calls": 6,
-              "self_seconds": 1.9129000000000003e-05,
-              "cumulative_seconds": 0.0032011690000000002
+              "self_seconds": 1.7123000000000002e-05,
+              "cumulative_seconds": 0.002932875
             },
             {
               "function": "frame.py:2404(collect)",
               "calls": 6,
-              "self_seconds": 1.8422e-05,
-              "cumulative_seconds": 0.003173541
+              "self_seconds": 1.5457e-05,
+              "cumulative_seconds": 0.0029074580000000004
             },
             {
               "function": "~:0(<method 'collect' of 'builtins.PyLazyFrame' objects>)",
               "calls": 6,
-              "self_seconds": 0.0031306650000000004,
-              "cumulative_seconds": 0.0031306650000000004
+              "self_seconds": 0.0028654170000000003,
+              "cumulative_seconds": 0.0028654170000000003
             },
             {
               "function": "frame.py:10385(select)",
               "calls": 3,
-              "self_seconds": 8.376e-06,
-              "cumulative_seconds": 0.0020812910000000003
+              "self_seconds": 7.707000000000001e-06,
+              "cumulative_seconds": 0.0019187910000000002
             },
             {
               "function": "frame.py:5357(filter)",
               "calls": 2,
-              "self_seconds": 2.0249000000000002e-05,
-              "cumulative_seconds": 0.0010715
+              "self_seconds": 1.5919e-05,
+              "cumulative_seconds": 0.000947501
             },
             {
               "function": "frame.py:6041(sort)",
               "calls": 1,
-              "self_seconds": 1.6375e-05,
-              "cumulative_seconds": 0.0005782080000000001
-            },
-            {
-              "function": "frame.py:4895(filter)",
-              "calls": 2,
-              "self_seconds": 6.459e-06,
-              "cumulative_seconds": 0.000367167
+              "self_seconds": 1.6833e-05,
+              "cumulative_seconds": 0.000497791
             },
             {
               "function": "~:0(<built-in method builtins.isinstance>)",
               "calls": 207,
-              "self_seconds": 2.4752000000000003e-05,
-              "cumulative_seconds": 0.00036533400000000004
+              "self_seconds": 2.629e-05,
+              "cumulative_seconds": 0.000294291
+            },
+            {
+              "function": "frame.py:4895(filter)",
+              "calls": 2,
+              "self_seconds": 7.04e-06,
+              "cumulative_seconds": 0.000287374
             },
             {
               "function": "frame.py:4810(_filter)",
               "calls": 2,
-              "self_seconds": 2.0792e-05,
-              "cumulative_seconds": 0.000360416
+              "self_seconds": 1.6039e-05,
+              "cumulative_seconds": 0.000280041
             }
           ]
         },
         "preprocessing_before_two_pass": {
           "label": "preprocessing_before_two_pass",
-          "wall_seconds": 0.005938332993537188,
-          "rss_before_bytes": 735592448,
-          "rss_after_bytes": 737968128,
-          "rss_delta_bytes": 2375680,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.005122874979861081,
+          "rss_before_bytes": 751796224,
+          "rss_after_bytes": 753451008,
+          "rss_delta_bytes": 1654784,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:124(before_preprocessing)",
               "calls": 1,
-              "self_seconds": 5.1833e-05,
-              "cumulative_seconds": 0.005869875
+              "self_seconds": 2.2332000000000002e-05,
+              "cumulative_seconds": 0.005081208
             },
             {
               "function": "preprocessing.py:499(fit_normalization_stats)",
               "calls": 1,
-              "self_seconds": 4.4207000000000006e-05,
-              "cumulative_seconds": 0.004793875
+              "self_seconds": 2.425e-05,
+              "cumulative_seconds": 0.0043772920000000005
             },
             {
               "function": "_function_base_impl.py:3827(_ureduce)",
               "calls": 8,
-              "self_seconds": 2.3999000000000002e-05,
-              "cumulative_seconds": 0.002911167
+              "self_seconds": 2.0625e-05,
+              "cumulative_seconds": 0.0029058760000000004
             },
             {
               "function": "~:0(<method 'partition' of 'numpy.ndarray' objects>)",
               "calls": 8,
-              "self_seconds": 0.002480293,
-              "cumulative_seconds": 0.002480293
+              "self_seconds": 0.002512334,
+              "cumulative_seconds": 0.002512334
             },
             {
               "function": "preprocessing.py:198(compute_log_returns_ohlcv)",
               "calls": 2,
-              "self_seconds": 0.000536959,
-              "cumulative_seconds": 0.002250333
+              "self_seconds": 0.00045966400000000004,
+              "cumulative_seconds": 0.0020252910000000002
             },
             {
               "function": "preprocessing.py:521(_fit_stats_from_returns)",
               "calls": 1,
-              "self_seconds": 1.7376e-05,
-              "cumulative_seconds": 0.001821459
+              "self_seconds": 2.1208e-05,
+              "cumulative_seconds": 0.001856042
             },
             {
               "function": "_function_base_impl.py:3914(median)",
               "calls": 3,
-              "self_seconds": 5.458e-06,
-              "cumulative_seconds": 0.0015275
+              "self_seconds": 4.583e-06,
+              "cumulative_seconds": 0.001507042
             },
             {
               "function": "_function_base_impl.py:4003(_median)",
               "calls": 3,
-              "self_seconds": 2.4959000000000003e-05,
-              "cumulative_seconds": 0.001495208
+              "self_seconds": 2.4750000000000002e-05,
+              "cumulative_seconds": 0.0014813760000000002
             },
             {
               "function": "_function_base_impl.py:4064(percentile)",
               "calls": 5,
-              "self_seconds": 1.6083000000000002e-05,
-              "cumulative_seconds": 0.0014208340000000002
+              "self_seconds": 1.5624e-05,
+              "cumulative_seconds": 0.001434292
             },
             {
               "function": "_function_base_impl.py:4512(_quantile_unchecked)",
               "calls": 5,
               "self_seconds": 3.6670000000000002e-06,
-              "cumulative_seconds": 0.0013927920000000001
+              "cumulative_seconds": 0.001407084
             },
             {
               "function": "_function_base_impl.py:4651(_quantile_ureduce_func)",
               "calls": 5,
-              "self_seconds": 1.0542e-05,
-              "cumulative_seconds": 0.001375043
+              "self_seconds": 1.0084e-05,
+              "cumulative_seconds": 0.001389583
             },
             {
-              "function": "fromnumeric.py:732(partition)",
-              "calls": 3,
-              "self_seconds": 2.5410000000000003e-06,
-              "cumulative_seconds": 0.001360791
+              "function": "_function_base_impl.py:4726(_quantile)",
+              "calls": 5,
+              "self_seconds": 5.1463000000000005e-05,
+              "cumulative_seconds": 0.001365083
             }
           ]
         },
         "preprocessing_after_fused": {
           "label": "preprocessing_after_fused",
-          "wall_seconds": 0.005024374986533076,
-          "rss_before_bytes": 738082816,
-          "rss_after_bytes": 738131968,
-          "rss_delta_bytes": 49152,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.004080915998201817,
+          "rss_before_bytes": 753549312,
+          "rss_after_bytes": 754122752,
+          "rss_delta_bytes": 573440,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:135(<lambda>)",
               "calls": 1,
-              "self_seconds": 2.275e-05,
-              "cumulative_seconds": 0.004965875000000001
+              "self_seconds": 7.0420000000000005e-06,
+              "cumulative_seconds": 0.004015917
             },
             {
               "function": "preprocessing.py:546(fit_preprocess_for_training)",
               "calls": 1,
-              "self_seconds": 4.3999000000000003e-05,
-              "cumulative_seconds": 0.0049431250000000005
+              "self_seconds": 2.2250000000000002e-05,
+              "cumulative_seconds": 0.004008875
             },
             {
               "function": "_function_base_impl.py:3827(_ureduce)",
               "calls": 8,
-              "self_seconds": 3.6205e-05,
-              "cumulative_seconds": 0.003315957
+              "self_seconds": 1.5583e-05,
+              "cumulative_seconds": 0.002767835
             },
             {
               "function": "~:0(<method 'partition' of 'numpy.ndarray' objects>)",
               "calls": 8,
-              "self_seconds": 0.002859125,
-              "cumulative_seconds": 0.002859125
+              "self_seconds": 0.002442168,
+              "cumulative_seconds": 0.002442168
             },
             {
               "function": "preprocessing.py:521(_fit_stats_from_returns)",
               "calls": 1,
-              "self_seconds": 2.1334000000000003e-05,
-              "cumulative_seconds": 0.0021494170000000003
+              "self_seconds": 9.209000000000001e-06,
+              "cumulative_seconds": 0.00177
             },
             {
               "function": "preprocessing.py:198(compute_log_returns_ohlcv)",
               "calls": 1,
-              "self_seconds": 0.00036254200000000004,
-              "cumulative_seconds": 0.001980583
+              "self_seconds": 0.000273919,
+              "cumulative_seconds": 0.0016170420000000002
             },
             {
               "function": "_function_base_impl.py:3914(median)",
               "calls": 3,
-              "self_seconds": 4.293e-06,
-              "cumulative_seconds": 0.0016906680000000002
-            },
-            {
-              "function": "_function_base_impl.py:4064(percentile)",
-              "calls": 5,
-              "self_seconds": 1.4542e-05,
-              "cumulative_seconds": 0.001665542
+              "self_seconds": 2.832e-06,
+              "cumulative_seconds": 0.001423833
             },
             {
               "function": "_function_base_impl.py:4003(_median)",
               "calls": 3,
-              "self_seconds": 2.5165e-05,
-              "cumulative_seconds": 0.0016553750000000002
+              "self_seconds": 1.5794e-05,
+              "cumulative_seconds": 0.0014012920000000002
+            },
+            {
+              "function": "_function_base_impl.py:4064(percentile)",
+              "calls": 5,
+              "self_seconds": 1.0167000000000001e-05,
+              "cumulative_seconds": 0.001371501
             },
             {
               "function": "_function_base_impl.py:4512(_quantile_unchecked)",
               "calls": 5,
-              "self_seconds": 4.294e-06,
-              "cumulative_seconds": 0.001633876
+              "self_seconds": 3.2070000000000004e-06,
+              "cumulative_seconds": 0.0013500410000000002
             },
             {
               "function": "_function_base_impl.py:4651(_quantile_ureduce_func)",
               "calls": 5,
-              "self_seconds": 7.372000000000001e-06,
-              "cumulative_seconds": 0.0016016250000000002
+              "self_seconds": 5.334e-06,
+              "cumulative_seconds": 0.0013349590000000001
             },
             {
-              "function": "_function_base_impl.py:4726(_quantile)",
-              "calls": 5,
-              "self_seconds": 5.8833000000000004e-05,
-              "cumulative_seconds": 0.001576294
+              "function": "fromnumeric.py:732(partition)",
+              "calls": 3,
+              "self_seconds": 1.7080000000000002e-06,
+              "cumulative_seconds": 0.001327667
             }
           ]
         },
         "gap_mask_before_convolution": {
           "label": "gap_mask_before_convolution",
-          "wall_seconds": 0.0006755000213161111,
-          "rss_before_bytes": 738279424,
-          "rss_after_bytes": 738279424,
+          "wall_seconds": 0.0005898340023122728,
+          "rss_before_bytes": 754270208,
+          "rss_after_bytes": 754270208,
           "rss_delta_bytes": 0,
-          "process_peak_rss_bytes": 804864000,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:146(<lambda>)",
               "calls": 1,
-              "self_seconds": 4.2334000000000005e-05,
-              "cumulative_seconds": 0.00062725
+              "self_seconds": 2.3918e-05,
+              "cumulative_seconds": 0.000525917
             },
             {
               "function": "numeric.py:800(convolve)",
               "calls": 1,
-              "self_seconds": 1.2457000000000001e-05,
-              "cumulative_seconds": 0.0005461670000000001
+              "self_seconds": 8.834e-06,
+              "cumulative_seconds": 0.000474333
             },
             {
               "function": "~:0(<built-in method numpy._core._multiarray_umath.correlate>)",
               "calls": 1,
-              "self_seconds": 0.0005322920000000001,
-              "cumulative_seconds": 0.0005322920000000001
+              "self_seconds": 0.00046458400000000004,
+              "cumulative_seconds": 0.00046458400000000004
             },
             {
               "function": "numeric.py:170(ones)",
               "calls": 1,
-              "self_seconds": 1.8667000000000003e-05,
-              "cumulative_seconds": 2.1375e-05
-            },
-            {
-              "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
-              "calls": 1,
-              "self_seconds": 1.7291e-05,
-              "cumulative_seconds": 1.7291e-05
+              "self_seconds": 1.3249000000000001e-05,
+              "cumulative_seconds": 1.6583e-05
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.2e-05,
-              "cumulative_seconds": 1.2e-05
+              "self_seconds": 1.1583e-05,
+              "cumulative_seconds": 1.1583e-05
+            },
+            {
+              "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
+              "calls": 1,
+              "self_seconds": 1.1000000000000001e-05,
+              "cumulative_seconds": 1.1000000000000001e-05
             },
             {
               "function": "~:0(<built-in method numpy.empty>)",
               "calls": 1,
-              "self_seconds": 2.583e-06,
-              "cumulative_seconds": 2.583e-06
+              "self_seconds": 3.1670000000000003e-06,
+              "cumulative_seconds": 3.1670000000000003e-06
             },
             {
               "function": "~:0(<built-in method numpy.array>)",
               "calls": 2,
-              "self_seconds": 8.750000000000001e-07,
-              "cumulative_seconds": 8.750000000000001e-07
+              "self_seconds": 5.420000000000001e-07,
+              "cumulative_seconds": 5.420000000000001e-07
             },
             {
               "function": "~:0(<built-in method builtins.len>)",
               "calls": 4,
-              "self_seconds": 5.43e-07,
-              "cumulative_seconds": 5.43e-07
+              "self_seconds": 3.73e-07,
+              "cumulative_seconds": 3.73e-07
             },
             {
               "function": "multiarray.py:1088(copyto)",
               "calls": 1,
-              "self_seconds": 1.2500000000000002e-07,
-              "cumulative_seconds": 1.2500000000000002e-07
+              "self_seconds": 1.67e-07,
+              "cumulative_seconds": 1.67e-07
             },
             {
               "function": "numeric.py:796(_convolve_dispatcher)",
@@ -494,479 +494,479 @@
         },
         "gap_mask_after_prefix_sum": {
           "label": "gap_mask_after_prefix_sum",
-          "wall_seconds": 0.0004599579842761159,
-          "rss_before_bytes": 738279424,
-          "rss_after_bytes": 738279424,
+          "wall_seconds": 0.0002724159858189523,
+          "rss_before_bytes": 754270208,
+          "rss_after_bytes": 754270208,
           "rss_delta_bytes": 0,
-          "process_peak_rss_bytes": 804864000,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:150(<lambda>)",
               "calls": 1,
-              "self_seconds": 6.543000000000001e-06,
-              "cumulative_seconds": 0.000369209
+              "self_seconds": 4.167e-06,
+              "cumulative_seconds": 0.000237917
             },
             {
-              "function": "market_data.py:142(contiguous_target_mask)",
+              "function": "market_data.py:152(contiguous_target_mask)",
               "calls": 1,
-              "self_seconds": 7.3959e-05,
-              "cumulative_seconds": 0.00036266600000000004
+              "self_seconds": 4.3085000000000005e-05,
+              "cumulative_seconds": 0.00023375000000000002
             },
             {
               "function": "series.py:4924(to_numpy)",
               "calls": 1,
-              "self_seconds": 3.75e-06,
-              "cumulative_seconds": 8.775e-05
+              "self_seconds": 2.5410000000000003e-06,
+              "cumulative_seconds": 5.9083e-05
             },
             {
               "function": "~:0(<method 'to_numpy' of 'builtins.PySeries' objects>)",
               "calls": 1,
-              "self_seconds": 8.400000000000001e-05,
-              "cumulative_seconds": 8.400000000000001e-05
+              "self_seconds": 5.6542e-05,
+              "cumulative_seconds": 5.6542e-05
             },
             {
               "function": "fromnumeric.py:2876(cumsum)",
               "calls": 1,
-              "self_seconds": 3.041e-06,
-              "cumulative_seconds": 5.2833e-05
+              "self_seconds": 3.084e-06,
+              "cumulative_seconds": 4.1459000000000004e-05
             },
             {
               "function": "fromnumeric.py:48(_wrapfunc)",
               "calls": 1,
-              "self_seconds": 3.3750000000000003e-06,
-              "cumulative_seconds": 4.9792e-05
+              "self_seconds": 1.291e-06,
+              "cumulative_seconds": 3.8375000000000004e-05
             },
             {
               "function": "~:0(<method 'cumsum' of 'numpy.ndarray' objects>)",
               "calls": 1,
-              "self_seconds": 4.5792000000000005e-05,
-              "cumulative_seconds": 4.5792000000000005e-05
-            },
-            {
-              "function": "market_data.py:39(timestamp_column)",
-              "calls": 1,
-              "self_seconds": 4.667e-06,
-              "cumulative_seconds": 4.2250000000000004e-05
-            },
-            {
-              "function": "frame.py:874(columns)",
-              "calls": 1,
-              "self_seconds": 1.3041000000000001e-05,
-              "cumulative_seconds": 3.7583e-05
-            },
-            {
-              "function": "frame.py:1305(__getitem__)",
-              "calls": 1,
-              "self_seconds": 4.209e-06,
-              "cumulative_seconds": 3.5209e-05
-            },
-            {
-              "function": "_function_base_impl.py:1413(diff)",
-              "calls": 1,
-              "self_seconds": 3.3042e-05,
-              "cumulative_seconds": 3.4708e-05
+              "self_seconds": 3.6292000000000004e-05,
+              "cumulative_seconds": 3.6292000000000004e-05
             },
             {
               "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
               "calls": 2,
-              "self_seconds": 3.3999000000000004e-05,
-              "cumulative_seconds": 3.3999000000000004e-05
+              "self_seconds": 2.9291e-05,
+              "cumulative_seconds": 2.9291e-05
+            },
+            {
+              "function": "frame.py:1305(__getitem__)",
+              "calls": 1,
+              "self_seconds": 2.5410000000000003e-06,
+              "cumulative_seconds": 2.0291000000000003e-05
+            },
+            {
+              "function": "_function_base_impl.py:1413(diff)",
+              "calls": 1,
+              "self_seconds": 1.9498000000000002e-05,
+              "cumulative_seconds": 2.0291000000000003e-05
+            },
+            {
+              "function": "market_data.py:49(timestamp_column)",
+              "calls": 1,
+              "self_seconds": 2.624e-06,
+              "cumulative_seconds": 1.9083e-05
+            },
+            {
+              "function": "getitem.py:128(get_df_item_by_key)",
+              "calls": 1,
+              "self_seconds": 4.415e-06,
+              "cumulative_seconds": 1.775e-05
             }
           ]
         },
         "windows_before_forced_copy": {
           "label": "windows_before_forced_copy",
-          "wall_seconds": 0.0007507909904234111,
-          "rss_before_bytes": 738361344,
-          "rss_after_bytes": 746946560,
-          "rss_delta_bytes": 8585216,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.0005872499896213412,
+          "rss_before_bytes": 754352128,
+          "rss_after_bytes": 762953728,
+          "rss_delta_bytes": 8601600,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:156(<lambda>)",
               "calls": 1,
-              "self_seconds": 7.083000000000001e-06,
-              "cumulative_seconds": 0.0006703330000000001
+              "self_seconds": 2.667e-06,
+              "cumulative_seconds": 0.000542417
             },
             {
               "function": "benchmark_data_pipeline.py:88(_legacy_windows)",
               "calls": 1,
-              "self_seconds": 0.000383748,
-              "cumulative_seconds": 0.00066325
+              "self_seconds": 0.000298374,
+              "cumulative_seconds": 0.0005397500000000001
             },
             {
               "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
               "calls": 2,
-              "self_seconds": 0.00022445800000000003,
-              "cumulative_seconds": 0.00022445800000000003
-            },
-            {
-              "function": "_stride_tricks_impl.py:38(as_strided)",
-              "calls": 1,
-              "self_seconds": 2.4959000000000003e-05,
-              "cumulative_seconds": 4.0209e-05
-            },
-            {
-              "function": "~:0(<built-in method numpy.arange>)",
-              "calls": 1,
-              "self_seconds": 1.3667000000000001e-05,
-              "cumulative_seconds": 1.3667000000000001e-05
+              "self_seconds": 0.000211375,
+              "cumulative_seconds": 0.000211375
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.3541000000000001e-05,
-              "cumulative_seconds": 1.3541000000000001e-05
+              "self_seconds": 2.3250000000000003e-05,
+              "cumulative_seconds": 2.3250000000000003e-05
+            },
+            {
+              "function": "_stride_tricks_impl.py:38(as_strided)",
+              "calls": 1,
+              "self_seconds": 1.3583e-05,
+              "cumulative_seconds": 2.1125000000000002e-05
+            },
+            {
+              "function": "~:0(<built-in method numpy.arange>)",
+              "calls": 1,
+              "self_seconds": 7.959000000000001e-06,
+              "cumulative_seconds": 7.959000000000001e-06
             },
             {
               "function": "~:0(<built-in method numpy.asarray>)",
               "calls": 1,
-              "self_seconds": 1.2417000000000002e-05,
-              "cumulative_seconds": 1.2417000000000002e-05
+              "self_seconds": 6e-06,
+              "cumulative_seconds": 6e-06
             },
             {
               "function": "_stride_tricks_impl.py:25(_maybe_view_as_subclass)",
               "calls": 1,
-              "self_seconds": 1.333e-06,
-              "cumulative_seconds": 1.333e-06
-            },
-            {
-              "function": "~:0(<built-in method numpy.array>)",
-              "calls": 1,
-              "self_seconds": 8.33e-07,
-              "cumulative_seconds": 8.33e-07
-            },
-            {
-              "function": "~:0(<built-in method builtins.len>)",
-              "calls": 3,
-              "self_seconds": 7.510000000000001e-07,
-              "cumulative_seconds": 7.510000000000001e-07
-            },
-            {
-              "function": "~:0(<method '_set_dtype' of 'numpy.ndarray' objects>)",
-              "calls": 1,
-              "self_seconds": 5.420000000000001e-07,
-              "cumulative_seconds": 5.420000000000001e-07
+              "self_seconds": 7.09e-07,
+              "cumulative_seconds": 7.09e-07
             },
             {
               "function": "~:0(<built-in method builtins.min>)",
               "calls": 1,
+              "self_seconds": 5.000000000000001e-07,
+              "cumulative_seconds": 5.000000000000001e-07
+            },
+            {
+              "function": "~:0(<built-in method builtins.len>)",
+              "calls": 3,
               "self_seconds": 4.1700000000000004e-07,
               "cumulative_seconds": 4.1700000000000004e-07
+            },
+            {
+              "function": "~:0(<built-in method numpy.array>)",
+              "calls": 1,
+              "self_seconds": 3.75e-07,
+              "cumulative_seconds": 3.75e-07
+            },
+            {
+              "function": "~:0(<method '_set_dtype' of 'numpy.ndarray' objects>)",
+              "calls": 1,
+              "self_seconds": 3.3300000000000003e-07,
+              "cumulative_seconds": 3.3300000000000003e-07
             }
           ]
         },
         "windows_after_view": {
           "label": "windows_after_view",
-          "wall_seconds": 0.00014029198791831732,
-          "rss_before_bytes": 746946560,
-          "rss_after_bytes": 746962944,
-          "rss_delta_bytes": 16384,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.00013404100900515914,
+          "rss_before_bytes": 762953728,
+          "rss_after_bytes": 762953728,
+          "rss_delta_bytes": 0,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:160(<lambda>)",
               "calls": 1,
-              "self_seconds": 5.0410000000000005e-06,
-              "cumulative_seconds": 0.000108833
+              "self_seconds": 3.417e-06,
+              "cumulative_seconds": 9.3542e-05
             },
             {
               "function": "data_preparation.py:13(create_windows_from_features)",
               "calls": 1,
-              "self_seconds": 5.8958e-05,
-              "cumulative_seconds": 0.00010379200000000001
+              "self_seconds": 4.5584e-05,
+              "cumulative_seconds": 9.012500000000001e-05
             },
             {
               "function": "_stride_tricks_impl.py:38(as_strided)",
               "calls": 1,
-              "self_seconds": 1.8125e-05,
-              "cumulative_seconds": 2.4e-05
+              "self_seconds": 2.7293e-05,
+              "cumulative_seconds": 3.2125e-05
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.0958e-05,
-              "cumulative_seconds": 1.0958e-05
+              "self_seconds": 1.3042000000000002e-05,
+              "cumulative_seconds": 1.3042000000000002e-05
             },
             {
               "function": "~:0(<method 'all' of 'numpy.ndarray' objects>)",
               "calls": 1,
-              "self_seconds": 2.4160000000000002e-06,
-              "cumulative_seconds": 7.625000000000001e-06
+              "self_seconds": 2.041e-06,
+              "cumulative_seconds": 5.416e-06
             },
             {
               "function": "~:0(<built-in method numpy.arange>)",
               "calls": 1,
-              "self_seconds": 6.834e-06,
-              "cumulative_seconds": 6.834e-06
-            },
-            {
-              "function": "_methods.py:64(_all)",
-              "calls": 1,
-              "self_seconds": 2.542e-06,
-              "cumulative_seconds": 5.2090000000000004e-06
-            },
-            {
-              "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
-              "calls": 1,
-              "self_seconds": 5.125e-06,
-              "cumulative_seconds": 5.125e-06
+              "self_seconds": 5e-06,
+              "cumulative_seconds": 5e-06
             },
             {
               "function": "~:0(<built-in method numpy.asarray>)",
               "calls": 1,
-              "self_seconds": 4.167e-06,
-              "cumulative_seconds": 4.167e-06
+              "self_seconds": 3.7920000000000003e-06,
+              "cumulative_seconds": 3.7920000000000003e-06
+            },
+            {
+              "function": "_methods.py:64(_all)",
+              "calls": 1,
+              "self_seconds": 1.7500000000000002e-06,
+              "cumulative_seconds": 3.3750000000000003e-06
             },
             {
               "function": "~:0(<method 'reduce' of 'numpy.ufunc' objects>)",
               "calls": 1,
-              "self_seconds": 2.667e-06,
-              "cumulative_seconds": 2.667e-06
+              "self_seconds": 1.6250000000000001e-06,
+              "cumulative_seconds": 1.6250000000000001e-06
+            },
+            {
+              "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
+              "calls": 1,
+              "self_seconds": 9.58e-07,
+              "cumulative_seconds": 9.58e-07
+            },
+            {
+              "function": "~:0(<built-in method builtins.len>)",
+              "calls": 5,
+              "self_seconds": 6.67e-07,
+              "cumulative_seconds": 6.67e-07
             },
             {
               "function": "~:0(<built-in method numpy.array>)",
               "calls": 1,
-              "self_seconds": 7.08e-07,
-              "cumulative_seconds": 7.08e-07
-            },
-            {
-              "function": "~:0(<built-in method builtins.min>)",
-              "calls": 1,
-              "self_seconds": 6.67e-07,
-              "cumulative_seconds": 6.67e-07
+              "self_seconds": 4.16e-07,
+              "cumulative_seconds": 4.16e-07
             }
           ]
         },
         "cma_fold_setup_uncached": {
           "label": "cma_fold_setup_uncached",
-          "wall_seconds": 0.010905792005360126,
-          "rss_before_bytes": 755712000,
-          "rss_after_bytes": 756252672,
-          "rss_delta_bytes": 540672,
-          "process_peak_rss_bytes": 804864000,
+          "wall_seconds": 0.01027645799331367,
+          "rss_before_bytes": 772096000,
+          "rss_after_bytes": 772603904,
+          "rss_delta_bytes": 507904,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:168(<lambda>)",
               "calls": 1,
-              "self_seconds": 8.167e-06,
-              "cumulative_seconds": 0.010858875
+              "self_seconds": 4.084e-06,
+              "cumulative_seconds": 0.010228167
             },
             {
-              "function": "cma_optimize.py:351(_build_wf_folds_standalone)",
+              "function": "cma_optimize.py:412(_build_wf_folds_standalone)",
               "calls": 1,
-              "self_seconds": 3.8373e-05,
-              "cumulative_seconds": 0.010850708
+              "self_seconds": 3.5874e-05,
+              "cumulative_seconds": 0.010224083
             },
             {
-              "function": "cma_optimize.py:215(_make_fold_from_slices_standalone)",
+              "function": "cma_optimize.py:262(_make_fold_from_slices_standalone)",
               "calls": 3,
-              "self_seconds": 0.000123542,
-              "cumulative_seconds": 0.010771292
+              "self_seconds": 8.563200000000001e-05,
+              "cumulative_seconds": 0.010153374000000001
             },
             {
               "function": "preprocessing.py:546(fit_preprocess_for_training)",
               "calls": 3,
-              "self_seconds": 5.2795000000000005e-05,
-              "cumulative_seconds": 0.008232333
+              "self_seconds": 2.9414000000000003e-05,
+              "cumulative_seconds": 0.008039874
             },
             {
               "function": "_function_base_impl.py:3827(_ureduce)",
               "calls": 24,
-              "self_seconds": 4.2498000000000005e-05,
-              "cumulative_seconds": 0.005807418
+              "self_seconds": 3.7534000000000004e-05,
+              "cumulative_seconds": 0.005626124000000001
             },
             {
               "function": "~:0(<method 'partition' of 'numpy.ndarray' objects>)",
               "calls": 24,
-              "self_seconds": 0.004963375,
-              "cumulative_seconds": 0.004963375
+              "self_seconds": 0.004839333,
+              "cumulative_seconds": 0.004839333
             },
             {
               "function": "preprocessing.py:521(_fit_stats_from_returns)",
               "calls": 3,
-              "self_seconds": 2.7874e-05,
-              "cumulative_seconds": 0.003797583
+              "self_seconds": 1.9751e-05,
+              "cumulative_seconds": 0.0036845420000000003
             },
             {
               "function": "preprocessing.py:198(compute_log_returns_ohlcv)",
               "calls": 6,
-              "self_seconds": 0.000773917,
-              "cumulative_seconds": 0.0037577480000000004
-            },
-            {
-              "function": "_function_base_impl.py:3914(median)",
-              "calls": 9,
-              "self_seconds": 8.040000000000001e-06,
-              "cumulative_seconds": 0.002944541
+              "self_seconds": 0.0007387030000000001,
+              "cumulative_seconds": 0.003541835
             },
             {
               "function": "_function_base_impl.py:4064(percentile)",
               "calls": 15,
-              "self_seconds": 2.9504e-05,
-              "cumulative_seconds": 0.0029373330000000003
+              "self_seconds": 2.9833e-05,
+              "cumulative_seconds": 0.0028604980000000004
             },
             {
-              "function": "_function_base_impl.py:4003(_median)",
+              "function": "_function_base_impl.py:3914(median)",
               "calls": 9,
-              "self_seconds": 5.0005e-05,
-              "cumulative_seconds": 0.00287996
+              "self_seconds": 6.419000000000001e-06,
+              "cumulative_seconds": 0.0028385840000000003
             },
             {
               "function": "_function_base_impl.py:4512(_quantile_unchecked)",
               "calls": 15,
-              "self_seconds": 8.748e-06,
-              "cumulative_seconds": 0.002879665
+              "self_seconds": 1.0123000000000001e-05,
+              "cumulative_seconds": 0.0028040820000000003
+            },
+            {
+              "function": "_function_base_impl.py:4003(_median)",
+              "calls": 9,
+              "self_seconds": 4.1746e-05,
+              "cumulative_seconds": 0.002788624
             }
           ]
         },
         "cma_fold_setup_repeated_cached": {
           "label": "cma_fold_setup_repeated_cached",
-          "wall_seconds": 8.241599425673485e-05,
-          "rss_before_bytes": 756269056,
-          "rss_after_bytes": 756269056,
+          "wall_seconds": 9.8459015134722e-05,
+          "rss_before_bytes": 772653056,
+          "rss_after_bytes": 772653056,
           "rss_delta_bytes": 0,
-          "process_peak_rss_bytes": 804864000,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:172(<lambda>)",
               "calls": 1,
+              "self_seconds": 2.7090000000000002e-06,
+              "cumulative_seconds": 4.3292000000000005e-05
+            },
+            {
+              "function": "cma_optimize.py:412(_build_wf_folds_standalone)",
+              "calls": 1,
               "self_seconds": 3.2920000000000004e-06,
-              "cumulative_seconds": 3.5167000000000004e-05
+              "cumulative_seconds": 4.0583e-05
             },
             {
-              "function": "cma_optimize.py:351(_build_wf_folds_standalone)",
+              "function": "cma_optimize.py:381(_fold_cache_key)",
               "calls": 1,
-              "self_seconds": 3.084e-06,
-              "cumulative_seconds": 3.1875e-05
-            },
-            {
-              "function": "cma_optimize.py:334(_fold_cache_key)",
-              "calls": 1,
-              "self_seconds": 7.289000000000001e-06,
-              "cumulative_seconds": 2.8791000000000003e-05
-            },
-            {
-              "function": "cma_optimize.py:340(<genexpr>)",
-              "calls": 2,
-              "self_seconds": 1.8760000000000001e-06,
-              "cumulative_seconds": 1.1376000000000001e-05
-            },
-            {
-              "function": "cma_optimize.py:339(<genexpr>)",
-              "calls": 8,
-              "self_seconds": 9.044e-06,
-              "cumulative_seconds": 9.834000000000001e-06
-            },
-            {
-              "function": "~:0(<built-in method builtins.len>)",
-              "calls": 1,
-              "self_seconds": 2.2080000000000003e-06,
-              "cumulative_seconds": 9.333e-06
+              "self_seconds": 2.5372e-05,
+              "cumulative_seconds": 3.6958e-05
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 9.292e-06,
-              "cumulative_seconds": 9.292e-06
+              "self_seconds": 2.4166000000000002e-05,
+              "cumulative_seconds": 2.4166000000000002e-05
+            },
+            {
+              "function": "cma_optimize.py:384(<genexpr>)",
+              "calls": 2,
+              "self_seconds": 1.627e-06,
+              "cumulative_seconds": 1.1043e-05
+            },
+            {
+              "function": "~:0(<built-in method builtins.len>)",
+              "calls": 1,
+              "self_seconds": 1.292e-06,
+              "cumulative_seconds": 5.8750000000000005e-06
             },
             {
               "function": "frame.py:1605(__len__)",
               "calls": 1,
-              "self_seconds": 1.542e-06,
-              "cumulative_seconds": 7.125e-06
+              "self_seconds": 1.4990000000000002e-06,
+              "cumulative_seconds": 4.583e-06
+            },
+            {
+              "function": "~:0(<built-in method builtins.hasattr>)",
+              "calls": 1,
+              "self_seconds": 3.3750000000000003e-06,
+              "cumulative_seconds": 3.3750000000000003e-06
             },
             {
               "function": "frame.py:835(height)",
               "calls": 1,
-              "self_seconds": 4.041e-06,
-              "cumulative_seconds": 5.583000000000001e-06
+              "self_seconds": 2.0840000000000003e-06,
+              "cumulative_seconds": 3.084e-06
             },
             {
               "function": "~:0(<method 'height' of 'builtins.PyDataFrame' objects>)",
               "calls": 1,
-              "self_seconds": 1.542e-06,
-              "cumulative_seconds": 1.542e-06
+              "self_seconds": 1.0000000000000002e-06,
+              "cumulative_seconds": 1.0000000000000002e-06
             },
             {
               "function": "~:0(<method 'get' of 'dict' objects>)",
-              "calls": 7,
-              "self_seconds": 7.900000000000001e-07,
-              "cumulative_seconds": 7.900000000000001e-07
+              "calls": 3,
+              "self_seconds": 3.7600000000000003e-07,
+              "cumulative_seconds": 3.7600000000000003e-07
             },
             {
-              "function": "~:0(<method 'items' of 'dict' objects>)",
+              "function": "~:0(<method 'move_to_end' of 'collections.OrderedDict' objects>)",
               "calls": 1,
-              "self_seconds": 2.92e-07,
-              "cumulative_seconds": 2.92e-07
+              "self_seconds": 3.3300000000000003e-07,
+              "cumulative_seconds": 3.3300000000000003e-07
             }
           ]
         },
         "loader_iteration": {
           "label": "loader_iteration",
-          "wall_seconds": 0.0011502080014906824,
-          "rss_before_bytes": 756269056,
-          "rss_after_bytes": 757432320,
+          "wall_seconds": 0.0011469580349512398,
+          "rss_before_bytes": 772653056,
+          "rss_after_bytes": 773816320,
           "rss_delta_bytes": 1163264,
-          "process_peak_rss_bytes": 804864000,
+          "process_peak_rss_bytes": 805257216,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:177(<lambda>)",
               "calls": 1,
-              "self_seconds": 2.458e-06,
-              "cumulative_seconds": 0.0010844160000000002
+              "self_seconds": 2.583e-06,
+              "cumulative_seconds": 0.001119083
             },
             {
               "function": "~:0(<built-in method builtins.sum>)",
               "calls": 1,
-              "self_seconds": 2.209e-06,
-              "cumulative_seconds": 0.001081958
+              "self_seconds": 1.9600000000000003e-06,
+              "cumulative_seconds": 0.0011165
             },
             {
               "function": "benchmark_data_pipeline.py:177(<genexpr>)",
               "calls": 13,
-              "self_seconds": 2.6872000000000003e-05,
-              "cumulative_seconds": 0.001079749
+              "self_seconds": 1.6582e-05,
+              "cumulative_seconds": 0.00111454
             },
             {
               "function": "batch_loader.py:76(__iter__)",
               "calls": 15,
-              "self_seconds": 5.1498e-05,
-              "cumulative_seconds": 0.001049709
+              "self_seconds": 6.3465e-05,
+              "cumulative_seconds": 0.001094586
             },
             {
               "function": "batch_loader.py:86(<genexpr>)",
               "calls": 36,
-              "self_seconds": 0.000890962,
-              "cumulative_seconds": 0.000890962
+              "self_seconds": 0.000942454,
+              "cumulative_seconds": 0.000942454
             },
             {
               "function": "~:0(<built-in method torch.randperm>)",
               "calls": 3,
-              "self_seconds": 0.000107249,
-              "cumulative_seconds": 0.000107249
+              "self_seconds": 8.866700000000001e-05,
+              "cumulative_seconds": 8.866700000000001e-05
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.7166e-05,
-              "cumulative_seconds": 1.7166e-05
+              "self_seconds": 1.1041000000000002e-05,
+              "cumulative_seconds": 1.1041000000000002e-05
             },
             {
               "function": "~:0(<method 'numel' of 'torch._C.TensorBase' objects>)",
               "calls": 24,
-              "self_seconds": 3.168e-06,
-              "cumulative_seconds": 3.168e-06
+              "self_seconds": 3.372e-06,
+              "cumulative_seconds": 3.372e-06
             }
           ]
         }
       },
       "speedups": {
-        "ingestion": 12.961796016148744,
-        "preprocessing": 1.1819048159131853,
-        "gap_mask": 1.4686124481113558,
-        "windows": 5.351631276766473,
-        "repeated_cma_fold_setup": 132.3261595484414
+        "ingestion": 1.7802238327769069,
+        "preprocessing": 1.255324780543972,
+        "gap_mask": 2.1651959980949007,
+        "windows": 4.381121822193523,
+        "repeated_cma_fold_setup": 104.37295131636589
       }
     },
     {
@@ -974,475 +974,475 @@
       "stages": {
         "ingestion_before_eager_full_then_tail": {
           "label": "ingestion_before_eager_full_then_tail",
-          "wall_seconds": 0.02391066704876721,
-          "rss_before_bytes": 290275328,
-          "rss_after_bytes": 721698816,
-          "rss_delta_bytes": 431423488,
-          "process_peak_rss_bytes": 805388288,
+          "wall_seconds": 0.0254570419783704,
+          "rss_before_bytes": 289947648,
+          "rss_after_bytes": 721551360,
+          "rss_delta_bytes": 431603712,
+          "process_peak_rss_bytes": 805273600,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:106(<lambda>)",
               "calls": 1,
-              "self_seconds": 9.783300000000001e-05,
-              "cumulative_seconds": 0.023863375000000003
+              "self_seconds": 0.00011570700000000001,
+              "cumulative_seconds": 0.025411083
             },
             {
               "function": "deprecation.py:123(wrapper)",
               "calls": 4,
-              "self_seconds": 3.2084e-05,
-              "cumulative_seconds": 0.023745042
+              "self_seconds": 3.2292e-05,
+              "cumulative_seconds": 0.025269292000000002
             },
             {
               "function": "functions.py:53(read_parquet)",
               "calls": 1,
-              "self_seconds": 9.499e-06,
-              "cumulative_seconds": 0.023720416
+              "self_seconds": 1.4833e-05,
+              "cumulative_seconds": 0.025243500000000002
             },
             {
               "function": "deprecation.py:84(wrapper)",
               "calls": 1,
-              "self_seconds": 3.417e-06,
-              "cumulative_seconds": 0.023437084
+              "self_seconds": 3.2920000000000004e-06,
+              "cumulative_seconds": 0.024973583
             },
             {
               "function": "opt_flags.py:328(wrapper)",
               "calls": 1,
-              "self_seconds": 1.0041000000000001e-05,
-              "cumulative_seconds": 0.023433667000000002
+              "self_seconds": 1.2583000000000001e-05,
+              "cumulative_seconds": 0.024970291000000002
             },
             {
               "function": "frame.py:2404(collect)",
               "calls": 1,
-              "self_seconds": 1.3581000000000001e-05,
-              "cumulative_seconds": 0.023414583000000003
+              "self_seconds": 1.1876000000000001e-05,
+              "cumulative_seconds": 0.024951167000000003
             },
             {
               "function": "~:0(<method 'collect' of 'builtins.PyLazyFrame' objects>)",
               "calls": 1,
-              "self_seconds": 0.023364084,
-              "cumulative_seconds": 0.023364084
+              "self_seconds": 0.024907417,
+              "cumulative_seconds": 0.024907417
             },
             {
               "function": "functions.py:465(scan_parquet)",
               "calls": 1,
-              "self_seconds": 2.7084e-05,
-              "cumulative_seconds": 0.000265834
+              "self_seconds": 2.1624e-05,
+              "cumulative_seconds": 0.00024812500000000003
             },
             {
               "function": "_utils.py:324(get_sources)",
               "calls": 1,
-              "self_seconds": 1.0667000000000001e-05,
-              "cumulative_seconds": 9.9667e-05
+              "self_seconds": 8.624e-06,
+              "cumulative_seconds": 7.641700000000001e-05
             },
             {
               "function": "_builder.py:345(_init_credential_provider_builder)",
               "calls": 1,
-              "self_seconds": 7.333000000000001e-06,
-              "cumulative_seconds": 6.5708e-05
-            },
-            {
-              "function": "various.py:253(normalize_filepath)",
-              "calls": 1,
-              "self_seconds": 6.959000000000001e-06,
-              "cumulative_seconds": 5.9584000000000004e-05
+              "self_seconds": 7.041000000000001e-06,
+              "cumulative_seconds": 7.1167e-05
             },
             {
               "function": "~:0(<built-in method new_from_parquet>)",
               "calls": 1,
-              "self_seconds": 5.0875e-05,
-              "cumulative_seconds": 5.475e-05
+              "self_seconds": 5.9792000000000006e-05,
+              "cumulative_seconds": 6.3458e-05
+            },
+            {
+              "function": "_builder.py:354(f)",
+              "calls": 1,
+              "self_seconds": 7.458e-06,
+              "cumulative_seconds": 5.6709e-05
             }
           ]
         },
         "ingestion_after_lazy_tail_pushdown": {
           "label": "ingestion_after_lazy_tail_pushdown",
-          "wall_seconds": 0.006666083005256951,
-          "rss_before_bytes": 721764352,
-          "rss_after_bytes": 722075648,
-          "rss_delta_bytes": 311296,
-          "process_peak_rss_bytes": 805388288,
+          "wall_seconds": 0.01655170804588124,
+          "rss_before_bytes": 721616896,
+          "rss_after_bytes": 731185152,
+          "rss_delta_bytes": 9568256,
+          "process_peak_rss_bytes": 805273600,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:111(<lambda>)",
               "calls": 1,
-              "self_seconds": 1.0375000000000001e-05,
-              "cumulative_seconds": 0.006607875
+              "self_seconds": 1.7167e-05,
+              "cumulative_seconds": 0.016504292
             },
             {
               "function": "market_data.py:12(read_parquet_market_data)",
               "calls": 1,
-              "self_seconds": 3.3875000000000003e-05,
-              "cumulative_seconds": 0.0065975
+              "self_seconds": 4.1834e-05,
+              "cumulative_seconds": 0.016487125000000002
             },
             {
               "function": "deprecation.py:84(wrapper)",
-              "calls": 1,
-              "self_seconds": 1.2510000000000002e-06,
-              "cumulative_seconds": 0.006185167
+              "calls": 2,
+              "self_seconds": 4.0830000000000005e-06,
+              "cumulative_seconds": 0.015963125
             },
             {
               "function": "opt_flags.py:328(wrapper)",
-              "calls": 1,
-              "self_seconds": 7.748000000000001e-06,
-              "cumulative_seconds": 0.006183916
+              "calls": 2,
+              "self_seconds": 1.3042000000000002e-05,
+              "cumulative_seconds": 0.015959042
             },
             {
               "function": "frame.py:2404(collect)",
-              "calls": 1,
-              "self_seconds": 7.5e-06,
-              "cumulative_seconds": 0.006171834
+              "calls": 2,
+              "self_seconds": 1.5207e-05,
+              "cumulative_seconds": 0.015939584
             },
             {
               "function": "~:0(<method 'collect' of 'builtins.PyLazyFrame' objects>)",
-              "calls": 1,
-              "self_seconds": 0.006149166,
-              "cumulative_seconds": 0.006149166
+              "calls": 2,
+              "self_seconds": 0.015897334000000003,
+              "cumulative_seconds": 0.015897334000000003
             },
             {
               "function": "frame.py:2765(collect_schema)",
               "calls": 1,
-              "self_seconds": 6.791000000000001e-06,
-              "cumulative_seconds": 0.000245708
+              "self_seconds": 6.874000000000001e-06,
+              "cumulative_seconds": 0.00028741600000000003
             },
             {
               "function": "~:0(<method 'collect_schema' of 'builtins.PyLazyFrame' objects>)",
               "calls": 1,
-              "self_seconds": 0.000221708,
-              "cumulative_seconds": 0.00022295800000000002
+              "self_seconds": 0.00026083300000000003,
+              "cumulative_seconds": 0.000262375
             },
             {
               "function": "deprecation.py:123(wrapper)",
               "calls": 2,
-              "self_seconds": 9.709000000000001e-06,
-              "cumulative_seconds": 0.000125542
+              "self_seconds": 5.916000000000001e-06,
+              "cumulative_seconds": 0.00010725
             },
             {
               "function": "functions.py:465(scan_parquet)",
               "calls": 1,
-              "self_seconds": 1.1999000000000001e-05,
-              "cumulative_seconds": 0.0001155
+              "self_seconds": 1.2542000000000001e-05,
+              "cumulative_seconds": 0.000101125
+            },
+            {
+              "function": "market_data.py:38(<genexpr>)",
+              "calls": 4,
+              "self_seconds": 1.0498e-05,
+              "cumulative_seconds": 5.0084000000000004e-05
             },
             {
               "function": "_builder.py:345(_init_credential_provider_builder)",
               "calls": 1,
-              "self_seconds": 3.125e-06,
-              "cumulative_seconds": 4.3791e-05
-            },
-            {
-              "function": "_builder.py:354(f)",
-              "calls": 1,
-              "self_seconds": 9.916000000000001e-06,
-              "cumulative_seconds": 2.6333e-05
+              "self_seconds": 3.834e-06,
+              "cumulative_seconds": 3.5208e-05
             }
           ]
         },
         "canonicalization": {
           "label": "canonicalization",
-          "wall_seconds": 0.011633417045231909,
-          "rss_before_bytes": 722075648,
-          "rss_after_bytes": 792985600,
-          "rss_delta_bytes": 70909952,
-          "process_peak_rss_bytes": 805388288,
+          "wall_seconds": 0.010215582966338843,
+          "rss_before_bytes": 731201536,
+          "rss_after_bytes": 797491200,
+          "rss_delta_bytes": 66289664,
+          "process_peak_rss_bytes": 805273600,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:115(<lambda>)",
               "calls": 1,
-              "self_seconds": 1.3416000000000002e-05,
-              "cumulative_seconds": 0.011586958000000001
+              "self_seconds": 1.2834000000000001e-05,
+              "cumulative_seconds": 0.010170084000000001
             },
             {
-              "function": "market_data.py:46(canonicalize_market_data)",
+              "function": "market_data.py:56(canonicalize_market_data)",
               "calls": 1,
-              "self_seconds": 9.5457e-05,
-              "cumulative_seconds": 0.011573542000000001
+              "self_seconds": 7.6666e-05,
+              "cumulative_seconds": 0.010157250000000001
             },
             {
               "function": "deprecation.py:84(wrapper)",
               "calls": 6,
-              "self_seconds": 1.075e-05,
-              "cumulative_seconds": 0.010573916000000001
+              "self_seconds": 1.0293000000000001e-05,
+              "cumulative_seconds": 0.009175209
             },
             {
               "function": "opt_flags.py:328(wrapper)",
               "calls": 6,
-              "self_seconds": 2.7376e-05,
-              "cumulative_seconds": 0.010563166
+              "self_seconds": 2.1375e-05,
+              "cumulative_seconds": 0.009164916
             },
             {
               "function": "frame.py:2404(collect)",
               "calls": 6,
-              "self_seconds": 3.3334e-05,
-              "cumulative_seconds": 0.010526207000000001
+              "self_seconds": 1.8542e-05,
+              "cumulative_seconds": 0.009135542
             },
             {
               "function": "~:0(<method 'collect' of 'builtins.PyLazyFrame' objects>)",
               "calls": 6,
-              "self_seconds": 0.010456583,
-              "cumulative_seconds": 0.010456583
+              "self_seconds": 0.009086624,
+              "cumulative_seconds": 0.009086624
             },
             {
               "function": "frame.py:10385(select)",
               "calls": 3,
-              "self_seconds": 1.3419000000000001e-05,
-              "cumulative_seconds": 0.006800043
+              "self_seconds": 1.0084e-05,
+              "cumulative_seconds": 0.006243209
             },
             {
               "function": "frame.py:6041(sort)",
               "calls": 1,
-              "self_seconds": 2.0750000000000003e-05,
-              "cumulative_seconds": 0.0030766250000000004
+              "self_seconds": 1.9958e-05,
+              "cumulative_seconds": 0.002353458
             },
             {
               "function": "frame.py:5357(filter)",
               "calls": 2,
-              "self_seconds": 2.1501000000000003e-05,
-              "cumulative_seconds": 0.001172167
+              "self_seconds": 1.7459e-05,
+              "cumulative_seconds": 0.001078208
             },
             {
               "function": "~:0(<built-in method builtins.isinstance>)",
               "calls": 207,
-              "self_seconds": 2.2141e-05,
-              "cumulative_seconds": 0.000301225
+              "self_seconds": 3.5457e-05,
+              "cumulative_seconds": 0.000354915
             },
             {
               "function": "frame.py:4895(filter)",
               "calls": 2,
-              "self_seconds": 6.124e-06,
-              "cumulative_seconds": 0.00029775
+              "self_seconds": 5.9990000000000005e-06,
+              "cumulative_seconds": 0.000339917
             },
             {
               "function": "frame.py:4810(_filter)",
               "calls": 2,
-              "self_seconds": 1.9208e-05,
-              "cumulative_seconds": 0.000291375
+              "self_seconds": 1.6835e-05,
+              "cumulative_seconds": 0.00033354200000000004
             }
           ]
         },
         "preprocessing_before_two_pass": {
           "label": "preprocessing_before_two_pass",
-          "wall_seconds": 0.028303832979872823,
-          "rss_before_bytes": 793083904,
-          "rss_after_bytes": 811958272,
-          "rss_delta_bytes": 18874368,
-          "process_peak_rss_bytes": 812056576,
+          "wall_seconds": 0.027283541043289006,
+          "rss_before_bytes": 797589504,
+          "rss_after_bytes": 814874624,
+          "rss_delta_bytes": 17285120,
+          "process_peak_rss_bytes": 814956544,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:124(before_preprocessing)",
               "calls": 1,
-              "self_seconds": 2.8958000000000003e-05,
-              "cumulative_seconds": 0.028259583
+              "self_seconds": 2.3166e-05,
+              "cumulative_seconds": 0.027246000000000003
             },
             {
               "function": "preprocessing.py:499(fit_normalization_stats)",
               "calls": 1,
-              "self_seconds": 3.7624000000000004e-05,
-              "cumulative_seconds": 0.024272000000000002
+              "self_seconds": 2.3708e-05,
+              "cumulative_seconds": 0.023461708
             },
             {
               "function": "_function_base_impl.py:3827(_ureduce)",
               "calls": 8,
-              "self_seconds": 2.8628e-05,
-              "cumulative_seconds": 0.018880043000000003
+              "self_seconds": 2.417e-05,
+              "cumulative_seconds": 0.018562750000000003
             },
             {
               "function": "~:0(<method 'partition' of 'numpy.ndarray' objects>)",
               "calls": 8,
-              "self_seconds": 0.018159751000000002,
-              "cumulative_seconds": 0.018159751000000002
-            },
-            {
-              "function": "preprocessing.py:521(_fit_stats_from_returns)",
-              "calls": 1,
-              "self_seconds": 2.5625000000000003e-05,
-              "cumulative_seconds": 0.012677125000000001
+              "self_seconds": 0.017873792,
+              "cumulative_seconds": 0.017873792
             },
             {
               "function": "preprocessing.py:198(compute_log_returns_ohlcv)",
               "calls": 2,
-              "self_seconds": 0.002816126,
-              "cumulative_seconds": 0.012244542
+              "self_seconds": 0.002722959,
+              "cumulative_seconds": 0.012249208000000001
+            },
+            {
+              "function": "preprocessing.py:521(_fit_stats_from_returns)",
+              "calls": 1,
+              "self_seconds": 1.8751e-05,
+              "cumulative_seconds": 0.012064333
             },
             {
               "function": "_function_base_impl.py:3914(median)",
               "calls": 3,
-              "self_seconds": 6.25e-06,
-              "cumulative_seconds": 0.009834375000000001
+              "self_seconds": 6.416e-06,
+              "cumulative_seconds": 0.009817708000000001
             },
             {
               "function": "_function_base_impl.py:4003(_median)",
               "calls": 3,
-              "self_seconds": 2.9122000000000003e-05,
-              "cumulative_seconds": 0.009795375
+              "self_seconds": 2.5294000000000002e-05,
+              "cumulative_seconds": 0.009756584
             },
             {
               "function": "fromnumeric.py:732(partition)",
               "calls": 3,
-              "self_seconds": 4.124000000000001e-06,
-              "cumulative_seconds": 0.009645583000000001
+              "self_seconds": 2.8340000000000003e-06,
+              "cumulative_seconds": 0.009616083000000001
             },
             {
               "function": "_function_base_impl.py:4064(percentile)",
               "calls": 5,
-              "self_seconds": 2.0834e-05,
-              "cumulative_seconds": 0.009096124
+              "self_seconds": 2.15e-05,
+              "cumulative_seconds": 0.008791375
             },
             {
               "function": "_function_base_impl.py:4512(_quantile_unchecked)",
               "calls": 5,
-              "self_seconds": 4.289e-06,
-              "cumulative_seconds": 0.009056207
+              "self_seconds": 3.96e-06,
+              "cumulative_seconds": 0.008755418000000001
             },
             {
               "function": "_function_base_impl.py:4651(_quantile_ureduce_func)",
               "calls": 5,
-              "self_seconds": 1.567e-05,
-              "cumulative_seconds": 0.009034460000000001
+              "self_seconds": 1.0956000000000001e-05,
+              "cumulative_seconds": 0.008736623
             }
           ]
         },
         "preprocessing_after_fused": {
           "label": "preprocessing_after_fused",
-          "wall_seconds": 0.024332750006578863,
-          "rss_before_bytes": 812056576,
-          "rss_after_bytes": 819298304,
-          "rss_delta_bytes": 7241728,
-          "process_peak_rss_bytes": 819298304,
+          "wall_seconds": 0.02453529101330787,
+          "rss_before_bytes": 814956544,
+          "rss_after_bytes": 818577408,
+          "rss_delta_bytes": 3620864,
+          "process_peak_rss_bytes": 818577408,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:135(<lambda>)",
               "calls": 1,
-              "self_seconds": 5.3501e-05,
-              "cumulative_seconds": 0.024278709000000002
+              "self_seconds": 6.466600000000001e-05,
+              "cumulative_seconds": 0.024484208
             },
             {
               "function": "preprocessing.py:546(fit_preprocess_for_training)",
               "calls": 1,
-              "self_seconds": 3.8334e-05,
-              "cumulative_seconds": 0.024225208
+              "self_seconds": 2.4500000000000003e-05,
+              "cumulative_seconds": 0.024419542000000002
             },
             {
               "function": "_function_base_impl.py:3827(_ureduce)",
               "calls": 8,
-              "self_seconds": 3.1205000000000004e-05,
-              "cumulative_seconds": 0.018588792
+              "self_seconds": 1.7207e-05,
+              "cumulative_seconds": 0.018859293000000003
             },
             {
               "function": "~:0(<method 'partition' of 'numpy.ndarray' objects>)",
               "calls": 8,
-              "self_seconds": 0.018003918,
-              "cumulative_seconds": 0.018003918
+              "self_seconds": 0.018291414000000002,
+              "cumulative_seconds": 0.018291414000000002
             },
             {
               "function": "preprocessing.py:521(_fit_stats_from_returns)",
               "calls": 1,
-              "self_seconds": 1.4453e-05,
-              "cumulative_seconds": 0.012205333
+              "self_seconds": 2.2295000000000003e-05,
+              "cumulative_seconds": 0.012383834000000002
             },
             {
               "function": "preprocessing.py:198(compute_log_returns_ohlcv)",
               "calls": 1,
-              "self_seconds": 0.0017433750000000001,
-              "cumulative_seconds": 0.010083792000000001
+              "self_seconds": 0.001766458,
+              "cumulative_seconds": 0.01010975
             },
             {
               "function": "_function_base_impl.py:3914(median)",
               "calls": 3,
-              "self_seconds": 5e-06,
-              "cumulative_seconds": 0.009635875
+              "self_seconds": 2.624e-06,
+              "cumulative_seconds": 0.009753208000000001
             },
             {
               "function": "_function_base_impl.py:4003(_median)",
               "calls": 3,
-              "self_seconds": 2.1502000000000002e-05,
-              "cumulative_seconds": 0.009603168
+              "self_seconds": 1.6624000000000002e-05,
+              "cumulative_seconds": 0.009729917000000001
             },
             {
               "function": "fromnumeric.py:732(partition)",
               "calls": 3,
-              "self_seconds": 2.4570000000000004e-06,
-              "cumulative_seconds": 0.009510751000000001
+              "self_seconds": 2.712e-06,
+              "cumulative_seconds": 0.009648209000000001
             },
             {
               "function": "_function_base_impl.py:4064(percentile)",
               "calls": 5,
-              "self_seconds": 1.2879000000000002e-05,
-              "cumulative_seconds": 0.008993711
+              "self_seconds": 1.1957000000000001e-05,
+              "cumulative_seconds": 0.009136707
             },
             {
               "function": "_function_base_impl.py:4512(_quantile_unchecked)",
               "calls": 5,
-              "self_seconds": 4.209e-06,
-              "cumulative_seconds": 0.008962126
+              "self_seconds": 3.665e-06,
+              "cumulative_seconds": 0.009112374000000001
             },
             {
               "function": "_function_base_impl.py:4651(_quantile_ureduce_func)",
               "calls": 5,
-              "self_seconds": 1.1292000000000001e-05,
-              "cumulative_seconds": 0.008933251
+              "self_seconds": 6.458000000000001e-06,
+              "cumulative_seconds": 0.009094958
             }
           ]
         },
         "gap_mask_before_convolution": {
           "label": "gap_mask_before_convolution",
-          "wall_seconds": 0.0038534170016646385,
-          "rss_before_bytes": 819412992,
-          "rss_after_bytes": 819412992,
+          "wall_seconds": 0.0034207089920528233,
+          "rss_before_bytes": 818741248,
+          "rss_after_bytes": 818741248,
           "rss_delta_bytes": 0,
-          "process_peak_rss_bytes": 819412992,
+          "process_peak_rss_bytes": 818757632,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:146(<lambda>)",
               "calls": 1,
-              "self_seconds": 2.975e-05,
-              "cumulative_seconds": 0.003798666
+              "self_seconds": 3.1249000000000005e-05,
+              "cumulative_seconds": 0.003380291
             },
             {
               "function": "numeric.py:800(convolve)",
               "calls": 1,
-              "self_seconds": 8.711e-06,
-              "cumulative_seconds": 0.0037240000000000003
+              "self_seconds": 1.0709e-05,
+              "cumulative_seconds": 0.0033182090000000003
             },
             {
               "function": "~:0(<built-in method numpy._core._multiarray_umath.correlate>)",
               "calls": 1,
-              "self_seconds": 0.003714208,
-              "cumulative_seconds": 0.003714208
+              "self_seconds": 0.003306583,
+              "cumulative_seconds": 0.003306583
             },
             {
               "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
               "calls": 1,
-              "self_seconds": 2.9333000000000002e-05,
-              "cumulative_seconds": 2.9333000000000002e-05
+              "self_seconds": 2.1458e-05,
+              "cumulative_seconds": 2.1458e-05
             },
             {
               "function": "numeric.py:170(ones)",
               "calls": 1,
-              "self_seconds": 1.1916e-05,
-              "cumulative_seconds": 1.5583e-05
+              "self_seconds": 8.041e-06,
+              "cumulative_seconds": 9.333e-06
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 9.5e-06,
-              "cumulative_seconds": 9.5e-06
+              "self_seconds": 9.083000000000001e-06,
+              "cumulative_seconds": 9.083000000000001e-06
             },
             {
               "function": "~:0(<built-in method numpy.empty>)",
               "calls": 1,
-              "self_seconds": 3.542e-06,
-              "cumulative_seconds": 3.542e-06
+              "self_seconds": 1.167e-06,
+              "cumulative_seconds": 1.167e-06
             },
             {
               "function": "~:0(<built-in method numpy.array>)",
               "calls": 2,
-              "self_seconds": 7.5e-07,
-              "cumulative_seconds": 7.5e-07
+              "self_seconds": 5.420000000000001e-07,
+              "cumulative_seconds": 5.420000000000001e-07
             },
             {
               "function": "~:0(<built-in method builtins.len>)",
               "calls": 4,
-              "self_seconds": 3.3100000000000004e-07,
-              "cumulative_seconds": 3.3100000000000004e-07
+              "self_seconds": 3.75e-07,
+              "cumulative_seconds": 3.75e-07
             },
             {
               "function": "multiarray.py:1088(copyto)",
@@ -1453,169 +1453,169 @@
             {
               "function": "numeric.py:796(_convolve_dispatcher)",
               "calls": 1,
-              "self_seconds": 0.0,
-              "cumulative_seconds": 0.0
+              "self_seconds": 4.2000000000000006e-08,
+              "cumulative_seconds": 4.2000000000000006e-08
             }
           ]
         },
         "gap_mask_after_prefix_sum": {
           "label": "gap_mask_after_prefix_sum",
-          "wall_seconds": 0.0006648749695159495,
-          "rss_before_bytes": 819412992,
-          "rss_after_bytes": 819412992,
-          "rss_delta_bytes": 0,
-          "process_peak_rss_bytes": 819412992,
+          "wall_seconds": 0.0005197919672355056,
+          "rss_before_bytes": 818757632,
+          "rss_after_bytes": 818954240,
+          "rss_delta_bytes": 196608,
+          "process_peak_rss_bytes": 818954240,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:150(<lambda>)",
               "calls": 1,
-              "self_seconds": 4.459e-06,
-              "cumulative_seconds": 0.000598167
+              "self_seconds": 1.1999000000000001e-05,
+              "cumulative_seconds": 0.0004907910000000001
             },
             {
-              "function": "market_data.py:142(contiguous_target_mask)",
+              "function": "market_data.py:152(contiguous_target_mask)",
               "calls": 1,
-              "self_seconds": 8.566800000000001e-05,
-              "cumulative_seconds": 0.0005937080000000001
-            },
-            {
-              "function": "fromnumeric.py:2876(cumsum)",
-              "calls": 1,
-              "self_seconds": 2.2080000000000003e-06,
-              "cumulative_seconds": 0.00018358300000000002
-            },
-            {
-              "function": "fromnumeric.py:48(_wrapfunc)",
-              "calls": 1,
-              "self_seconds": 2.333e-06,
-              "cumulative_seconds": 0.000181375
-            },
-            {
-              "function": "~:0(<method 'cumsum' of 'numpy.ndarray' objects>)",
-              "calls": 1,
-              "self_seconds": 0.000178542,
-              "cumulative_seconds": 0.000178542
+              "self_seconds": 6.6042e-05,
+              "cumulative_seconds": 0.000478792
             },
             {
               "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
               "calls": 2,
-              "self_seconds": 0.00014837500000000002,
-              "cumulative_seconds": 0.00014837500000000002
+              "self_seconds": 0.00012020900000000001,
+              "cumulative_seconds": 0.00012020900000000001
             },
             {
               "function": "series.py:4924(to_numpy)",
               "calls": 1,
-              "self_seconds": 2.0830000000000002e-06,
-              "cumulative_seconds": 9.458300000000001e-05
+              "self_seconds": 2.167e-06,
+              "cumulative_seconds": 0.00011637500000000001
             },
             {
               "function": "~:0(<method 'to_numpy' of 'builtins.PySeries' objects>)",
               "calls": 1,
-              "self_seconds": 9.250000000000001e-05,
-              "cumulative_seconds": 9.250000000000001e-05
+              "self_seconds": 0.000114208,
+              "cumulative_seconds": 0.000114208
+            },
+            {
+              "function": "fromnumeric.py:2876(cumsum)",
+              "calls": 1,
+              "self_seconds": 2.375e-06,
+              "cumulative_seconds": 7.5375e-05
+            },
+            {
+              "function": "fromnumeric.py:48(_wrapfunc)",
+              "calls": 1,
+              "self_seconds": 2.7500000000000004e-06,
+              "cumulative_seconds": 7.3e-05
+            },
+            {
+              "function": "~:0(<method 'cumsum' of 'numpy.ndarray' objects>)",
+              "calls": 1,
+              "self_seconds": 6.9875e-05,
+              "cumulative_seconds": 6.9875e-05
             },
             {
               "function": "_function_base_impl.py:1413(diff)",
               "calls": 1,
-              "self_seconds": 3.1291e-05,
-              "cumulative_seconds": 3.2250000000000005e-05
+              "self_seconds": 6.1043e-05,
+              "cumulative_seconds": 6.1834e-05
             },
             {
               "function": "frame.py:1305(__getitem__)",
               "calls": 1,
-              "self_seconds": 2.917e-06,
-              "cumulative_seconds": 2.9417000000000003e-05
+              "self_seconds": 2.374e-06,
+              "cumulative_seconds": 2.0666000000000002e-05
             },
             {
               "function": "getitem.py:128(get_df_item_by_key)",
               "calls": 1,
-              "self_seconds": 4.916e-06,
-              "cumulative_seconds": 2.65e-05
+              "self_seconds": 3.541e-06,
+              "cumulative_seconds": 1.8292e-05
             },
             {
-              "function": "frame.py:9247(get_column)",
+              "function": "market_data.py:49(timestamp_column)",
               "calls": 1,
-              "self_seconds": 7.083000000000001e-06,
-              "cumulative_seconds": 2.0625e-05
+              "self_seconds": 2.542e-06,
+              "cumulative_seconds": 1.7250000000000003e-05
             }
           ]
         },
         "windows_before_forced_copy": {
           "label": "windows_before_forced_copy",
-          "wall_seconds": 0.003981375019066036,
-          "rss_before_bytes": 819412992,
-          "rss_after_bytes": 884195328,
-          "rss_delta_bytes": 64782336,
-          "process_peak_rss_bytes": 884195328,
+          "wall_seconds": 0.003818292054347694,
+          "rss_before_bytes": 818954240,
+          "rss_after_bytes": 883720192,
+          "rss_delta_bytes": 64765952,
+          "process_peak_rss_bytes": 883720192,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:156(<lambda>)",
               "calls": 1,
-              "self_seconds": 1.0625e-05,
-              "cumulative_seconds": 0.003937708
+              "self_seconds": 7.834e-06,
+              "cumulative_seconds": 0.0037775
             },
             {
               "function": "benchmark_data_pipeline.py:88(_legacy_windows)",
               "calls": 1,
-              "self_seconds": 0.0023306250000000002,
-              "cumulative_seconds": 0.0039270830000000005
+              "self_seconds": 0.002207292,
+              "cumulative_seconds": 0.003769666
             },
             {
               "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
               "calls": 2,
-              "self_seconds": 0.0015555830000000001,
-              "cumulative_seconds": 0.0015555830000000001
+              "self_seconds": 0.0015309170000000001,
+              "cumulative_seconds": 0.0015309170000000001
             },
             {
               "function": "_stride_tricks_impl.py:38(as_strided)",
               "calls": 1,
-              "self_seconds": 2.2082000000000003e-05,
-              "cumulative_seconds": 2.9958000000000004e-05
+              "self_seconds": 1.5874e-05,
+              "cumulative_seconds": 2.3291e-05
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.4541e-05,
-              "cumulative_seconds": 1.4541e-05
+              "self_seconds": 1.325e-05,
+              "cumulative_seconds": 1.325e-05
             },
             {
               "function": "~:0(<built-in method numpy.arange>)",
               "calls": 1,
-              "self_seconds": 9.709000000000001e-06,
-              "cumulative_seconds": 9.709000000000001e-06
+              "self_seconds": 7.3750000000000005e-06,
+              "cumulative_seconds": 7.3750000000000005e-06
             },
             {
               "function": "~:0(<built-in method numpy.asarray>)",
               "calls": 1,
-              "self_seconds": 5.75e-06,
-              "cumulative_seconds": 5.75e-06
+              "self_seconds": 5.709000000000001e-06,
+              "cumulative_seconds": 5.709000000000001e-06
             },
             {
               "function": "_stride_tricks_impl.py:25(_maybe_view_as_subclass)",
               "calls": 1,
-              "self_seconds": 9.170000000000001e-07,
-              "cumulative_seconds": 9.170000000000001e-07
+              "self_seconds": 7.5e-07,
+              "cumulative_seconds": 7.5e-07
             },
             {
               "function": "~:0(<method '_set_dtype' of 'numpy.ndarray' objects>)",
               "calls": 1,
-              "self_seconds": 7.09e-07,
-              "cumulative_seconds": 7.09e-07
+              "self_seconds": 4.5800000000000005e-07,
+              "cumulative_seconds": 4.5800000000000005e-07
+            },
+            {
+              "function": "~:0(<built-in method numpy.array>)",
+              "calls": 1,
+              "self_seconds": 4.1700000000000004e-07,
+              "cumulative_seconds": 4.1700000000000004e-07
             },
             {
               "function": "~:0(<built-in method builtins.len>)",
               "calls": 3,
-              "self_seconds": 6.25e-07,
-              "cumulative_seconds": 6.25e-07
+              "self_seconds": 4.16e-07,
+              "cumulative_seconds": 4.16e-07
             },
             {
               "function": "~:0(<built-in method builtins.min>)",
-              "calls": 1,
-              "self_seconds": 5.830000000000001e-07,
-              "cumulative_seconds": 5.830000000000001e-07
-            },
-            {
-              "function": "~:0(<built-in method numpy.array>)",
               "calls": 1,
               "self_seconds": 3.75e-07,
               "cumulative_seconds": 3.75e-07
@@ -1624,315 +1624,315 @@
         },
         "windows_after_view": {
           "label": "windows_after_view",
-          "wall_seconds": 0.0002091249916702509,
-          "rss_before_bytes": 884195328,
-          "rss_after_bytes": 884195328,
+          "wall_seconds": 0.00017833395395427942,
+          "rss_before_bytes": 883720192,
+          "rss_after_bytes": 883720192,
           "rss_delta_bytes": 0,
-          "process_peak_rss_bytes": 884195328,
+          "process_peak_rss_bytes": 883720192,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:160(<lambda>)",
               "calls": 1,
-              "self_seconds": 1.6042e-05,
-              "cumulative_seconds": 0.0001745
+              "self_seconds": 4.834000000000001e-06,
+              "cumulative_seconds": 0.000121917
             },
             {
               "function": "data_preparation.py:13(create_windows_from_features)",
               "calls": 1,
-              "self_seconds": 9.7836e-05,
-              "cumulative_seconds": 0.00015845800000000002
-            },
-            {
-              "function": "_stride_tricks_impl.py:38(as_strided)",
-              "calls": 1,
-              "self_seconds": 2.6332e-05,
-              "cumulative_seconds": 3.2500000000000004e-05
-            },
-            {
-              "function": "~:0(<built-in method numpy.arange>)",
-              "calls": 1,
-              "self_seconds": 1.4625000000000001e-05,
-              "cumulative_seconds": 1.4625000000000001e-05
+              "self_seconds": 7.795600000000001e-05,
+              "cumulative_seconds": 0.000117083
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.1666000000000001e-05,
-              "cumulative_seconds": 1.1666000000000001e-05
+              "self_seconds": 2.1792e-05,
+              "cumulative_seconds": 2.1792e-05
+            },
+            {
+              "function": "_stride_tricks_impl.py:38(as_strided)",
+              "calls": 1,
+              "self_seconds": 1.3291e-05,
+              "cumulative_seconds": 2.0125e-05
+            },
+            {
+              "function": "~:0(<built-in method numpy.arange>)",
+              "calls": 1,
+              "self_seconds": 9.083000000000001e-06,
+              "cumulative_seconds": 9.083000000000001e-06
             },
             {
               "function": "~:0(<method 'all' of 'numpy.ndarray' objects>)",
               "calls": 1,
-              "self_seconds": 2.458e-06,
-              "cumulative_seconds": 9.833e-06
-            },
-            {
-              "function": "_methods.py:64(_all)",
-              "calls": 1,
-              "self_seconds": 4.459e-06,
-              "cumulative_seconds": 7.3750000000000005e-06
+              "self_seconds": 2.542e-06,
+              "cumulative_seconds": 6.750000000000001e-06
             },
             {
               "function": "~:0(<built-in method numpy.asarray>)",
               "calls": 1,
-              "self_seconds": 4.209e-06,
-              "cumulative_seconds": 4.209e-06
+              "self_seconds": 5.334e-06,
+              "cumulative_seconds": 5.334e-06
             },
             {
-              "function": "~:0(<method 'reduce' of 'numpy.ufunc' objects>)",
+              "function": "_methods.py:64(_all)",
               "calls": 1,
-              "self_seconds": 2.916e-06,
-              "cumulative_seconds": 2.916e-06
+              "self_seconds": 2.333e-06,
+              "cumulative_seconds": 4.208e-06
             },
             {
               "function": "~:0(<method 'astype' of 'numpy.ndarray' objects>)",
               "calls": 1,
-              "self_seconds": 2.5e-06,
-              "cumulative_seconds": 2.5e-06
+              "self_seconds": 2.0840000000000003e-06,
+              "cumulative_seconds": 2.0840000000000003e-06
+            },
+            {
+              "function": "~:0(<method 'reduce' of 'numpy.ufunc' objects>)",
+              "calls": 1,
+              "self_seconds": 1.875e-06,
+              "cumulative_seconds": 1.875e-06
             },
             {
               "function": "~:0(<built-in method numpy.array>)",
               "calls": 1,
-              "self_seconds": 8.340000000000001e-07,
-              "cumulative_seconds": 8.340000000000001e-07
+              "self_seconds": 6.660000000000001e-07,
+              "cumulative_seconds": 6.660000000000001e-07
             },
             {
               "function": "~:0(<built-in method builtins.len>)",
               "calls": 5,
-              "self_seconds": 7.06e-07,
-              "cumulative_seconds": 7.06e-07
+              "self_seconds": 6.26e-07,
+              "cumulative_seconds": 6.26e-07
             }
           ]
         },
         "cma_fold_setup_uncached": {
           "label": "cma_fold_setup_uncached",
-          "wall_seconds": 0.05954229203052819,
-          "rss_before_bytes": 957169664,
-          "rss_after_bytes": 980795392,
-          "rss_delta_bytes": 23625728,
-          "process_peak_rss_bytes": 980828160,
+          "wall_seconds": 0.05773287499323487,
+          "rss_before_bytes": 956678144,
+          "rss_after_bytes": 984793088,
+          "rss_delta_bytes": 28114944,
+          "process_peak_rss_bytes": 984858624,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:168(<lambda>)",
               "calls": 1,
-              "self_seconds": 7.25e-06,
-              "cumulative_seconds": 0.059501333000000003
+              "self_seconds": 3.5830000000000003e-06,
+              "cumulative_seconds": 0.05767179100000001
             },
             {
-              "function": "cma_optimize.py:351(_build_wf_folds_standalone)",
+              "function": "cma_optimize.py:412(_build_wf_folds_standalone)",
               "calls": 1,
-              "self_seconds": 5.6751000000000006e-05,
-              "cumulative_seconds": 0.059494083
+              "self_seconds": 4.5206e-05,
+              "cumulative_seconds": 0.057668208000000006
             },
             {
-              "function": "cma_optimize.py:215(_make_fold_from_slices_standalone)",
+              "function": "cma_optimize.py:262(_make_fold_from_slices_standalone)",
               "calls": 3,
-              "self_seconds": 0.000135248,
-              "cumulative_seconds": 0.059392167
+              "self_seconds": 0.000130127,
+              "cumulative_seconds": 0.057582834000000006
             },
             {
               "function": "preprocessing.py:546(fit_preprocess_for_training)",
               "calls": 3,
-              "self_seconds": 4.6252000000000004e-05,
-              "cumulative_seconds": 0.049744416
+              "self_seconds": 4.3954e-05,
+              "cumulative_seconds": 0.048412751000000004
             },
             {
               "function": "_function_base_impl.py:3827(_ureduce)",
               "calls": 24,
-              "self_seconds": 4.4245e-05,
-              "cumulative_seconds": 0.038624332000000004
+              "self_seconds": 4.6783e-05,
+              "cumulative_seconds": 0.037563747
             },
             {
               "function": "~:0(<method 'partition' of 'numpy.ndarray' objects>)",
               "calls": 24,
-              "self_seconds": 0.037332044,
-              "cumulative_seconds": 0.037332044
+              "self_seconds": 0.036228166,
+              "cumulative_seconds": 0.036228166
             },
             {
               "function": "preprocessing.py:521(_fit_stats_from_returns)",
               "calls": 3,
-              "self_seconds": 3.0503000000000003e-05,
-              "cumulative_seconds": 0.025590917
+              "self_seconds": 2.8085000000000003e-05,
+              "cumulative_seconds": 0.024765459
             },
             {
               "function": "preprocessing.py:198(compute_log_returns_ohlcv)",
               "calls": 6,
-              "self_seconds": 0.004571841,
-              "cumulative_seconds": 0.022648248000000003
+              "self_seconds": 0.0044079570000000005,
+              "cumulative_seconds": 0.022268042000000002
             },
             {
               "function": "_function_base_impl.py:3914(median)",
               "calls": 9,
-              "self_seconds": 9.833e-06,
-              "cumulative_seconds": 0.020558543000000002
+              "self_seconds": 7.921000000000001e-06,
+              "cumulative_seconds": 0.019853668
             },
             {
               "function": "_function_base_impl.py:4003(_median)",
               "calls": 9,
-              "self_seconds": 5.6622e-05,
-              "cumulative_seconds": 0.020491249
+              "self_seconds": 5.8545e-05,
+              "cumulative_seconds": 0.019786292
             },
             {
               "function": "fromnumeric.py:732(partition)",
               "calls": 9,
-              "self_seconds": 1.2248e-05,
-              "cumulative_seconds": 0.020278042
+              "self_seconds": 6.873e-06,
+              "cumulative_seconds": 0.019553874000000002
             },
             {
               "function": "_function_base_impl.py:4064(percentile)",
               "calls": 15,
-              "self_seconds": 3.5663e-05,
-              "cumulative_seconds": 0.018157330000000003
+              "self_seconds": 3.6794e-05,
+              "cumulative_seconds": 0.017798832
             }
           ]
         },
         "cma_fold_setup_repeated_cached": {
           "label": "cma_fold_setup_repeated_cached",
-          "wall_seconds": 8.945900481194258e-05,
-          "rss_before_bytes": 980828160,
-          "rss_after_bytes": 980828160,
+          "wall_seconds": 7.89170153439045e-05,
+          "rss_before_bytes": 984858624,
+          "rss_after_bytes": 984858624,
           "rss_delta_bytes": 0,
-          "process_peak_rss_bytes": 980828160,
+          "process_peak_rss_bytes": 984858624,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:172(<lambda>)",
               "calls": 1,
-              "self_seconds": 2.875e-06,
-              "cumulative_seconds": 3.3458000000000004e-05
+              "self_seconds": 2.291e-06,
+              "cumulative_seconds": 3.9583000000000004e-05
             },
             {
-              "function": "cma_optimize.py:351(_build_wf_folds_standalone)",
+              "function": "cma_optimize.py:412(_build_wf_folds_standalone)",
               "calls": 1,
-              "self_seconds": 2.0000000000000003e-06,
-              "cumulative_seconds": 3.0583e-05
+              "self_seconds": 1.0500000000000001e-05,
+              "cumulative_seconds": 3.7292e-05
             },
             {
-              "function": "cma_optimize.py:334(_fold_cache_key)",
+              "function": "cma_optimize.py:381(_fold_cache_key)",
               "calls": 1,
-              "self_seconds": 5.2890000000000005e-06,
-              "cumulative_seconds": 2.8583e-05
+              "self_seconds": 1.7291e-05,
+              "cumulative_seconds": 2.6375e-05
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.8417e-05,
-              "cumulative_seconds": 1.8417e-05
+              "self_seconds": 1.0083e-05,
+              "cumulative_seconds": 1.0083e-05
             },
             {
-              "function": "cma_optimize.py:339(<genexpr>)",
-              "calls": 8,
-              "self_seconds": 1.3627e-05,
-              "cumulative_seconds": 1.4293e-05
-            },
-            {
-              "function": "cma_optimize.py:340(<genexpr>)",
+              "function": "cma_optimize.py:384(<genexpr>)",
               "calls": 2,
-              "self_seconds": 1.667e-06,
-              "cumulative_seconds": 8.834e-06
+              "self_seconds": 1.7080000000000002e-06,
+              "cumulative_seconds": 8.542e-06
             },
             {
               "function": "~:0(<built-in method builtins.len>)",
               "calls": 1,
-              "self_seconds": 1.875e-06,
-              "cumulative_seconds": 7.0420000000000005e-06
+              "self_seconds": 1.542e-06,
+              "cumulative_seconds": 5.917e-06
             },
             {
               "function": "frame.py:1605(__len__)",
               "calls": 1,
-              "self_seconds": 1.4590000000000001e-06,
-              "cumulative_seconds": 5.167000000000001e-06
+              "self_seconds": 1.292e-06,
+              "cumulative_seconds": 4.3750000000000005e-06
             },
             {
               "function": "frame.py:835(height)",
               "calls": 1,
-              "self_seconds": 2.791e-06,
-              "cumulative_seconds": 3.7080000000000003e-06
+              "self_seconds": 2.375e-06,
+              "cumulative_seconds": 3.0830000000000004e-06
+            },
+            {
+              "function": "~:0(<built-in method builtins.hasattr>)",
+              "calls": 1,
+              "self_seconds": 8.33e-07,
+              "cumulative_seconds": 8.33e-07
             },
             {
               "function": "~:0(<method 'height' of 'builtins.PyDataFrame' objects>)",
               "calls": 1,
-              "self_seconds": 9.170000000000001e-07,
-              "cumulative_seconds": 9.170000000000001e-07
+              "self_seconds": 7.08e-07,
+              "cumulative_seconds": 7.08e-07
+            },
+            {
+              "function": "~:0(<method 'move_to_end' of 'collections.OrderedDict' objects>)",
+              "calls": 1,
+              "self_seconds": 4.1700000000000004e-07,
+              "cumulative_seconds": 4.1700000000000004e-07
             },
             {
               "function": "~:0(<method 'get' of 'dict' objects>)",
-              "calls": 7,
-              "self_seconds": 6.660000000000001e-07,
-              "cumulative_seconds": 6.660000000000001e-07
-            },
-            {
-              "function": "~:0(<method 'items' of 'dict' objects>)",
-              "calls": 1,
-              "self_seconds": 1.67e-07,
-              "cumulative_seconds": 1.67e-07
+              "calls": 3,
+              "self_seconds": 3.34e-07,
+              "cumulative_seconds": 3.34e-07
             }
           ]
         },
         "loader_iteration": {
           "label": "loader_iteration",
-          "wall_seconds": 0.007829083013348281,
-          "rss_before_bytes": 980828160,
-          "rss_after_bytes": 982253568,
-          "rss_delta_bytes": 1425408,
-          "process_peak_rss_bytes": 982253568,
+          "wall_seconds": 0.007502416963689029,
+          "rss_before_bytes": 984858624,
+          "rss_after_bytes": 986021888,
+          "rss_delta_bytes": 1163264,
+          "process_peak_rss_bytes": 986021888,
           "cprofile_top": [
             {
               "function": "benchmark_data_pipeline.py:177(<lambda>)",
               "calls": 1,
-              "self_seconds": 1.5084000000000002e-05,
-              "cumulative_seconds": 0.007779
+              "self_seconds": 1.1416e-05,
+              "cumulative_seconds": 0.007458125
             },
             {
               "function": "~:0(<built-in method builtins.sum>)",
               "calls": 1,
-              "self_seconds": 6.3320000000000005e-06,
-              "cumulative_seconds": 0.007763916000000001
+              "self_seconds": 6.040000000000001e-06,
+              "cumulative_seconds": 0.007446709
             },
             {
               "function": "benchmark_data_pipeline.py:177(<genexpr>)",
               "calls": 90,
-              "self_seconds": 5.9246e-05,
-              "cumulative_seconds": 0.0077575840000000005
+              "self_seconds": 5.8534000000000006e-05,
+              "cumulative_seconds": 0.0074406690000000004
             },
             {
               "function": "batch_loader.py:76(__iter__)",
               "calls": 92,
-              "self_seconds": 0.00012683600000000002,
-              "cumulative_seconds": 0.007685588
+              "self_seconds": 0.00019316100000000002,
+              "cumulative_seconds": 0.007369042
             },
             {
               "function": "batch_loader.py:86(<genexpr>)",
               "calls": 267,
-              "self_seconds": 0.007431043000000001,
-              "cumulative_seconds": 0.007431043000000001
+              "self_seconds": 0.007050507,
+              "cumulative_seconds": 0.007050507
             },
             {
               "function": "~:0(<built-in method torch.randperm>)",
               "calls": 3,
-              "self_seconds": 0.00012770900000000002,
-              "cumulative_seconds": 0.00012770900000000002
+              "self_seconds": 0.000125374,
+              "cumulative_seconds": 0.000125374
             },
             {
               "function": "~:0(<method 'disable' of '_lsprof.Profiler' objects>)",
               "calls": 1,
-              "self_seconds": 1.8875e-05,
-              "cumulative_seconds": 1.8875e-05
+              "self_seconds": 1.4000000000000001e-05,
+              "cumulative_seconds": 1.4000000000000001e-05
             },
             {
               "function": "~:0(<method 'numel' of 'torch._C.TensorBase' objects>)",
               "calls": 178,
-              "self_seconds": 1.2750000000000002e-05,
-              "cumulative_seconds": 1.2750000000000002e-05
+              "self_seconds": 1.3093000000000002e-05,
+              "cumulative_seconds": 1.3093000000000002e-05
             }
           ]
         }
       },
       "speedups": {
-        "ingestion": 3.5869140888151225,
-        "preprocessing": 1.1631991029464526,
-        "gap_mask": 5.795701715873062,
-        "windows": 19.038255481888473,
-        "repeated_cma_fold_setup": 665.5818735709814
+        "ingestion": 1.5380311148434724,
+        "preprocessing": 1.1120121228026394,
+        "gap_mask": 6.580919305555525,
+        "windows": 21.41090896984549,
+        "repeated_cma_fold_setup": 731.5643494833986
       }
     }
   ]

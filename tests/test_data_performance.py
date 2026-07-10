@@ -2,6 +2,7 @@ import time
 
 import numpy as np
 import polars as pl
+import pytest
 
 from scripts.cma_optimize import _build_wf_folds_standalone, clear_fold_cache
 from src.data_preparation import create_windows_from_features
@@ -61,6 +62,19 @@ def test_lazy_tail_filters_market_before_row_limit(tmp_path):
     assert selected["timestamp"].to_list() == df.tail(5)["timestamp"].to_list()
 
 
+def test_bounded_tail_refuses_to_hide_unfiltered_market_streams(tmp_path):
+    first = _bars(20)
+    second = first.with_columns(
+        pl.lit("kraken").alias("exchange"), pl.lit("BTC_USD").alias("symbol")
+    )
+    path = tmp_path / "mixed.parquet"
+    # The final rows contain only Kraken, which previously made tail(5)
+    # silently hide the Binance stream before validation.
+    pl.concat([first, second]).write_parquet(path, row_group_size=5)
+    with pytest.raises(ValueError, match="requires one market stream"):
+        read_parquet_market_data(path, tail_rows=5)
+
+
 def test_contiguous_mask_scales_linearly_for_large_horizon():
     df = _bars(200_000)
     started = time.perf_counter()
@@ -80,6 +94,9 @@ def test_window_builder_keeps_zero_copy_view_when_no_rows_are_filtered():
     mask = np.ones(len(targets), dtype=bool)
     windows, _ = create_windows_from_features(features, targets, 120, 8, mask)
     assert np.shares_memory(windows, features)
+    expected = windows[0].copy()
+    del features
+    np.testing.assert_array_equal(windows[0], expected)
 
 
 def test_repeated_cma_fold_setup_reuses_exact_candidate_cache():

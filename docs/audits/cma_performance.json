@@ -59,5 +59,29 @@
     "first_build_seconds": 0.012512291024904698,
     "cache_hit_seconds": 0.0000025840126909315586,
     "scope": "prepared-fold lookup only; identical preprocessing key with a different learning rate"
+  },
+  "integrated_end_to_end": {
+    "configuration": {
+      "generations": 1,
+      "population": 4,
+      "n_folds": 2,
+      "candidate_epochs": 3,
+      "n_seeds": 1,
+      "held_out_frac": 0.1,
+      "device": "auto (CPU on Apple Silicon)",
+      "profile": true
+    },
+    "20000_rows": {
+      "external_wall_seconds": 1.74,
+      "search_wall_seconds": 0.8228850364685059,
+      "cprofile_total_seconds": 0.948,
+      "objective_trace_sha256": "bf4a3926c4f695598de27806dda91905ed0dd3a776963ef4aa1e371b8b9bab39"
+    },
+    "150000_rows": {
+      "external_wall_seconds": 2.90,
+      "search_wall_seconds": 1.6857149600982666,
+      "cprofile_total_seconds": 2.136,
+      "objective_trace_sha256": "262ee98d22f6acb061b7288ee66562bfdb2163ca91e7d5b0546900b1628f4414"
+    }
   }
 }

@@ -19,35 +19,37 @@ allocation claims.
 ## Measured hotspots and changes
 
 The original bounded ingestion eagerly decoded all 3,953,512 rows before
-selecting a tail. At 20,000 rows this took 0.025927 s and increased resident RSS
-by 411.328 MiB. Lazy Parquet tail pushdown took 0.002000 s and 0.250 MiB: 12.96x
-faster. At 150,000 rows it was 3.59x faster.
+selecting a tail. At 20,000 rows this took 0.024230 s and increased resident RSS
+by 411.484 MiB. Bounded Parquet loading, including a streaming single-market
+check before applying the tail, took 0.013611 s and 18.156 MiB: 1.78x faster.
+At 150,000 rows it was 1.54x faster. The market check is required so a tail
+cannot silently hide an unfiltered second exchange, symbol, or timeframe.
 
 cProfile identified repeated OHLCV log-return calculation and NumPy percentile
 partitioning as the main preprocessing costs. Fusing train-stat fitting with
 transformation removes the duplicate return pass while preserving train-only
-statistics and byte-identical features/targets. Speedups were 1.18x at 20,000
-rows and 1.16x at 150,000 rows; the 150,000-row retained RSS delta fell from
-18.000 MiB to 6.906 MiB.
+statistics and byte-identical features/targets. Speedups were 1.26x at 20,000
+rows and 1.11x at 150,000 rows; the 150,000-row retained RSS delta fell from
+16.484 MiB to 3.453 MiB.
 
 Gap masking used convolution with cost proportional to both row count and
 `lookback + horizon`. An equivalent prefix sum makes it linear in rows. The
-measured speedup was 5.80x at 150,000 rows; a 200,000-row, 3,500-span regression
+measured speedup was 6.58x at 150,000 rows; a 200,000-row, 3,500-span regression
 test guards against reintroducing the convolution.
 
 Window construction forced a full float32 copy and a second copy for an all-true
 gap mask. Returning the existing stride view until the tensor loader's required
 contiguous materialization removed a 61.781 MiB intermediate at 150,000 rows and
-was 19.04x faster. Output equality is tested exactly.
+was 21.41x faster. Output equality and view lifetime are tested exactly.
 
-Repeated setup of an identical CMA candidate now reuses one process-local fold
+Repeated setup of an identical CMA preprocessing configuration now reuses one process-local fold
 cache. The cache key includes every preprocessing parameter, batch size, fold
 count, and DataFrame identity, and is cleared when worker data changes. A single
-entry bounds retained memory. The repeated setup speedup was 132.33x at 20,000
-rows and 665.58x at 150,000 rows. New candidate configurations still rebuild
+entry bounds retained memory. The repeated setup speedup was 104.37x at 20,000
+rows and 731.56x at 150,000 rows. New candidate configurations still rebuild
 folds, so no optimization-state or chronology is shared between different
 candidates.
 
-Loader iteration was 0.001150 s at 20,000 rows and 0.007829 s at 150,000 rows.
+Loader iteration was 0.001147 s at 20,000 rows and 0.007502 s at 150,000 rows.
 It was not a leading setup hotspot and its deterministic shuffle semantics were
 left unchanged.

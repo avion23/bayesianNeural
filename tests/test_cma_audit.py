@@ -278,6 +278,7 @@ def test_worker_fold_cache_reuses_only_identical_preprocessing(monkeypatch):
     third, changed_hit = cma_module._get_or_build_worker_folds(changed, data, 2)
     assert not changed_hit and third is not first
     assert len(built) == 2
+    assert len(cma_module._WORKER_FOLD_CACHE) == 1
 
 
 class _ImmediateExecutor:
@@ -310,6 +311,7 @@ def _orchestration_optimizer(executor):
     optimizer.candidate_epochs = 1
     optimizer.device = torch.device("cpu")
     optimizer.logger = logging.getLogger("test_cma_orchestration")
+    optimizer.n_workers = 2 if executor is not None else 1
     return optimizer
 
 
@@ -364,3 +366,49 @@ def test_cma_resume_state_serializes_parent_rng(tmp_path):
     assert state["numpy_rng_state"][0] == expected_numpy[0]
     np.testing.assert_array_equal(state["numpy_rng_state"][1], expected_numpy[1])
     torch.testing.assert_close(state["torch_rng_state"], expected_torch)
+
+
+class _PartiallyFailingExecutor(_ImmediateExecutor):
+    def submit(self, function, payload):
+        self.calls += 1
+        if self.calls == 1:
+            future = Future()
+            future.set_exception(RuntimeError("worker exited"))
+            return future
+        return super().submit(function, payload)
+
+    def shutdown(self, wait=True):
+        return None
+
+
+def test_parallel_failure_fallback_preserves_parent_rng(monkeypatch):
+    def fake_candidate(payload):
+        np.random.seed(int(payload[0].sum()) + 500)
+        return {
+            "fitness": cma_module.CMA_FAILURE_PENALTY,
+            "rejected": True,
+            "reject_reason": "bounded-test",
+            "error": None,
+            "timing": {"total_seconds": 0.1},
+        }
+
+    monkeypatch.setattr(cma_module, "_eval_candidate_standalone", fake_candidate)
+    np.random.seed(177)
+    expected = np.random.standard_normal(4)
+    np.random.seed(177)
+    optimizer = _orchestration_optimizer(_PartiallyFailingExecutor())
+    optimizer._eval_generation([np.zeros(7), np.ones(7)])
+    np.testing.assert_array_equal(np.random.standard_normal(4), expected)
+
+
+def test_auto_device_prefers_measured_faster_cpu_over_mps(monkeypatch, tmp_path):
+    path = tmp_path / "bars.parquet"
+    _bars(2000).write_parquet(path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    optimizer = CMAOptimizer(
+        [str(path)], generations=1, population=4, n_folds=1,
+        held_out_frac=0.1, max_rows=1000, candidate_epochs=1,
+        device="auto",
+    )
+    assert optimizer.device.type == "cpu"
