@@ -23,7 +23,7 @@ from src.models import BNN
 from src.preprocessing import BitcoinPreprocessor
 from src.data_preparation import create_windows_from_features
 from src.training.core import _batch_train_step, evaluate_model
-from src.training.config import get_default_config, validate_config
+from src.training.config import get_default_config, return_horizon_kwargs, validate_config
 from src.utils import beta_schedule, compute_metrics
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -165,6 +165,8 @@ def train_model(config, train_t, test_t, asset_stats, device):
         num_features=config["num_features"],
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
+        **return_horizon_kwargs(config),
+        student_t_df=config.get("student_t_df", 3.0),
     ).to(device)
 
     mu_params = [p for n, p in model.named_parameters() if "mu" in n]

@@ -123,7 +123,7 @@ def test_checkpoint_inference_matches_pytorch_pfp(tmp_path):
         "window_size": 4, "hidden_size": 6, "prior_std": 0.1,
         "likelihood": "gaussian", "num_features": 6, "activation": "npn",
         "rho_init": -3.0, "gamma": 1.0, "horizon": 5,
-        "target_mode": "forward_return",
+        "target_mode": "forward_return", "model_schema_version": 2,
     }
     path = tmp_path / "checkpoint.pt"
     torch.save({
@@ -165,7 +165,8 @@ def test_checkpoint_restores_train_fitted_clipping_for_raw_inference(tmp_path):
         },
         "model_state_dict": model.state_dict(),
     }, path)
-    loaded = BNNInference.from_checkpoint(path)
+    with pytest.warns(UserWarning, match="legacy Gaussian checkpoint"):
+        loaded = BNNInference.from_checkpoint(path)
     for actual, expected in zip(loaded.preprocessor._return_clip_bounds, clip_bounds):
         np.testing.assert_array_equal(actual, expected)
 

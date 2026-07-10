@@ -2,7 +2,11 @@
 from pathlib import Path
 import sys
 
+import numpy as np
+import pytest
 import torch
+from scipy.integrate import quad
+from scipy.stats import t as scipy_t
 
 CANONICAL = Path('/Users/avion/Documents.nosync/programming/deepLearning/crypto-updown-predictor')
 if not CANONICAL.exists():
@@ -18,7 +22,9 @@ from bnn.models.layers import (  # noqa: E402
 )
 
 from src.models import BNN, NPNActivation, VariationalLayer, npn_moments
-from src.probabilistic import StudentTPricer, student_t_nll
+from src.probabilistic import StudentTPricer, student_t_crps_numpy, student_t_nll
+from src.student_t_math import student_t_quantile
+from src.training.config import get_default_config, return_horizon_factors, validate_config
 
 
 def test_npn_activation_and_moments_match_canonical():
@@ -154,7 +160,48 @@ def test_probability_monotonicity_scale_and_horizon_contract():
     assert positive['p_up'].item() > .5
     assert positive['location'].item() == torch.tensor(.4).item()
     inferred = model.predict_with_pfp(torch.zeros(1, 1, 1))
-    torch.testing.assert_close(
-        inferred['pred_interval_95']['lower'],
-        inferred['location'] - 1.96 * inferred['total_std'],
+    q95 = student_t_quantile(.975, inferred['student_t_df'])
+    torch.testing.assert_close(inferred['pred_interval_95']['lower'],
+                               inferred['location'] - q95 * inferred['student_t_scale'])
+
+
+def test_student_t_quantiles_and_crps_match_deterministic_scipy_reference():
+    for df in (2.01, 3.0, 10.0, 1000.0):
+        actual_q = student_t_quantile(.975, torch.tensor(df, dtype=torch.float64))
+        assert actual_q.item() == pytest.approx(scipy_t.ppf(.975, df), rel=2e-9)
+    df, target = 4.2, .7
+    actual = student_t_crps_numpy(0.0, 1.0, df, target).item()
+    reference = (
+        quad(lambda x: scipy_t.cdf(x, df) ** 2, -np.inf, target)[0]
+        + quad(lambda x: (1.0 - scipy_t.cdf(x, df)) ** 2, target, np.inf)[0]
     )
+    assert actual == pytest.approx(reference, rel=2e-10)
+
+
+def test_discounted_reward_uses_distinct_location_and_variance_factors():
+    location, variance = return_horizon_factors({
+        'target_mode': 'delayed_reward', 'horizon': 3, 'gamma': .5,
+    })
+    assert location == pytest.approx(1.75)
+    assert variance == pytest.approx(1.3125)
+    model = BNN(window_size=1, bnn_sizes=[2], num_features=1,
+                horizon_steps=location, horizon_variance_steps=variance)
+    dist = model._return_distribution(torch.ones(1, 1), torch.ones(1, 1),
+                                      torch.zeros(1, 1))
+    assert dist['location'].item() == pytest.approx(location)
+    assert dist['epistemic_var'].item() == pytest.approx(location ** 2)
+
+
+def test_binary_and_volatility_targets_are_rejected_as_return_distributions():
+    for mode in ('direction', 'reversal', 'magnitude_reversal', 'volatility'):
+        config = get_default_config()
+        config['target_mode'] = mode
+        with pytest.raises(ValueError, match='not conditional return distributions'):
+            validate_config(config)
+
+
+def test_training_rejects_missing_scale_head():
+    config = get_default_config()
+    config['likelihood'] = 'mse'
+    with pytest.raises(ValueError, match='positive scale head'):
+        validate_config(config)

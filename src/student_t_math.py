@@ -121,3 +121,16 @@ def _student_t_cdf_general(t: torch.Tensor, nu: float | torch.Tensor) -> torch.T
     normal_pdf = torch.exp(-0.5 * t.square()) / torch.sqrt(t.new_tensor(2.0 * torch.pi))
     asymptotic = normal_cdf - (t.pow(3) + t) * normal_pdf / (4.0 * nu_t)
     return torch.where(nu_t > 1000.0, asymptotic, result)
+
+
+def student_t_quantile(probability: float, nu: torch.Tensor) -> torch.Tensor:
+    """Deterministic scalar Student-t quantile for inference intervals.
+
+    This is outside the training objective. Export tracing intentionally
+    freezes the quantile at the checkpoint's learned scalar df.
+    """
+    if not 0.0 < probability < 1.0:
+        raise ValueError("probability must be strictly between zero and one")
+    from scipy.stats import t
+    value = t.ppf(probability, float(nu.detach().cpu()))
+    return nu.new_tensor(value)

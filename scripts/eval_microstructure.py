@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.models import BNN
-from src.training.config import get_preset_config, validate_config
+from src.training.config import get_preset_config, return_horizon_kwargs, validate_config
 from src.training.core import evaluate_model, calibrate_uncertainty
 from src.data_preparation import prepare_tensors
 from src.utils import compute_loss, beta_schedule
@@ -120,6 +120,8 @@ def main():
         num_features=config["num_features"],
         activation=config["activation"],
         rho_init=config["rho_init"],
+        **return_horizon_kwargs(config),
+        student_t_df=config.get("student_t_df", 3.0),
     ).to(device)
 
     total_params = sum(p.numel() for p in model.parameters())

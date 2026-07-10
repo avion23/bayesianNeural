@@ -245,8 +245,8 @@ Examples:
     train_parser.add_argument("--horizon", type=int, help="Prediction horizon in bars")
     train_parser.add_argument(
         "--likelihood",
-        choices=["mse", "gaussian"],
-        help="Likelihood type (mse or gaussian)",
+        choices=["gaussian"],
+        help="Two-head compatibility shape used by unified Student-t training",
     )
     train_parser.add_argument(
         "--activation",

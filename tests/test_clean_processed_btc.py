@@ -3,7 +3,8 @@ from datetime import datetime, timezone
 import polars as pl
 import pytest
 
-from scripts.clean_processed_btc import gap_ranges, normalize, split_duplicates
+from scripts import clean_processed_btc
+from scripts.clean_processed_btc import gap_ranges, normalize, sha256, split_duplicates
 
 
 def bars():
@@ -43,7 +44,7 @@ def test_duplicate_split_removes_exact_and_quarantines_all_conflicts():
     assert exact_removed == 0
 
 
-def test_gap_ranges_uses_bar_open_minutes():
+def test_gap_ranges_uses_consecutive_utc_minutes():
     clean = normalize(bars())
     assert gap_ranges(clean) == [
         (
@@ -57,3 +58,26 @@ def test_invalid_ohlc_fails_closed():
     bad = bars().with_columns(pl.lit(200.0).alias("low"))
     with pytest.raises(ValueError, match="invalid OHLCV"):
         normalize(bad)
+
+
+def test_apply_creates_hash_verified_reversible_backups(tmp_path, monkeypatch):
+    data = tmp_path / "processed"
+    data.mkdir()
+    frame = normalize(bars().head(2))
+    frame.write_parquet(data / "btc_training.parquet")
+    frame.write_csv(data / "btc_training.csv")
+    originals = {
+        name: sha256(data / name)
+        for name in ("btc_training.parquet", "btc_training.csv")
+    }
+    monkeypatch.setattr(
+        "sys.argv", ["clean_processed_btc.py", "--data-dir", str(data), "--apply"]
+    )
+    clean_processed_btc.main()
+    backups = list((data / "backups").iterdir())
+    assert len(backups) == 1
+    manifest = __import__("json").loads((backups[0] / "manifest.json").read_text())
+    assert manifest["before_sha256"] == originals
+    assert manifest["backup_sha256"] == originals
+    for name, digest in originals.items():
+        assert sha256(backups[0] / name) == digest

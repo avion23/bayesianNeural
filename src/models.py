@@ -6,7 +6,7 @@ from typing import Final, Tuple
 
 from .constants import EB_LAMBDA_MIN, STD_FLOOR
 from .probabilistic import EPS_PROB
-from .student_t_math import _student_t_cdf_general
+from .student_t_math import _student_t_cdf_general, student_t_quantile
 
 _EPS: Final = 1e-6
 _LOG_SIGMA_MIN: Final = -10.0
@@ -282,6 +282,7 @@ class BNN(nn.Module):
         activation="npn",
         rho_init=-3.0,
         horizon_steps=1.0,
+        horizon_variance_steps=None,
         student_t_df=3.0,
         predict_mu=True,
     ):
@@ -303,6 +304,12 @@ class BNN(nn.Module):
         self.horizon_steps = float(horizon_steps)
         if self.horizon_steps <= 0:
             raise ValueError("horizon_steps must be positive")
+        self.horizon_variance_steps = float(
+            horizon_steps if horizon_variance_steps is None
+            else horizon_variance_steps
+        )
+        if self.horizon_variance_steps <= 0:
+            raise ValueError("horizon_variance_steps must be positive")
         if not predict_mu:
             raise ValueError("Unified Student-t directional BNN requires predict_mu=True")
         self.predict_mu = True
@@ -329,7 +336,10 @@ class BNN(nn.Module):
             if self.likelihood == "gaussian" and final_bias.numel() >= 2:
                 # Initialize conditional variance near one normalized target
                 # unit: per-step variance is 1/T.
-                init_log_var = max(_LOG_SIGMA_MIN, min(_LOG_SIGMA_MAX, -math.log(self.horizon_steps)))
+                init_log_var = max(
+                    _LOG_SIGMA_MIN,
+                    min(_LOG_SIGMA_MAX, -math.log(self.horizon_variance_steps)),
+                )
                 probability = (init_log_var - _LOG_SIGMA_MIN) / _LOG_SIGMA_RANGE
                 probability = max(1e-6, min(1.0 - 1e-6, probability))
                 final_bias[1].fill_(math.log(probability / (1.0 - probability)))
@@ -367,10 +377,13 @@ class BNN(nn.Module):
         moment-matched Student-t approximation.
         """
         df = self.student_t_df()
-        horizon = mean.new_tensor(self.horizon_steps)
-        location = mean * horizon
-        aleatoric_var = torch.exp(_raw_variance_to_log_var(raw_var)) * horizon
-        epistemic_var = mean_var.clamp(min=0.0) * horizon.square()
+        location_factor = mean.new_tensor(self.horizon_steps)
+        variance_factor = mean.new_tensor(self.horizon_variance_steps)
+        location = mean * location_factor
+        aleatoric_var = (
+            torch.exp(_raw_variance_to_log_var(raw_var)) * variance_factor
+        )
+        epistemic_var = mean_var.clamp(min=0.0) * location_factor.square()
         total_var_raw = (aleatoric_var + epistemic_var).clamp_min(_EPS)
         calibration2 = self.uncertainty_scale.square()
         total_var = total_var_raw * calibration2
@@ -426,13 +439,15 @@ class BNN(nn.Module):
                 mean_var = h_var
                 zero = torch.zeros_like(mean)
                 result = self._return_distribution(mean, mean_var, zero)
+            q95 = student_t_quantile(0.975, result["student_t_df"])
+            q80 = student_t_quantile(0.9, result["student_t_df"])
             result["pred_interval_95"] = {
-                "lower": result["mean"] - 1.96 * result["total_std"],
-                "upper": result["mean"] + 1.96 * result["total_std"],
+                "lower": result["mean"] - q95 * result["student_t_scale"],
+                "upper": result["mean"] + q95 * result["student_t_scale"],
             }
             result["pred_interval_80"] = {
-                "lower": result["mean"] - 1.28 * result["total_std"],
-                "upper": result["mean"] + 1.28 * result["total_std"],
+                "lower": result["mean"] - q80 * result["student_t_scale"],
+                "upper": result["mean"] + q80 * result["student_t_scale"],
             }
 
         self.train(was_training)

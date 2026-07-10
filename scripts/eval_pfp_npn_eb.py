@@ -23,7 +23,7 @@ import time
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.models import BNN
-from src.training.config import get_default_config, validate_config
+from src.training.config import get_default_config, return_horizon_kwargs, validate_config
 from src.training.core import evaluate_model, calibrate_uncertainty, run_training
 from src.data_preparation import prepare_tensors
 from src.utils import compute_loss, compute_metrics, beta_schedule
@@ -143,6 +143,8 @@ def run_evaluation():
         num_features=config.get("num_features", 5),
         activation=config.get("activation", "npn"),
         rho_init=config.get("rho_init", -3.0),
+        **return_horizon_kwargs(config),
+        student_t_df=config.get("student_t_df", 3.0),
     ).to(device)
 
     total_params = sum(p.numel() for p in model.parameters())

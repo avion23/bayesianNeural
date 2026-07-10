@@ -36,6 +36,7 @@ def get_default_config():
         "volatility_window": 30,
         "student_t_df": 3.0,
         "predict_mu": True,
+        "model_schema_version": 2,
     }
 
 
@@ -261,8 +262,12 @@ def validate_config(config):
     if config["activation"] != "npn":
         raise ValueError("activation must be 'npn'")
     config["target_mode"] = config.get("target_mode", "delayed_reward")
-    if config["target_mode"] not in {"delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal", "volatility"}:
-        raise ValueError("target_mode must be 'delayed_reward', 'forward_return', 'direction', 'reversal', 'magnitude_reversal', or 'volatility'")
+    if config["target_mode"] not in {"delayed_reward", "forward_return"}:
+        raise ValueError(
+            "unified Student-t return training supports only "
+            "'delayed_reward' or 'forward_return'; binary/volatility targets "
+            "are not conditional return distributions"
+        )
     config["target_price_col"] = config.get("target_price_col", "close")
     if config["target_price_col"] not in {"open", "high", "low", "close"}:
         raise ValueError("target_price_col must be one of: open, high, low, close")
@@ -306,10 +311,34 @@ def validate_config(config):
         raise ValueError("trade_threshold must be non-negative")
     if any(threshold < 0 for threshold in config["threshold_sweep"]):
         raise ValueError("threshold_sweep values must be non-negative")
-    if config["likelihood"] not in ["mse", "gaussian"]:
-        raise ValueError("likelihood must be 'mse' or 'gaussian'")
+    if config["likelihood"] != "gaussian":
+        raise ValueError(
+            "unified Student-t training requires likelihood='gaussian' so "
+            "the positive scale head is present"
+        )
 
     return config
+
+
+def return_horizon_factors(config):
+    """Return location and variance accumulation factors for the target."""
+    horizon = int(config.get("horizon", 1))
+    if horizon <= 0:
+        raise ValueError("horizon must be positive")
+    if config.get("target_mode", "delayed_reward") == "delayed_reward":
+        gamma = float(config.get("gamma", 1.0))
+        location = sum(gamma ** i for i in range(horizon))
+        variance = sum(gamma ** (2 * i) for i in range(horizon))
+        return location, variance
+    return float(horizon), float(horizon)
+
+
+def return_horizon_kwargs(config):
+    location, variance = return_horizon_factors(config)
+    return {
+        "horizon_steps": location,
+        "horizon_variance_steps": variance,
+    }
 
 
 def merge_configs(*configs):

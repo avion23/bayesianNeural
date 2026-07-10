@@ -1,6 +1,6 @@
 {
   "created_utc": "20260710T140920Z",
-  "timestamp_semantics": "UTC bar-open",
+  "timestamp_semantics": "timezone encoded as UTC; Binance API rows are bar-open times; original-source bar-boundary semantics remain unverified",
   "reward_policy": "removed: derived from future returns and prohibited as a causal input",
   "before_sha256": {
     "btc_training.parquet": "d95b68976f57f917f66fcabe6b0b9c5665c4b22a6d20d890e4b3f1c9ef226015",
@@ -579,5 +579,10 @@
       "rows": 37,
       "keys": 16
     }
-  ]
+  ],
+  "backup_sha256": {
+    "btc_training.parquet": "d95b68976f57f917f66fcabe6b0b9c5665c4b22a6d20d890e4b3f1c9ef226015",
+    "btc_training.csv": "9e522492b039ddd1920a9af920848feaffd87f0c88a9eab8715cee47b2df677d"
+  },
+  "quarantine_sha256": "12b1014ef57ffa8e4521be87da9f529ed993c5f167d3ce49369097b38c08885a"
 }

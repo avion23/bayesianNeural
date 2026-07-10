@@ -75,6 +75,18 @@ def test_forward_return_normalization_keeps_zero_direction_boundary():
     assert np.sign(normalized).tolist() == [-1.0, 1.0, 1.0]
 
 
+def test_delayed_reward_fitted_stats_keep_zero_direction_boundary():
+    preprocessor = BitcoinPreprocessor(
+        horizon=3, gamma=.9, target_mode="delayed_reward"
+    )
+    close = np.exp(np.linspace(0.0, .1, 80)) * 100.0
+    ohlcv = np.column_stack((close, close, close, close, np.ones(80)))
+    _input_stats, target_stats = preprocessor.fit_normalization_stats(
+        ohlcv, window_size=5
+    )
+    assert target_stats.median == 0.0
+
+
 def test_direction_metrics_do_not_count_zero_prediction_as_correct():
     predictions = np.array([0.0, -0.1, 0.2], dtype=np.float32)
     targets = np.array([0.01, 0.02, -0.03], dtype=np.float32)

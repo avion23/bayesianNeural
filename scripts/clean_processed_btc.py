@@ -132,6 +132,7 @@ def report_frame(df: pl.DataFrame) -> dict:
 
 
 def atomic_write(df: pl.DataFrame, path: Path):
+    """Atomically replace one file and fsync its containing directory."""
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     os.close(fd)
     tmp = Path(tmp_name)
@@ -144,6 +145,16 @@ def atomic_write(df: pl.DataFrame, path: Path):
         with tmp.open("rb") as f:
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        try:
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            # Some filesystems reject directory fsync. The rename is still
+            # atomic; durability across sudden power loss is then OS-specific.
+            pass
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -184,7 +195,11 @@ def main():
     out_c = pl.concat([repaired, other]).sort(KEY).select(KEY + OHLCV)
     after = {"parquet": report_frame(out_p), "csv": report_frame(out_c)}
     manifest = {
-        "created_utc": stamp, "timestamp_semantics": "UTC bar-open",
+        "created_utc": stamp,
+        "timestamp_semantics": (
+            "timezone encoded as UTC; Binance API rows are bar-open times; "
+            "original-source bar-boundary semantics remain unverified"
+        ),
         "reward_policy": "removed: derived from future returns and prohibited as a causal input",
         "before_sha256": before_hashes, "before": before,
         "exact_duplicate_rows_removed": {"parquet": p_exact, "csv": c_exact},
@@ -207,8 +222,16 @@ def main():
     backup.mkdir(parents=True)
     for path in (parquet, csv):
         os.link(path, backup / path.name)
+    backup_hashes = {
+        path.name: sha256(backup / path.name) for path in (parquet, csv)
+    }
+    if backup_hashes != before_hashes:
+        raise RuntimeError("backup hashes differ from originals; refusing replacement")
+    manifest["backup_sha256"] = backup_hashes
     if len(conflicts):
-        conflicts.sort(KEY).write_parquet(backup / "conflicting_duplicates.parquet")
+        quarantine = backup / "conflicting_duplicates.parquet"
+        conflicts.sort(KEY).write_parquet(quarantine)
+        manifest["quarantine_sha256"] = sha256(quarantine)
     atomic_write(out_p, parquet)
     atomic_write(out_c, csv)
     manifest["after_sha256"] = {p.name: sha256(p) for p in (parquet, csv)}

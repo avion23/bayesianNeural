@@ -53,3 +53,25 @@ def student_t_nll(location, scale, df, target):
         + 0.5 * (df + 1.0) * torch.log1p(z2 / df)
     )
     return per.mean()
+
+
+def student_t_crps_numpy(location, scale, df, target):
+    """Closed-form CRPS for a Student-t location/scale distribution."""
+    import numpy as np
+    from scipy.special import beta
+    from scipy.stats import t
+
+    location = np.asarray(location)
+    scale = np.asarray(scale)
+    z = (np.asarray(target) - location) / scale
+    cdf = t.cdf(z, df=df)
+    pdf = t.pdf(z, df=df)
+    constant = (
+        2.0 * np.sqrt(df) / (df - 1.0)
+        * beta(0.5, df - 0.5) / beta(0.5, df / 2.0) ** 2
+    )
+    return scale * (
+        z * (2.0 * cdf - 1.0)
+        + 2.0 * pdf * (df + z * z) / (df - 1.0)
+        - constant
+    )

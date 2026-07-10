@@ -523,7 +523,7 @@ class BitcoinPreprocessor:
 
         med = np.median(returns, axis=0)
         iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
-        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
+        t_med = 0.0 if self.target_mode in ("delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
         t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else float(np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8)
 
         input_stats = NormalizationStats.from_arrays(med, iqr)
@@ -573,14 +573,14 @@ class BitcoinPreprocessor:
     def _get_preprocessing_cache_key(self, data, window_size, fit_stats: bool):
         prices = data["open"].to_numpy() if hasattr(data, 'columns') else data
         data_hash = hashlib.md5(prices.tobytes()).hexdigest()[:8]
-        return f"preproc_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        return f"preproc_v2_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
 
     def preprocess_for_training_from_prices(
         self, prices, window_size, fit_stats: bool = True
     ):
         cache_dir = ".preprocessing_cache"
         os.makedirs(cache_dir, exist_ok=True)
-        cache_key = f"preproc_{hashlib.md5(prices.tobytes()).hexdigest()[:8]}_{self.target_mode}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        cache_key = f"preproc_v2_{hashlib.md5(prices.tobytes()).hexdigest()[:8]}_{self.target_mode}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
         cache_file = os.path.join(cache_dir, f"{cache_key}.npz")
         
         if os.path.exists(cache_file):
@@ -634,7 +634,7 @@ class BitcoinPreprocessor:
             targets = self.compute_targets(returns, window_size)
             price_median = np.median(returns)
             price_iqr = np.percentile(returns, 75) - np.percentile(returns, 25) + 1e-8
-            target_median = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
+            target_median = 0.0 if self.target_mode in ("delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
             target_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else float(np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8)
             input_stats = NormalizationStats.from_arrays(price_median, price_iqr)
             target_stats = TargetNormalizationStats(median=target_median, iqr=target_iqr)
@@ -931,7 +931,7 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         combined_iqr[ohlcv_indices] = ohlcv_iqr
         combined_iqr[rsi_indices] = rsi_iqr
 
-        t_med = 0.0 if self.target_mode in ("forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
+        t_med = 0.0 if self.target_mode in ("delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
         t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else float(np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8)
 
         input_stats = NormalizationStats.from_arrays(combined_med, combined_iqr)

@@ -32,6 +32,7 @@ import polars as pl
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.training import run_training, get_default_config, validate_config, merge_configs
+from src.training.config import return_horizon_kwargs
 from src.training.core import score_metrics
 from src.preprocessing import BitcoinPreprocessor
 from src.batch_loader import TensorBatchLoader
@@ -361,11 +362,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         num_features=num_features,
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
-        horizon_steps=(
-            config.get("horizon", 1)
-            if config.get("target_mode") in ("forward_return", "direction")
-            else 1
-        ),
+        **return_horizon_kwargs(config),
         student_t_df=config.get("student_t_df", 3.0),
         predict_mu=config.get("predict_mu", True),
     ).to(device_obj)
@@ -744,14 +741,15 @@ def _eval_candidate_standalone(args_tuple):
 
 def _evaluate_coverage_standalone(model, folds, device_str):
     """Evaluate uncertainty coverage using PFP. Returns CRPS + coverage dict."""
-    from scipy.special import ndtr
+    from src.probabilistic import student_t_crps_numpy
 
     if not hasattr(model, "predict_with_pfp"):
         return None
 
     model.eval()
     device_obj = torch.device(device_str)
-    all_mean, all_std, all_target = [], [], []
+    all_mean, all_std, all_scale, all_target = [], [], [], []
+    df = None
 
     with torch.no_grad():
         for _train_loader, val_loader, _fold_stats in folds:
@@ -767,18 +765,22 @@ def _evaluate_coverage_standalone(model, folds, device_str):
                     return None
                 all_mean.append(pfp["mean"].cpu())
                 all_std.append(pfp["total_std"].cpu())
+                all_scale.append(pfp["student_t_scale"].cpu())
                 all_target.append(target.cpu())
+                df = float(pfp["student_t_df"].cpu())
 
     if not all_mean:
         return None
 
     mean_np = torch.cat(all_mean).numpy().ravel()
     std_np = torch.cat(all_std).numpy().ravel()
+    scale_np = torch.cat(all_scale).numpy().ravel()
     target_np = torch.cat(all_target).numpy().ravel()
 
     valid = (
         np.isfinite(mean_np)
         & np.isfinite(std_np)
+        & np.isfinite(scale_np)
         & np.isfinite(target_np)
         & (std_np > 1e-10)
     )
@@ -787,14 +789,12 @@ def _evaluate_coverage_standalone(model, folds, device_str):
 
     mean_np = mean_np[valid]
     std_np = std_np[valid]
+    scale_np = scale_np[valid]
     target_np = target_np[valid]
 
-    z = (target_np - mean_np) / std_np
-    cdf = ndtr(z)
-    pdf = np.exp(-0.5 * z * z) * 0.3989422804014327
-    crps = float(np.mean(
-        std_np * (z * (2 * cdf - 1) + 2 * pdf - 1 / math.sqrt(math.pi))
-    ))
+    crps = float(np.mean(student_t_crps_numpy(
+        mean_np, scale_np, df, target_np
+    )))
     cov1 = float(np.mean(np.abs(target_np - mean_np) <= std_np))
     cov2 = float(np.mean(np.abs(target_np - mean_np) <= 2 * std_np))
 

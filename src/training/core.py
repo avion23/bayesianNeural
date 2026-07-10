@@ -14,7 +14,7 @@ from ..utils import (
     compute_threshold_sweep,
 )
 
-from .config import validate_config
+from .config import return_horizon_factors, validate_config
 
 
 def _detect_physical_cores() -> int:
@@ -275,14 +275,14 @@ def score_metrics(metrics, target_mode="delayed_reward"):
 
 @torch.no_grad()
 def calibrate_uncertainty(model, val_loader, device):
-    """Post-hoc calibration of PFP uncertainty scale via CRPS.
+    """Post-hoc calibration of PFP Student-t scale via exact CRPS.
 
-    Finds the scalar that minimizes CRPS between predicted Gaussian
-    (mean, total_std * scale) and observed targets. Sets model.uncertainty_scale.
+    Finds the scalar that minimizes closed-form Student-t CRPS between the
+    moment-matched predictive distribution and observed targets.
     Returns calibrated scale and CRPS value.
     """
     from scipy.optimize import minimize_scalar
-    from scipy.stats import norm as sp_norm
+    from ..probabilistic import student_t_crps_numpy
 
     if not hasattr(model, "predict_with_pfp") or not hasattr(model, "uncertainty_scale"):
         return 1.0, float("inf")
@@ -292,7 +292,8 @@ def calibrate_uncertainty(model, val_loader, device):
     model.uncertainty_scale.fill_(1.0)
 
     device_obj = torch.device(device)
-    all_mean, all_std, all_target = [], [], []
+    all_mean, all_scale, all_target = [], [], []
+    df = None
 
     for x_price, target in val_loader:
         x_price = x_price.to(device_obj)
@@ -304,27 +305,27 @@ def calibrate_uncertainty(model, val_loader, device):
             x_price = x_price.reshape(-1, ws, nf)
         pfp = model.predict_with_pfp(x_price)
         all_mean.append(pfp["mean"].cpu())
-        all_std.append(pfp["total_std"].cpu())
+        all_scale.append(pfp["student_t_scale"].cpu())
         all_target.append(target.cpu())
+        df = float(pfp["student_t_df"].cpu())
 
     mean_np = torch.cat(all_mean).numpy().ravel()
-    std_np = torch.cat(all_std).numpy().ravel()
+    scale_np = torch.cat(all_scale).numpy().ravel()
     target_np = torch.cat(all_target).numpy().ravel()
 
-    valid = np.isfinite(mean_np) & np.isfinite(std_np) & np.isfinite(target_np) & (std_np > 1e-10)
+    valid = np.isfinite(mean_np) & np.isfinite(scale_np) & np.isfinite(target_np) & (scale_np > 1e-10)
     if valid.sum() < 10:
         model.train(was_training)
         return 1.0, float("inf")
 
     mean_np = mean_np[valid]
-    std_np = std_np[valid]
+    scale_np = scale_np[valid]
     target_np = target_np[valid]
 
     def crps_objective(scale):
-        s = std_np * scale
-        z = (target_np - mean_np) / (s + 1e-10)
-        crps = s * (z * (2 * sp_norm.cdf(z) - 1) + 2 * sp_norm.pdf(z) - 1 / (np.pi ** 0.5))
-        return crps.mean()
+        return float(student_t_crps_numpy(
+            mean_np, scale_np * scale, df, target_np
+        ).mean())
 
     result = minimize_scalar(crps_objective, bounds=(0.1, 50.0), method="bounded")
     scale = float(result.x)
@@ -440,6 +441,7 @@ def run_training(
         persistent_workers=False,
     )
 
+    horizon_location, horizon_variance = return_horizon_factors(config)
     model = BNN(
         window_size=config["window_size"],
         bnn_sizes=[
@@ -452,11 +454,8 @@ def run_training(
         num_features=config.get("num_features", 5),
         activation=config.get("activation", "npn"),
         rho_init=config.get("rho_init", -3.0),
-        horizon_steps=(
-            config.get("horizon", 1)
-            if config.get("target_mode") in ("forward_return", "direction")
-            else 1
-        ),
+        horizon_steps=horizon_location,
+        horizon_variance_steps=horizon_variance,
         student_t_df=config.get("student_t_df", 3.0),
         predict_mu=config.get("predict_mu", True),
     ).to(device)

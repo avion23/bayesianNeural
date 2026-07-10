@@ -23,6 +23,7 @@ torch.set_num_threads(1)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.training import get_default_config, validate_config
+from src.training.config import return_horizon_kwargs
 from src.training.core import _batch_train_step, evaluate_model, score_metrics
 from src.models import BNN
 from src.preprocessing import BitcoinPreprocessor
@@ -209,6 +210,8 @@ def train_on_fold(config, train_loader, val_loader, asset_stats, device):
         num_features=5,
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
+        **return_horizon_kwargs(config),
+        student_t_df=config.get("student_t_df", 3.0),
     ).to(device)
 
     mu_params = [p for n, p in model.named_parameters() if "mu" in n]

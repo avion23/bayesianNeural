@@ -4,6 +4,7 @@ import torch.nn as nn
 from .models import BNN
 from .preprocessing import BitcoinPreprocessor
 from .utils.general import sample_predictions
+from .training.config import return_horizon_kwargs
 
 
 class PFPExportWrapper(nn.Module):
@@ -69,6 +70,8 @@ def build_preprocessor_from_config(config: dict) -> BitcoinPreprocessor:
         gamma=config.get("gamma", 0.997),
         horizon=config.get("horizon", 1710),
         target_mode=config.get("target_mode", "delayed_reward"),
+        target_price_col=config.get("target_price_col", "close"),
+        use_enhanced_features=config.get("use_enhanced_features", False),
     )
 
 
@@ -118,6 +121,18 @@ class BNNInference:
         # Rebuild BNN with the same architecture used during training
         output_dim = 2 if config.get("likelihood", "mse") == "gaussian" else 1
         hidden = config.get("hidden_size", 128)
+        schema_version = int(config.get("model_schema_version", 1))
+        horizon_kwargs = (
+            return_horizon_kwargs(config)
+            if schema_version >= 2 else
+            {"horizon_steps": 1.0, "horizon_variance_steps": 1.0}
+        )
+        if schema_version < 2:
+            warnings.warn(
+                "Loading a legacy Gaussian checkpoint with unit horizon "
+                "factors; retrain for unified Student-t semantics",
+                UserWarning, stacklevel=2,
+            )
         model = BNN(
             window_size=config["window_size"],
             bnn_sizes=[hidden, hidden // 2, output_dim],
@@ -126,11 +141,7 @@ class BNNInference:
             num_features=config.get("num_features", 5),
             activation=config.get("activation", "npn"),
             rho_init=config.get("rho_init", -3.0),
-            horizon_steps=(
-                config.get("horizon", 1)
-                if config.get("target_mode") in ("forward_return", "direction")
-                else 1
-            ),
+            **horizon_kwargs,
             student_t_df=config.get("student_t_df", 3.0),
             predict_mu=config.get("predict_mu", True),
         )

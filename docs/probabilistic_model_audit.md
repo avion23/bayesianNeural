@@ -4,9 +4,12 @@
 
 The repository models a horizon return with a learned Student-t distribution.
 The location head is in normalized per-step return units and the scale head is
-in normalized per-step standard-deviation units. Conditional location is
-`T * mu`; aleatoric variance is `T * sigma**2`; epistemic location variance is
-`T**2 * Var(mu)`. Variances have squared normalized-target units and standard
+in normalized per-step standard-deviation units. For an undiscounted horizon,
+conditional location is `T * mu`, aleatoric variance is `T * sigma**2`, and
+epistemic location variance is `T**2 * Var(mu)`. For discounted rewards the
+corresponding factors are `sum(gamma**i)`, `sum(gamma**(2*i))`, and the square
+of the location factor. Target normalization fixes the zero-return boundary at
+zero for both supported return modes. Variances have squared normalized-target units and standard
 deviations and Student-t scales have normalized-target units. Denormalization
 multiplies scale/std by `abs(IQR)`, variance by `IQR**2`, and shifts location by
 the target median.
@@ -14,7 +17,7 @@ the target median.
 The legacy `likelihood="gaussian"` name is retained for checkpoint output-shape
 compatibility. Its second head maps smoothly to aleatoric log variance in
 `[-10, 2]`; training and evaluation nevertheless use the unified Student-t NLL.
-Post-hoc CRPS calibration multiplies total standard deviation by one positive
+Post-hoc exact Student-t CRPS calibration multiplies total standard deviation by one positive
 scalar and does not identify a unique aleatoric/epistemic partition.
 
 `student_t_df = 2.0001 + softplus(nu_raw)` is learned. Gaussian epistemic noise
@@ -22,6 +25,13 @@ convolved with Student-t aleatoric noise is not Student-t, so the exposed
 `student_t_scale` is explicitly moment matched:
 `scale**2 = total_variance * (nu-2)/nu`. `P(up)=P(return>0)` is evaluated by the
 same Student-t CDF and `P(down)` is constructed exactly as `1-P(up)`.
+Predictive intervals use Student-t quantiles and the reported Student-t scale,
+not Gaussian `1.96 * std` shortcuts.
+
+Binary direction/reversal labels and positive volatility targets are not
+conditional return distributions and are rejected by unified training. The
+current probability is the ATM event `P(return > 0)`; this repository does not
+yet implement strike or expiry expansion.
 
 ## Closed-form propagation
 
