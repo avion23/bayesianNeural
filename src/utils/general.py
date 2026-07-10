@@ -302,6 +302,10 @@ def compute_metrics(
         "strategy_net_return": strategy_metrics["strategy_net_return"],
         "strategy_turnover": strategy_metrics["strategy_turnover"],
         "trade_coverage": strategy_metrics["trade_coverage"],
+        "active_directional_accuracy": strategy_metrics[
+            "active_directional_accuracy"
+        ],
+        "active_trade_count": strategy_metrics["active_trade_count"],
     }
 
     return result

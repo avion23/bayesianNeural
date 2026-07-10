@@ -173,6 +173,14 @@ def cmd_optimize(args: argparse.Namespace) -> None:
             seed=args.seed,
             start_config=args.start_config,
             evaluate_config=args.evaluate_config,
+            n_folds=args.n_folds,
+            n_seeds=args.n_seeds,
+            held_out_frac=args.held_out_frac,
+            n_workers=args.n_workers,
+            exchange=args.exchange,
+            symbol=args.symbol,
+            max_rows=args.max_rows,
+            candidate_epochs=args.candidate_epochs,
         )
 
         if args.evaluate_config:
@@ -306,6 +314,14 @@ Examples:
         "--evaluate-config",
         help="JSON config/checkpoint to train/evaluate once without CMA",
     )
+    opt_parser.add_argument("--n-folds", type=int, default=3)
+    opt_parser.add_argument("--n-seeds", type=int, default=1)
+    opt_parser.add_argument("--n-workers", type=int, default=1)
+    opt_parser.add_argument("--held-out-frac", type=float, default=0.10)
+    opt_parser.add_argument("--exchange", default=None)
+    opt_parser.add_argument("--symbol", default=None)
+    opt_parser.add_argument("--max-rows", type=int, default=150000)
+    opt_parser.add_argument("--candidate-epochs", type=int, default=50)
     opt_parser.set_defaults(func=cmd_optimize)
 
     analyze_parser = subparsers.add_parser("analyze", help="Analyze results")

@@ -108,6 +108,24 @@ def _json_safe(value):
     return value
 
 
+def _paired_block_ci(differences, block_size, reps=500, seed=2304):
+    """Deterministic moving-block bootstrap CI for a paired loss difference."""
+    values = np.asarray(differences, dtype=np.float64)
+    if values.size == 0:
+        return {"mean": None, "ci95": [None, None], "block_size": block_size}
+    blocks = [values[i:i + block_size] for i in range(0, len(values), block_size)]
+    rng = np.random.default_rng(seed)
+    draws = np.empty(reps, dtype=np.float64)
+    for rep in range(reps):
+        selected = rng.integers(0, len(blocks), len(blocks))
+        draws[rep] = np.concatenate([blocks[i] for i in selected]).mean()
+    return {
+        "mean": float(values.mean()),
+        "ci95": np.quantile(draws, [0.025, 0.975]).tolist(),
+        "block_size": int(block_size), "reps": int(reps), "seed": int(seed),
+    }
+
+
 def _metrics_rejected_standalone(metrics, target_mode):
     """Module-level metric rejection gate."""
     vl = metrics.get("val_loss", float("inf"))
@@ -325,6 +343,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
     from src.utils import beta_schedule
 
     device_obj = torch.device(device_str)
+    num_features = int(asset_stats["_window_shape"][1])
     model = BNN(
         window_size=config["window_size"],
         bnn_sizes=[
@@ -334,7 +353,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         ],
         prior_std=config["prior_std"],
         likelihood=config["likelihood"],
-        num_features=config.get("num_features", 5),
+        num_features=num_features,
         activation=config.get("activation", "leaky_relu"),
         rho_init=config.get("rho_init", -3.0),
     ).to(device_obj)
@@ -358,11 +377,12 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
     best_fitness = -float("inf")
     best_val_metrics = None
     best_train_loss = None
+    best_state = None
     plateau_counter = 0
     last_vm = None
 
     ws = config["window_size"]
-    nf = config["num_features"]
+    nf = int(asset_stats["_window_shape"][1])
     val_loader_3d = _Reshape3DLoader(val_loader, ws, nf)
     eval_interval = config.get("eval_interval", 1)
 
@@ -377,7 +397,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         )
 
         beta = beta_schedule(
-            epoch,
+            epoch + 1,
             config["epochs"],
             len(train_loader.dataset),
             by="epoch",
@@ -423,6 +443,10 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
                     if epoch_train_losses
                     else 0.0
                 )
+                best_state = {
+                    key: value.detach().cpu().clone()
+                    for key, value in model.state_dict().items()
+                }
                 plateau_counter = 0
             else:
                 plateau_counter += 1
@@ -431,6 +455,8 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         if plateau_counter >= patience and epoch >= config.get("min_epochs", 10):
             break
 
+    if best_state is not None:
+        model.load_state_dict(best_state)
     final_val_metrics = (
         best_val_metrics if best_val_metrics is not None else last_vm
     )
@@ -484,13 +510,13 @@ def _eval_candidate_standalone(args_tuple):
 
     args_tuple layout:
       (normalized_params, device_str, seed, eval_num, target_mode,
-       activation, n_folds, n_seeds)
+       activation, n_folds, n_seeds, candidate_epochs)
 
     preloaded_data is provided once per worker via _worker_init.
     """
     (
         normalized_params, device_str, seed, eval_num, target_mode,
-        activation, n_folds, n_seeds,
+        activation, n_folds, n_seeds, candidate_epochs,
     ) = args_tuple
 
     worker_data, worker_n_folds = _get_worker_preloaded_data()
@@ -501,7 +527,9 @@ def _eval_candidate_standalone(args_tuple):
         n_folds = worker_n_folds
 
     # Build config from normalized params
-    config = _params_to_config_static(normalized_params, target_mode, activation)
+    config = _params_to_config_static(
+        normalized_params, target_mode, activation, epochs=candidate_epochs,
+    )
     config = validate_config(config)
 
     # Build WF folds
@@ -533,7 +561,7 @@ def _eval_candidate_standalone(args_tuple):
 
     fold_metrics_list = []
     fold_fitnesses = []
-    last_model = None
+    fold_coverage = []
 
     for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
         torch.manual_seed(candidate_seed + fold_idx)
@@ -579,7 +607,12 @@ def _eval_candidate_standalone(args_tuple):
         fold_fit = score_metrics(metrics, target_mode)
         fold_fitnesses.append(fold_fit)
         fold_metrics_list.append(metrics)
-        last_model = model
+        if activation == "npn":
+            coverage = _evaluate_coverage_standalone(
+                model, [(train_loader, val_loader, fold_stats)], device_str,
+            )
+            if coverage is not None:
+                fold_coverage.append(coverage)
 
         # Free non-last-fold models
         if fold_idx < len(folds) - 1:
@@ -594,20 +627,15 @@ def _eval_candidate_standalone(args_tuple):
     coverage_penalty = 0.0
     crps = None
     cov1 = cov2 = None
-    if activation == "npn" and last_model is not None:
-        cov_result = _evaluate_coverage_standalone(
-            last_model, folds, device_str,
+    if fold_coverage:
+        crps = float(np.mean([item["crps"] for item in fold_coverage]))
+        cov1 = float(np.mean([item["coverage_1sigma"] for item in fold_coverage]))
+        cov2 = float(np.mean([item["coverage_2sigma"] for item in fold_coverage]))
+        coverage_penalty = (
+            COVERAGE_PENALTY_1SIGMA * abs(cov1 - COVERAGE_TARGET_1SIGMA)
+            + COVERAGE_PENALTY_2SIGMA * abs(cov2 - COVERAGE_TARGET_2SIGMA)
         )
-        if cov_result is not None:
-            crps = cov_result["crps"]
-            cov1 = cov_result["coverage_1sigma"]
-            cov2 = cov_result["coverage_2sigma"]
-            coverage_penalty = (
-                COVERAGE_PENALTY_1SIGMA * abs(cov1 - COVERAGE_TARGET_1SIGMA)
-                + COVERAGE_PENALTY_2SIGMA * abs(cov2 - COVERAGE_TARGET_2SIGMA)
-            )
-            fitness -= coverage_penalty
-    del last_model
+        fitness -= coverage_penalty
 
     # Multi-seed averaging
     if n_seeds > 1 and fitness > FITNESS_WORST:
@@ -743,7 +771,7 @@ def _evaluate_coverage_standalone(model, folds, device_str):
 # Module-level config encoding (for multiprocessing)
 # ---------------------------------------------------------------------------
 
-def _params_to_config_standalone(normalized_params, target_mode, activation):
+def _params_to_config_standalone(normalized_params, target_mode, activation, epochs=50):
     """Build config from normalized params. Module-level for multiprocessing."""
     config = get_default_config()
 
@@ -758,9 +786,9 @@ def _params_to_config_standalone(normalized_params, target_mode, activation):
             else:
                 config[param_name] = float(val)
 
-    config["epochs"] = 50
-    config["patience"] = 15
-    config["min_epochs"] = 20
+    config["epochs"] = int(epochs)
+    config["patience"] = min(15, max(1, int(epochs)))
+    config["min_epochs"] = min(20, max(1, int(epochs)))
     config["batch_size"] = 512
     config["likelihood"] = "gaussian"
     config["activation"] = activation
@@ -837,7 +865,7 @@ class CMAOptimizer:
         generations=50,
         population=40,
         target_mode="delayed_reward",
-        activation="leaky_relu",
+        activation="npn",
         seed=42,
         start_config=None,
         n_folds=N_FOLDS,
@@ -846,6 +874,8 @@ class CMAOptimizer:
         n_workers=1,
         exchange=None,
         symbol=None,
+        max_rows=150000,
+        candidate_epochs=50,
     ):
         self.asset_files = asset_files
         self.generations = generations
@@ -859,6 +889,18 @@ class CMAOptimizer:
         self.n_workers = max(1, int(n_workers))
         self.exchange = exchange
         self.symbol = symbol
+        self.max_rows = None if max_rows is None else int(max_rows)
+        if self.max_rows is not None and self.max_rows <= 0:
+            raise ValueError("max_rows must be positive or None")
+        self.candidate_epochs = int(candidate_epochs)
+        if self.candidate_epochs <= 0:
+            raise ValueError("candidate_epochs must be positive")
+        if activation != "npn":
+            raise ValueError("CMA uncertainty evaluation requires activation='npn'")
+        if self.n_folds < 1 or self.n_seeds < 1:
+            raise ValueError("n_folds and n_seeds must be positive")
+        if not 0.0 < self.held_out_frac < 0.5:
+            raise ValueError("held_out_frac must be between 0 and 0.5")
         self.start_config = (
             self._read_config_file(start_config) if start_config else None
         )
@@ -999,13 +1041,16 @@ class CMAOptimizer:
         """Load all asset data, split into train_val and held_out test."""
         data = {}
         test_data = {}
+        self.data_manifest = {}
         self.logger.info("Pre-loading all asset data...")
         for i, asset_file in enumerate(self.asset_files):
             asset_name = f"asset_{i}"
             df = pl.read_parquet(asset_file) if asset_file.endswith(".parquet") else pl.read_csv(asset_file)
             df = canonicalize_market_data(
                 df, exchange=self.exchange, symbol=self.symbol
-            ).tail(150000 if "btc" in asset_file.lower() else 200000)
+            )
+            if self.max_rows is not None:
+                df = df.tail(self.max_rows)
             n = len(df)
             held_out_n = max(1, int(n * self.held_out_frac))
             defaults = get_default_config()
@@ -1025,6 +1070,17 @@ class CMAOptimizer:
             data[asset_name] = df.slice(0, train_val_n)
             test_start = train_val_n + gap
             test_data[asset_name] = df.slice(test_start, n - test_start)
+            timestamp_col = "timestamp" if "timestamp" in df.columns else None
+            self.data_manifest[asset_name] = {
+                "source": asset_file, "selected_rows": n,
+                "train_validation_rows": train_val_n,
+                "embargo_rows": gap, "held_out_rows": n - test_start,
+                "selected_start": str(df[timestamp_col][0]) if timestamp_col else None,
+                "selected_end": str(df[timestamp_col][-1]) if timestamp_col else None,
+                "held_out_start": (
+                    str(df[timestamp_col][test_start]) if timestamp_col else None
+                ),
+            }
         self.logger.info("Data pre-loading complete. Train-val + held-out split done.")
         return data, test_data
 
@@ -1100,9 +1156,9 @@ class CMAOptimizer:
                 else:
                     config[param_name] = float(val)
 
-        config["epochs"] = 50
-        config["patience"] = 15
-        config["min_epochs"] = 20
+        config["epochs"] = self.candidate_epochs
+        config["patience"] = min(15, self.candidate_epochs)
+        config["min_epochs"] = min(20, self.candidate_epochs)
         config["batch_size"] = 512
         config["likelihood"] = "gaussian"
         config["activation"] = self.activation
@@ -1150,9 +1206,18 @@ class CMAOptimizer:
             "total_evaluations": self.evaluation_count,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "asset_files": self.asset_files,
+            "market_selection": {
+                "exchange": self.exchange, "symbol": self.symbol,
+                "max_rows": self.max_rows,
+            },
             "target_mode": self.target_mode,
             "activation": self.activation,
             "n_folds": self.n_folds,
+            "exchange": self.exchange,
+            "symbol": self.symbol,
+            "max_rows": self.max_rows,
+            "candidate_epochs": self.candidate_epochs,
+            "data_manifest": self.data_manifest,
         }
         _atomic_json_write(checkpoint, os.path.join(self.output_dir, "best_checkpoint.json"))
 
@@ -1212,6 +1277,7 @@ class CMAOptimizer:
             self.activation,
             self.n_folds,
             self.n_seeds,
+            self.candidate_epochs,
         )
 
     def _maybe_start_executor(self):
@@ -1248,7 +1314,15 @@ class CMAOptimizer:
     def _eval_generation(self, solutions):
         """Evaluate all candidates in a generation, parallel or sequential."""
         if self._executor is None:
-            return [self.objective(s) for s in solutions]
+            _set_worker_preloaded_data(self.preloaded_data, self.n_folds)
+            fitnesses = []
+            for solution in solutions:
+                eval_num = self.evaluation_count + 1
+                result = _eval_candidate_standalone(
+                    self._build_payload(solution, eval_num)
+                )
+                fitnesses.append(self._record_result(eval_num, solution, result))
+            return fitnesses
         return self._eval_generation_parallel(solutions)
 
     def _eval_generation_parallel(self, solutions):
@@ -1561,6 +1635,27 @@ class CMAOptimizer:
             self.logger.warning("No purged train/validation data for held-out retrain.")
             return None, None
         train_loader, val_loader, asset_stats = fold
+        train_flat = train_loader.tensors[0].numpy()
+        train_y = train_loader.tensors[1].numpy()
+        val_flat = val_loader.tensors[0].numpy()
+        val_y = val_loader.tensors[1].numpy()
+        train_n = len(train_y)
+        val_n = len(val_y)
+        train_W, train_F = asset_stats["_window_shape"]
+        train_x = train_flat.reshape(train_n, train_W, train_F)
+        val_x = val_flat.reshape(val_n, train_W, train_F)
+        asset_names = [name for name in asset_stats if not name.startswith("_")]
+        if len(asset_names) != 1:
+            raise RuntimeError(
+                "held-out baseline evaluation currently requires one market stream"
+            )
+        train_target_median, train_target_iqr = asset_stats[
+            asset_names[0]
+        ]["target_stats"]
+        all_train_medians_flat = np.full(train_n, train_target_median)
+        all_train_iqrs_flat = np.full(train_n, train_target_iqr)
+        val_medians = asset_stats["_val_target_medians"].numpy()
+        val_iqrs = asset_stats["_val_target_iqrs"].numpy()
 
         # Build test loader from held-out data
         all_test_x, all_test_y = [], []
@@ -1579,7 +1674,9 @@ class CMAOptimizer:
                 preprocessor.target_stats = asset_stats[asset_name]["target_stats"]
                 preprocessor._return_clip_bounds = asset_stats[asset_name]["return_clip_bounds"]
             else:
-                preprocessor.fit_normalization_stats(df, config["window_size"])
+                raise RuntimeError(
+                    f"held-out asset {asset_name} has no training normalization statistics"
+                )
             test_asset_stats[asset_name] = {
                 "input_stats": preprocessor.input_stats,
                 "target_stats": preprocessor.target_stats,
@@ -1641,9 +1738,124 @@ class CMAOptimizer:
         # Evaluate on test
         from src.training.core import evaluate_model
         test_loader_3d = _Reshape3DLoader(test_loader, config["window_size"], test_F)
+        test_config = config.copy()
+        test_config["threshold_sweep"] = []
+        test_config["trade_threshold"] = selected_threshold
         test_metrics = evaluate_model(
-            model, test_loader_3d, str(self.device), test_asset_stats, config,
+            model, test_loader_3d, str(self.device), test_asset_stats, test_config,
         )
+        test_metrics["strategy_threshold"] = test_config["trade_threshold"]
+        test_metrics["threshold_selected_on_inner_validation"] = True
+
+        # Held-out density diagnostics and train-only linear/constant baselines.
+        from src.utils.general import compute_metrics, compute_threshold_sweep
+
+        def _pfp_arrays(loader):
+            means, variances, targets = [], [], []
+            model.eval()
+            with torch.inference_mode():
+                for flat_x, target in loader:
+                    x3 = flat_x.reshape(-1, train_W, train_F).to(self.device)
+                    pfp = model.predict_with_pfp(x3)
+                    means.append(pfp["mean"].detach().cpu().numpy().reshape(-1))
+                    variances.append(pfp["total_var"].detach().cpu().numpy().reshape(-1))
+                    targets.append(target.numpy().reshape(-1))
+            return np.concatenate(means), np.concatenate(variances), np.concatenate(targets)
+
+        bnn_mean_n, bnn_var_n, test_target_n = _pfp_arrays(test_loader)
+        target_median = np.concatenate(all_test_target_medians)
+        target_iqr = np.concatenate(all_test_target_iqrs)
+        test_target_raw = test_target_n * target_iqr + target_median
+        bnn_mean_raw = bnn_mean_n * target_iqr + target_median
+        bnn_var_raw = np.maximum(bnn_var_n * target_iqr**2, 1e-12)
+        bnn_nll = 0.5 * np.mean(
+            np.log(2.0 * np.pi * bnn_var_raw)
+            + (test_target_raw - bnn_mean_raw) ** 2 / bnn_var_raw
+        )
+        from scipy.special import ndtr
+        from scipy.stats import kstest
+        standardized = (test_target_raw - bnn_mean_raw) / np.sqrt(bnn_var_raw)
+        pit = ndtr(standardized)
+
+        ridge_x = train_x[:train_n].reshape(train_n, -1).astype(np.float64)
+        ridge_y = train_y[:train_n].astype(np.float64)
+        ridge_x_mean = ridge_x.mean(axis=0)
+        ridge_y_mean = float(ridge_y.mean())
+        centered_x = ridge_x - ridge_x_mean
+        ridge_coef = np.linalg.solve(
+            centered_x.T @ centered_x + np.eye(centered_x.shape[1]),
+            centered_x.T @ (ridge_y - ridge_y_mean),
+        )
+        def _ridge_predict(values):
+            matrix = values.reshape(len(values), -1).astype(np.float64)
+            return (matrix - ridge_x_mean) @ ridge_coef + ridge_y_mean
+        ridge_val_n = _ridge_predict(val_x)
+        ridge_test_n = _ridge_predict(test_x)
+        ridge_sweep = compute_threshold_sweep(
+            ridge_val_n, val_y, config.get("threshold_sweep", [0.0]),
+            target_medians=val_medians,
+            target_iqrs=val_iqrs, fee_bps=config.get("fee_bps", 0.0),
+        )
+        ridge_threshold = ridge_sweep["best_threshold"]
+        ridge_metrics = compute_metrics(
+            ridge_test_n, test_target_n, target_medians=target_median,
+            target_iqrs=target_iqr, fee_bps=config.get("fee_bps", 0.0),
+            trade_threshold=ridge_threshold,
+        )
+        ridge_raw = ridge_test_n * target_iqr + target_median
+
+        train_median = all_train_medians_flat[:train_n]
+        train_iqr = all_train_iqrs_flat[:train_n]
+        train_target_raw = train_y[:train_n] * train_iqr + train_median
+        constant_raw = float(train_target_raw.mean())
+        constant_pred = np.full_like(test_target_raw, constant_raw)
+        constant_var = max(float(train_target_raw.var()), 1e-12)
+        constant_nll = 0.5 * np.mean(
+            np.log(2.0 * np.pi * constant_var)
+            + (test_target_raw - constant_raw) ** 2 / constant_var
+        )
+        ridge_var = max(float(np.var(
+            val_y * val_iqrs + val_medians
+            - (ridge_val_n * val_iqrs + val_medians)
+        )), 1e-12)
+        ridge_nll = 0.5 * np.mean(
+            np.log(2.0 * np.pi * ridge_var)
+            + (test_target_raw - ridge_raw) ** 2 / ridge_var
+        )
+        block_size = max(1, math.ceil(1440 / config["window_size"]))
+        test_metrics["density_nll"] = float(bnn_nll)
+        test_metrics["density_calibration"] = {
+            "standardized_residual_mean": float(standardized.mean()),
+            "standardized_residual_std": float(standardized.std()),
+            "pit_mean": float(pit.mean()),
+            "pit_ks_statistic": float(kstest(pit, "uniform").statistic),
+            "pit_ks_pvalue": float(kstest(pit, "uniform").pvalue),
+        }
+        test_metrics["baselines"] = {
+            "constant_train_mean": {
+                "mse": float(np.mean((test_target_raw - constant_pred) ** 2)),
+                "density_nll": float(constant_nll),
+            },
+            "ridge": {
+                "mse": float(np.mean((test_target_raw - ridge_raw) ** 2)),
+                "density_nll": float(ridge_nll),
+                "strategy_net_return": ridge_metrics["strategy_net_return"],
+                "directional_accuracy": ridge_metrics["directional_accuracy"],
+                "threshold": float(ridge_threshold),
+            },
+        }
+        test_metrics["paired_block_ci"] = {
+            "mse_bnn_minus_constant": _paired_block_ci(
+                (test_target_raw - bnn_mean_raw) ** 2
+                - (test_target_raw - constant_pred) ** 2,
+                block_size, seed=self.seed,
+            ),
+            "mse_bnn_minus_ridge": _paired_block_ci(
+                (test_target_raw - bnn_mean_raw) ** 2
+                - (test_target_raw - ridge_raw) ** 2,
+                block_size, seed=self.seed,
+            ),
+        }
 
         # Uncertainty coverage on test
         uncertainty_metrics = None
@@ -1808,9 +2020,15 @@ class CMAOptimizer:
             "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "output_dir": output_dir,
             "asset_files": self.asset_files,
+            "market_selection": {
+                "exchange": self.exchange, "symbol": self.symbol,
+                "max_rows": self.max_rows,
+            },
             "n_folds": self.n_folds,
             "fold_std_penalty": FOLD_STD_PENALTY,
             "held_out_frac": self.held_out_frac,
+            "candidate_epochs": self.candidate_epochs,
+            "data_manifest": self.data_manifest,
             "all_results": list(self.results_log),
         }
 
@@ -1869,7 +2087,7 @@ def run_cma_optimization(
     population=40,
     output_dir="results/cma_optimization",
     target_mode="delayed_reward",
-    activation="leaky_relu",
+    activation="npn",
     seed=42,
     start_config=None,
     evaluate_config=None,
@@ -1877,9 +2095,11 @@ def run_cma_optimization(
     n_seeds=1,
     held_out_frac=0.10,
     n_workers=1,
+    resume_state=None,
     exchange=None,
     symbol=None,
-    resume_state=None,
+    max_rows=150000,
+    candidate_epochs=50,
 ):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
@@ -1898,6 +2118,8 @@ def run_cma_optimization(
         n_workers=n_workers,
         exchange=exchange,
         symbol=symbol,
+        max_rows=max_rows,
+        candidate_epochs=candidate_epochs,
     )
     if evaluate_config:
         return optimizer.evaluate_config(evaluate_config, full_output_dir)
@@ -1930,8 +2152,8 @@ def main():
         default="delayed_reward", help="Training target construction",
     )
     parser.add_argument(
-        "--activation", choices=["leaky_relu", "npn"],
-        default="leaky_relu", help="Hidden activation function",
+        "--activation", choices=["npn"],
+        default="npn", help="Hidden activation function",
     )
     parser.add_argument("--seed", type=int, default=42, help="CMA/training seed")
     parser.add_argument(
@@ -1962,8 +2184,12 @@ def main():
         "--held-out-frac", type=float, default=0.10,
         help="Fraction of data held out for final test evaluation (default: 0.10)",
     )
-    parser.add_argument("--exchange", help="Required exchange filter for mixed-market files")
-    parser.add_argument("--symbol", help="Required symbol filter for mixed-market files")
+    parser.add_argument("--exchange", default=None, help="Select one exchange stream")
+    parser.add_argument("--symbol", default=None, help="Select one symbol stream")
+    parser.add_argument("--max-rows", type=int, default=150000,
+                        help="Use the most recent N selected rows")
+    parser.add_argument("--candidate-epochs", type=int, default=50,
+                        help="Training epochs per CMA candidate/fold")
 
     args = parser.parse_args()
 
@@ -1987,9 +2213,11 @@ def main():
         n_seeds=args.n_seeds,
         held_out_frac=args.held_out_frac,
         n_workers=args.n_workers,
+        resume_state=resume_state,
         exchange=args.exchange,
         symbol=args.symbol,
-        resume_state=resume_state,
+        max_rows=args.max_rows,
+        candidate_epochs=args.candidate_epochs,
     )
 
 

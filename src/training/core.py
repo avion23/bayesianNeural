@@ -198,6 +198,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         "base_rate": val_metrics_dict.get("base_rate", None),
         "lift": val_metrics_dict.get("lift", None),
         "n_class_samples": val_metrics_dict.get("n_class_samples", None),
+        "n_samples": int(actuals_main.numel()),
     }
 
 
@@ -602,6 +603,17 @@ def run_training(
         pass  # matplotlib not available or plot failed
 
     torch.save(model.state_dict(), output_dir / "model.pth")
+    checkpoint_config = dict(config)
+    checkpoint_config["num_features"] = int(model.num_features)
+    torch.save(
+        {
+            "config": checkpoint_config,
+            "asset_stats": asset_stats,
+            "model_state_dict": model.state_dict(),
+            "final_metrics": final_metrics,
+        },
+        output_dir / "checkpoint.pt",
+    )
 
     result = {
         "model": model,
