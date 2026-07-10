@@ -112,7 +112,7 @@ class BitcoinPreprocessor:
         self,
         gamma=0.997,
         horizon=1710,
-        target_mode="delayed_reward",
+        target_mode="forward_return",
         target_price_col="close",
         use_enhanced_features=False,
     ):
@@ -771,7 +771,7 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         gamma=0.997,
         horizon=1710,
         window_size=134,
-        target_mode="delayed_reward",
+        target_mode="forward_return",
         target_price_col="close",
     ):
         super().__init__(gamma, horizon, target_mode, target_price_col)

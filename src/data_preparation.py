@@ -118,7 +118,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 gamma=config["gamma"], 
                 horizon=config["horizon"],
                 window_size=config["window_size"],
-                target_mode=config.get("target_mode", "delayed_reward"),
+                target_mode=config.get("target_mode", "forward_return"),
                 target_price_col=config.get("target_price_col", "close"),
             )
             preprocessor.preprocess_for_training(train_df, fit_stats=True)
@@ -126,7 +126,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             preprocessor = BitcoinPreprocessor(
                 gamma=config["gamma"],
                 horizon=config["horizon"],
-                target_mode=config.get("target_mode", "delayed_reward"),
+                target_mode=config.get("target_mode", "forward_return"),
                 target_price_col=config.get("target_price_col", "close"),
                 use_enhanced_features=config.get("use_enhanced_features", False),
             )
@@ -186,7 +186,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
         if len(train_x) > 0:
             if use_multiframe:
                 # Filter skip/masked targets for new target modes
-                target_mode = config.get("target_mode", "delayed_reward")
+                target_mode = config.get("target_mode", "forward_return")
                 if target_mode == "reversal" and train_skip_mask is not None:
                     valid = ~train_skip_mask
                     train_x = train_x[valid]
@@ -198,7 +198,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 all_train_x.append(train_x)
                 all_train_y.append(train_y)
             else:
-                target_mode = config.get("target_mode", "delayed_reward")
+                target_mode = config.get("target_mode", "forward_return")
                 train_mask = None
                 if target_mode == "reversal" and train_skip_mask is not None:
                     train_mask = ~train_skip_mask
@@ -217,7 +217,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 all_val_y.append(val_y)
             else:
                 val_stride = config["window_size"]  # No overlap for unbiased metrics
-                target_mode = config.get("target_mode", "delayed_reward")
+                target_mode = config.get("target_mode", "forward_return")
                 val_mask = val_gap_mask
                 if target_mode == "reversal" and val_result.skip_mask is not None:
                     val_mask = val_mask & ~val_result.skip_mask

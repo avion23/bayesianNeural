@@ -143,7 +143,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         target_iqrs = asset_stats.get("_val_target_iqrs")
 
     config = config or {}
-    target_mode = config.get("target_mode", "delayed_reward")
+    target_mode = config.get("target_mode", "forward_return")
     if target_mode in ("direction", "reversal"):
         binary_target = actuals_main.float()
     else:

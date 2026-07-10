@@ -192,6 +192,21 @@ def test_discounted_reward_uses_distinct_location_and_variance_factors():
     assert dist['epistemic_var'].item() == pytest.approx(location ** 2)
 
 
+def test_forward_return_is_default_and_discounted_target_requires_opt_in():
+    config = get_default_config()
+    assert config['target_mode'] == 'forward_return'
+    assert return_horizon_factors(config) == pytest.approx(
+        (config['horizon'], config['horizon'])
+    )
+
+    config['target_mode'] = 'delayed_reward'
+    with pytest.raises(ValueError, match='internally derived discounted sum'):
+        validate_config(config)
+
+    config['allow_discounted_return_target'] = True
+    assert validate_config(config)['target_mode'] == 'delayed_reward'
+
+
 def test_binary_and_volatility_targets_are_rejected_as_return_distributions():
     for mode in ('direction', 'reversal', 'magnitude_reversal', 'volatility'):
         config = get_default_config()

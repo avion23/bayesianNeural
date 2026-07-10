@@ -18,7 +18,12 @@ def get_default_config():
         "min_epochs": 5,
         "likelihood": "gaussian",
         "activation": "npn",
-        "target_mode": "delayed_reward",
+        # The canonical target is the undiscounted sum of future log returns.
+        # ``delayed_reward`` is a separately defined, explicitly opted-in
+        # discounted-return research target; it never reads a source ``reward``
+        # column.
+        "target_mode": "forward_return",
+        "allow_discounted_return_target": False,
         "target_price_col": "close",
         "fee_bps": 0.0,
         "trade_threshold": 0.0,
@@ -261,12 +266,21 @@ def validate_config(config):
     config["activation"] = config.get("activation", "npn")
     if config["activation"] != "npn":
         raise ValueError("activation must be 'npn'")
-    config["target_mode"] = config.get("target_mode", "delayed_reward")
+    config["target_mode"] = config.get("target_mode", "forward_return")
     if config["target_mode"] not in {"delayed_reward", "forward_return"}:
         raise ValueError(
             "unified Student-t return training supports only "
             "'delayed_reward' or 'forward_return'; binary/volatility targets "
             "are not conditional return distributions"
+        )
+    if (
+        config["target_mode"] == "delayed_reward"
+        and not config.get("allow_discounted_return_target", False)
+    ):
+        raise ValueError(
+            "target_mode='delayed_reward' is an internally derived discounted "
+            "sum of future log returns, not the input reward column; set "
+            "allow_discounted_return_target=True to opt in explicitly"
         )
     config["target_price_col"] = config.get("target_price_col", "close")
     if config["target_price_col"] not in {"open", "high", "low", "close"}:
@@ -325,7 +339,7 @@ def return_horizon_factors(config):
     horizon = int(config.get("horizon", 1))
     if horizon <= 0:
         raise ValueError("horizon must be positive")
-    if config.get("target_mode", "delayed_reward") == "delayed_reward":
+    if config.get("target_mode", "forward_return") == "delayed_reward":
         gamma = float(config.get("gamma", 1.0))
         location = sum(gamma ** i for i in range(horizon))
         variance = sum(gamma ** (2 * i) for i in range(horizon))
