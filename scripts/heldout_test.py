@@ -205,7 +205,7 @@ def main():
         model, test_loader, device, asset_stats=test_asset_stats, config=config
     )
 
-    # ---- Posterior std via MC sampling on the test set ----
+    # ---- Posterior std via deterministic PFP on the test set ----
     model.eval()
     device_obj = torch.device(device)
     total_stds = []

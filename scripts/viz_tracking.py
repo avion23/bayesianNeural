@@ -178,7 +178,7 @@ def preprocess_data(data_path: str, config: dict, seed: int = 42):
 
 def run_inference(model, val_win_x, val_win_y, target_median, target_iqr,
                    n_samples=50, seed=42):
-    """Run MC-dropout inference on the full val set.
+    """Run deterministic single-pass PFP inference on the full validation set.
 
     Returns denormalized predictions and targets.
     """
@@ -188,7 +188,7 @@ def run_inference(model, val_win_x, val_win_y, target_median, target_iqr,
     x_tensor = torch.from_numpy(val_win_x).float()
     n_windows = len(x_tensor)
 
-    # Collect MC samples for each window (batched for speed)
+    # Collect analytical predictions for each window (batched for speed).
     all_means = []
     all_stds = []
     batch_size = 256
@@ -368,7 +368,7 @@ def parse_args():
     p.add_argument("--window", type=int, default=500, help="Number of val windows to plot")
     p.add_argument("--no-show", action="store_true", help="Don't call plt.show()")
     p.add_argument("--seed", type=int, default=42, help="Random seed")
-    p.add_argument("--n-samples", type=int, default=50, help="MC forward passes for uncertainty")
+    p.add_argument("--n-samples", type=int, default=1, help="Deprecated; PFP always uses one pass")
     return p.parse_args()
 
 
@@ -413,7 +413,7 @@ def main():
     val_win_y_slice = data["val_win_y"][start_idx : start_idx + n_plot]
 
     # 5. Run inference
-    print(f"Running inference on {n_plot} windows (MC samples={args.n_samples})")
+    print(f"Running single-pass PFP inference on {n_plot} windows")
     pred_mean, pred_std, realized, pred_mean_norm, realized_norm = run_inference(
         model, val_win_x_slice, val_win_y_slice,
         data["target_median"], data["target_iqr"],

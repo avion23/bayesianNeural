@@ -17,7 +17,7 @@ _ACTIVATIONS = {
 
 
 def _raw_variance_to_log_var(raw_var):
-    """Monotone bounded mapping: log_sigma = MIN + RANGE * sigmoid(h)."""
+    """Monotone bounded mapping to log variance, not log standard deviation."""
     return _LOG_SIGMA_MIN + _LOG_SIGMA_RANGE * torch.sigmoid(raw_var)
 
 
@@ -39,9 +39,11 @@ def npn_moments(
     mu: torch.Tensor, var: torch.Tensor,
     r: float = 1.0, q: float = 2.0, tau: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Exact E[v(X)] and Var[v(X)] for X ~ N(mu, var), v = NPNActivation.
+    """Exact marginal moments of ``v(X)`` for a Gaussian scalar ``X``.
 
-    JIT-compiled for kernel fusion on both Mac (BLAS) and ARM (NEON).
+    This identity is exact for each Gaussian marginal. In a network it is an
+    assumed-density approximation because cross-unit covariance is discarded
+    and each post-activation marginal is represented as Gaussian again.
     """
     log_q = math.log(q)
     tau_var = tau * var
@@ -54,8 +56,10 @@ def npn_moments(
     out_mean = r - e_gauss
 
     log_egsq = 2.0 * log_q - 0.5 * torch.log(denom2) - tau_mu_sq / denom2
-    e_gauss_sq = torch.exp(log_egsq)
-    out_var = (e_gauss_sq - e_gauss.square()).clamp(min=0.0)
+    # exp(log_egsq) - exp(2*log_eg) suffers catastrophic cancellation as
+    # var -> 0.  expm1 keeps both the value and its variance gradient useful.
+    log_ratio = (log_egsq - 2.0 * log_eg).clamp(min=0.0)
+    out_var = e_gauss.square() * torch.expm1(log_ratio)
 
     return out_mean, out_var
 
@@ -244,7 +248,12 @@ class VariationalLayer(nn.Module):
         return F.linear(x, self.weight_mu, self.bias_mu), self._zero_kl
 
     def forward_probabilistic(self, input_mean, input_var):
-        """Propagate independent Gaussian mean/variance through the linear layer."""
+        """Propagate diagonal Gaussian moments through a Bayesian linear layer.
+
+        Marginal output moments are exact when input coordinates and the
+        factorized Gaussian weights are mutually independent. Output
+        covariance induced by shared inputs is intentionally not represented.
+        """
         m = input_mean.to(torch.float32)
         v = input_var.to(torch.float32)
 
@@ -324,7 +333,13 @@ class BNN(nn.Module):
         return result
 
     def predict_with_pfp(self, x_features):
-        """Single-pass analytical epistemic uncertainty for NPN models."""
+        """Single-pass deterministic diagonal assumed-density propagation.
+
+        Bayesian linear marginal moments and scalar NPN moments are exact under
+        their local independence/Gaussian assumptions. Replacing joint hidden
+        states by independent Gaussian marginals between layers is an ADF
+        approximation; this method performs no stochastic sampling.
+        """
         if self.activation_name != "npn":
             raise ValueError("PFP requires activation='npn'")
         if x_features.shape[1:] != (self.window_size, self.num_features):
@@ -351,14 +366,18 @@ class BNN(nn.Module):
                 mean_var = h_var
                 aleatoric_var = torch.zeros_like(mean)
 
-            total_var = mean_var.clamp(min=0.0) + aleatoric_var.clamp(min=0.0)
-            total_std = torch.sqrt(total_var + _EPS)
+            uncalibrated_total_var = (
+                mean_var.clamp(min=0.0) + aleatoric_var.clamp(min=0.0)
+            ).clamp_min(_EPS)
+            total_var = uncalibrated_total_var * self.uncertainty_scale.square()
+            total_std = torch.sqrt(total_var)
             result = {
                 "mean": mean,
                 "epistemic_var": mean_var.clamp(min=0.0),
                 "aleatoric_var": aleatoric_var.clamp(min=0.0),
+                "uncalibrated_total_var": uncalibrated_total_var,
                 "total_var": total_var,
-                "total_std": total_std * self.uncertainty_scale,
+                "total_std": total_std,
             }
             result["pred_interval_95"] = {
                 "lower": mean - 1.96 * result["total_std"],
@@ -373,11 +392,13 @@ class BNN(nn.Module):
         return result
 
     def forward_pfp_train(self, x_features):
-        """Differentiable PFP forward for training with npn activation.
+        """Differentiable diagonal-ADF forward for training.
 
-        Propagates (mean, var) through layers, detaching variance at NPN
-        moments and before output transformation. Returns dict with mean,
-        log_var, and kl for use with compute_loss.
+        No moment is detached: likelihood gradients therefore reach posterior
+        variance parameters in every layer. ``log_var`` is the log of an
+        approximate predictive variance (aleatoric plus epistemic), so the
+        resulting Gaussian score is a moment-matched predictive objective, not
+        the exact expected-log-likelihood term of a variational ELBO.
         """
         if self.activation_name != "npn":
             raise ValueError("PFP training requires activation='npn'")
@@ -392,7 +413,7 @@ class BNN(nn.Module):
             h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
             h_var = h_var.clamp(min=0.0)
             if i < len(self.bnn_layers) - 1:
-                h_mean, h_var = npn_moments(h_mean, h_var.detach(), act.r, act.q, act.tau)
+                h_mean, h_var = npn_moments(h_mean, h_var, act.r, act.q, act.tau)
                 h_var = h_var.clamp(min=0.0)
 
         result = {"kl": self.kl_divergence()}
@@ -400,8 +421,8 @@ class BNN(nn.Module):
             mean, raw_var = h_mean.chunk(2, dim=-1)
             mean_var, _ = h_var.chunk(2, dim=-1)
             aleatoric_log_var = _raw_variance_to_log_var(raw_var)
-            # Total variance = aleatoric + epistemic, both differentiable.
-            # The NLL loss trains the model to properly partition uncertainty.
+            # Moment-matched total variance; the score alone does not identify
+            # a unique aleatoric/epistemic partition.
             aleatoric_var = torch.exp(aleatoric_log_var)
             total_var = aleatoric_var + mean_var.clamp(min=0.0)
             log_var = torch.log(total_var + 1e-8)

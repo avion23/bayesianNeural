@@ -57,40 +57,6 @@ def evaluate_calibration_pfp(model, val_loader, device):
     return scale, crps
 
 
-def evaluate_calibration_mc(model, val_loader, device, n_samples=20):
-    """MC-based calibration for non-NPN models."""
-    model.eval()
-    all_means, all_stds, all_targets = [], [], []
-    with torch.no_grad():
-        for x_price, target in val_loader:
-            x_price = x_price.to(device)
-            mc_means = []
-            for _ in range(n_samples):
-                out = model(x_price)
-                mc_means.append(out["mean"])
-            mc_means = torch.stack(mc_means)
-            mean_pred = mc_means.mean(dim=0)
-            epistemic_var = mc_means.var(dim=0, unbiased=True)
-            out = model(x_price)
-            if "log_var" in out:
-                aleatoric_var = out["log_var"].exp()
-            else:
-                aleatoric_var = torch.zeros_like(mean_pred)
-            total_var = epistemic_var + aleatoric_var
-            total_std = torch.sqrt(total_var + 1e-8)
-            all_means.append(mean_pred.cpu())
-            all_stds.append(total_std.cpu())
-            all_targets.append(target.cpu())
-
-    all_means = torch.cat(all_means).numpy().ravel()
-    all_stds = torch.cat(all_stds).numpy().ravel()
-    all_targets = torch.cat(all_targets).numpy().ravel()
-
-    cov_1s = float(((all_targets >= all_means - all_stds) & (all_targets <= all_means + all_stds)).mean())
-    cov_2s = float(((all_targets >= all_means - 2 * all_stds) & (all_targets <= all_means + 2 * all_stds)).mean())
-    return cov_1s, cov_2s, all_means, all_stds, all_targets
-
-
 def evaluate_uncertainty_informativeness(all_means, all_stds, all_targets):
     """Check if uncertainty is higher when predictions are wrong."""
     errors = np.abs(all_targets - all_means)

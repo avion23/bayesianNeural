@@ -72,6 +72,11 @@ def beta_schedule(
 
 
 def sample_predictions(model, x_price, n_samples=10, return_samples=False):
+    """Compatibility wrapper for one deterministic probabilistic forward pass.
+
+    ``n_samples`` and ``return_samples`` are ignored legacy arguments. They do
+    not cause weight draws or repeated model evaluation.
+    """
     model.eval()
 
     if hasattr(model, "predict_with_pfp"):
@@ -300,4 +305,3 @@ def compute_metrics(
     }
 
     return result
-

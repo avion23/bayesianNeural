@@ -89,9 +89,8 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     with torch.no_grad():
         for x_price, target in loader:
             x_price, target = x_price.to(device_obj), target.to(device_obj)
-            # PFP: deterministic, exact moments — no MC noise.
-            # Posterior variance is propagated analytically in a single
-            # forward pass, so there is no averaging noise to add.
+            # Deterministic diagonal-ADF: local scalar moments are analytical,
+            # while hidden covariance and non-Gaussian dependence are omitted.
             pfp = model.predict_with_pfp(x_price)
             outputs = {
                 "mean": pfp["mean"],
@@ -275,6 +274,7 @@ def calibrate_uncertainty(model, val_loader, device):
 
     valid = np.isfinite(mean_np) & np.isfinite(std_np) & np.isfinite(target_np) & (std_np > 1e-10)
     if valid.sum() < 10:
+        model.train(was_training)
         return 1.0, float("inf")
 
     mean_np = mean_np[valid]

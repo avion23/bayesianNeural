@@ -247,65 +247,10 @@ def run_diagnostics():
     print(f"Trade coverage: {val_metrics.get('trade_coverage', 0.0):.4f}")
     print(f"Strategy threshold: {val_metrics.get('strategy_threshold', 0.0):.6f}")
 
-    # Calibration check via PFP if possible
-    if config.get("activation") == "npn":
-        print("\n--- Calibration (PFP) ---")
-        scale, crps = calibrate_uncertainty(model, val_loader, device)
-        print(f"Uncertainty scale: {scale:.4f}")
-        print(f"CRPS: {crps:.6f}")
-    else:
-        # MC-based calibration
-        print("\n--- Calibration (MC sampling) ---")
-        model.eval()
-        all_means, all_stds, all_targets = [], [], []
-        with torch.no_grad():
-            for x_price, target in val_loader:
-                x_price = x_price.to(device)
-                # Run multiple stochastic passes
-                mc_means = []
-                for _ in range(20):
-                    out = model(x_price)
-                    mc_means.append(out["mean"])
-                mc_means = torch.stack(mc_means)
-                mean_pred = mc_means.mean(dim=0)
-                epistemic_var = mc_means.var(dim=0, unbiased=True)
-                # Also get aleatoric from one pass
-                out = model(x_price)
-                if "log_var" in out:
-                    aleatoric_var = out["log_var"].exp()
-                else:
-                    aleatoric_var = torch.zeros_like(mean_pred)
-                total_var = epistemic_var + aleatoric_var
-                total_std = torch.sqrt(total_var + 1e-8)
-                all_means.append(mean_pred.cpu())
-                all_stds.append(total_std.cpu())
-                all_targets.append(target.cpu())
-
-        all_means = torch.cat(all_means).numpy().ravel()
-        all_stds = torch.cat(all_stds).numpy().ravel()
-        all_targets = torch.cat(all_targets).numpy().ravel()
-
-        # Coverage at 1-sigma and 2-sigma
-        cov_1s = ((all_targets >= all_means - all_stds) & (all_targets <= all_means + all_stds)).mean()
-        cov_2s = ((all_targets >= all_means - 2 * all_stds) & (all_targets <= all_means + 2 * all_stds)).mean()
-        print(f"1-sigma coverage: {cov_1s:.4f} (expected ~0.68)")
-        print(f"2-sigma coverage: {cov_2s:.4f} (expected ~0.95)")
-
-        # Uncertainty informativeness: is the model more uncertain when wrong?
-        errors = np.abs(all_targets - all_means)
-        median_error = np.median(errors)
-        low_unc_mask = all_stds < np.median(all_stds)
-        high_unc_mask = all_stds >= np.median(all_stds)
-        if low_unc_mask.sum() > 0 and high_unc_mask.sum() > 0:
-            mean_err_low_unc = errors[low_unc_mask].mean()
-            mean_err_high_unc = errors[high_unc_mask].mean()
-            print(f"Mean error (low uncertainty): {mean_err_low_unc:.6f}")
-            print(f"Mean error (high uncertainty): {mean_err_high_unc:.6f}")
-            print(f"Uncertainty informativeness ratio: {mean_err_high_unc / max(mean_err_low_unc, 1e-10):.4f}")
-            if mean_err_high_unc > mean_err_low_unc * 1.1:
-                print("=> UNCERTAINTY IS INFORMATIVE: model is more uncertain when wrong")
-            else:
-                print("=> UNCERTAINTY NOT INFORMATIVE: uncertainty doesn't predict errors")
+    print("\n--- Calibration (single-pass PFP) ---")
+    scale, crps = calibrate_uncertainty(model, val_loader, device)
+    print(f"Uncertainty scale: {scale:.4f}")
+    print(f"CRPS: {crps:.6f}")
 
     # Baseline comparison
     print("\n--- Baseline Comparison ---")
@@ -336,15 +281,9 @@ def run_diagnostics():
     print(f"Last-value baseline:      corr={last_val_corr:.4f}, dir_acc={last_val_dir_acc:.4f}")
     print(f"BNN model:                corr={val_metrics.get('main_correlation', 0.0):.4f}, dir_acc={val_metrics.get('directional_accuracy', 0.0):.4f}")
 
-    # Stochastic forward path analysis
-    print("\n--- Stochastic Forward Path Analysis ---")
-    print("The training loop in core.py calls model(x_price).")
-    print("This means each training forward pass samples different weights via:")
-    print("  out = mean + activation_std * noise")
-    print("This is MC-style weight noise, NOT the deterministic PFP path.")
-    print(f"forward_pfp_train() exists but is NOT used in the default training loop.")
-    print(f"The stochastic sampling adds noise to every forward pass during training,")
-    print(f"which may prevent convergence of the posterior parameters.")
+    print("\n--- Probabilistic Forward Path Analysis ---")
+    print("Training and inference use one deterministic diagonal-ADF pass.")
+    print("No weight draws or repeated inference passes are performed.")
 
     # Check if forward_pfp_train is used anywhere
     import inspect

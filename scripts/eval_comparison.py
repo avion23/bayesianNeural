@@ -122,52 +122,22 @@ def run_single_experiment(name, config, train_tensors, val_tensors, asset_stats,
     val_metrics = evaluate_model(model, val_loader, device, asset_stats, config)
 
     # Calibration and coverage
-    is_npn = config.get("activation") == "npn"
-    if is_npn:
-        scale, crps = calibrate_uncertainty(model, val_loader, device)
-        all_means_list, all_stds_list, all_targets_list = [], [], []
-        with torch.no_grad():
-            for x_price, target in val_loader:
-                x_price = x_price.to(device)
-                ws = model.window_size
-                nf = model.num_features
-                if x_price.dim() == 2:
-                    x_price = x_price.reshape(-1, ws, nf)
-                pfp = model.predict_with_pfp(x_price)
-                all_means_list.append(pfp["mean"].cpu())
-                all_stds_list.append(pfp["total_std"].cpu())
-                all_targets_list.append(target.cpu())
-        all_means = torch.cat(all_means_list).numpy().ravel()
-        all_stds = torch.cat(all_stds_list).numpy().ravel()
-        all_targets = torch.cat(all_targets_list).numpy().ravel()
-    else:
-        # MC-based calibration for non-NPN
-        scale, crps = 1.0, float("inf")
-        model.eval()
-        all_means_list, all_stds_list, all_targets_list = [], [], []
-        with torch.no_grad():
-            for x_price, target in val_loader:
-                x_price = x_price.to(device)
-                mc_means = []
-                for _ in range(20):
-                    out = model(x_price)
-                    mc_means.append(out["mean"])
-                mc_means = torch.stack(mc_means)
-                mean_pred = mc_means.mean(dim=0)
-                epistemic_var = mc_means.var(dim=0, unbiased=True)
-                out = model(x_price)
-                if "log_var" in out:
-                    aleatoric_var = out["log_var"].exp()
-                else:
-                    aleatoric_var = torch.zeros_like(mean_pred)
-                total_var = epistemic_var + aleatoric_var
-                total_std = torch.sqrt(total_var + 1e-8)
-                all_means_list.append(mean_pred.cpu())
-                all_stds_list.append(total_std.cpu())
-                all_targets_list.append(target.cpu())
-        all_means = torch.cat(all_means_list).numpy().ravel()
-        all_stds = torch.cat(all_stds_list).numpy().ravel()
-        all_targets = torch.cat(all_targets_list).numpy().ravel()
+    scale, crps = calibrate_uncertainty(model, val_loader, device)
+    all_means_list, all_stds_list, all_targets_list = [], [], []
+    with torch.no_grad():
+        for x_price, target in val_loader:
+            x_price = x_price.to(device)
+            ws = model.window_size
+            nf = model.num_features
+            if x_price.dim() == 2:
+                x_price = x_price.reshape(-1, ws, nf)
+            pfp = model.predict_with_pfp(x_price)
+            all_means_list.append(pfp["mean"].cpu())
+            all_stds_list.append(pfp["total_std"].cpu())
+            all_targets_list.append(target.cpu())
+    all_means = torch.cat(all_means_list).numpy().ravel()
+    all_stds = torch.cat(all_stds_list).numpy().ravel()
+    all_targets = torch.cat(all_targets_list).numpy().ravel()
 
     valid = np.isfinite(all_means) & np.isfinite(all_stds) & np.isfinite(all_targets) & (all_stds > 1e-10)
     m, s, t = all_means[valid], all_stds[valid], all_targets[valid]

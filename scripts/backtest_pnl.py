@@ -245,17 +245,10 @@ def get_predictions(model, test_t, device, config):
 
     all_preds = []
     all_targets = []
-    n_eval = config.get("n_eval_samples", 5)
-
     for x_price, target in test_loader:
         x_price = x_price.to(device)
-        # MC sampling for uncertainty
-        mc_means = []
-        for _ in range(n_eval):
-            out = model(x_price)
-            mc_means.append(out["mean"])
-        mean_pred = torch.stack(mc_means).mean(dim=0)
-        all_preds.append(mean_pred.cpu())
+        pfp = model.predict_with_pfp(x_price)
+        all_preds.append(pfp["mean"].cpu())
         all_targets.append(target)
 
     preds = torch.cat(all_preds).squeeze(-1)
