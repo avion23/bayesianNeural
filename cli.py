@@ -77,6 +77,8 @@ def cmd_train(args: argparse.Namespace) -> None:
         cli_overrides["activation"] = args.activation
     if args.target_mode:
         cli_overrides["target_mode"] = args.target_mode
+        if args.target_mode == "delayed_reward":
+            cli_overrides["allow_discounted_return_target"] = True
     if args.horizon:
         cli_overrides["horizon"] = args.horizon
     if args.volatility_window:
@@ -296,7 +298,7 @@ Examples:
     opt_parser.add_argument(
         "--target-mode",
         choices=["delayed_reward", "forward_return"],
-        default="delayed_reward",
+        default="forward_return",
         help="Training target construction",
     )
     opt_parser.add_argument(

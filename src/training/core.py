@@ -240,7 +240,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     }
 
 
-def score_metrics(metrics, target_mode="delayed_reward"):
+def score_metrics(metrics, target_mode="forward_return"):
     if target_mode == "forward_return":
         # Single objective: net-of-fee return with coverage floor
         net_return = metrics.get("strategy_net_return", 0.0)

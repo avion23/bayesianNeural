@@ -1,106 +1,68 @@
-# Delayed Rewards Prediction with Bayesian Neural Networks
+# Closed-form probabilistic Bitcoin BNN
 
-A Bayesian Neural Network system for predicting cryptocurrency delayed rewards over extended horizons, with calibrated uncertainty quantification via Variational Inference.
+This project predicts a forward Bitcoin log-return distribution with a single
+deterministic probabilistic forward pass. The unified model produces a
+Student-t return distribution, derives direction probability from that same
+distribution, and reports aleatoric, epistemic, and total uncertainty.
 
-## How It Works
+## Mathematical scope
 
-The system predicts gamma-weighted cumulative future returns (delayed rewards) from 5D OHLCV price features. Given a window of recent price data, the model outputs a Gaussian distribution over the expected discounted reward at a configurable horizon. This is a harder problem than short-horizon direction prediction: the reward signal decays exponentially with gamma, and the 1967-timestep prediction window pushes well beyond typical crypto signal decay windows (30--120 minutes).
+For a horizon of `T` one-minute bars, the default target is the undiscounted
+forward log return. The model interprets its per-step location and scale as
 
-The architecture is a Bayesian Neural Network trained with Variational Inference (VI). Weight posteriors are parameterized as scale-family distributions (NPN activation or standard reparameterization), and uncertainty is decomposed into epistemic (model) and aleatoric (data) components via Probabilistic Forward Pass (PFP). One forward pass yields exact predictive moments -- no Monte Carlo sampling required. The KL divergence term is kept small relative to the data likelihood (typical magnitudes: KL ~74K, NLL ~1.7), which constrains posterior complexity without over-regularizing.
+```text
+location_T = T * mu
+aleatoric_scale_T = sqrt(T) * sigma
+P(up at strike K) = P(return_T > log(K / spot))
+P(down) = 1 - P(up)
+```
 
-A critical calibration fix was required: epistemic variance was initially detached from the NLL loss, producing predictive distributions that over- or under-confident. Including epistemic variance in the total predictive variance (`total_var = sigma_aleatoric^2 + sigma_epistemic^2`) resolved this. The 50% coverage improved from 69.6% to 54.8%, and the KS statistic dropped from 0.102 to 0.040.
+Linear Gaussian moment propagation is exact under the layer's independence
+assumptions. Nonlinear NPN activation moments and the diagonal treatment of
+hidden-unit covariance are assumed-density approximations, not exact Bayesian
+inference. Gaussian epistemic variance is combined with Student-t aleatoric
+variance by moment matching. There are no repeated stochastic prediction
+passes and no dropout.
 
-Reward prediction at long horizons is fundamentally low-SNR. At a 1967-timestep horizon, cumulative returns are dominated by noise, and the Pearson correlation between predicted and actual rewards approaches zero. This is expected behavior, not a model failure -- it reflects the genuine difficulty of the prediction task.
+`delayed_reward` remains available only as an explicitly opted-in discounted
+future-return research target. It is never read from an input `reward` column.
+Set both `target_mode: delayed_reward` and
+`allow_discounted_return_target: true` to use it.
 
-## Results
+## Data policy
 
-**Calibration (100-epoch training, BTC data, beta=1.0, NPN activation, PFP):**
+The canonical BTC production dataset is:
 
-| Metric               | Value   |
-|----------------------|---------|
-| KS statistic         | 0.040   |
-| 50% coverage         | 54.8%   |
-| 90% coverage         | 90.1%   |
-| 95% coverage         | 95.2%   |
+```text
+data/processed/btc_training.parquet
+```
 
-**Training metrics:**
+It contains only market identity, UTC timestamp, and OHLCV. Production BTC
+ingestion rejects CSV inputs. The canonical hash, schema, date range, duplicate
+count, and source gaps are recorded in
+`docs/audits/btc_training_parquet_manifest.json`. Training splits unique market
+timestamps chronologically before window construction and uses a purge that
+covers both feature lookback and prediction horizon. Normalization is fitted on
+training data only.
 
-| Metric               | Value   |
-|----------------------|---------|
-| Pearson correlation  | ~0.04   |
-| Directional accuracy | ~51%    |
+## Commands
 
-Correlation is near zero and directional accuracy is near chance -- expected at this horizon given the signal-to-noise ratio.
-
-**Cold posterior vs. full posterior:**
-
-| Configuration | Beta | KS stat | 90% coverage |
-|---------------|------|---------|--------------|
-| Full posterior | 1.0 | 0.040 | 90.1% |
-| Cold posterior | 0.3 | 0.102 | 84.7% |
-
-Cold posterior (beta < 1) degrades calibration. The KL term is already small relative to the data likelihood; reducing its weight further prevents the model from learning meaningful posterior structure.
-
-## Getting Started
-
-**Install dependencies:**
+Install the Python 3.12 dependencies, then run:
 
 ```bash
-pip install torch polars numpy scipy cma matplotlib
+python3.12 -m pytest -q
+python3.12 cli.py train --assets data/processed/btc_training.parquet --epochs 100
+python3.12 scripts/audit_btc_data.py data/processed/btc_training.parquet
+python3.12 scripts/diagnose_forward_signal.py \
+  data/processed/btc_training.parquet --exchange binance --symbol BTC_USDT
 ```
 
-**Run tests:**
+The signal diagnostic, methodology, and machine-readable output are in
+`docs/audits/forward_signal_diagnostic.md` and
+`docs/audits/forward_signal_diagnostic.json`. Current evidence does not show a
+statistically secure directional log-loss improvement over the constant prior;
+do not treat the PFP BNN as deployable based only on its uncertainty output.
 
-```bash
-python -m pytest tests/ -v
-```
-
-22 tests covering data preparation and NPN/PFP correctness.
-
-**Train a model:**
-
-```bash
-# Single asset
-python cli.py train --assets data/processed/btc_training.parquet --epochs 100
-
-# Multiple assets
-python cli.py train --assets data/processed/btc_training.parquet,data/processed/eth_training.parquet --epochs 50 --name "multi_asset"
-
-# With a preset
-python cli.py train --assets data/processed/btc_training.parquet --preset cma_optimized
-```
-
-Available presets: `fast`, `research`, `cma_optimized`, `short_directional`, `breakthrough`, `multiframe`, `reversal_1m`, `reversal_5m`, `reversal_15m`, `reversal_with_features`, `reversal_enhanced`, `microstructure`, `volatility`.
-
-**Hyperparameter optimization (CMA-ES):**
-
-```bash
-python scripts/cma_optimize.py \
-  --assets data/processed/btc_training.parquet,data/processed/doge_training.parquet \
-  --generations 50 --population 20
-```
-
-**Inference with uncertainty:**
-
-```python
-from src.inference import BNNInference
-
-bnn = BNNInference.from_checkpoint("results/checkpoints/best_model.pth")
-result = bnn.predict_with_uncertainty(price_data)
-
-print(f"Mean: {result['mean']:.4f}")
-print(f"95% CI: [{result['pred_interval_95']['lower']:.4f}, {result['pred_interval_95']['upper']:.4f}]")
-print(f"Epistemic std: {result['epistemic_std']:.4f}")
-print(f"Aleatoric std: {result['aleatoric_std']:.4f}")
-```
-
-## System Requirements
-
-- Python 3.12+
-- PyTorch 2.10+
-- 8GB+ RAM (tested on Apple M4 Max 64GB)
-- MPS, CUDA, or CPU backend
-
-## Key Insight
-
-Cold posterior (beta < 1) improves calibration on high-SNR tasks like volatility prediction but degrades it on low-SNR tasks like long-horizon reward prediction. The optimal beta depends on the signal-to-noise ratio of the target. When the data likelihood dominates the KL term (as it does here -- likelihood ~1.7 vs. KL ~74K after normalization), reducing beta further removes the only regularization signal, causing the posterior to collapse toward a poor fit. For high-SNR targets, the KL term is comparatively large, and cold posterior provides useful regularization by softening overconfident likelihoods. The takeaway: tune beta based on the SNR of your specific prediction task, not as a universal hyperparameter.
+See `docs/audits/unified_bnn_migration_audit.md` for the architecture and
+mathematical audit and `docs/audits/bitcoin_data_audit.md` for data-quality and
+leakage findings.

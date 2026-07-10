@@ -13,7 +13,7 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
     if len(features) < window_size or len(targets) < 1:
         return np.zeros((0, window_size, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 
-    # Target k is the reward stream beginning immediately after the feature
+    # Target k is the return stream beginning immediately after the feature
     # window that starts at k. Window [k .. k + window_size - 1] predicts
     # target[k], not target[k + window_size - 1].
     max_start_idx = min(len(features) - window_size, len(targets) - 1)

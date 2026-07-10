@@ -100,7 +100,7 @@ def build_fold(config, preloaded_dfs, train_start, train_end, val_start, val_end
         preprocessor = BitcoinPreprocessor(
             gamma=config["gamma"],
             horizon=config["horizon"],
-            target_mode=config.get("target_mode", "delayed_reward"),
+            target_mode=config.get("target_mode", "forward_return"),
             target_price_col=config.get("target_price_col", "close"),
         )
         preprocessor.fit_normalization_stats(train_df, config["window_size"])
@@ -421,7 +421,7 @@ def main():
     config.update(btc_config)
     config["likelihood"] = btc_config.get("likelihood", "gaussian")
     config["activation"] = btc_config.get("activation", "leaky_relu")
-    config["target_mode"] = btc_config.get("target_mode", "delayed_reward")
+    config["target_mode"] = btc_config.get("target_mode", "forward_return")
     config = validate_config(config)
 
     # Also load BTC reference metrics from the checkpoint

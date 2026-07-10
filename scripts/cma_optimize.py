@@ -230,7 +230,7 @@ def _make_fold_from_slices_standalone(
         preprocessor = BitcoinPreprocessor(
             gamma=config["gamma"],
             horizon=config["horizon"],
-            target_mode=config.get("target_mode", "delayed_reward"),
+            target_mode=config.get("target_mode", "forward_return"),
             target_price_col=config.get("target_price_col", "close"),
         )
         preprocessor.fit_normalization_stats(train_df, config["window_size"])
@@ -830,6 +830,7 @@ def _params_to_config_standalone(normalized_params, target_mode, activation, epo
     config["beta_warmup_epochs"] = 2
     config["beta_schedule"] = "cosine"
     config["target_mode"] = target_mode
+    config["allow_discounted_return_target"] = target_mode == "delayed_reward"
     config["num_features"] = 6
     config["predict_mu"] = True
     if target_mode == "forward_return":
@@ -900,7 +901,7 @@ class CMAOptimizer:
         asset_files,
         generations=50,
         population=40,
-        target_mode="delayed_reward",
+        target_mode="forward_return",
         activation="npn",
         seed=42,
         start_config=None,
@@ -1206,6 +1207,7 @@ class CMAOptimizer:
         config["beta_warmup_epochs"] = 2
         config["beta_schedule"] = "cosine"
         config["target_mode"] = self.target_mode
+        config["allow_discounted_return_target"] = self.target_mode == "delayed_reward"
         config["num_features"] = 6
         config["predict_mu"] = True
         if self.target_mode == "forward_return":
@@ -1530,7 +1532,7 @@ class CMAOptimizer:
             preprocessor = BitcoinPreprocessor(
                 gamma=config["gamma"],
                 horizon=config["horizon"],
-                target_mode=config.get("target_mode", "delayed_reward"),
+                target_mode=config.get("target_mode", "forward_return"),
                 target_price_col=config.get("target_price_col", "close"),
             )
             # Use train_val stats for normalization (no leakage)
@@ -1922,6 +1924,8 @@ class CMAOptimizer:
         config = merge_configs(get_default_config(), raw_config)
         config["activation"] = config.get("activation", self.activation)
         config["target_mode"] = config.get("target_mode", self.target_mode)
+        if config["target_mode"] == "delayed_reward":
+            config["allow_discounted_return_target"] = True
         config = validate_config(config)
 
         self.evaluation_count = 1
@@ -1961,7 +1965,7 @@ def run_cma_optimization(
     generations=50,
     population=40,
     output_dir="results/cma_optimization",
-    target_mode="delayed_reward",
+    target_mode="forward_return",
     activation="npn",
     seed=42,
     start_config=None,
@@ -2024,7 +2028,7 @@ def main():
     )
     parser.add_argument(
         "--target-mode", choices=["delayed_reward", "forward_return"],
-        default="delayed_reward", help="Training target construction",
+        default="forward_return", help="Training target construction",
     )
     parser.add_argument(
         "--activation", choices=["npn"],

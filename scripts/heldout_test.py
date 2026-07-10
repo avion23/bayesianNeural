@@ -44,7 +44,7 @@ BEST_CONFIG = {
     "rho_init": -4.53,
     "likelihood": "gaussian",
     "activation": "leaky_relu",
-    "target_mode": "delayed_reward",
+    "target_mode": "forward_return",
     "grad_clip": 1.0,
     "rho_grad_clip": 1.0,
 }

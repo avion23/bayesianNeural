@@ -69,7 +69,7 @@ def build_preprocessor_from_config(config: dict) -> BitcoinPreprocessor:
     return BitcoinPreprocessor(
         gamma=config.get("gamma", 0.997),
         horizon=config.get("horizon", 1710),
-        target_mode=config.get("target_mode", "delayed_reward"),
+        target_mode=config.get("target_mode", "forward_return"),
         target_price_col=config.get("target_price_col", "close"),
         use_enhanced_features=config.get("use_enhanced_features", False),
     )

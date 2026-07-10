@@ -78,7 +78,7 @@ def build_config(ckpt_config):
     config["beta_warmup_epochs"] = ckpt_config.get("beta_warmup_epochs", 10)
     config["max_beta"] = ckpt_config.get("max_beta", 1.0)
     config["beta_schedule"] = ckpt_config.get("beta_schedule", "cosine")
-    config["target_mode"] = ckpt_config.get("target_mode", "delayed_reward")
+    config["target_mode"] = ckpt_config.get("target_mode", "forward_return")
     config["target_price_col"] = ckpt_config.get("target_price_col", "close")
     config["num_features"] = ckpt_config.get("num_features", 5)
     config["eval_interval"] = 1
@@ -100,7 +100,7 @@ def prepare_data(config):
     preprocessor = BitcoinPreprocessor(
         gamma=config["gamma"],
         horizon=config["horizon"],
-        target_mode=config.get("target_mode", "delayed_reward"),
+        target_mode=config.get("target_mode", "forward_return"),
         target_price_col=config.get("target_price_col", "close"),
     )
     preprocessor.fit_normalization_stats(train_df, config["window_size"])

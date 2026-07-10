@@ -11,6 +11,7 @@ from scripts.clean_processed_btc import (
     sha256,
     split_duplicates,
 )
+from scripts.regenerate_btc_parquet import regenerate
 
 
 def bars():
@@ -88,3 +89,15 @@ def test_apply_writes_only_parquet_and_compact_manifest(tmp_path, monkeypatch):
     assert manifest["after_sha256"] == sha256(data / "btc_training.parquet")
     assert not (data / "backups").exists()
     assert not (data / "btc_training.csv").exists()
+
+
+def test_regenerate_excludes_derived_reward(tmp_path):
+    raw = tmp_path / "raw.csv"
+    bars().drop("exchange", "symbol", "timeframe", "reward").write_csv(raw)
+    output = tmp_path / "btc_training.parquet"
+    result = regenerate(raw, output)
+    assert result.columns == [
+        "exchange", "symbol", "timeframe", "timestamp",
+        "open", "high", "low", "close", "volume",
+    ]
+    assert "reward" not in pl.read_parquet(output).columns

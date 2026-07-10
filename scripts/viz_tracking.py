@@ -103,7 +103,7 @@ def preprocess_data(data_path: str, config: dict, seed: int = 42):
     window_size = config["window_size"]
     gamma = config["gamma"]
     horizon = config["horizon"]
-    target_mode = config.get("target_mode", "delayed_reward")
+    target_mode = config.get("target_mode", "forward_return")
     num_features = config.get("num_features", 5)
 
     # Train/val split (same 80/20 as training, with gap)
@@ -222,7 +222,7 @@ def make_figure(
     window_size = config["window_size"]
     gamma = config["gamma"]
     horizon = config["horizon"]
-    target_mode = config.get("target_mode", "delayed_reward")
+    target_mode = config.get("target_mode", "forward_return")
     hidden_size = config["hidden_size"]
     activation = config.get("activation", "leaky_relu")
 
