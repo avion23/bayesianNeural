@@ -9,6 +9,33 @@ import polars as pl
 MARKET_COLUMNS = ("exchange", "symbol", "timeframe")
 
 
+def read_parquet_market_data(
+    path, *, tail_rows: int | None = None,
+    exchange: str | None = None, symbol: str | None = None,
+) -> pl.DataFrame:
+    """Read canonical market data, pushing an optional tail into the scan.
+
+    Eagerly reading the complete Parquet before taking a bounded CMA subset
+    needlessly materializes every row. Polars can prune leading row groups when
+    the tail is part of the lazy plan.
+    """
+    path = str(path)
+    if not path.lower().endswith(".parquet"):
+        raise ValueError(f"Production market data must be Parquet, got: {path}")
+    if tail_rows is not None and tail_rows <= 0:
+        raise ValueError("tail_rows must be positive or None")
+    scan = pl.scan_parquet(path)
+    schema = scan.collect_schema()
+    for column, value in (("exchange", exchange), ("symbol", symbol)):
+        if value is not None:
+            if column not in schema:
+                raise ValueError(f"{column} filter requested but column is absent")
+            scan = scan.filter(pl.col(column) == value)
+    if tail_rows is not None:
+        scan = scan.tail(tail_rows)
+    return scan.collect()
+
+
 def timestamp_column(df: pl.DataFrame) -> str:
     for name in ("timestamp", "time", "open_time"):
         if name in df.columns:
@@ -128,7 +155,12 @@ def contiguous_target_mask(
     bad = np.diff(ts) != expected_interval_seconds
     if len(bad) < width:
         return np.zeros(target_count, dtype=bool)
-    counts = np.convolve(bad.astype(np.int32), np.ones(width, dtype=np.int32), mode="valid")
+    # Prefix sums preserve the convolution result while making the operation
+    # O(n), rather than O(n * (lookback + horizon)).
+    prefix = np.empty(len(bad) + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(bad, dtype=np.int64, out=prefix[1:])
+    counts = prefix[width:] - prefix[:-width]
     valid = counts == 0
     if len(valid) < target_count:
         raise ValueError("Target count is inconsistent with timestamps/lookback/horizon")

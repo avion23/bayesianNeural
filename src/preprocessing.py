@@ -516,13 +516,22 @@ class BitcoinPreprocessor:
         returns = self.compute_log_returns_ohlcv(features, fit_clip=True)
         targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
 
+        return self._fit_stats_from_returns(returns, targets)
+
+    def _fit_stats_from_returns(self, returns, targets):
+        """Fit normalization from already clipped returns without recomputing them."""
+
         # Match the feature columns produced by preprocess_for_training:
         # the non-enhanced path appends a lag-1 close-return column.
         if not self.use_enhanced_features:
             returns = self._append_lag1_return(returns)
 
         med = np.median(returns, axis=0)
-        iqr = np.percentile(returns, 75, axis=0) - np.percentile(returns, 25, axis=0) + 1e-8
+        iqr = (
+            np.percentile(returns, 75, axis=0)
+            - np.percentile(returns, 25, axis=0)
+            + 1e-8
+        )
         t_med = 0.0 if self.target_mode in ("delayed_reward", "forward_return", "direction", "reversal", "magnitude_reversal") else float(np.median(targets))
         t_iqr = 1.0 if self.target_mode in ("direction", "reversal", "magnitude_reversal") else float(np.percentile(targets, 75) - np.percentile(targets, 25) + 1e-8)
 
@@ -533,6 +542,48 @@ class BitcoinPreprocessor:
         self._norm_stats = (input_stats, target_stats)
 
         return input_stats, target_stats
+
+    def fit_preprocess_for_training(self, data, window_size):
+        """Fit train-only statistics and transform with one OHLCV return pass.
+
+        This is equivalent to ``fit_normalization_stats`` followed by
+        ``preprocess_for_training(..., fit_stats=False)`` but avoids converting
+        OHLCV and calculating/clipping log returns twice.
+        """
+        required = window_size + self.horizon + 1
+        if len(data) < required:
+            raise ValueError(f"Need at least {required} data points")
+        if hasattr(data, "columns"):
+            columns = ["open", "high", "low", "close", "volume"]
+            if not all(c in data.columns for c in columns):
+                raise ValueError("Data must contain OHLCV columns")
+            features = data[columns].to_numpy()
+        else:
+            features = data
+
+        returns = self.compute_log_returns_ohlcv(features, fit_clip=True)
+        close_returns = returns[:, self.target_price_idx]
+        targets = self.compute_targets(close_returns, window_size)
+        skip_mask, magnitude_mask = self.compute_target_masks(
+            close_returns, window_size
+        )
+        input_stats, target_stats = self._fit_stats_from_returns(returns, targets)
+
+        needed = len(targets) + window_size - 1
+        transformed = returns[:needed]
+        if self.use_enhanced_features:
+            normalized = self.compute_enhanced_features(transformed).astype(np.float32)
+        else:
+            transformed = self._append_lag1_return(transformed)
+            normalized = self.normalize_features(transformed, input_stats)
+        return PreprocessingResult(
+            features=normalized,
+            targets=self.normalize_targets(targets, target_stats),
+            input_stats=input_stats,
+            target_stats=target_stats,
+            skip_mask=skip_mask,
+            magnitude_mask=magnitude_mask,
+        )
 
     def normalize_features(
         self, returns: np.ndarray, input_stats=None

@@ -6,6 +6,7 @@ from .market_data import (
     canonicalize_market_data,
     contiguous_target_mask,
     purged_chronological_split,
+    read_parquet_market_data,
 )
 
 
@@ -32,15 +33,18 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
 
     windowed_features = np.lib.stride_tricks.as_strided(
         features, shape=feature_shape, strides=feature_strides, writeable=False
-    ).astype(np.float32)
+    )
+    if windowed_features.dtype != np.float32:
+        windowed_features = windowed_features.astype(np.float32)
 
     target_indices = start_indices
     windowed_targets = targets[target_indices].astype(np.float32)
 
     if mask is not None:
         valid = mask[target_indices]
-        windowed_features = windowed_features[valid]
-        windowed_targets = windowed_targets[valid]
+        if not valid.all():
+            windowed_features = windowed_features[valid]
+            windowed_targets = windowed_targets[valid]
 
     return windowed_features, windowed_targets
 
@@ -64,7 +68,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 raise ValueError(
                     f"Production training accepts Parquet inputs only, got: {asset_file}"
                 )
-            df = pl.read_parquet(asset_file)
+            df = read_parquet_market_data(asset_file)
             asset_data_map[asset_name] = {"df": df}
     
     # Now process each asset for train/val splits and preprocessing
@@ -130,12 +134,17 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 target_price_col=config.get("target_price_col", "close"),
                 use_enhanced_features=config.get("use_enhanced_features", False),
             )
-            preprocessor.fit_normalization_stats(train_df, config["window_size"])
+            fitted_train_result = preprocessor.fit_preprocess_for_training(
+                train_df, config["window_size"]
+            )
         
         asset_data_map[asset_name] = {
             "train": train_df,
             "val": val_df,
-            "preprocessor": preprocessor
+            "preprocessor": preprocessor,
+            "fitted_train_result": (
+                None if use_multiframe else fitted_train_result
+            ),
         }
     
     all_train_x, all_train_y = [], []
@@ -158,7 +167,7 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
             train_mag_mask = train_result.magnitude_mask
 
         else:
-            train_result = preprocessor.preprocess_for_training(data["train"], config["window_size"], fit_stats=False)
+            train_result = data["fitted_train_result"]
             val_result = preprocessor.preprocess_for_training(data["val"], config["window_size"], fit_stats=False)
             train_x, train_y = train_result.features, train_result.targets
             val_x, val_y = val_result.features, val_result.targets

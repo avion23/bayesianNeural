@@ -36,7 +36,11 @@ from src.training.config import return_horizon_kwargs
 from src.training.core import score_metrics
 from src.preprocessing import BitcoinPreprocessor
 from src.batch_loader import TensorBatchLoader
-from src.market_data import canonicalize_market_data, contiguous_target_mask
+from src.market_data import (
+    canonicalize_market_data,
+    contiguous_target_mask,
+    read_parquet_market_data,
+)
 
 # Walk-forward CV
 N_FOLDS = 3
@@ -60,10 +64,16 @@ COVERAGE_PENALTY_2SIGMA = 0.25
 # ---------------------------------------------------------------------------
 _WORKER_PRELOADED_DATA = None
 _WORKER_N_FOLDS = None
+_FOLD_CACHE_KEY = None
+_FOLD_CACHE_VALUE = None
 
 
 def _set_worker_preloaded_data(data, n_folds):
     global _WORKER_PRELOADED_DATA, _WORKER_N_FOLDS
+    global _FOLD_CACHE_KEY, _FOLD_CACHE_VALUE
+    if data is not _WORKER_PRELOADED_DATA:
+        _FOLD_CACHE_KEY = None
+        _FOLD_CACHE_VALUE = None
     _WORKER_PRELOADED_DATA = data
     _WORKER_N_FOLDS = n_folds
 
@@ -233,7 +243,9 @@ def _make_fold_from_slices_standalone(
             target_mode=config.get("target_mode", "forward_return"),
             target_price_col=config.get("target_price_col", "close"),
         )
-        preprocessor.fit_normalization_stats(train_df, config["window_size"])
+        train_result = preprocessor.fit_preprocess_for_training(
+            train_df, config["window_size"]
+        )
 
         asset_stats[asset_name] = {
             "input_stats": preprocessor.input_stats,
@@ -241,9 +253,7 @@ def _make_fold_from_slices_standalone(
             "return_clip_bounds": preprocessor._return_clip_bounds,
         }
 
-        train_x, train_y = preprocessor.preprocess_for_training(
-            train_df, config["window_size"], fit_stats=False
-        )
+        train_x, train_y = train_result
         val_x, val_y = preprocessor.preprocess_for_training(
             val_df, config["window_size"], fit_stats=False
         )
@@ -283,12 +293,15 @@ def _make_fold_from_slices_standalone(
     if not all_train_x or not all_val_x:
         return None
 
-    train_x = np.concatenate(all_train_x, axis=0)
-    train_y = np.concatenate(all_train_y, axis=0)
-    val_x = np.concatenate(all_val_x, axis=0)
-    val_y = np.concatenate(all_val_y, axis=0)
-    val_target_medians = np.concatenate(all_val_target_medians, axis=0)
-    val_target_iqrs = np.concatenate(all_val_target_iqrs, axis=0)
+    def combine(items):
+        return items[0] if len(items) == 1 else np.concatenate(items, axis=0)
+
+    train_x = combine(all_train_x)
+    train_y = combine(all_train_y)
+    val_x = combine(all_val_x)
+    val_y = combine(all_val_y)
+    val_target_medians = combine(all_val_target_medians)
+    val_target_iqrs = combine(all_val_target_iqrs)
 
     asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
     asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
@@ -298,15 +311,19 @@ def _make_fold_from_slices_standalone(
     asset_stats["_window_shape"] = (train_W, train_F)
 
     bs = config["batch_size"]
+    train_flat = np.require(train_x, dtype=np.float32, requirements=["C", "W"]).reshape(
+        train_N, train_W * train_F
+    )
+    val_flat = np.require(val_x, dtype=np.float32, requirements=["C", "W"]).reshape(
+        val_N, val_W * val_F
+    )
     train_loader = TensorBatchLoader(
-        train_x.reshape(train_N, train_W * train_F).astype(np.float32),
-        train_y.astype(np.float32),
+        train_flat, np.asarray(train_y, dtype=np.float32),
         batch_size=bs,
         shuffle=True,
     )
     val_loader = TensorBatchLoader(
-        val_x.reshape(val_N, val_W * val_F).astype(np.float32),
-        val_y.astype(np.float32),
+        val_flat, np.asarray(val_y, dtype=np.float32),
         batch_size=bs,
         shuffle=False,
     )
@@ -314,8 +331,29 @@ def _make_fold_from_slices_standalone(
     return train_loader, val_loader, asset_stats
 
 
-def _build_wf_folds_standalone(config, preloaded_data, n_folds):
+def _fold_cache_key(config, preloaded_data, n_folds):
+    preprocessing_keys = (
+        "gamma", "horizon", "window_size", "target_mode", "target_price_col",
+        "batch_size", "use_enhanced_features",
+    )
+    config_key = tuple((key, config.get(key)) for key in preprocessing_keys)
+    data_key = tuple((name, id(df), len(df)) for name, df in preloaded_data.items())
+    return n_folds, data_key, config_key
+
+
+def clear_fold_cache():
+    """Release the process-local last-candidate fold cache."""
+    global _FOLD_CACHE_KEY, _FOLD_CACHE_VALUE
+    _FOLD_CACHE_KEY = None
+    _FOLD_CACHE_VALUE = None
+
+
+def _build_wf_folds_standalone(config, preloaded_data, n_folds, *, use_cache=True):
     """Build walk-forward CV folds from preloaded data."""
+    global _FOLD_CACHE_KEY, _FOLD_CACHE_VALUE
+    cache_key = _fold_cache_key(config, preloaded_data, n_folds)
+    if use_cache and cache_key == _FOLD_CACHE_KEY:
+        return _FOLD_CACHE_VALUE
     gap = config["horizon"] + config["window_size"] + 100
     min_len = min(len(df) for df in preloaded_data.values())
 
@@ -335,6 +373,9 @@ def _build_wf_folds_standalone(config, preloaded_data, n_folds):
         if fold is not None:
             folds.append(fold)
 
+    if use_cache:
+        _FOLD_CACHE_KEY = cache_key
+        _FOLD_CACHE_VALUE = folds
     return folds
 
 
@@ -1086,12 +1127,13 @@ class CMAOptimizer:
                 raise ValueError(
                     f"CMA-ES production training accepts Parquet inputs only, got: {asset_file}"
                 )
-            df = pl.read_parquet(asset_file)
+            df = read_parquet_market_data(
+                asset_file, tail_rows=self.max_rows,
+                exchange=self.exchange, symbol=self.symbol,
+            )
             df = canonicalize_market_data(
                 df, exchange=self.exchange, symbol=self.symbol
             )
-            if self.max_rows is not None:
-                df = df.tail(self.max_rows)
             n = len(df)
             held_out_n = max(1, int(n * self.held_out_frac))
             defaults = get_default_config()
