@@ -79,7 +79,10 @@ def _student_t_cdf_general(t: torch.Tensor, nu: float | torch.Tensor) -> torch.T
     a = nu_t / 2.0
     b = torch.tensor(0.5, dtype=t.dtype, device=dev)
 
-    denom = nu_t + t.square()
+    # torch.where evaluates both branches. Keep the unused beta branch finite
+    # in the large-df regime so its backward pass cannot contribute 0 * NaN.
+    beta_t = torch.where(nu_t > 1000.0, t.clamp(-12.0, 12.0), t)
+    denom = nu_t + beta_t.square()
     x = nu_t / denom                         # in (0, 1]; equals 1 at t=0
     pivot = (a + 1.0) / (a + b + 2.0)       # CF valid for x < pivot
     use_complement = x >= pivot
@@ -89,7 +92,7 @@ def _student_t_cdf_general(t: torch.Tensor, nu: float | torch.Tensor) -> torch.T
     # Compute the complement algebraically. `1 - x` catastrophically loses
     # precision near t=0, and a fixed 1e-7 floor materially biases the CDF for
     # large nu. This ratio is the exact complement before rounding.
-    x_flip = (t.square() / denom).clamp(finfo.tiny, 1.0 - finfo.eps)
+    x_flip = (beta_t.square() / denom).clamp(finfo.tiny, 1.0 - finfo.eps)
 
     # Compute only the branch needed for each element; avoids out-of-domain intermediates.
     x_arg = torch.where(use_complement, x_flip, x_safe)
@@ -104,14 +107,14 @@ def _student_t_cdf_general(t: torch.Tensor, nu: float | torch.Tensor) -> torch.T
     # autograd would incorrectly report zero dF/dt at t=0. Use the analytic
     # first-order expansion there; F'(0) is the Student-t density at zero.
     half = torch.tensor(0.5, dtype=t.dtype, device=t.device)
-    regular = torch.where(t > 0, 1.0 - 0.5 * I, 0.5 * I)
+    regular = torch.where(beta_t > 0, 1.0 - 0.5 * I, 0.5 * I)
     log_pdf_zero = (
         torch.lgamma((nu_t + 1.0) / 2.0)
         - torch.lgamma(nu_t / 2.0)
         - 0.5 * torch.log(nu_t * torch.pi)
     )
-    central = half + t * torch.exp(log_pdf_zero)
-    result = torch.where(t.abs() < 1e-4, central, regular)
+    central = half + beta_t * torch.exp(log_pdf_zero)
+    result = torch.where(beta_t.abs() < 1e-4, central, regular)
 
     # The beta continued fraction loses float32 precision when a=nu/2 is very
     # large. The first-order large-nu expansion has O(nu^-2) error and preserves

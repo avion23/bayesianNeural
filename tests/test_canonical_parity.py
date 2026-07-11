@@ -246,3 +246,13 @@ def test_large_df_student_t_cdf_retains_finite_gradients_in_informative_region()
     assert torch.isfinite(standardized.grad).all()
     assert torch.isfinite(df.grad)
     assert torch.all(standardized.grad > 0.0)
+
+
+def test_large_df_student_t_cdf_extreme_tail_backward_is_finite():
+    standardized = torch.tensor([-1e20, 1e20], requires_grad=True)
+    df = torch.tensor(1001.0, requires_grad=True)
+
+    _student_t_cdf_general(standardized, df).sum().backward()
+
+    assert torch.isfinite(standardized.grad).all()
+    assert torch.isfinite(df.grad)

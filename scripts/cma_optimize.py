@@ -1499,6 +1499,9 @@ class CMAOptimizer:
         if self.output_dir is None:
             return
         state = {
+            "state_version": 2,
+            "target_mode": getattr(self, "target_mode", None),
+            "param_names": list(getattr(self, "param_names", [])),
             "es": es,
             "gen": gen,
             "stale": stale,
@@ -2151,6 +2154,21 @@ class CMAOptimizer:
             torch.backends.cudnn.allow_tf32 = True
 
         if resume_state is not None:
+            saved_names = resume_state.get("param_names")
+            saved_mode = resume_state.get("target_mode")
+            state_dimension = int(getattr(resume_state["es"], "N", -1))
+            if saved_mode is not None and saved_mode != self.target_mode:
+                raise ValueError(
+                    f"CMA state target_mode={saved_mode!r} cannot resume "
+                    f"target_mode={self.target_mode!r}"
+                )
+            if ((saved_names is not None and list(saved_names) != self.param_names)
+                    or state_dimension != len(self.param_names)):
+                raise ValueError(
+                    "CMA state parameterization is incompatible with the current "
+                    f"search space (saved={saved_names or state_dimension}, "
+                    f"current={self.param_names}); restart optimization"
+                )
             es = resume_state["es"]
             gen = resume_state["gen"]
             stale = resume_state["stale"]

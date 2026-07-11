@@ -477,3 +477,16 @@ def test_failed_candidates_are_ranked_toward_finite_initialization():
     near = optimizer._record_result(1, np.full(3, 0.55), result)
     far = optimizer._record_result(2, np.ones(3), result)
     assert cma_module.CMA_FAILURE_PENALTY < near < far
+
+
+def test_resume_rejects_incompatible_legacy_parameter_dimension(tmp_path):
+    optimizer = CMAOptimizer.__new__(CMAOptimizer)
+    optimizer.device = torch.device("cpu")
+    optimizer.target_mode = "forward_return"
+    optimizer.param_names = list(
+        cma_module._PARAM_BOUNDS_FOR_MODE("forward_return").keys()
+    )
+    legacy_es = type("LegacyState", (), {"N": len(optimizer.param_names) + 1})()
+
+    with pytest.raises(ValueError, match="parameterization is incompatible"):
+        optimizer.optimize(tmp_path, resume_state={"es": legacy_es})
