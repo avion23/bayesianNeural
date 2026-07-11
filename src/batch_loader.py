@@ -78,7 +78,7 @@ class TensorBatchLoader:
     def __iter__(self) -> Iterator[Tuple[torch.Tensor, ...]]:
         n = self._n
         tensors = self.tensors
-        if self.batch_size >= n:
+        if self.batch_size >= n and not self.shuffle:
             yield tuple(t[:n] for t in tensors)
             return
         if self.shuffle:

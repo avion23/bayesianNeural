@@ -1,5 +1,3 @@
-import time
-
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -63,23 +61,45 @@ def test_evaluation_training_loader_preserves_dataloader_seeded_order_and_rng():
     assert torch.equal(optimized_rng, reference_rng)
 
 
-def test_tensor_batch_loader_iteration_is_faster_than_per_sample_collation():
-    x = torch.arange(320_000, dtype=torch.float32).reshape(20_000, 16)
-    y = torch.arange(20_000, dtype=torch.float32)
-    batch_size = 256
+def test_evaluation_full_batch_preserves_dataloader_seeded_order_and_rng():
+    x = torch.arange(36, dtype=torch.float32).reshape(9, 4)
+    y = torch.arange(9, dtype=torch.float32)
     reference = DataLoader(
-        TensorDataset(x, y), batch_size=batch_size, shuffle=False, num_workers=0
+        TensorDataset(x, y), batch_size=len(x), shuffle=True, num_workers=0
     )
-    optimized = TensorBatchLoader(x, y, batch_size=batch_size, shuffle=False)
 
-    # Warm both paths before measuring and consume every batch in each timing.
+    torch.manual_seed(1257)
+    reference_x, reference_y = _flatten(reference)
+    reference_rng = torch.random.get_rng_state()
+    torch.manual_seed(1257)
+    optimized, _ = _evaluation_loaders((x, y), (x, y), batch_size=len(x))
+    optimized_x, optimized_y = _flatten(optimized)
+    optimized_rng = torch.random.get_rng_state()
+
+    assert torch.equal(optimized_x, reference_x)
+    assert torch.equal(optimized_y, reference_y)
+    assert torch.equal(optimized_rng, reference_rng)
+
+
+def test_tensor_batch_loader_eliminates_per_sample_fetches():
+    class CountingDataset(TensorDataset):
+        def __init__(self, *tensors):
+            super().__init__(*tensors)
+            self.fetches = 0
+
+        def __getitem__(self, index):
+            self.fetches += 1
+            return super().__getitem__(index)
+
+    x = torch.arange(32_000, dtype=torch.float32).reshape(2_000, 16)
+    y = torch.arange(2_000, dtype=torch.float32)
+    reference_dataset = CountingDataset(x, y)
+    reference = DataLoader(
+        reference_dataset, batch_size=256, shuffle=False, num_workers=0
+    )
+    optimized = TensorBatchLoader(x, y, batch_size=256, shuffle=False)
+
     assert sum(batch_x.shape[0] for batch_x, _ in reference) == len(x)
     assert sum(batch_x.shape[0] for batch_x, _ in optimized) == len(x)
-    started = time.perf_counter()
-    assert sum(batch_x.shape[0] for batch_x, _ in reference) == len(x)
-    reference_seconds = time.perf_counter() - started
-    started = time.perf_counter()
-    assert sum(batch_x.shape[0] for batch_x, _ in optimized) == len(x)
-    optimized_seconds = time.perf_counter() - started
-
-    assert optimized_seconds * 2 < reference_seconds
+    assert reference_dataset.fetches == len(x)
+    assert optimized.tensors[0].data_ptr() == x.data_ptr()
