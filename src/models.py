@@ -269,6 +269,19 @@ class VariationalLayer(nn.Module):
         )
         return out_mean, out_var.clamp(min=0.0)
 
+    def forward_probabilistic_deterministic(self, input_mean):
+        """Exact linear moments for deterministic input.
+
+        This is the ``input_var == 0`` specialization of
+        :meth:`forward_probabilistic`; it avoids an all-zero tensor and one
+        matrix multiplication in the first PFP layer.
+        """
+        m = input_mean.to(torch.float32)
+        out_mean = F.linear(m, self.weight_mu, self.bias_mu)
+        w_var, b_var = self._compute_var()
+        out_var = F.linear(m.square(), w_var, b_var)
+        return out_mean, out_var.clamp(min=0.0)
+
 
 class BNN(nn.Module):
     def __init__(
@@ -436,11 +449,13 @@ class BNN(nn.Module):
         self.eval()
         with torch.no_grad():
             h_mean = x_features.flatten(1).to(torch.float32)
-            h_var = torch.zeros_like(h_mean)
             act = self.activation
 
             for i, layer in enumerate(self.bnn_layers):
-                h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
+                if i == 0:
+                    h_mean, h_var = layer.forward_probabilistic_deterministic(h_mean)
+                else:
+                    h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
                 if i < len(self.bnn_layers) - 1:
                     h_mean, h_var = npn_moments(h_mean, h_var, act.r, act.q, act.tau)
 
@@ -482,11 +497,13 @@ class BNN(nn.Module):
             raise ValueError(f"Expected shape (_, {self.window_size}, {self.num_features})")
 
         h_mean = x_features.flatten(1).to(torch.float32)
-        h_var = torch.zeros_like(h_mean)
         act = self.activation
 
         for i, layer in enumerate(self.bnn_layers):
-            h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
+            if i == 0:
+                h_mean, h_var = layer.forward_probabilistic_deterministic(h_mean)
+            else:
+                h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
             h_var = h_var.clamp(min=0.0)
             if i < len(self.bnn_layers) - 1:
                 h_mean, h_var = npn_moments(h_mean, h_var, act.r, act.q, act.tau)

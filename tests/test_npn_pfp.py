@@ -1,4 +1,5 @@
 import ast
+import copy
 from pathlib import Path
 
 import numpy as np
@@ -90,6 +91,27 @@ def test_variational_linear_moments_match_closed_form_reference():
     )
     assert torch.allclose(out_mean, expected_mean)
     assert torch.allclose(out_var, expected_var)
+
+
+def test_deterministic_linear_specialization_matches_outputs_and_gradients():
+    torch.manual_seed(19)
+    fast = VariationalLayer(4, 3)
+    general = copy.deepcopy(fast)
+    x_fast = torch.randn(7, 4, requires_grad=True)
+    x_general = x_fast.detach().clone().requires_grad_(True)
+
+    fast_mean, fast_var = fast.forward_probabilistic_deterministic(x_fast)
+    general_mean, general_var = general.forward_probabilistic(
+        x_general, torch.zeros_like(x_general)
+    )
+    assert torch.equal(fast_mean, general_mean)
+    assert torch.equal(fast_var, general_var)
+
+    (fast_mean.sum() + fast_var.sum()).backward()
+    (general_mean.sum() + general_var.sum()).backward()
+    assert torch.equal(x_fast.grad, x_general.grad)
+    for fast_param, general_param in zip(fast.parameters(), general.parameters()):
+        assert torch.equal(fast_param.grad, general_param.grad)
 
 
 def test_variational_layer_forward_returns_zero_kl():
