@@ -436,3 +436,44 @@ def test_explicit_worker_count_is_validated_and_population_capped():
         cma_module._resolve_worker_count(-1, 40, cpu_count=16)
     with pytest.raises(ValueError, match="population must be positive"):
         cma_module._resolve_worker_count("auto", 0, cpu_count=16)
+
+
+def test_forward_cma_space_uses_stable_log_scaled_parameters():
+    bounds = cma_module._PARAM_BOUNDS_FOR_MODE("forward_return")
+    assert "gamma" not in bounds  # undiscounted forward return does not use it
+    assert bounds["learning_rate"][1] == pytest.approx(0.0035)
+    assert bounds["rho_init"][1] <= -2.0
+    for name in ("learning_rate", "prior_std"):
+        midpoint = cma_module._decode_parameter(name, 0.5, bounds)
+        low, high = bounds[name]
+        assert midpoint == pytest.approx(np.sqrt(low * high))
+        assert cma_module._encode_parameter(name, midpoint, bounds) == pytest.approx(0.5)
+
+
+def test_forward_initialization_is_inside_bounds_not_clipped_boundary(tmp_path):
+    path = tmp_path / "bars.parquet"
+    _bars(2000).write_parquet(path)
+    optimizer = CMAOptimizer(
+        [str(path)], generations=1, population=2, n_folds=1,
+        held_out_frac=0.1, max_rows=1000, candidate_epochs=1,
+        device="cpu", n_workers=1,
+    )
+    assert np.all(np.asarray(optimizer.x0) > 0.0)
+    assert np.all(np.asarray(optimizer.x0) < 1.0)
+    config = optimizer._params_to_config(optimizer.x0)
+    assert config["horizon"] == 30
+    assert config["learning_rate"] == pytest.approx(0.001)
+    assert config["prior_std"] == pytest.approx(0.05)
+
+
+def test_failed_candidates_are_ranked_toward_finite_initialization():
+    optimizer = CMAOptimizer.__new__(CMAOptimizer)
+    optimizer.x0 = np.full(3, 0.5)
+    optimizer.evaluation_count = 0
+    optimizer._objective_trace = []
+    optimizer.logger = logging.getLogger("test")
+    result = {"fitness": cma_module.CMA_FAILURE_PENALTY, "rejected": True,
+              "reject_reason": "nonfinite", "error": "nonfinite", "timing": {}}
+    near = optimizer._record_result(1, np.full(3, 0.55), result)
+    far = optimizer._record_result(2, np.ones(3), result)
+    assert cma_module.CMA_FAILURE_PENALTY < near < far

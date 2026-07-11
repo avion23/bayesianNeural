@@ -56,7 +56,7 @@ DIR_ACC_REJECT = 0.45
 VAL_LOSS_REJECT = 10.0
 FITNESS_WORST = -10.0
 
-CMA_FAILURE_PENALTY = 1e30
+CMA_FAILURE_PENALTY = 1e6
 
 # Coverage penalty in fitness (deviation from Gaussian expectation)
 COVERAGE_TARGET_1SIGMA = 0.6827  # erf(1/sqrt(2))
@@ -1009,6 +1009,22 @@ def _evaluate_coverage_standalone(model, folds, device_str):
 # Module-level config encoding (for multiprocessing)
 # ---------------------------------------------------------------------------
 
+def _decode_parameter(name, normalized, bounds):
+    low, high = bounds[name]
+    normalized = float(normalized)
+    if name in {"learning_rate", "prior_std", "max_beta"}:
+        return math.exp(math.log(low) + normalized * math.log(high / low))
+    return low + normalized * (high - low)
+
+
+def _encode_parameter(name, value, bounds):
+    low, high = bounds[name]
+    value = float(value)
+    if name in {"learning_rate", "prior_std", "max_beta"}:
+        return math.log(value / low) / math.log(high / low)
+    return (value - low) / (high - low)
+
+
 def _params_to_config_standalone(normalized_params, target_mode, activation, epochs=50):
     """Build config from normalized params. Module-level for multiprocessing."""
     config = get_default_config()
@@ -1017,8 +1033,7 @@ def _params_to_config_standalone(normalized_params, target_mode, activation, epo
         param_names = _PARAM_NAMES_FOR_MODE(target_mode)
         bounds = _PARAM_BOUNDS_FOR_MODE(target_mode)
         for i, param_name in enumerate(param_names):
-            low, high = bounds[param_name]
-            val = low + normalized_params[i] * (high - low)
+            val = _decode_parameter(param_name, normalized_params[i], bounds)
             if param_name in ["horizon", "hidden_size", "window_size", "volatility_window"]:
                 config[param_name] = int(round(val))
             else:
@@ -1057,13 +1072,14 @@ def _params_to_config_standalone(normalized_params, target_mode, activation, epo
 def _PARAM_BOUNDS_FOR_MODE(target_mode):
     if target_mode == "forward_return":
         return {
-            "learning_rate": (0.0001, 0.01),
-            "gamma": (0.99, 1.0),
+            # Log scaling gives each order of magnitude equal search volume.
+            # Bounds exclude the unstable region observed in the all-data run.
+            "learning_rate": (0.0001, 0.0035),
             "horizon": (5, 120),
-            "hidden_size": (32, 256),
-            "prior_std": (0.05, 3.0),
-            "rho_init": (-5.0, 1.0),
-            "window_size": (20, 240),
+            "hidden_size": (32, 160),
+            "prior_std": (0.03, 0.3),
+            "rho_init": (-5.0, -2.0),
+            "window_size": (20, 160),
         }
     if target_mode == "volatility":
         return {
@@ -1154,40 +1170,16 @@ class CMAOptimizer:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
 
         if target_mode == "forward_return":
-            self.param_bounds = {
-                "learning_rate": (0.0001, 0.01),
-                "gamma": (0.99, 1.0),
-                "horizon": (5, 120),
-                "hidden_size": (32, 256),
-                "prior_std": (0.05, 3.0),
-                "rho_init": (-5.0, 1.0),
-                "window_size": (20, 240),
-            }
+            self.param_bounds = _PARAM_BOUNDS_FOR_MODE(target_mode)
         elif target_mode == "volatility":
-            self.param_bounds = {
-                "learning_rate": (0.0001, 0.01),
-                "horizon": (5, 120),
-                "hidden_size": (32, 256),
-                "prior_std": (0.01, 1.0),
-                "rho_init": (-5.0, 1.0),
-                "volatility_window": (10, 120),
-                "max_beta": (0.001, 0.1),
-            }
+            self.param_bounds = _PARAM_BOUNDS_FOR_MODE(target_mode)
         else:
-            self.param_bounds = {
-                "learning_rate": (0.0001, 0.01),
-                "gamma": (0.90, 0.9999),
-                "horizon": (200, 3000),
-                "hidden_size": (32, 512),
-                "prior_std": (0.05, 3.0),
-                "rho_init": (-5.0, 1.0),
-                "window_size": (50, 500),
-            }
+            self.param_bounds = _PARAM_BOUNDS_FOR_MODE(target_mode)
 
         self.param_names = list(self.param_bounds.keys())
 
         self.x0 = self._get_initial_params()
-        self.sigma0 = 0.3
+        self.sigma0 = 0.18
 
         self.evaluation_count = 0
         self.best_fitness = -float("inf")
@@ -1253,10 +1245,9 @@ class CMAOptimizer:
         elif self.target_mode == "forward_return":
             best_params = {
                 "learning_rate": 0.001,
-                "gamma": 1.0,
-                "horizon": 200,
-                "hidden_size": 128,
-                "prior_std": 0.1,
+                "horizon": 30,
+                "hidden_size": 96,
+                "prior_std": 0.05,
                 "rho_init": -3.0,
                 "window_size": 120,
             }
@@ -1288,7 +1279,7 @@ class CMAOptimizer:
                 (self.param_bounds[param][0] + self.param_bounds[param][1]) / 2,
             )
             low, high = self.param_bounds[param]
-            normalized = (current_val - low) / (high - low)
+            normalized = _encode_parameter(param, current_val, self.param_bounds)
             x0.append(np.clip(normalized, 0, 1))
 
         return x0
@@ -1422,8 +1413,9 @@ class CMAOptimizer:
 
         if normalized_params is not None:
             for i, param_name in enumerate(self.param_names):
-                low, high = self.param_bounds[param_name]
-                val = low + normalized_params[i] * (high - low)
+                val = _decode_parameter(
+                    param_name, normalized_params[i], self.param_bounds
+                )
                 if param_name in ["horizon", "hidden_size", "window_size", "volatility_window"]:
                     config[param_name] = int(round(val))
                 else:
@@ -1464,7 +1456,9 @@ class CMAOptimizer:
         for param_name in self.param_names:
             low, high = self.param_bounds[param_name]
             value = config.get(param_name, (low + high) / 2)
-            normalized.append(np.clip((value - low) / (high - low), 0, 1))
+            normalized.append(np.clip(
+                _encode_parameter(param_name, value, self.param_bounds), 0, 1
+            ))
         return np.array(normalized, dtype=float)
 
     def _write_best_checkpoint(self, entry):
@@ -1711,7 +1705,18 @@ class CMAOptimizer:
         """Record a candidate result from parallel evaluation."""
         self.evaluation_count = eval_num
         fitness = result["fitness"]
-        cost = CMA_FAILURE_PENALTY if result.get("error") or result["rejected"] else -fitness
+        # A constant penalty makes a failed generation rank-flat, so CMA cannot
+        # move back toward its known-finite initialization.  The small distance
+        # term provides deterministic ordering without pretending a failed run
+        # has a measured predictive score.
+        candidate = np.asarray(x, dtype=float)
+        safe_center = np.asarray(
+            getattr(self, "x0", np.full_like(candidate, 0.5)), dtype=float
+        )
+        failure_cost = CMA_FAILURE_PENALTY + float(
+            np.square(candidate - safe_center).sum()
+        )
+        cost = failure_cost if result.get("error") or result["rejected"] else -fitness
         self._objective_trace.append({
             "evaluation": eval_num,
             "candidate": self._candidate_cache_key(x),
@@ -1723,13 +1728,13 @@ class CMAOptimizer:
 
         if result.get("error"):
             self.logger.warning("Eval %d runtime error: %s", eval_num, result["error"])
-            return CMA_FAILURE_PENALTY
+            return failure_cost
 
         if result["rejected"]:
             self.logger.info(
                 "Eval %3d: REJECTED (%s)", eval_num, result["reject_reason"],
             )
-            return CMA_FAILURE_PENALTY
+            return failure_cost
 
         config = result["config"]
         result_entry = {
