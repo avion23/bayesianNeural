@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from src.preprocessing import BitcoinPreprocessor
-from src.data_preparation import create_windows_from_features
+from src.data_preparation import create_windows_from_features, evaluation_stride
 from src.training.core import run_training, evaluate_model
 from src.training.config import get_default_config, merge_configs, validate_config
 from src.utils.general import sample_predictions
@@ -54,7 +54,7 @@ PARQUET_PATH = ROOT / "data" / "processed" / "btc_training.parquet"
 
 
 def build_windows(df, preprocessor, window_size, fit_stats):
-    """Preprocess a frame and create non-overlapping (stride=window_size) windows.
+    """Preprocess a frame and create non-overlapping evaluation windows.
 
     Returns (windows_x, windows_y, returns, targets) where returns/targets are
     the normalized arrays prior to windowing.
@@ -70,7 +70,8 @@ def build_windows(df, preprocessor, window_size, fit_stats):
             norm_y,
         )
     win_x, win_y = create_windows_from_features(
-        norm_x, norm_y, window_size, stride=window_size
+        norm_x, norm_y, window_size,
+        stride=evaluation_stride(window_size, preprocessor.horizon)
     )
     return win_x, win_y, norm_x, norm_y
 

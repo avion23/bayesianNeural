@@ -21,7 +21,7 @@ torch.set_float32_matmul_precision("high")
 
 from src.models import BNN
 from src.preprocessing import BitcoinPreprocessor
-from src.data_preparation import create_windows_from_features
+from src.data_preparation import create_windows_from_features, evaluation_stride
 from src.training.core import _batch_train_step, evaluate_model
 from src.training.config import get_default_config, return_horizon_kwargs, validate_config
 from src.utils import beta_schedule, compute_metrics
@@ -116,7 +116,8 @@ def prepare_data(config):
         train_x, train_y, config["window_size"], stride=8
     )
     test_win_x, test_win_y = create_windows_from_features(
-        test_x, test_y, config["window_size"], stride=config["window_size"]
+        test_x, test_y, config["window_size"],
+        stride=evaluation_stride(config["window_size"], config["horizon"])
     )
 
     print(f"Train windows: {len(train_win_x)}, Test windows: {len(test_win_x)}")

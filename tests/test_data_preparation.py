@@ -4,6 +4,7 @@ import pytest
 
 from src.data_preparation import (
     create_windows_from_features,
+    evaluation_stride,
     prepare_tensors,
 )
 from src.preprocessing import (
@@ -443,3 +444,10 @@ def test_cma_rejects_nonfinite_posterior_diagnostics():
     )
     assert rejected
     assert reason.startswith("avg_posterior_std=")
+
+
+def test_evaluation_stride_prevents_feature_and_target_overlap():
+    assert evaluation_stride(window_size=61, horizon=549) == 549
+    assert evaluation_stride(window_size=120, horizon=5) == 120
+    with pytest.raises(ValueError, match="positive"):
+        evaluation_stride(window_size=0, horizon=5)

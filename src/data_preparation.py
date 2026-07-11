@@ -49,6 +49,13 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
     return windowed_features, windowed_targets
 
 
+def evaluation_stride(window_size: int, horizon: int) -> int:
+    """Return a stride whose feature and target intervals do not overlap."""
+    if window_size <= 0 or horizon <= 0:
+        raise ValueError("window_size and horizon must be positive")
+    return max(window_size, horizon)
+
+
 def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_multiframe=False):
     if use_multiframe:
         raise ValueError(
@@ -225,7 +232,9 @@ def prepare_tensors(asset_files=None, config=None, preloaded_data=None, use_mult
                 all_val_x.append(val_x)
                 all_val_y.append(val_y)
             else:
-                val_stride = config["window_size"]  # No overlap for unbiased metrics
+                val_stride = evaluation_stride(
+                    config["window_size"], config["horizon"]
+                )
                 target_mode = config.get("target_mode", "forward_return")
                 val_mask = val_gap_mask
                 if target_mode == "reversal" and val_result.skip_mask is not None:

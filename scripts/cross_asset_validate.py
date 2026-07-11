@@ -27,7 +27,7 @@ from src.training.config import return_horizon_kwargs
 from src.training.core import _batch_train_step, evaluate_model, score_metrics
 from src.models import BNN
 from src.preprocessing import BitcoinPreprocessor
-from src.data_preparation import create_windows_from_features
+from src.data_preparation import create_windows_from_features, evaluation_stride
 from src.batch_loader import TensorBatchLoader
 from src.utils import beta_schedule
 
@@ -127,7 +127,8 @@ def build_fold(config, preloaded_dfs, train_start, train_end, val_start, val_end
 
         if len(val_x) > 0:
             win_x, win_y = create_windows_from_features(
-                val_x, val_y, config["window_size"], stride=config["window_size"]
+                val_x, val_y, config["window_size"],
+                stride=evaluation_stride(config["window_size"], config["horizon"])
             )
             if len(win_x) > 0:
                 all_val_x.append(win_x)

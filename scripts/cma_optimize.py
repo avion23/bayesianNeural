@@ -297,7 +297,7 @@ def _make_fold_from_slices_standalone(
     config, train_start, train_end, val_start, val_end, preloaded_data,
 ):
     """Build one fold from temporal slices of preloaded DataFrames."""
-    from src.data_preparation import create_windows_from_features
+    from src.data_preparation import create_windows_from_features, evaluation_stride
 
     all_train_x, all_train_y = [], []
     all_val_x, all_val_y = [], []
@@ -357,7 +357,8 @@ def _make_fold_from_slices_standalone(
                 horizon=config["horizon"], target_count=len(val_y),
             )
             win_x, win_y = create_windows_from_features(
-                val_x, val_y, config["window_size"], stride=config["window_size"],
+                val_x, val_y, config["window_size"],
+                stride=evaluation_stride(config["window_size"], config["horizon"]),
                 mask=mask,
             )
             if len(win_x) > 0:
@@ -1941,13 +1942,14 @@ class CMAOptimizer:
                 df, config["window_size"], fit_stats=False
             )
             if len(tx) > 0:
-                from src.data_preparation import create_windows_from_features
+                from src.data_preparation import create_windows_from_features, evaluation_stride
                 mask = contiguous_target_mask(
                     df, lookback=config["window_size"], horizon=config["horizon"],
                     target_count=len(ty),
                 )
                 win_x, win_y = create_windows_from_features(
-                    tx, ty, config["window_size"], stride=config["window_size"],
+                    tx, ty, config["window_size"],
+                    stride=evaluation_stride(config["window_size"], config["horizon"]),
                     mask=mask,
                 )
                 if len(win_x) > 0:

@@ -33,7 +33,7 @@ import torch
 
 from src.models import BNN
 from src.preprocessing import BitcoinPreprocessor
-from src.data_preparation import create_windows_from_features
+from src.data_preparation import create_windows_from_features, evaluation_stride
 from src.training.config import return_horizon_kwargs, validate_config
 from src.utils.general import sample_predictions
 
@@ -136,7 +136,7 @@ def preprocess_data(data_path: str, config: dict, seed: int = 42):
     train_win_x, train_win_y = create_windows_from_features(
         train_x, train_y, window_size, stride=8,
     )
-    val_stride = window_size  # no overlap for validation (same as training)
+    val_stride = evaluation_stride(window_size, config["horizon"])
     val_win_x, val_win_y = create_windows_from_features(
         val_x, val_y, window_size, stride=val_stride,
     )
@@ -243,7 +243,7 @@ def make_figure(
     # Map window indices to approximate bar indices in val_df.
     # Window i starts at i * val_stride in the normalized array, but
     # the actual bar index in val_df is offset by window_size + i*stride.
-    val_stride = window_size
+    val_stride = evaluation_stride(window_size, horizon)
     bar_indices = np.arange(window_size, window_size + n * val_stride, val_stride)[:n]
     bar_indices = np.clip(bar_indices, 0, len(close_prices) - 1)
     price_slice = close_prices[bar_indices]
