@@ -66,10 +66,20 @@ def test_fold_training_seed_is_independent_of_prior_rng_consumption():
     folds = _build_wf_folds_standalone(config, {"btc": _bars()}, n_folds=1)
     train, val, stats = folds[0]
     torch.manual_seed(1)
-    first, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 17, 2)
+    first, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 19)
     torch.rand(1000)
-    second, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 17, 2)
+    second, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 19)
     assert first == pytest.approx(second, rel=1e-6, abs=1e-8)
+
+
+def test_fold_training_seed_changes_candidate_outcome():
+    config = _config()
+    train, val, stats = _build_wf_folds_standalone(
+        config, {"btc": _bars()}, n_folds=1,
+    )[0]
+    first, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 19)
+    second, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 20)
+    assert first["train_loss"] != second["train_loss"]
 
 
 def test_parquet_market_selection_is_single_stream_and_chronological(tmp_path):

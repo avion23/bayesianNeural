@@ -533,7 +533,7 @@ def _get_or_build_worker_folds(config, preloaded_data, n_folds):
 # Module-level training function (for multiprocessing)
 # ---------------------------------------------------------------------------
 
-def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, device_str, scaler, seed, eval_num=0):
+def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, device_str, scaler, seed):
     """Train on one fold. Returns (metrics_dict, model)."""
     from src.models import BNN
     from src.training.core import _batch_train_step, evaluate_model
@@ -541,7 +541,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
 
     # Fold preparation and cache hits can consume different amounts of global
     # RNG state. Candidate initialization must depend only on its explicit seed.
-    candidate_seed = int(seed) + int(eval_num)
+    candidate_seed = int(seed)
     np.random.seed(candidate_seed)
     torch.manual_seed(candidate_seed)
     if torch.cuda.is_available():
@@ -791,13 +791,12 @@ def _eval_candidate_standalone(args_tuple):
     coverage_seconds = 0.0
 
     for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
-        torch.manual_seed(candidate_seed + fold_idx)
-        np.random.seed((candidate_seed + fold_idx) % (2**31))
+        fold_seed = (candidate_seed + fold_idx) % (2**31)
         try:
             train_started = time.perf_counter()
             metrics, model = _train_on_fold_standalone(
                 config, train_loader, val_loader, fold_stats,
-                device_str, scaler, candidate_seed, eval_num,
+                device_str, scaler, fold_seed,
             )
             training_seconds += time.perf_counter() - train_started
         except Exception as e:
@@ -871,13 +870,12 @@ def _eval_candidate_standalone(args_tuple):
             seed_fold_coverage = []
             seed_failure = None
             for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
-                torch.manual_seed(seed_candidate_seed + fold_idx)
-                np.random.seed((seed_candidate_seed + fold_idx) % (2**31))
+                fold_seed = (seed_candidate_seed + fold_idx) % (2**31)
                 try:
                     train_started = time.perf_counter()
                     seed_metrics, seed_model = _train_on_fold_standalone(
                         config, train_loader, val_loader, fold_stats,
-                        device_str, scaler, seed_candidate_seed, eval_num,
+                        device_str, scaler, fold_seed,
                     )
                     training_seconds += time.perf_counter() - train_started
                 except Exception as error:
@@ -1434,7 +1432,7 @@ class CMAOptimizer:
         """Train on one fold and return metrics dict."""
         metrics, model = _train_on_fold_standalone(
             config, train_loader, val_loader, asset_stats,
-            str(self.device), self.scaler, self.seed, self.evaluation_count,
+            str(self.device), self.scaler, self.seed,
         )
         del model
         if self.device.type == "cuda" and torch.cuda.is_available():
@@ -2012,7 +2010,7 @@ class CMAOptimizer:
         torch.manual_seed(self.seed)
         metrics, model = _train_on_fold_standalone(
             config, train_loader, val_loader, asset_stats,
-            str(self.device), self.scaler, self.seed, 0,
+            str(self.device), self.scaler, self.seed,
         )
 
         # Evaluate on test
