@@ -1,12 +1,14 @@
 import math
+import sys
 
 import pytest
 
 from scripts.profile_fixed_candidate import (
     assert_equivalent_payload, assert_finite_metrics, configure_reproducible_cpu, payload_fingerprint,
-    sampled_file_fingerprint, stable_payload,
+    run_isolated, sampled_file_fingerprint, stable_payload,
 )
 import torch
+from types import SimpleNamespace
 
 
 def test_stable_payload_excludes_paths_and_timestamps():
@@ -39,6 +41,21 @@ def test_correctness_gate_allows_roundoff_but_not_result_drift():
     assert_equivalent_payload({"metric": 1.0}, {"metric": 1.0 + 1e-7})
     with pytest.raises(RuntimeError, match="numeric mismatch"):
         assert_equivalent_payload({"metric": 1.0}, {"metric": 1.01})
+
+
+def test_isolated_run_uses_fresh_python_process(monkeypatch, tmp_path):
+    output = tmp_path / "out" / "cma_opt_fixed"
+    output.mkdir(parents=True)
+    evaluation = {"config": {}, "fitness": 1.0, "metrics": {}, "seed": 2}
+    (output / "evaluation.json").write_text(__import__("json").dumps(evaluation))
+    (output / "cma_profile.json").write_text('{"scope": "child"}')
+    seen = []
+    monkeypatch.setattr("subprocess.run", lambda command, check: seen.append((command, check)))
+    args = SimpleNamespace(seed=2, max_rows=10, epochs=1, exchange=None, symbol=None)
+    result = run_isolated(args, ["data.parquet"], tmp_path / "c.json", tmp_path / "out")
+    assert seen[0][0][0] == sys.executable
+    assert seen[0][1] is True
+    assert result["profile"] == {"scope": "child"}
 
 
 def test_cpu_benchmark_forces_single_thread_reductions(monkeypatch):

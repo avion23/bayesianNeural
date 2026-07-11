@@ -7,13 +7,13 @@ import json
 import math
 import os
 import platform
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.cma_optimize import run_cma_optimization
 from src.training import get_default_config
 import torch
 
@@ -105,6 +105,31 @@ def fixed_config(epochs):
     return config
 
 
+def run_isolated(args, assets, config_path, output_dir):
+    """Run in a fresh process so native numerical-library state cannot leak."""
+    command = [
+        sys.executable, str(Path(__file__).with_name("cma_optimize.py")),
+        "--assets", ",".join(assets), "--output-dir", str(output_dir),
+        "--target-mode", "delayed_reward", "--seed", str(args.seed),
+        "--evaluate-config", str(config_path), "--n-folds", "1",
+        "--n-workers", "1", "--held-out-frac", "0.1",
+        "--max-rows", str(args.max_rows), "--candidate-epochs", str(args.epochs),
+        "--device", "cpu", "--profile",
+    ]
+    if args.exchange:
+        command += ["--exchange", args.exchange]
+    if args.symbol:
+        command += ["--symbol", args.symbol]
+    subprocess.run(command, check=True)
+    run_dirs = list(Path(output_dir).glob("cma_opt_*"))
+    if len(run_dirs) != 1:
+        raise RuntimeError(f"expected one isolated result directory, found {run_dirs}")
+    run_dir = run_dirs[0]
+    result = json.loads((run_dir / "evaluation.json").read_text())
+    result["profile"] = json.loads((run_dir / "cma_profile.json").read_text())
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", required=True)
@@ -136,12 +161,8 @@ def main():
     expected_payload = None
     for iteration in range(1, args.iterations + 1):
         started = time.perf_counter()
-        result = run_cma_optimization(
-            asset_files=assets, output_dir=str(root / f"run_{iteration:02d}"),
-            target_mode="delayed_reward", seed=args.seed,
-            evaluate_config=str(config_path), n_folds=1, n_workers=1,
-            held_out_frac=0.1, exchange=args.exchange, symbol=args.symbol,
-            max_rows=args.max_rows, candidate_epochs=args.epochs, device="cpu", profile=True,
+        result = run_isolated(
+            args, assets, config_path, root / f"run_{iteration:02d}"
         )
         elapsed = time.perf_counter() - started
         payload = stable_payload(result)
