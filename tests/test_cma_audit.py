@@ -58,6 +58,20 @@ def test_walk_forward_uses_actual_six_feature_shape_and_trains():
     assert np.isfinite(metrics["val_loss"])
 
 
+def test_fold_training_seed_is_independent_of_prior_rng_consumption():
+    config = _config()
+    torch.set_num_threads(1)
+    torch.use_deterministic_algorithms(True)
+    torch.backends.mkldnn.enabled = False
+    folds = _build_wf_folds_standalone(config, {"btc": _bars()}, n_folds=1)
+    train, val, stats = folds[0]
+    torch.manual_seed(1)
+    first, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 17, 2)
+    torch.rand(1000)
+    second, _ = _train_on_fold_standalone(config, train, val, stats, "cpu", None, 17, 2)
+    assert first == pytest.approx(second, rel=1e-6, abs=1e-8)
+
+
 def test_parquet_market_selection_is_single_stream_and_chronological(tmp_path):
     a = _bars(4000).with_columns(
         pl.lit("binance").alias("exchange"), pl.lit("BTC_USDT").alias("symbol"),

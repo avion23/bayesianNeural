@@ -15,6 +15,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.cma_optimize import run_cma_optimization
 from src.training import get_default_config
+import torch
+
+
+def configure_reproducible_cpu():
+    """Remove parallel reduction order as a source of benchmark drift."""
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[name] = "1"
+    torch.set_num_threads(1)
+    torch.use_deterministic_algorithms(True)
+    torch.backends.mkldnn.enabled = False
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
 
 
 def stable_payload(result):
@@ -27,9 +41,37 @@ def stable_payload(result):
     }
 
 
+def _canonical_floats(value):
+    if isinstance(value, dict):
+        return {key: _canonical_floats(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_canonical_floats(item) for item in value]
+    if isinstance(value, float):
+        return float(f"{value:.6g}")
+    return value
+
+
 def payload_fingerprint(payload):
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    encoded = json.dumps(_canonical_floats(payload), sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def assert_equivalent_payload(expected, actual, path="result"):
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        if expected.keys() != actual.keys():
+            raise RuntimeError(f"correctness gate key mismatch at {path}")
+        for key in expected:
+            assert_equivalent_payload(expected[key], actual[key], f"{path}.{key}")
+    elif isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            raise RuntimeError(f"correctness gate length mismatch at {path}")
+        for index, (left, right) in enumerate(zip(expected, actual)):
+            assert_equivalent_payload(left, right, f"{path}[{index}]")
+    elif isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        if not math.isclose(float(expected), float(actual), rel_tol=1e-6, abs_tol=1e-8):
+            raise RuntimeError(f"correctness gate numeric mismatch at {path}: {actual} != {expected}")
+    elif expected != actual:
+        raise RuntimeError(f"correctness gate mismatch at {path}: {actual!r} != {expected!r}")
 
 
 def assert_finite_metrics(metrics):
@@ -42,16 +84,14 @@ def assert_finite_metrics(metrics):
 
 
 def sampled_file_fingerprint(path, chunk_size=1024 * 1024):
-    """Cheaply identify a large input without adding a full extra read pass."""
+    """Identify every input byte; hashing is outside the measured run timing."""
     path = Path(path)
     size = path.stat().st_size
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        digest.update(stream.read(chunk_size))
-        if size > chunk_size:
-            stream.seek(max(0, size - chunk_size))
-            digest.update(stream.read(chunk_size))
-    return {"path": str(path.resolve()), "size_bytes": size, "sample_sha256": digest.hexdigest()}
+        while chunk := stream.read(chunk_size):
+            digest.update(chunk)
+    return {"path": str(path.resolve()), "size_bytes": size, "sha256": digest.hexdigest()}
 
 
 def fixed_config(epochs):
@@ -78,6 +118,7 @@ def main():
     args = parser.parse_args()
     if args.iterations < 1 or args.epochs < 1 or args.max_rows < 1:
         parser.error("iterations, epochs, and max-rows must be positive")
+    configure_reproducible_cpu()
 
     root = Path(args.output_dir) / time.strftime("profile_%Y%m%d_%H%M%S")
     root.mkdir(parents=True)
@@ -92,6 +133,7 @@ def main():
         "parameters": vars(args), "runs": [],
     }
     expected = None
+    expected_payload = None
     for iteration in range(1, args.iterations + 1):
         started = time.perf_counter()
         result = run_cma_optimization(
@@ -106,10 +148,12 @@ def main():
         assert_finite_metrics(payload["metrics"])
         fingerprint = payload_fingerprint(payload)
         expected = expected or fingerprint
+        if expected_payload is None:
+            expected_payload = payload
+        else:
+            assert_equivalent_payload(expected_payload, payload)
         if fingerprint != expected:
-            raise RuntimeError(
-                f"correctness gate failed on run {iteration}: {fingerprint} != {expected}"
-            )
+            raise RuntimeError(f"canonical fingerprint mismatch on run {iteration}")
         report["runs"].append({
             "iteration": iteration, "wall_seconds": elapsed,
             "outcome_sha256": fingerprint,
@@ -121,7 +165,7 @@ def main():
     walls = [run["wall_seconds"] for run in report["runs"]]
     report["summary"] = {
         "wall_mean_seconds": sum(walls) / len(walls), "wall_min_seconds": min(walls),
-        "wall_max_seconds": max(walls), "deterministic": True,
+        "wall_max_seconds": max(walls), "numerically_reproducible": True,
         "outcome_sha256": expected,
     }
     (root / "benchmark.json").write_text(json.dumps(report, indent=2) + "\n")

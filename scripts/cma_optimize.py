@@ -539,6 +539,14 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
     from src.training.core import _batch_train_step, evaluate_model
     from src.utils import beta_schedule
 
+    # Fold preparation and cache hits can consume different amounts of global
+    # RNG state. Candidate initialization must depend only on its explicit seed.
+    candidate_seed = int(seed) + int(eval_num)
+    np.random.seed(candidate_seed)
+    torch.manual_seed(candidate_seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(candidate_seed)
+
     device_obj = torch.device(device_str)
     num_features = int(asset_stats["_window_shape"][1])
     model = BNN(
