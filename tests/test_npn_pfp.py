@@ -60,6 +60,21 @@ def test_npn_variance_gradient_survives_near_deterministic_limit():
     assert var.grad.abs().item() > 1e-3
 
 
+def test_npn_moments_are_finite_when_activation_is_saturated():
+    mu = torch.tensor([-1e10, -1e3, 1e3, 1e10], requires_grad=True)
+    var = torch.tensor([0.1, 1.0, 10.0, 100.0], requires_grad=True)
+
+    mean, out_var = npn_moments(mu, var)
+    (mean + out_var).sum().backward()
+
+    assert torch.isfinite(mean).all()
+    assert torch.isfinite(out_var).all()
+    assert torch.isfinite(mu.grad).all()
+    assert torch.isfinite(var.grad).all()
+    assert torch.equal(mean, torch.ones_like(mean))
+    assert torch.equal(out_var, torch.zeros_like(out_var))
+
+
 def test_variational_layer_probabilistic_shapes():
     layer = VariationalLayer(10, 4)
     mean = torch.randn(6, 10)

@@ -58,10 +58,16 @@ def npn_moments(
     out_mean = r - e_gauss
 
     log_egsq = 2.0 * log_q - 0.5 * torch.log(denom2) - tau_mu_sq / denom2
-    # exp(log_egsq) - exp(2*log_eg) suffers catastrophic cancellation as
-    # var -> 0.  expm1 keeps both the value and its variance gradient useful.
-    log_ratio = (log_egsq - 2.0 * log_eg).clamp(min=0.0)
-    out_var = e_gauss.square() * torch.expm1(log_ratio)
+    # E[g^2] - E[g]^2.  Factoring by E[g]^2 is accurate near zero variance,
+    # but becomes 0 * inf for saturated activations.  Factoring by E[g^2]
+    # instead is stable in both limits.  Compute the non-negative log ratio
+    # algebraically, avoiding the indeterminate ``-inf - -inf`` as |mu| grows.
+    log_ratio = (
+        torch.log(denom1)
+        - 0.5 * torch.log(denom2)
+        + tau * tau * mu.square() * var / (denom1 * denom2)
+    ).clamp(min=0.0)
+    out_var = torch.exp(log_egsq) * (-torch.expm1(-log_ratio))
 
     return out_mean, out_var
 
