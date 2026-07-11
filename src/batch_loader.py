@@ -54,6 +54,7 @@ class TensorBatchLoader:
         batch_size: int,
         shuffle: bool,
         mode: Optional[str] = None,
+        dataloader_rng: bool = False,
     ):
         if len(tensors) == 0:
             raise ValueError("At least one tensor is required")
@@ -66,6 +67,7 @@ class TensorBatchLoader:
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.mode = mode
+        self.dataloader_rng = dataloader_rng
         self._n = conv[0].shape[0]
         self._device = conv[0].device
         self.dataset = self._DatasetProxy(self._n)
@@ -80,7 +82,16 @@ class TensorBatchLoader:
             yield tuple(t[:n] for t in tensors)
             return
         if self.shuffle:
-            perm = torch.randperm(n, device=self._device)
+            if self.dataloader_rng:
+                # Match DataLoader(RandomSampler) so replacing its collation
+                # path does not change seeded training order or later RNG use.
+                torch.empty((), dtype=torch.int64).random_()
+                seed = int(torch.empty((), dtype=torch.int64).random_().item())
+                generator = torch.Generator()
+                generator.manual_seed(seed)
+                perm = torch.randperm(n, generator=generator).to(self._device)
+            else:
+                perm = torch.randperm(n, device=self._device)
             for i in range(0, n, self.batch_size):
                 idx = perm[i : i + self.batch_size]
                 yield tuple(t[idx] for t in tensors)

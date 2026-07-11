@@ -259,6 +259,20 @@ def _profile_summary(profiler, limit=30):
     return stream.getvalue()
 
 
+def _evaluation_loaders(train_tensors, val_tensors, batch_size):
+    """Build zero-copy loaders for tensors already resident in memory."""
+    return (
+        TensorBatchLoader(
+            train_tensors[0], train_tensors[1],
+            batch_size=batch_size, shuffle=True, dataloader_rng=True,
+        ),
+        TensorBatchLoader(
+            val_tensors[0], val_tensors[1],
+            batch_size=batch_size, shuffle=False,
+        ),
+    )
+
+
 @contextmanager
 def _preserve_parent_rng_state():
     """Prevent in-process candidate seeding from perturbing CMA's RNG stream."""
@@ -2346,18 +2360,11 @@ class CMAOptimizer:
         self.evaluation_count = 1
         self._set_eval_seed()
         from src.data_preparation import prepare_tensors
-        from torch.utils.data import TensorDataset
         train_tensors, val_tensors, asset_stats = prepare_tensors(
             preloaded_data=self.preloaded_data, config=config
         )
-        train_dataset = TensorDataset(train_tensors[0], train_tensors[1])
-        val_dataset = TensorDataset(val_tensors[0], val_tensors[1])
-        from torch.utils.data import DataLoader
-        train_loader = DataLoader(
-            train_dataset, batch_size=config["batch_size"], shuffle=True, num_workers=0,
-        )
-        val_loader = DataLoader(
-            val_dataset, batch_size=config["batch_size"], shuffle=False, num_workers=0,
+        train_loader, val_loader = _evaluation_loaders(
+            train_tensors, val_tensors, config["batch_size"]
         )
         result = self._train_on_fold(config, train_loader, val_loader, asset_stats)
         metrics = result
