@@ -178,12 +178,13 @@ def test_student_t_quantiles_and_crps_match_deterministic_scipy_reference():
     assert actual == pytest.approx(reference, rel=2e-10)
 
 
-def test_discounted_reward_uses_distinct_location_and_variance_factors():
+def test_aggregate_normalized_target_is_not_accumulated_twice():
     location, variance = return_horizon_factors({
         'target_mode': 'delayed_reward', 'horizon': 3, 'gamma': .5,
+        'target_parameterization': 'aggregate_normalized',
     })
-    assert location == pytest.approx(1.75)
-    assert variance == pytest.approx(1.3125)
+    assert location == pytest.approx(1.0)
+    assert variance == pytest.approx(1.0)
     model = BNN(window_size=1, bnn_sizes=[2], num_features=1,
                 horizon_steps=location, horizon_variance_steps=variance)
     dist = model._return_distribution(torch.ones(1, 1), torch.ones(1, 1),
@@ -192,14 +193,12 @@ def test_discounted_reward_uses_distinct_location_and_variance_factors():
     assert dist['epistemic_var'].item() == pytest.approx(location ** 2)
 
 
-def test_forward_return_is_default_and_discounted_target_requires_opt_in():
+def test_delayed_reward_is_default_and_can_be_disabled_explicitly():
     config = get_default_config()
-    assert config['target_mode'] == 'forward_return'
-    assert return_horizon_factors(config) == pytest.approx(
-        (config['horizon'], config['horizon'])
-    )
+    assert config['target_mode'] == 'delayed_reward'
+    assert return_horizon_factors(config) == pytest.approx((1.0, 1.0))
 
-    config['target_mode'] = 'delayed_reward'
+    config['allow_discounted_return_target'] = False
     with pytest.raises(ValueError, match='internally derived discounted sum'):
         validate_config(config)
 

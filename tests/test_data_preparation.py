@@ -6,7 +6,11 @@ from src.data_preparation import (
     create_windows_from_features,
     prepare_tensors,
 )
-from src.preprocessing import BitcoinPreprocessor
+from src.preprocessing import (
+    BitcoinPreprocessor,
+    NormalizationStats,
+    TargetNormalizationStats,
+)
 from src.market_data import (
     canonicalize_market_data,
     contiguous_target_mask,
@@ -21,6 +25,34 @@ def test_prepare_tensors_rejects_csv_production_input(tmp_path):
     csv.write_text("close\n1\n")
     with pytest.raises(ValueError, match="Parquet inputs only"):
         prepare_tensors(asset_files=[str(csv)], config={})
+
+
+def test_target_uses_unclipped_observed_returns_while_features_are_clipped():
+    prices = np.array([
+        [100.0, 100.0, 100.0, 100.0, 10.0],
+        [100.1, 100.1, 100.1, 100.1, 10.0],
+        [100.2, 100.2, 100.2, 100.2, 10.0],
+        [200.0, 200.0, 200.0, 200.0, 10.0],
+        [200.2, 200.2, 200.2, 200.2, 10.0],
+    ])
+    preprocessor = BitcoinPreprocessor(
+        horizon=1, gamma=1.0, target_mode="delayed_reward"
+    )
+    preprocessor._return_clip_bounds = (
+        np.full(5, -0.01, dtype=np.float32),
+        np.full(5, 0.01, dtype=np.float32),
+    )
+    preprocessor._norm_stats = (
+        NormalizationStats.from_arrays(np.zeros(6), np.ones(6)),
+        TargetNormalizationStats(0.0, 1.0),
+    )
+
+    result = preprocessor.preprocess_for_training(
+        prices, window_size=2, fit_stats=False
+    )
+
+    assert result.targets[0] == pytest.approx(np.log(200.0 / 100.2))
+    assert np.max(np.abs(result.features[:, :5])) <= 0.01
 
 
 def test_create_windows_targets_start_index():

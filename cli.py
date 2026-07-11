@@ -310,7 +310,7 @@ Examples:
     opt_parser.add_argument(
         "--target-mode",
         choices=["delayed_reward", "forward_return"],
-        default="forward_return",
+        default="delayed_reward",
         help="Training target construction",
     )
     opt_parser.add_argument(

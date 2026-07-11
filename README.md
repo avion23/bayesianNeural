@@ -7,13 +7,14 @@ distribution, and reports aleatoric, epistemic, and total uncertainty.
 
 ## Mathematical scope
 
-For a horizon of `T` one-minute bars, the default target is the undiscounted
-forward log return. The model interprets its per-step location and scale as
+For a horizon of `T` one-minute bars, the default target is the discounted
+sum of future log returns, `sum(gamma**i * r[t+i])`. It is normalized as a
+complete aggregate target, so the model head predicts that aggregate directly:
 
 ```text
-location_T = T * mu
-aleatoric_scale_T = sqrt(T) * sigma
-P(up at strike K) = P(return_T > log(K / spot))
+location = aggregate normalized delayed return
+aleatoric_scale = aggregate normalized delayed-return scale
+P(positive delayed return) = P(delayed_return > 0)
 P(down) = 1 - P(up)
 ```
 
@@ -24,10 +25,9 @@ inference. Gaussian epistemic variance is combined with Student-t aleatoric
 variance by moment matching. There are no repeated stochastic prediction
 passes and no dropout.
 
-`delayed_reward` remains available only as an explicitly opted-in discounted
-future-return research target. It is never read from an input `reward` column.
-Set both `target_mode: delayed_reward` and
-`allow_discounted_return_target: true` to use it.
+The target is derived from raw, unclipped close prices and never read from an
+input `reward` column. Because discounting changes the terminal-price event,
+this probability is not automatically `P(S[t+T] > S[t])` or executable P&L.
 
 ## Data policy
 

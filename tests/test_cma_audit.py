@@ -409,7 +409,7 @@ def test_auto_device_prefers_measured_faster_cpu_over_mps(monkeypatch, tmp_path)
     optimizer = CMAOptimizer(
         [str(path)], generations=1, population=4, n_folds=1,
         held_out_frac=0.1, max_rows=1000, candidate_epochs=1,
-        device="auto",
+        device="auto", target_mode="forward_return",
     )
     assert optimizer.device.type == "cpu"
 
@@ -456,7 +456,7 @@ def test_forward_initialization_is_inside_bounds_not_clipped_boundary(tmp_path):
     optimizer = CMAOptimizer(
         [str(path)], generations=1, population=2, n_folds=1,
         held_out_frac=0.1, max_rows=1000, candidate_epochs=1,
-        device="cpu", n_workers=1,
+        device="cpu", n_workers=1, target_mode="forward_return",
     )
     assert np.all(np.asarray(optimizer.x0) > 0.0)
     assert np.all(np.asarray(optimizer.x0) < 1.0)

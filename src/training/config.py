@@ -1,11 +1,11 @@
 def get_default_config():
     return {
-        "window_size": 30,
+        "window_size": 61,
         "batch_size": 256,
         "learning_rate": 0.003,
         "epochs": 100,
-        "gamma": 0.95,
-        "horizon": 10,
+        "gamma": 0.9998,
+        "horizon": 549,
         "hidden_size": 128,
         "patience": 20,
         "beta_warmup_epochs": 10,
@@ -18,12 +18,10 @@ def get_default_config():
         "min_epochs": 5,
         "likelihood": "gaussian",
         "activation": "npn",
-        # The canonical target is the undiscounted sum of future log returns.
-        # ``delayed_reward`` is a separately defined, explicitly opted-in
-        # discounted-return research target; it never reads a source ``reward``
-        # column.
-        "target_mode": "forward_return",
-        "allow_discounted_return_target": False,
+        # The project target is a discounted sum of future log returns. It is
+        # derived from raw close prices and never reads a reward column.
+        "target_mode": "delayed_reward",
+        "allow_discounted_return_target": True,
         "target_price_col": "close",
         "fee_bps": 0.0,
         "trade_threshold": 0.0,
@@ -42,6 +40,7 @@ def get_default_config():
         "student_t_df": 3.0,
         "predict_mu": True,
         "model_schema_version": 2,
+        "target_parameterization": "aggregate_normalized",
     }
 
 
@@ -266,7 +265,7 @@ def validate_config(config):
     config["activation"] = config.get("activation", "npn")
     if config["activation"] != "npn":
         raise ValueError("activation must be 'npn'")
-    config["target_mode"] = config.get("target_mode", "forward_return")
+    config["target_mode"] = config.get("target_mode", "delayed_reward")
     if config["target_mode"] not in {"delayed_reward", "forward_return"}:
         raise ValueError(
             "unified Student-t return training supports only "
@@ -335,15 +334,26 @@ def validate_config(config):
 
 
 def return_horizon_factors(config):
-    """Return location and variance accumulation factors for the target."""
+    """Return factors for the model head's aggregate normalized target.
+
+    Preprocessing constructs and normalizes the complete horizon target before
+    training. The head therefore predicts that aggregate directly; applying
+    horizon accumulation again would double-count the target horizon.
+    """
     horizon = int(config.get("horizon", 1))
     if horizon <= 0:
         raise ValueError("horizon must be positive")
+    if config.get("target_parameterization") == "aggregate_normalized":
+        return 1.0, 1.0
+    # Checkpoints predating the explicit parameterization stored per-step
+    # heads. Preserve their inference contract rather than silently changing
+    # exported predictions.
     if config.get("target_mode", "forward_return") == "delayed_reward":
         gamma = float(config.get("gamma", 1.0))
-        location = sum(gamma ** i for i in range(horizon))
-        variance = sum(gamma ** (2 * i) for i in range(horizon))
-        return location, variance
+        return (
+            float(sum(gamma ** i for i in range(horizon))),
+            float(sum(gamma ** (2 * i) for i in range(horizon))),
+        )
     return float(horizon), float(horizon)
 
 

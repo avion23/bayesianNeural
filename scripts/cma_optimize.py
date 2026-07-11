@@ -1137,7 +1137,7 @@ class CMAOptimizer:
         asset_files,
         generations=50,
         population=40,
-        target_mode="forward_return",
+        target_mode="delayed_reward",
         activation="npn",
         seed=42,
         start_config=None,
@@ -2378,7 +2378,7 @@ def run_cma_optimization(
     generations=50,
     population=40,
     output_dir="results/cma_optimization",
-    target_mode="forward_return",
+    target_mode="delayed_reward",
     activation="npn",
     seed=42,
     start_config=None,
@@ -2468,7 +2468,7 @@ def main():
     )
     parser.add_argument(
         "--target-mode", choices=["delayed_reward", "forward_return"],
-        default="forward_return", help="Training target construction",
+        default="delayed_reward", help="Training target construction",
     )
     parser.add_argument(
         "--activation", choices=["npn"],

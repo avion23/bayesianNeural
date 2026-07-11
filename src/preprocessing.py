@@ -112,7 +112,7 @@ class BitcoinPreprocessor:
         self,
         gamma=0.997,
         horizon=1710,
-        target_mode="forward_return",
+        target_mode="delayed_reward",
         target_price_col="close",
         use_enhanced_features=False,
     ):
@@ -234,6 +234,15 @@ class BitcoinPreprocessor:
         np.clip(returns, lower, upper, out=returns)
 
         return returns
+
+    def compute_target_returns(self, data: np.ndarray) -> np.ndarray:
+        """Compute observed, unclipped returns used to construct targets.
+
+        Clipping is feature preprocessing. Clipping future returns would alter
+        the economic outcome the model is asked to predict.
+        """
+        prices = np.asarray(data)[:, self.target_price_idx]
+        return self.compute_log_returns(prices).astype(np.float32)
 
     def compute_enhanced_features(self, ohlcv_returns):
         """Compute OHLCV log returns + reversal features.
@@ -513,8 +522,9 @@ class BitcoinPreprocessor:
         else:
             features = data
         
+        target_returns = self.compute_target_returns(features)
         returns = self.compute_log_returns_ohlcv(features, fit_clip=True)
-        targets = self.compute_targets(returns[:, self.target_price_idx], window_size)
+        targets = self.compute_targets(target_returns, window_size)
 
         return self._fit_stats_from_returns(returns, targets)
 
@@ -561,11 +571,11 @@ class BitcoinPreprocessor:
         else:
             features = data
 
+        target_returns = self.compute_target_returns(features)
         returns = self.compute_log_returns_ohlcv(features, fit_clip=True)
-        close_returns = returns[:, self.target_price_idx]
-        targets = self.compute_targets(close_returns, window_size)
+        targets = self.compute_targets(target_returns, window_size)
         skip_mask, magnitude_mask = self.compute_target_masks(
-            close_returns, window_size
+            target_returns, window_size
         )
         input_stats, target_stats = self._fit_stats_from_returns(returns, targets)
 
@@ -624,14 +634,14 @@ class BitcoinPreprocessor:
     def _get_preprocessing_cache_key(self, data, window_size, fit_stats: bool):
         prices = data["open"].to_numpy() if hasattr(data, 'columns') else data
         data_hash = hashlib.md5(prices.tobytes()).hexdigest()[:8]
-        return f"preproc_v2_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        return f"preproc_v3_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
 
     def preprocess_for_training_from_prices(
         self, prices, window_size, fit_stats: bool = True
     ):
         cache_dir = ".preprocessing_cache"
         os.makedirs(cache_dir, exist_ok=True)
-        cache_key = f"preproc_v2_{hashlib.md5(prices.tobytes()).hexdigest()[:8]}_{self.target_mode}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        cache_key = f"preproc_v3_{hashlib.md5(prices.tobytes()).hexdigest()[:8]}_{self.target_mode}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
         cache_file = os.path.join(cache_dir, f"{cache_key}.npz")
         
         if os.path.exists(cache_file):
@@ -734,12 +744,13 @@ class BitcoinPreprocessor:
         else:
             features = data
 
+        target_returns = self.compute_target_returns(features)
         returns = self.compute_log_returns_ohlcv(features)
-        targets = self.compute_targets(returns[:, self.target_price_idx], ws)
+        targets = self.compute_targets(target_returns, ws)
 
         # Compute masks for target filtering
         skip_mask, magnitude_mask = self.compute_target_masks(
-            returns[:, self.target_price_idx], ws
+            target_returns, ws
         )
 
         if len(targets) == 0:
@@ -822,7 +833,7 @@ class MultiTimeframePreprocessor(BitcoinPreprocessor):
         gamma=0.997,
         horizon=1710,
         window_size=134,
-        target_mode="forward_return",
+        target_mode="delayed_reward",
         target_price_col="close",
     ):
         super().__init__(gamma, horizon, target_mode, target_price_col)
