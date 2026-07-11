@@ -128,7 +128,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
             x_price, target = x_price.to(device_obj), target.to(device_obj)
             # Deterministic diagonal-ADF: local scalar moments are analytical,
             # while hidden covariance and non-Gaussian dependence are omitted.
-            pfp = model.predict_with_pfp(x_price)
+            pfp = model.predict_with_pfp(x_price, include_intervals=False)
             outputs = {
                 "mean": pfp["mean"],
                 "log_var": pfp["total_var"].clamp_min(1e-8).log(),
@@ -317,7 +317,7 @@ def calibrate_uncertainty(model, val_loader, device):
         nf = model.num_features
         if x_price.dim() == 2:
             x_price = x_price.reshape(-1, ws, nf)
-        pfp = model.predict_with_pfp(x_price)
+        pfp = model.predict_with_pfp(x_price, include_intervals=False)
         all_mean.append(pfp["mean"].cpu())
         all_scale.append(pfp["student_t_scale"].cpu())
         all_target.append(target.cpu())
@@ -372,7 +372,7 @@ def compute_coverage_metrics(model, val_loader, device):
             nf = model.num_features
             if x_price.dim() == 2:
                 x_price = x_price.reshape(-1, ws, nf)
-            pfp = model.predict_with_pfp(x_price)
+            pfp = model.predict_with_pfp(x_price, include_intervals=False)
             all_mean.append(pfp["mean"].cpu())
             all_std.append(pfp["total_std"].cpu())
             all_target.append(target.cpu())

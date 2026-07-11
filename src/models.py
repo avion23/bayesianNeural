@@ -442,7 +442,7 @@ class BNN(nn.Module):
             result["p_down"] = 1.0 - p_up
         return result
 
-    def predict_with_pfp(self, x_features):
+    def predict_with_pfp(self, x_features, *, include_intervals=True):
         """Single-pass deterministic diagonal assumed-density propagation.
 
         Bayesian linear marginal moments and scalar NPN moments are exact under
@@ -478,16 +478,17 @@ class BNN(nn.Module):
                 mean_var = h_var
                 zero = torch.zeros_like(mean)
                 result = self._return_distribution(mean, mean_var, zero)
-            q95 = student_t_quantile(0.975, result["student_t_df"])
-            q80 = student_t_quantile(0.9, result["student_t_df"])
-            result["pred_interval_95"] = {
-                "lower": result["mean"] - q95 * result["student_t_scale"],
-                "upper": result["mean"] + q95 * result["student_t_scale"],
-            }
-            result["pred_interval_80"] = {
-                "lower": result["mean"] - q80 * result["student_t_scale"],
-                "upper": result["mean"] + q80 * result["student_t_scale"],
-            }
+            if include_intervals:
+                q95 = student_t_quantile(0.975, result["student_t_df"])
+                q80 = student_t_quantile(0.9, result["student_t_df"])
+                result["pred_interval_95"] = {
+                    "lower": result["mean"] - q95 * result["student_t_scale"],
+                    "upper": result["mean"] + q95 * result["student_t_scale"],
+                }
+                result["pred_interval_80"] = {
+                    "lower": result["mean"] - q80 * result["student_t_scale"],
+                    "upper": result["mean"] + q80 * result["student_t_scale"],
+                }
 
         self.train(was_training)
         return result
