@@ -2,6 +2,7 @@ import torch
 import numpy as np
 import os
 import subprocess
+from functools import lru_cache
 from torch.utils.data import DataLoader
 
 from ..models import BNN
@@ -17,6 +18,7 @@ from ..utils import (
 from .config import return_horizon_factors, validate_config
 
 
+@lru_cache(maxsize=1)
 def _detect_physical_cores() -> int:
     """Detect performance cores. On Apple Silicon this is P-cores only.
 
