@@ -23,7 +23,7 @@ from bnn.models.layers import (  # noqa: E402
 
 from src.models import BNN, NPNActivation, VariationalLayer, npn_moments
 from src.probabilistic import StudentTPricer, student_t_crps_numpy, student_t_nll
-from src.student_t_math import student_t_quantile
+from src.student_t_math import _student_t_cdf_general, student_t_quantile
 from src.training.config import get_default_config, return_horizon_factors, validate_config
 
 
@@ -220,3 +220,29 @@ def test_training_rejects_missing_scale_head():
     config['likelihood'] = 'mse'
     with pytest.raises(ValueError, match='positive scale head'):
         validate_config(config)
+
+
+def test_large_df_student_t_cdf_is_finite_for_extreme_standardized_returns():
+    """The Gaussian-limit branch must not evaluate the indeterminate inf*0."""
+    standardized = torch.tensor(
+        [-torch.finfo(torch.float32).max, -1e20, -12.0, 0.0, 12.0, 1e20,
+         torch.finfo(torch.float32).max]
+    )
+    probability = _student_t_cdf_general(standardized, torch.tensor(1001.0))
+
+    assert torch.isfinite(probability).all()
+    assert torch.all((probability >= 0.0) & (probability <= 1.0))
+    assert torch.all(probability[1:] >= probability[:-1])
+    assert probability[0].item() == 0.0
+    assert probability[-1].item() == 1.0
+
+
+def test_large_df_student_t_cdf_retains_finite_gradients_in_informative_region():
+    standardized = torch.tensor([-3.0, 0.0, 3.0], requires_grad=True)
+    df = torch.tensor(1001.0, requires_grad=True)
+    probability = _student_t_cdf_general(standardized, df)
+    probability.sum().backward()
+
+    assert torch.isfinite(standardized.grad).all()
+    assert torch.isfinite(df.grad)
+    assert torch.all(standardized.grad > 0.0)

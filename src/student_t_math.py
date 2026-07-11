@@ -118,8 +118,17 @@ def _student_t_cdf_general(t: torch.Tensor, nu: float | torch.Tensor) -> torch.T
     # the correct Gaussian limit:
     #   F_nu(t) = Phi(t) - (t^3+t) phi(t)/(4 nu) + O(nu^-2).
     normal_cdf = 0.5 * (1.0 + torch.erf(t / torch.sqrt(t.new_tensor(2.0))))
-    normal_pdf = torch.exp(-0.5 * t.square()) / torch.sqrt(t.new_tensor(2.0 * torch.pi))
-    asymptotic = normal_cdf - (t.pow(3) + t) * normal_pdf / (4.0 * nu_t)
+    # In the Gaussian tails the correction is already below float precision.
+    # Evaluating it with an unbounded t would form inf * 0 for large finite t,
+    # turning an otherwise well-defined CDF into NaN.  Twelve is conservative:
+    # (t^3+t) phi(t) is below 4e-29 there.
+    correction_t = t.clamp(-12.0, 12.0)
+    normal_pdf = torch.exp(-0.5 * correction_t.square()) / torch.sqrt(
+        t.new_tensor(2.0 * torch.pi)
+    )
+    correction = (correction_t.pow(3) + correction_t) * normal_pdf / (4.0 * nu_t)
+    correction = torch.where(t.abs() < 12.0, correction, torch.zeros_like(correction))
+    asymptotic = normal_cdf - correction
     return torch.where(nu_t > 1000.0, asymptotic, result)
 
 
