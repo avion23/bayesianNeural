@@ -1,5 +1,7 @@
 def get_default_config():
     return {
+        # These delayed-reward settings come from the repository's historical
+        # CMA result (0b8d081); they are starting values, not a performance claim.
         "window_size": 61,
         "batch_size": 256,
         "learning_rate": 0.003,
@@ -272,6 +274,15 @@ def validate_config(config):
             "'delayed_reward' or 'forward_return'; binary/volatility targets "
             "are not conditional return distributions"
         )
+    config["target_parameterization"] = config.get(
+        "target_parameterization", "aggregate_normalized"
+    )
+    if config["target_parameterization"] not in {
+        "aggregate_normalized", "per_step"
+    }:
+        raise ValueError(
+            "target_parameterization must be 'aggregate_normalized' or 'per_step'"
+        )
     if (
         config["target_mode"] == "delayed_reward"
         and not config.get("allow_discounted_return_target", False)
@@ -343,8 +354,13 @@ def return_horizon_factors(config):
     horizon = int(config.get("horizon", 1))
     if horizon <= 0:
         raise ValueError("horizon must be positive")
-    if config.get("target_parameterization") == "aggregate_normalized":
+    parameterization = config.get("target_parameterization")
+    if parameterization == "aggregate_normalized":
         return 1.0, 1.0
+    if parameterization not in {None, "per_step"}:
+        raise ValueError(
+            "target_parameterization must be 'aggregate_normalized' or 'per_step'"
+        )
     # Checkpoints predating the explicit parameterization stored per-step
     # heads. Preserve their inference contract rather than silently changing
     # exported predictions.

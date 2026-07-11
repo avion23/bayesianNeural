@@ -632,9 +632,17 @@ class BitcoinPreprocessor:
         return target_stats.denormalize(normalized_pred)
 
     def _get_preprocessing_cache_key(self, data, window_size, fit_stats: bool):
-        prices = data["open"].to_numpy() if hasattr(data, 'columns') else data
-        data_hash = hashlib.md5(prices.tobytes()).hexdigest()[:8]
-        return f"preproc_v3_{data_hash}_{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        if hasattr(data, "columns"):
+            columns = [c for c in ("open", "high", "low", "close", "volume") if c in data.columns]
+            values = data.select(columns).to_numpy() if hasattr(data, "select") else data[columns].to_numpy()
+        else:
+            values = np.asarray(data)
+        values = np.ascontiguousarray(values)
+        data_hash = hashlib.blake2b(values.view(np.uint8), digest_size=8).hexdigest()
+        return (
+            f"preproc_v4_{data_hash}_{self.target_mode}_{self.target_price_col}_"
+            f"{self.gamma:.6f}_{self.horizon}_{window_size}_{fit_stats}"
+        )
 
     def preprocess_for_training_from_prices(
         self, prices, window_size, fit_stats: bool = True

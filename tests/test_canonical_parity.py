@@ -201,10 +201,20 @@ def test_delayed_reward_is_default_and_can_be_disabled_explicitly():
     config['allow_discounted_return_target'] = False
     with pytest.raises(ValueError, match='internally derived discounted sum'):
         validate_config(config)
-
     config['allow_discounted_return_target'] = True
     assert validate_config(config)['target_mode'] == 'delayed_reward'
 
+
+def test_target_parameterization_is_validated_and_legacy_per_step_is_preserved():
+    config = get_default_config()
+    config["target_parameterization"] = "typo"
+    with pytest.raises(ValueError, match="target_parameterization"):
+        validate_config(config)
+
+    assert return_horizon_factors({
+        "target_mode": "delayed_reward", "horizon": 3, "gamma": 0.5,
+        "target_parameterization": "per_step",
+    }) == pytest.approx((1.75, 1.3125))
 
 def test_binary_and_volatility_targets_are_rejected_as_return_distributions():
     for mode in ('direction', 'reversal', 'magnitude_reversal', 'volatility'):

@@ -55,6 +55,20 @@ def test_target_uses_unclipped_observed_returns_while_features_are_clipped():
     assert np.max(np.abs(result.features[:, :5])) <= 0.01
 
 
+def test_preprocessing_cache_key_covers_close_target_and_semantics():
+    frame = pl.DataFrame({
+        "open": [100.0, 101.0], "high": [101.0, 102.0],
+        "low": [99.0, 100.0], "close": [100.5, 101.5],
+        "volume": [1.0, 2.0],
+    })
+    delayed = BitcoinPreprocessor(horizon=1, target_mode="delayed_reward")
+    changed = frame.with_columns(pl.col("close") + 1.0)
+
+    assert delayed._get_preprocessing_cache_key(frame, 1, True) != delayed._get_preprocessing_cache_key(changed, 1, True)
+    forward = BitcoinPreprocessor(horizon=1, target_mode="forward_return")
+    assert delayed._get_preprocessing_cache_key(frame, 1, True) != forward._get_preprocessing_cache_key(frame, 1, True)
+
+
 def test_create_windows_targets_start_index():
     features = np.arange(30, dtype=np.float32).reshape(15, 2)
     targets = np.arange(15, dtype=np.float32) + 100
