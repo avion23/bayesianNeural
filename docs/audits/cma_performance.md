@@ -114,8 +114,9 @@ trace hash `47ea319fce4c7248d2e0ae994127f1971ac78583d96af0247cb9043563bd8e08`.
 
 Twelve workers were also tested on a smaller 30,000-row workload and were
 slower than four because process spawn and memory pressure dominated. Automatic
-selection therefore uses half the available CPUs, capped at eight and at the
-population size. Explicit `--n-workers 12` remains supported. The public API
+selection therefore uses one worker below one million selected-row epoch-fold
+work units. Larger searches use half the available CPUs, capped at eight and
+at the population size. Explicit `--n-workers 12` remains supported. The public API
 and CLI now default to `auto`; each candidate process remains single-threaded,
 so probabilistic computation and the CMA objective are unchanged.
 
@@ -123,8 +124,6 @@ A fresh single-worker cProfile of the bounded 150,000-row reference run recorded
 3.765 seconds total and 1.310 seconds in 319 training steps. This confirms that
 candidate training, rather than Parquet input, is the remaining serial hotspot;
 process-level candidate scheduling is the accuracy-preserving parallel boundary.
-
-### Small-workload and intra-op scaling
 
 ## Apple core and intra-op scaling
 
@@ -153,7 +152,9 @@ per-parameter finite-gradient scan. Gradient clipping already computes the
 global norm, so clipped training now requests PyTorch's non-finite check in
 that same operation instead of scanning every gradient twice. Unclipped
 training retains the parameter-naming diagnostic. The bounded CMA wall time
-fell from 6.49 to 6.16 seconds while retaining the exact objective hash.
+was 6.49 seconds before and 6.16 seconds after in one run while retaining the
+exact objective hash. This small single-run difference is not evidence of a
+stable wall-clock improvement; the change removes duplicated validation work.
 
 `scripts/benchmark_pfp.py` accepts `--cpu-threads`, `--batch-sizes`, and
 `--profile` so the topology conclusion can be reproduced without changing the

@@ -73,19 +73,30 @@ _WORKER_FOLD_CACHE = OrderedDict()
 _THREADPOOL_LIMITER = None
 FOLD_CACHE_SIZE = 1
 MAX_AUTO_WORKERS = 8
+AUTO_PARALLEL_WORK_UNITS = 1_000_000
 
 
-def _resolve_worker_count(requested, population, cpu_count=None):
+def _resolve_worker_count(
+    requested, population, cpu_count=None, *, max_rows=None,
+    candidate_epochs=None, n_folds=None,
+):
     """Resolve candidate processes without oversubscribing numerical kernels."""
+    population = int(population)
+    if population < 1:
+        raise ValueError("population must be positive")
     if requested not in (None, "auto", 0, "0"):
         workers = int(requested)
         if workers < 1:
             raise ValueError("n_workers must be positive or 'auto'")
-        return min(workers, int(population))
+        return min(workers, population)
+    if max_rows is not None and candidate_epochs is not None and n_folds is not None:
+        work_units = int(max_rows) * int(candidate_epochs) * int(n_folds)
+        if work_units < AUTO_PARALLEL_WORK_UNITS:
+            return 1
     available = int(cpu_count if cpu_count is not None else (os.cpu_count() or 1))
     # Each process is single-threaded. Half the logical CPUs was the measured
     # saturation point on Apple Silicon and leaves bandwidth for the parent.
-    return max(1, min(int(population), MAX_AUTO_WORKERS, available // 2))
+    return max(1, min(population, MAX_AUTO_WORKERS, available // 2))
 
 
 def _set_worker_preloaded_data(data, n_folds, reset_cache=False):
@@ -1117,7 +1128,6 @@ class CMAOptimizer:
         self.n_folds = n_folds
         self.n_seeds = n_seeds
         self.held_out_frac = held_out_frac
-        self.n_workers = _resolve_worker_count(n_workers, population)
         self.exchange = exchange
         self.symbol = symbol
         self.max_rows = None if max_rows is None else int(max_rows)
@@ -1126,6 +1136,7 @@ class CMAOptimizer:
         self.candidate_epochs = int(candidate_epochs)
         if self.candidate_epochs <= 0:
             raise ValueError("candidate_epochs must be positive")
+        self._n_workers_request = n_workers
         if activation != "npn":
             raise ValueError("CMA uncertainty evaluation requires activation='npn'")
         if self.n_folds < 1 or self.n_seeds < 1:
@@ -1205,15 +1216,22 @@ class CMAOptimizer:
                 raise ValueError("CUDA requested but unavailable")
             if self.device.type == "mps" and not torch.backends.mps.is_available():
                 raise ValueError("MPS requested but unavailable")
+        _configure_worker_threads()
+
+        self.preloaded_data, self.held_out_data = self._preload_data()
+        selected_rows = sum(
+            int(item["selected_rows"]) for item in self.data_manifest.values()
+        )
+        self.n_workers = _resolve_worker_count(
+            self._n_workers_request, population, max_rows=selected_rows,
+            candidate_epochs=self.candidate_epochs, n_folds=self.n_folds,
+        )
         if self.n_workers > 1 and self.device.type != "cpu":
             self.logger.warning(
                 "n_workers=%d disabled on %s; accelerator candidates must run "
                 "in one process", self.n_workers, self.device,
             )
             self.n_workers = 1
-        _configure_worker_threads()
-
-        self.preloaded_data, self.held_out_data = self._preload_data()
         self.scaler = (
             torch.cuda.amp.GradScaler() if self.device.type == "cuda" else None
         )

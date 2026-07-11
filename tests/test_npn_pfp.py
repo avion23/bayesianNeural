@@ -294,7 +294,7 @@ def test_batch_step_rejects_nonfinite_gradient_during_fused_clipping():
     handle = parameter.register_hook(lambda gradient: gradient * float("nan"))
     try:
         with np.testing.assert_raises_regex(
-            FloatingPointError, "Non-finite gradients"
+            FloatingPointError, "bnn_layers.0.weight_mu"
         ):
             _batch_train_step(
                 model, optimizer, torch.randn(3, 2, 2), torch.randn(3),

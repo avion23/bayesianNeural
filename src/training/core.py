@@ -91,6 +91,7 @@ def _validate_and_clip_gradients(model, config):
                 model.parameters(), grad_clip, error_if_nonfinite=True
             )
         except RuntimeError as error:
+            _assert_finite_gradients(model)
             raise FloatingPointError("Non-finite gradients") from error
     else:
         _assert_finite_gradients(model)
@@ -103,6 +104,7 @@ def _validate_and_clip_gradients(model, config):
                     rho_params, rho_grad_clip, error_if_nonfinite=True
                 )
             except RuntimeError as error:
+                _assert_finite_gradients(model)
                 raise FloatingPointError(
                     "Non-finite gradients in rho parameters"
                 ) from error

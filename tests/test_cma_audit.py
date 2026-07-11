@@ -419,6 +419,14 @@ def test_auto_worker_count_uses_measured_bandwidth_cap():
     assert cma_module._resolve_worker_count("auto", 4, cpu_count=16) == 4
     assert cma_module._resolve_worker_count("auto", 40, cpu_count=6) == 3
     assert cma_module._resolve_worker_count("auto", 40, cpu_count=1) == 1
+    assert cma_module._resolve_worker_count(
+        "auto", 16, cpu_count=16, max_rows=30_000,
+        candidate_epochs=3, n_folds=2,
+    ) == 1
+    assert cma_module._resolve_worker_count(
+        "auto", 16, cpu_count=16, max_rows=150_000,
+        candidate_epochs=10, n_folds=2,
+    ) == 8
 
 
 def test_explicit_worker_count_is_validated_and_population_capped():
@@ -426,3 +434,5 @@ def test_explicit_worker_count_is_validated_and_population_capped():
     assert cma_module._resolve_worker_count(12, 4, cpu_count=16) == 4
     with pytest.raises(ValueError, match="positive or 'auto'"):
         cma_module._resolve_worker_count(-1, 40, cpu_count=16)
+    with pytest.raises(ValueError, match="population must be positive"):
+        cma_module._resolve_worker_count("auto", 0, cpu_count=16)
