@@ -846,6 +846,7 @@ def _eval_candidate_standalone(args_tuple):
             seed_candidate_seed = (candidate_seed + s * 1000) % (2**31)
             seed_fold_fitnesses = []
             seed_fold_coverage = []
+            seed_failure = None
             for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
                 torch.manual_seed(seed_candidate_seed + fold_idx)
                 np.random.seed((seed_candidate_seed + fold_idx) % (2**31))
@@ -856,10 +857,17 @@ def _eval_candidate_standalone(args_tuple):
                         device_str, scaler, seed_candidate_seed, eval_num,
                     )
                     training_seconds += time.perf_counter() - train_started
-                except Exception:
+                except Exception as error:
+                    seed_failure = (
+                        f"seed_{s}_fold_{fold_idx}_error: "
+                        f"{type(error).__name__}: {error}"
+                    )
                     break
-                rejected, _ = _metrics_rejected_standalone(seed_metrics, target_mode)
+                rejected, reason = _metrics_rejected_standalone(
+                    seed_metrics, target_mode
+                )
                 if rejected:
+                    seed_failure = f"seed_{s}_fold_{fold_idx}: {reason}"
                     break
                 seed_fold_fitnesses.append(
                     score_metrics(seed_metrics, target_mode)
@@ -875,9 +883,18 @@ def _eval_candidate_standalone(args_tuple):
                         seed_fold_coverage.append(seed_coverage)
                     coverage_seconds += time.perf_counter() - coverage_started
                 del seed_model
-            if not seed_fold_fitnesses:
-                fitness = CMA_FAILURE_PENALTY
-                break
+            if seed_failure is not None or len(seed_fold_fitnesses) != len(folds):
+                return _failed_candidate(
+                    config, target_mode,
+                    seed_failure or f"seed_{s}_incomplete_folds",
+                    timing={
+                        "total_seconds": time.perf_counter() - candidate_started,
+                        "fold_build_seconds": fold_seconds,
+                        "training_seconds": training_seconds,
+                        "coverage_seconds": coverage_seconds,
+                        "fold_cache_hit": fold_cache_hit,
+                    },
+                )
             seed_mean = float(np.mean(seed_fold_fitnesses))
             seed_std = float(np.std(seed_fold_fitnesses))
             seed_objective = seed_mean - FOLD_STD_PENALTY * seed_std
@@ -895,8 +912,7 @@ def _eval_candidate_standalone(args_tuple):
                     * abs(seed_cov2 - COVERAGE_TARGET_2SIGMA)
                 )
             seed_objectives.append(seed_objective)
-        if fitness != CMA_FAILURE_PENALTY:
-            fitness = float(np.mean(seed_objectives))
+        fitness = float(np.mean(seed_objectives))
 
     # Aggregate metrics
     agg = {}
@@ -1776,14 +1792,17 @@ class CMAOptimizer:
             self._write_best_checkpoint(result_entry)
             self.logger.info(f"*** NEW BEST (parallel): fitness={fitness:.4f} ***")
 
+        parameter_summary = (
+            f"lr={config['learning_rate']:.4f} "
+            f"horizon={config['horizon']:4d} hidden={config['hidden_size']:3d}"
+        )
+        if self.target_mode == "delayed_reward":
+            parameter_summary += f" gamma={config['gamma']:.4f}"
         self.logger.info(
-            "Eval %3d: fitness=%.4f corr=%.4f dir=%.4f net=%.6f | "
-            "lr=%.4f gamma=%.4f horizon=%4d hidden=%3d",
+            "Eval %3d: fitness=%.4f corr=%.4f dir=%.4f net=%.6f | %s",
             eval_num, fitness,
             result["main_correlation"], result["directional_accuracy"],
-            result["strategy_net_return"],
-            config["learning_rate"], config["gamma"],
-            config["horizon"], config["hidden_size"],
+            result["strategy_net_return"], parameter_summary,
         )
         return -fitness
 
@@ -2154,6 +2173,11 @@ class CMAOptimizer:
             torch.backends.cudnn.allow_tf32 = True
 
         if resume_state is not None:
+            if resume_state.get("state_version") != 2:
+                raise ValueError(
+                    "legacy CMA state predates the current transformed search "
+                    "space; restart optimization"
+                )
             saved_names = resume_state.get("param_names")
             saved_mode = resume_state.get("target_mode")
             state_dimension = int(getattr(resume_state["es"], "N", -1))

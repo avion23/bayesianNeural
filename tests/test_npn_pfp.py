@@ -75,6 +75,19 @@ def test_npn_moments_are_finite_when_activation_is_saturated():
     assert torch.equal(out_var, torch.zeros_like(out_var))
 
 
+def test_npn_moments_extreme_finite_inputs_have_finite_gradients():
+    mu = torch.tensor([-1e30, 1e30], requires_grad=True)
+    var = torch.tensor([0.1, 1e20], requires_grad=True)
+
+    mean, out_var = npn_moments(mu, var)
+    (mean + out_var).sum().backward()
+
+    assert torch.isfinite(mean).all()
+    assert torch.isfinite(out_var).all()
+    assert torch.isfinite(mu.grad).all()
+    assert torch.isfinite(var.grad).all()
+
+
 def test_variational_layer_probabilistic_shapes():
     layer = VariationalLayer(10, 4)
     mean = torch.randn(6, 10)

@@ -51,7 +51,11 @@ def npn_moments(
     tau_var = tau * var
     denom1 = 1.0 + tau_var
     denom2 = 2.0 * denom1 - 1.0
-    tau_mu_sq = tau * mu.square()
+    # Once |mu| is this large the exponential contribution is exactly zero in
+    # every supported floating dtype.  Clamping before squaring preserves that
+    # representable result while avoiding overflow and 0*inf gradients.
+    stable_mu = mu.clamp(-1.0e10, 1.0e10)
+    tau_mu_sq = tau * stable_mu.square()
 
     log_eg = log_q - 0.5 * torch.log(denom1) - tau_mu_sq / (2.0 * denom1)
     e_gauss = torch.exp(log_eg)
@@ -65,7 +69,7 @@ def npn_moments(
     log_ratio = (
         torch.log(denom1)
         - 0.5 * torch.log(denom2)
-        + tau * tau * mu.square() * var / (denom1 * denom2)
+        + (tau_mu_sq / denom1) * (tau_var / denom2)
     ).clamp(min=0.0)
     out_var = torch.exp(log_egsq) * (-torch.expm1(-log_ratio))
 

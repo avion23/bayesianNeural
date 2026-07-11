@@ -479,7 +479,7 @@ def test_failed_candidates_are_ranked_toward_finite_initialization():
     assert cma_module.CMA_FAILURE_PENALTY < near < far
 
 
-def test_resume_rejects_incompatible_legacy_parameter_dimension(tmp_path):
+def test_resume_rejects_legacy_state_before_dimension_check(tmp_path):
     optimizer = CMAOptimizer.__new__(CMAOptimizer)
     optimizer.device = torch.device("cpu")
     optimizer.target_mode = "forward_return"
@@ -488,5 +488,24 @@ def test_resume_rejects_incompatible_legacy_parameter_dimension(tmp_path):
     )
     legacy_es = type("LegacyState", (), {"N": len(optimizer.param_names) + 1})()
 
-    with pytest.raises(ValueError, match="parameterization is incompatible"):
+    with pytest.raises(ValueError, match="legacy CMA state"):
         optimizer.optimize(tmp_path, resume_state={"es": legacy_es})
+
+
+def test_resume_rejects_incompatible_current_parameter_dimension(tmp_path):
+    optimizer = CMAOptimizer.__new__(CMAOptimizer)
+    optimizer.device = torch.device("cpu")
+    optimizer.target_mode = "forward_return"
+    optimizer.param_names = list(
+        cma_module._PARAM_BOUNDS_FOR_MODE("forward_return").keys()
+    )
+    incompatible_es = type("CurrentState", (), {"N": len(optimizer.param_names) + 1})()
+
+    state = {
+        "state_version": 2,
+        "target_mode": optimizer.target_mode,
+        "param_names": optimizer.param_names,
+        "es": incompatible_es,
+    }
+    with pytest.raises(ValueError, match="parameterization is incompatible"):
+        optimizer.optimize(tmp_path, resume_state=state)
