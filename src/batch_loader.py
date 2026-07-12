@@ -110,6 +110,7 @@ class IndexedWindowBatchLoader:
         self.batch_size = int(batch_size)
         self.shuffle = bool(shuffle)
         self.sources = []
+        self._window_views = []
         counts = []
         feature_count = None
         for features, targets, starts in sources:
@@ -124,10 +125,12 @@ class IndexedWindowBatchLoader:
             if len(starts) and int(starts[-1]) + self.window_size > len(features):
                 raise ValueError("window start exceeds feature array")
             self.sources.append((features, targets, starts))
+            self._window_views.append(
+                features.unfold(0, self.window_size, 1).transpose(1, 2)
+            )
             counts.append(len(starts))
         self._ends = np.cumsum(counts, dtype=np.int64)
         self._n = int(self._ends[-1])
-        self._offsets = torch.arange(self.window_size, dtype=torch.int64)
         self.dataset = self._DatasetProxy(self._n)
         self.num_features = int(feature_count)
 
@@ -136,23 +139,21 @@ class IndexedWindowBatchLoader:
 
     def _batch(self, global_indices):
         if len(self.sources) == 1:
-            features, targets, starts = self.sources[0]
+            _features, targets, starts = self.sources[0]
             selected_starts = starts[global_indices]
-            rows = selected_starts[:, None] + self._offsets[None, :]
             return (
-                features[rows].reshape(len(global_indices), -1),
+                self._window_views[0][selected_starts].reshape(len(global_indices), -1),
                 targets[selected_starts],
             )
         parts = []
-        for source_idx, (features, targets, starts) in enumerate(self.sources):
+        for source_idx, (_features, targets, starts) in enumerate(self.sources):
             begin = 0 if source_idx == 0 else int(self._ends[source_idx - 1])
             end = int(self._ends[source_idx])
             selected = global_indices[(global_indices >= begin) & (global_indices < end)]
             if not len(selected):
                 continue
             local = selected - begin
-            rows = starts[local, None] + self._offsets[None, :]
-            x = features[rows].reshape(len(local), -1)
+            x = self._window_views[source_idx][starts[local]].reshape(len(local), -1)
             y = targets[starts[local]]
             positions = torch.nonzero(
                 (global_indices >= begin) & (global_indices < end), as_tuple=False

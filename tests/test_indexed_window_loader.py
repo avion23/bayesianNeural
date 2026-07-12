@@ -60,6 +60,10 @@ def test_indexed_loader_storage_does_not_scale_by_window_size():
     assert stored_elements < eager_window_elements / 10
     batch_x, _ = next(iter(loader))
     assert batch_x.shape == (256, window * features_count)
+    assert (
+        loader._window_views[0].untyped_storage().data_ptr()
+        == loader.sources[0][0].untyped_storage().data_ptr()
+    )
 
 
 def test_indexed_loader_multi_source_preserves_global_order():
