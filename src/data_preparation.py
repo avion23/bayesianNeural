@@ -10,6 +10,19 @@ from .market_data import (
 )
 
 
+def window_start_indices(features, targets, window_size, stride, mask=None):
+    """Return causal window starts without materializing overlapping windows."""
+    if stride <= 0:
+        raise ValueError("stride must be positive")
+    max_start_idx = min(len(features) - window_size, len(targets) - 1)
+    if max_start_idx < 0:
+        return np.empty(0, dtype=np.int64)
+    starts = np.arange(0, max_start_idx + 1, stride, dtype=np.int64)
+    if mask is not None:
+        starts = starts[np.asarray(mask)[starts]]
+    return starts
+
+
 def create_windows_from_features(features: np.ndarray, targets: np.ndarray, window_size: int, stride: int, mask: np.ndarray = None):
     if len(features) < window_size or len(targets) < 1:
         return np.zeros((0, window_size, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
@@ -17,34 +30,26 @@ def create_windows_from_features(features: np.ndarray, targets: np.ndarray, wind
     # Target k is the return stream beginning immediately after the feature
     # window that starts at k. Window [k .. k + window_size - 1] predicts
     # target[k], not target[k + window_size - 1].
-    max_start_idx = min(len(features) - window_size, len(targets) - 1)
-    if max_start_idx < 0:
+    start_indices = window_start_indices(features, targets, window_size, stride, mask)
+    if len(start_indices) == 0:
         return np.zeros((0, window_size, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 
-    num_windows = (max_start_idx // stride) + 1
-    if num_windows <= 0:
-        return np.zeros((0, window_size, features.shape[1]), dtype=np.float32), np.zeros((0,), dtype=np.float32)
-
-    start_indices = np.arange(0, num_windows * stride, stride, dtype=np.int32)
-    start_indices = start_indices[start_indices <= max_start_idx]
-
-    feature_shape = (len(start_indices), window_size, features.shape[1])
-    feature_strides = (stride * features.strides[0], features.strides[0], features.strides[1])
-
-    windowed_features = np.lib.stride_tricks.as_strided(
-        features, shape=feature_shape, strides=feature_strides, writeable=False
-    )
+    regular_starts = np.arange(0, start_indices[-1] + 1, stride, dtype=np.int64)
+    if np.array_equal(start_indices, regular_starts):
+        feature_shape = (len(start_indices), window_size, features.shape[1])
+        feature_strides = (stride * features.strides[0], features.strides[0], features.strides[1])
+        windowed_features = np.lib.stride_tricks.as_strided(
+            features, shape=feature_shape, strides=feature_strides, writeable=False
+        )
+    else:
+        windowed_features = np.stack(
+            [features[start:start + window_size] for start in start_indices]
+        )
     if windowed_features.dtype != np.float32:
         windowed_features = windowed_features.astype(np.float32)
 
     target_indices = start_indices
     windowed_targets = targets[target_indices].astype(np.float32)
-
-    if mask is not None:
-        valid = mask[target_indices]
-        if not valid.all():
-            windowed_features = windowed_features[valid]
-            windowed_targets = windowed_targets[valid]
 
     return windowed_features, windowed_targets
 

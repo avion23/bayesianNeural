@@ -83,8 +83,6 @@ class TensorBatchLoader:
             return
         if self.shuffle:
             if self.dataloader_rng:
-                # Match DataLoader(RandomSampler) so replacing its collation
-                # path does not change seeded training order or later RNG use.
                 torch.empty((), dtype=torch.int64).random_()
                 seed = int(torch.empty((), dtype=torch.int64).random_().item())
                 generator = torch.Generator()
@@ -98,3 +96,77 @@ class TensorBatchLoader:
         else:
             for i in range(0, n, self.batch_size):
                 yield tuple(t[i : i + self.batch_size] for t in tensors)
+
+
+class IndexedWindowBatchLoader:
+    """Materialize only the current batch of windows from 2-D feature arrays."""
+
+    _DatasetProxy = TensorBatchLoader._DatasetProxy
+
+    def __init__(self, sources, *, window_size, batch_size, shuffle):
+        if not sources:
+            raise ValueError("At least one window source is required")
+        self.window_size = int(window_size)
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.sources = []
+        counts = []
+        feature_count = None
+        for features, targets, starts in sources:
+            features = _to_tensor(features)
+            targets = _to_tensor(targets)
+            starts = _to_tensor(np.asarray(starts, dtype=np.int64))
+            if features.ndim != 2:
+                raise ValueError("features must be two-dimensional")
+            if feature_count is not None and features.shape[1] != feature_count:
+                raise ValueError("all sources must have the same feature count")
+            feature_count = features.shape[1]
+            if len(starts) and int(starts[-1]) + self.window_size > len(features):
+                raise ValueError("window start exceeds feature array")
+            self.sources.append((features, targets, starts))
+            counts.append(len(starts))
+        self._ends = np.cumsum(counts, dtype=np.int64)
+        self._n = int(self._ends[-1])
+        self._offsets = torch.arange(self.window_size, dtype=torch.int64)
+        self.dataset = self._DatasetProxy(self._n)
+        self.num_features = int(feature_count)
+
+    def __len__(self):
+        return (self._n + self.batch_size - 1) // self.batch_size
+
+    def _batch(self, global_indices):
+        if len(self.sources) == 1:
+            features, targets, starts = self.sources[0]
+            selected_starts = starts[global_indices]
+            rows = selected_starts[:, None] + self._offsets[None, :]
+            return (
+                features[rows].reshape(len(global_indices), -1),
+                targets[selected_starts],
+            )
+        parts = []
+        for source_idx, (features, targets, starts) in enumerate(self.sources):
+            begin = 0 if source_idx == 0 else int(self._ends[source_idx - 1])
+            end = int(self._ends[source_idx])
+            selected = global_indices[(global_indices >= begin) & (global_indices < end)]
+            if not len(selected):
+                continue
+            local = selected - begin
+            rows = starts[local, None] + self._offsets[None, :]
+            x = features[rows].reshape(len(local), -1)
+            y = targets[starts[local]]
+            positions = torch.nonzero(
+                (global_indices >= begin) & (global_indices < end), as_tuple=False
+            ).squeeze(1)
+            parts.append((positions, x, y))
+        if len(parts) == 1:
+            return parts[0][1], parts[0][2]
+        x = torch.empty((len(global_indices), self.window_size * self.num_features), dtype=parts[0][1].dtype)
+        y = torch.empty(len(global_indices), dtype=parts[0][2].dtype)
+        for positions, part_x, part_y in parts:
+            x[positions], y[positions] = part_x, part_y
+        return x, y
+
+    def __iter__(self):
+        indices = torch.randperm(self._n) if self.shuffle else torch.arange(self._n)
+        for i in range(0, self._n, self.batch_size):
+            yield self._batch(indices[i:i + self.batch_size])

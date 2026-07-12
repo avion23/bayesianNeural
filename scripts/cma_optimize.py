@@ -42,7 +42,7 @@ from src.training.config import return_horizon_kwargs
 from src.training.core import score_metrics
 from src.cli_types import optional_positive_int
 from src.preprocessing import BitcoinPreprocessor
-from src.batch_loader import TensorBatchLoader
+from src.batch_loader import IndexedWindowBatchLoader, TensorBatchLoader
 from src.market_data import (
     canonicalize_market_data,
     contiguous_target_mask,
@@ -331,10 +331,9 @@ def _make_fold_from_slices_standalone(
     config, train_start, train_end, val_start, val_end, preloaded_data,
 ):
     """Build one fold from temporal slices of preloaded DataFrames."""
-    from src.data_preparation import create_windows_from_features, evaluation_stride
+    from src.data_preparation import evaluation_stride, window_start_indices
 
-    all_train_x, all_train_y = [], []
-    all_val_x, all_val_y = [], []
+    train_sources, val_sources = [], []
     all_val_target_medians, all_val_target_iqrs = [], []
     asset_stats = {}
 
@@ -378,70 +377,52 @@ def _make_fold_from_slices_standalone(
                 train_df, lookback=config["window_size"],
                 horizon=config["horizon"], target_count=len(train_y),
             )
-            win_x, win_y = create_windows_from_features(
+            starts = window_start_indices(
                 train_x, train_y, config["window_size"], stride=8, mask=mask
             )
-            if len(win_x) > 0:
-                all_train_x.append(win_x)
-                all_train_y.append(win_y)
+            if len(starts) > 0:
+                train_sources.append((train_x, train_y, starts))
 
         if len(val_x) > 0:
             mask = contiguous_target_mask(
                 val_df, lookback=config["window_size"],
                 horizon=config["horizon"], target_count=len(val_y),
             )
-            win_x, win_y = create_windows_from_features(
+            starts = window_start_indices(
                 val_x, val_y, config["window_size"],
                 stride=evaluation_stride(config["window_size"], config["horizon"]),
                 mask=mask,
             )
-            if len(win_x) > 0:
-                all_val_x.append(win_x)
-                all_val_y.append(win_y)
+            if len(starts) > 0:
+                val_sources.append((val_x, val_y, starts))
                 target_median, target_iqr = preprocessor.target_stats
                 all_val_target_medians.append(
-                    np.full(len(win_y), target_median, dtype=np.float32)
+                    np.full(len(starts), target_median, dtype=np.float32)
                 )
                 all_val_target_iqrs.append(
-                    np.full(len(win_y), target_iqr, dtype=np.float32)
+                    np.full(len(starts), target_iqr, dtype=np.float32)
                 )
 
-    if not all_train_x or not all_val_x:
+    if not train_sources or not val_sources:
         return None
 
     def combine(items):
         return items[0] if len(items) == 1 else np.concatenate(items, axis=0)
 
-    train_x = combine(all_train_x)
-    train_y = combine(all_train_y)
-    val_x = combine(all_val_x)
-    val_y = combine(all_val_y)
     val_target_medians = combine(all_val_target_medians)
     val_target_iqrs = combine(all_val_target_iqrs)
 
     asset_stats["_val_target_medians"] = torch.from_numpy(val_target_medians).float()
     asset_stats["_val_target_iqrs"] = torch.from_numpy(val_target_iqrs).float()
 
-    train_N, train_W, train_F = train_x.shape
-    val_N, val_W, val_F = val_x.shape
-    asset_stats["_window_shape"] = (train_W, train_F)
+    asset_stats["_window_shape"] = (config["window_size"], train_sources[0][0].shape[1])
 
     bs = config["batch_size"]
-    train_flat = np.require(train_x, dtype=np.float32, requirements=["C", "W"]).reshape(
-        train_N, train_W * train_F
+    train_loader = IndexedWindowBatchLoader(
+        train_sources, window_size=config["window_size"], batch_size=bs, shuffle=True,
     )
-    val_flat = np.require(val_x, dtype=np.float32, requirements=["C", "W"]).reshape(
-        val_N, val_W * val_F
-    )
-    train_loader = TensorBatchLoader(
-        train_flat, np.asarray(train_y, dtype=np.float32),
-        batch_size=bs,
-        shuffle=True,
-    )
-    val_loader = TensorBatchLoader(
-        val_flat, np.asarray(val_y, dtype=np.float32),
-        batch_size=bs,
-        shuffle=False,
+    val_loader = IndexedWindowBatchLoader(
+        val_sources, window_size=config["window_size"], batch_size=bs, shuffle=False,
     )
 
     return train_loader, val_loader, asset_stats
