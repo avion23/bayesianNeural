@@ -571,7 +571,8 @@ def _get_or_build_worker_folds(config, preloaded_data, n_folds):
 # Module-level training function (for multiprocessing)
 # ---------------------------------------------------------------------------
 
-def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, device_str, scaler, seed):
+def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, device_str, scaler, seed,
+                              return_timing=False):
     """Train on one fold. Returns (metrics_dict, model)."""
     from src.models import BNN
     from src.training.core import _batch_train_step, evaluate_model
@@ -587,6 +588,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
 
     device_obj = torch.device(device_str)
     num_features = int(asset_stats["_window_shape"][1])
+    phase_started = time.perf_counter()
     model = BNN(
         window_size=config["window_size"],
         bnn_sizes=[
@@ -604,6 +606,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         predict_mu=config.get("predict_mu", True),
     ).to(device_obj)
 
+    model_init_seconds = time.perf_counter() - phase_started
     mu_params = [p for n, p in model.named_parameters() if "mu" in n]
     rho_params = [p for n, p in model.named_parameters() if "rho" in n]
     other_params = [
@@ -611,6 +614,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         for n, p in model.named_parameters()
         if "mu" not in n and "rho" not in n
     ]
+    phase_started = time.perf_counter()
     optimizer = torch.optim.AdamW(
         [
             {"params": mu_params, "weight_decay": 0.0},
@@ -619,6 +623,11 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         ],
         lr=config["learning_rate"],
     )
+    adam_cold_init_seconds = time.perf_counter() - phase_started
+    training_seconds = 0.0
+    validation_seconds = 0.0
+    adam_warm_init_seconds = 0.0
+    first_step = True
 
     best_fitness = -float("inf")
     best_val_metrics = None
@@ -656,6 +665,7 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         for x_price, target in train_loader:
             x_price = x_price.reshape(-1, ws, nf).to(device_obj)
             target = target.to(device_obj)
+            step_started = time.perf_counter()
             loss_tensor = _batch_train_step(
                 model,
                 optimizer,
@@ -666,15 +676,23 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
                 scaler=scaler,
                 config=config,
             )
+            step_seconds = time.perf_counter() - step_started
+            if first_step:
+                adam_warm_init_seconds = step_seconds
+                first_step = False
+            else:
+                training_seconds += step_seconds
             epoch_train_losses.append(loss_tensor)
 
         is_last = epoch == config["epochs"] - 1
         should_eval = (epoch % eval_interval == 0) or is_last
 
         if should_eval:
+            validation_started = time.perf_counter()
             val_metrics = evaluate_model(
                 model, val_loader_3d, device_str, asset_stats, config
             )
+            validation_seconds += time.perf_counter() - validation_started
             last_vm = val_metrics
         else:
             val_metrics = last_vm
@@ -744,6 +762,14 @@ def _train_on_fold_standalone(config, train_loader, val_loader, asset_stats, dev
         "avg_posterior_std": model.posterior_width_diagnostics(),
     }
 
+    if return_timing:
+        return metrics, model, {
+            "model_init_seconds": model_init_seconds,
+            "adam_cold_init_seconds": adam_cold_init_seconds,
+            "adam_warm_init_seconds": adam_warm_init_seconds,
+            "training_seconds": training_seconds,
+            "validation_coverage_seconds": validation_seconds,
+        }
     return metrics, model
 
 
@@ -1289,6 +1315,7 @@ class CMAOptimizer:
         self._objective_trace = []
         self._generation_timings = []
         self._serialization_seconds = 0.0
+        self.phase_timings = {}
 
         if device == "auto":
             if torch.cuda.is_available():
@@ -1305,7 +1332,9 @@ class CMAOptimizer:
                 raise ValueError("MPS requested but unavailable")
         _configure_worker_threads()
 
+        preload_started = time.perf_counter()
         self.preloaded_data, self.held_out_data = self._preload_data()
+        self.phase_timings["parquet_preload_split_seconds"] = time.perf_counter() - preload_started
         selected_rows = sum(
             int(item["selected_rows"]) for item in self.data_manifest.values()
         )
@@ -2428,13 +2457,20 @@ class CMAOptimizer:
         self.evaluation_count = 1
         self._set_eval_seed()
         from src.data_preparation import prepare_tensors
+        fold_started = time.perf_counter()
         train_tensors, val_tensors, asset_stats = prepare_tensors(
             preloaded_data=self.preloaded_data, config=config
         )
         train_loader, val_loader = _evaluation_loaders(
             train_tensors, val_tensors, config["batch_size"]
         )
-        result = self._train_on_fold(config, train_loader, val_loader, asset_stats)
+        self.phase_timings["fold_preparation_seconds"] = time.perf_counter() - fold_started
+        result, model, training_timing = _train_on_fold_standalone(
+            config, train_loader, val_loader, asset_stats,
+            str(self.device), self.scaler, self.seed, return_timing=True,
+        )
+        del model
+        self.phase_timings.update(training_timing)
         metrics = result
         fitness = score_metrics(metrics, config.get("target_mode"))
         evaluation = {
@@ -2446,7 +2482,9 @@ class CMAOptimizer:
             "asset_files": self.asset_files,
             "seed": self.seed,
         }
+        serialization_started = time.perf_counter()
         _atomic_json_write(evaluation, os.path.join(output_dir, "evaluation.json"))
+        self.phase_timings["evaluation_serialization_seconds"] = time.perf_counter() - serialization_started
         return evaluation
 
 
@@ -2475,6 +2513,10 @@ def run_cma_optimization(
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     full_output_dir = os.path.join(output_dir, f"cma_opt_{timestamp}")
 
+    profiler = cProfile.Profile() if profile else None
+    if profiler is not None:
+        profiler.enable()
+    optimizer_started = time.perf_counter()
     optimizer = CMAOptimizer(
         asset_files=asset_files,
         generations=generations,
@@ -2493,9 +2535,7 @@ def run_cma_optimization(
         candidate_epochs=candidate_epochs,
         device=device,
     )
-    profiler = cProfile.Profile() if profile else None
-    if profiler is not None:
-        profiler.enable()
+    optimizer.phase_timings["optimizer_construction_seconds"] = time.perf_counter() - optimizer_started
     try:
         if evaluate_config:
             result = optimizer.evaluate_config(evaluate_config, full_output_dir)
@@ -2510,10 +2550,11 @@ def run_cma_optimization(
         profile_report = {
             "profile_path": profile_path,
             "scope": (
-                "end-to-end parent process; child candidate durations are reported "
-                "in performance when n_workers > 1"
+                "optimizer construction, data preparation, training, validation, "
+                "and evaluation serialization; process startup is measured by the harness"
             ),
             "top_cumulative": _profile_summary(profiler),
+            "phases": optimizer.phase_timings,
         }
         _atomic_json_write(
             profile_report, os.path.join(full_output_dir, "cma_profile.json")
@@ -2524,6 +2565,11 @@ def run_cma_optimization(
 
 def main():
     import argparse
+
+    if os.environ.get("DELAYED_REWARDS_DETERMINISTIC_PROFILE") == "1":
+        _configure_worker_threads()
+        torch.use_deterministic_algorithms(True)
+        torch.backends.mkldnn.enabled = False
 
     parser = argparse.ArgumentParser(
         description="CMA-ES optimization for BNN hyperparameters"

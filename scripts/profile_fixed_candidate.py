@@ -120,13 +120,31 @@ def run_isolated(args, assets, config_path, output_dir):
         command += ["--exchange", args.exchange]
     if args.symbol:
         command += ["--symbol", args.symbol]
-    subprocess.run(command, check=True)
+    child_env = os.environ.copy()
+    child_env["DELAYED_REWARDS_DETERMINISTIC_PROFILE"] = "1"
+    process_started = time.perf_counter()
+    subprocess.run(command, check=True, env=child_env)
+    process_seconds = time.perf_counter() - process_started
     run_dirs = list(Path(output_dir).glob("cma_opt_*"))
     if len(run_dirs) != 1:
         raise RuntimeError(f"expected one isolated result directory, found {run_dirs}")
     run_dir = run_dirs[0]
+    deserialize_started = time.perf_counter()
     result = json.loads((run_dir / "evaluation.json").read_text())
     result["profile"] = json.loads((run_dir / "cma_profile.json").read_text())
+    deserialize_seconds = time.perf_counter() - deserialize_started
+    child_phases = result["profile"].get("phases", {})
+    exclusive_child_seconds = sum(
+        seconds for name, seconds in child_phases.items()
+        if name != "parquet_preload_split_seconds"
+    )
+    result["outer_phases"] = {
+        "child_process_startup_and_execution_seconds": process_seconds,
+        "result_deserialization_seconds": deserialize_seconds,
+        "process_startup_overhead_seconds": max(
+            0.0, process_seconds - exclusive_child_seconds,
+        ),
+    }
     return result
 
 
@@ -151,7 +169,7 @@ def main():
     config_path.write_text(json.dumps(fixed_config(args.epochs), indent=2) + "\n")
     assets = [item.strip() for item in args.assets.split(",")]
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "scope": "end-to-end fixed candidate, including data loading and one training/evaluation",
         "environment": {"python": sys.version, "platform": platform.platform(), "cpu_count": os.cpu_count()},
         "inputs": [sampled_file_fingerprint(path) for path in assets],
@@ -180,13 +198,16 @@ def main():
             "outcome_sha256": fingerprint,
             "fitness": payload["fitness"], "metrics": payload["metrics"],
             "profile": result["profile"],
+            "outer_phases": result["outer_phases"],
         })
         (root / "benchmark.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"run {iteration}/{args.iterations}: {elapsed:.3f}s {fingerprint}", flush=True)
     walls = [run["wall_seconds"] for run in report["runs"]]
     report["summary"] = {
         "wall_mean_seconds": sum(walls) / len(walls), "wall_min_seconds": min(walls),
-        "wall_max_seconds": max(walls), "numerically_reproducible": True,
+        "wall_max_seconds": max(walls),
+        "numerically_reproducible": args.iterations >= 2,
+        "reproducibility_runs": args.iterations,
         "outcome_sha256": expected,
     }
     (root / "benchmark.json").write_text(json.dumps(report, indent=2) + "\n")

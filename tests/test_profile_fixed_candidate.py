@@ -50,12 +50,14 @@ def test_isolated_run_uses_fresh_python_process(monkeypatch, tmp_path):
     (output / "evaluation.json").write_text(__import__("json").dumps(evaluation))
     (output / "cma_profile.json").write_text('{"scope": "child"}')
     seen = []
-    monkeypatch.setattr("subprocess.run", lambda command, check: seen.append((command, check)))
+    monkeypatch.setattr("subprocess.run", lambda command, check, env: seen.append((command, check, env)))
     args = SimpleNamespace(seed=2, max_rows=10, epochs=1, exchange=None, symbol=None)
     result = run_isolated(args, ["data.parquet"], tmp_path / "c.json", tmp_path / "out")
     assert seen[0][0][0] == sys.executable
     assert seen[0][1] is True
+    assert seen[0][2]["DELAYED_REWARDS_DETERMINISTIC_PROFILE"] == "1"
     assert result["profile"] == {"scope": "child"}
+    assert result["outer_phases"]["child_process_startup_and_execution_seconds"] >= 0
 
 
 def test_cpu_benchmark_forces_single_thread_reductions(monkeypatch):
