@@ -550,7 +550,13 @@ def _iter_wf_folds_standalone(config, preloaded_data, n_folds):
             config, 0, train_end, val_start, val_end, preloaded_data,
         )
         if fold is not None:
-            yield fold
+            try:
+                yield fold
+            finally:
+                # A suspended generator otherwise retains its last yielded
+                # fold while the next one is materialized.
+                del fold
+                _release_process_memory()
 
 
 def _get_or_build_worker_folds(config, preloaded_data, n_folds):
@@ -798,13 +804,12 @@ def _eval_candidate_standalone(args_tuple):
     )
     config = validate_config(config)
 
-    fold_started = time.perf_counter()
     # Candidate hyperparameters usually change the window tensors, so a full
     # three-fold cache has almost no reuse under CMA and can exceed RAM. Build,
     # consume, and release each fold instead.
     folds = _iter_wf_folds_standalone(config, preloaded_data, n_folds)
     fold_cache_hit = False
-    fold_seconds = time.perf_counter() - fold_started
+    fold_seconds = 0.0
 
     # Set seeds per-candidate for reproducibility
     param_hash = hashlib.blake2b(
@@ -821,7 +826,14 @@ def _eval_candidate_standalone(args_tuple):
     training_seconds = 0.0
     coverage_seconds = 0.0
 
-    for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
+    fold_idx = 0
+    while True:
+        fold_started = time.perf_counter()
+        try:
+            train_loader, val_loader, fold_stats = next(folds)
+        except StopIteration:
+            break
+        fold_seconds += time.perf_counter() - fold_started
         fold_seed = (candidate_seed + fold_idx) % (2**31)
         try:
             train_started = time.perf_counter()
@@ -870,7 +882,7 @@ def _eval_candidate_standalone(args_tuple):
             coverage_seconds += time.perf_counter() - coverage_started
 
         del model, train_loader, val_loader, fold_stats
-        _release_process_memory()
+        fold_idx += 1
 
     if not fold_metrics_list:
         return _failed_candidate(
@@ -910,9 +922,15 @@ def _eval_candidate_standalone(args_tuple):
             seed_fold_coverage = []
             seed_failure = None
             seed_fold_count = 0
-            for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(
-                _iter_wf_folds_standalone(config, preloaded_data, n_folds)
-            ):
+            seed_folds = _iter_wf_folds_standalone(config, preloaded_data, n_folds)
+            fold_idx = 0
+            while True:
+                fold_started = time.perf_counter()
+                try:
+                    train_loader, val_loader, fold_stats = next(seed_folds)
+                except StopIteration:
+                    break
+                fold_seconds += time.perf_counter() - fold_started
                 seed_fold_count += 1
                 fold_seed = (seed_candidate_seed + fold_idx) % (2**31)
                 try:
@@ -949,7 +967,7 @@ def _eval_candidate_standalone(args_tuple):
                     coverage_seconds += time.perf_counter() - coverage_started
                 del seed_model
                 del train_loader, val_loader, fold_stats
-                _release_process_memory()
+                fold_idx += 1
             if seed_failure is not None or len(seed_fold_fitnesses) != seed_fold_count:
                 return _failed_candidate(
                     config, target_mode,

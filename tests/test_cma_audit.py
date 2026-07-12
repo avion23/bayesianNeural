@@ -468,21 +468,24 @@ def test_full_history_auto_workers_are_memory_safe_on_macos(monkeypatch):
 
 def test_streaming_walk_forward_builder_is_lazy(monkeypatch):
     config = _config()
-    built = []
+    events = []
 
     def fake_make(*args):
-        built.append(args[2:6])
+        events.append("build")
         return object()
 
     monkeypatch.setattr(cma_module, "_make_fold_from_slices_standalone", fake_make)
+    monkeypatch.setattr(
+        cma_module, "_release_process_memory", lambda: events.append("release")
+    )
     folds = cma_module._iter_wf_folds_standalone(
         config, {"btc": list(range(10_000))}, n_folds=3,
     )
-    assert built == []
+    assert events == []
     next(folds)
-    assert len(built) == 1
+    assert events == ["build"]
     next(folds)
-    assert len(built) == 2
+    assert events == ["build", "release", "build"]
 
 
 @pytest.mark.parametrize("value", ["all", "ALL", "none", "0", 0, None])
