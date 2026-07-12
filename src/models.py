@@ -2,295 +2,19 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Final, Tuple
 
-from .constants import EB_LAMBDA_MIN, STD_FLOOR
-from .probabilistic import EPS_PROB
+from .canonical_bnn import (
+    EPS_VARIANCE as _EPS,
+    LOG_VARIANCE_MAX as _LOG_SIGMA_MAX,
+    LOG_VARIANCE_MIN as _LOG_SIGMA_MIN,
+    LOG_VARIANCE_RANGE as _LOG_SIGMA_RANGE,
+    NPNActivation, VariationalLayer, npn_moments,
+    raw_variance_to_log_var as _raw_variance_to_log_var,
+    student_t_direction_probability, student_t_moment_match,
+)
 from .student_t_math import _student_t_cdf_general, student_t_quantile
 
-_EPS: Final = 1e-6
-_LOG_SIGMA_MIN: Final = -10.0
-_LOG_SIGMA_MAX: Final = 2.0
-_LOG_SIGMA_RANGE: Final = _LOG_SIGMA_MAX - _LOG_SIGMA_MIN
-
-_ACTIVATIONS = {
-    "npn": lambda: NPNActivation(1.0, 2.0, 1.0),
-}
-
-
-def _raw_variance_to_log_var(raw_var):
-    """Monotone bounded mapping to log variance, not log standard deviation."""
-    return _LOG_SIGMA_MIN + _LOG_SIGMA_RANGE * torch.sigmoid(raw_var)
-
-
-class NPNActivation(nn.Module):
-    """NPN activation v(x) = r - q * exp(-tau * x^2 / 2)."""
-
-    def __init__(self, r=1.0, q=2.0, tau=1.0):
-        super().__init__()
-        self.r = r
-        self.q = q
-        self.tau = tau
-
-    def forward(self, x):
-        return self.r - self.q * torch.exp(-self.tau * x.square() / 2.0)
-
-
-@torch.jit.script
-def npn_moments(
-    mu: torch.Tensor, var: torch.Tensor,
-    r: float = 1.0, q: float = 2.0, tau: float = 1.0,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Exact marginal moments of ``v(X)`` for a Gaussian scalar ``X``.
-
-    This identity is exact for each Gaussian marginal. In a network it is an
-    assumed-density approximation because cross-unit covariance is discarded
-    and each post-activation marginal is represented as Gaussian again.
-    """
-    tau_var = tau * var
-    denom1 = 1.0 + tau_var
-    denom2 = 2.0 * denom1 - 1.0
-    # Once |mu| is this large the exponential contribution is exactly zero in
-    # every supported floating dtype.  Clamping before squaring preserves that
-    # representable result while avoiding overflow and 0*inf gradients.
-    stable_mu = mu.clamp(-1.0e10, 1.0e10)
-    tau_mu_sq = tau * stable_mu.square()
-
-    e_gauss = q * torch.rsqrt(denom1) * torch.exp(
-        -tau_mu_sq / (2.0 * denom1)
-    )
-    out_mean = r - e_gauss
-
-    log_egsq = (
-        2.0 * math.log(q) - 0.5 * torch.log(denom2) - tau_mu_sq / denom2
-    )
-    log_ratio = (
-        torch.log(denom1)
-        - 0.5 * torch.log(denom2)
-        + (tau_mu_sq / denom1) * (tau_var / denom2)
-    ).clamp(min=0.0)
-    out_var = torch.exp(log_egsq) * (
-        -torch.expm1(-log_ratio)
-    )
-
-    return out_mean, out_var
-
-
-class VariationalLayer(nn.Module):
-    def __init__(
-        self, in_features, out_features, prior_std=0.1, rho_init=-2.0,
-        std_floor: float = STD_FLOOR,
-        # EB hyperprior parameters
-        eb_a0: float = 1.0,
-        eb_b0=None,
-        eb_alpha: float = 0.1,
-        eb_lambda_min: float = EB_LAMBDA_MIN,
-    ):
-        super().__init__()
-        self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
-        self.weight_rho = nn.Parameter(torch.empty(out_features, in_features))
-        self.bias_mu = nn.Parameter(torch.empty(out_features))
-        self.bias_rho = nn.Parameter(torch.empty(out_features))
-
-        prior_var_init = prior_std ** 2
-
-        self.register_buffer(
-            "prior_var",
-            torch.tensor(prior_var_init, dtype=torch.float32),
-        )
-        self.register_buffer(
-            "prior_log_var",
-            torch.tensor(2.0 * math.log(prior_std), dtype=torch.float32),
-        )
-        self.register_buffer(
-            "_inv_prior_var", torch.exp(-self.prior_log_var), persistent=False,
-        )
-
-        def _sync_inv_prior_var(*_):
-            self._inv_prior_var.fill_(torch.exp(-self.prior_log_var).item())
-        self.register_load_state_dict_post_hook(_sync_inv_prior_var)
-
-        # EB hyperprior: mode of IG(a0,b0) = b0/(a0+1).
-        self._eb_a0 = eb_a0
-        self._eb_b0 = eb_b0 if eb_b0 is not None else prior_var_init * (eb_a0 + 1.0)
-        self._eb_alpha = eb_alpha
-        self._eb_lambda_min = eb_lambda_min
-
-        self.rho_init = rho_init
-        self.std_floor = float(std_floor)
-        # Cached dummy KL returned by forward; registered so it follows .to(device/dtype).
-        self.register_buffer("_zero_kl", torch.tensor(0.0, dtype=torch.float32), persistent=False)
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        nn.init.xavier_uniform_(self.weight_mu)
-        nn.init.normal_(self.bias_mu, 0.0, 0.05)
-        nn.init.constant_(self.weight_rho, self.rho_init)
-        nn.init.constant_(self.bias_rho, self.rho_init)
-
-    def eb_update(self, beta: float) -> float:
-        """Closed-form type-II MAP (empirical-Bayes) update of per-layer prior variance.
-
-        Computes the posterior second-moment sum S_l, then applies a single
-        damped update to λ_l = prior_var.  Called once per epoch (after burn-in)
-        by the trainer — NOT by SGD.
-
-        Returns new λ_l (float) for caller logging.
-        """
-        with torch.no_grad():
-            w_var, b_var = self._compute_var()
-            S_l = float(
-                (self.weight_mu.square() + w_var).sum()
-                + (self.bias_mu.square() + b_var).sum()
-            )
-            n_l = float(self.weight_mu.numel() + self.bias_mu.numel())
-
-            half_beta = 0.5 * beta
-            lambda_hat = (self._eb_b0 + half_beta * S_l) / (
-                self._eb_a0 + half_beta * n_l + 1.0
-            )
-            lambda_hat = max(lambda_hat, self._eb_lambda_min)
-
-            lam_old = float(self.prior_var)
-            lam_new = (1.0 - self._eb_alpha) * lam_old + self._eb_alpha * lambda_hat
-            lam_new = max(lam_new, self._eb_lambda_min)
-
-            self.prior_var.fill_(lam_new)
-            self.prior_log_var.fill_(math.log(lam_new))
-            self._inv_prior_var.fill_(1.0 / lam_new)
-
-            return lam_new
-
-    def _compute_var(self):
-        """Compute posterior variance from rho and refresh KL caches.
-
-        Cached tensors are not moved by .to(device); call _compute_var() after
-        moving the model. Live caches are consumed and nulled by kl_divergence().
-        """
-        w_std = self.std_floor + F.softplus(self.weight_rho)
-        b_std = self.std_floor + F.softplus(self.bias_rho)
-        w_var = w_std.square()
-        b_var = b_std.square()
-        object.__setattr__(self, "_cached_w_std", w_std.detach())
-        object.__setattr__(self, "_cached_b_std", b_std.detach())
-        object.__setattr__(self, "_cached_w_var", w_var.detach())
-        object.__setattr__(self, "_cached_b_var", b_var.detach())
-        if torch.is_grad_enabled():
-            object.__setattr__(self, "_live_w_var", w_var)
-            object.__setattr__(self, "_live_b_var", b_var)
-        return w_var, b_var
-
-    def kl_from_cached(self):
-        """KL using cached var from last _compute_var() call (no recomputation)."""
-        prior_log_var = self.prior_log_var
-        inv_pv = self._inv_prior_var
-        w_var = self._cached_w_var
-        b_var = self._cached_b_var
-        mu_sq_w = self.weight_mu.square()
-        mu_sq_b = self.bias_mu.square()
-        kl_w = 0.5 * (
-            prior_log_var - torch.log(w_var)
-            + (w_var + mu_sq_w) * inv_pv - 1.0
-        )
-        kl_b = 0.5 * (
-            prior_log_var - torch.log(b_var)
-            + (b_var + mu_sq_b) * inv_pv - 1.0
-        )
-        return kl_w.sum() + kl_b.sum()
-
-    def kl_divergence(self):
-        """Analytical KL(q||p), consuming any live variance cache."""
-        live_w = getattr(self, "_live_w_var", None)
-        live_b = getattr(self, "_live_b_var", None)
-        if live_w is not None and live_b is not None:
-            w_var, b_var = live_w, live_b
-        else:
-            w_var, b_var = self._compute_var()
-        # Null after use to prevent stale cross-batch reuse.
-        object.__setattr__(self, "_live_w_var", None)
-        object.__setattr__(self, "_live_b_var", None)
-        prior_log_var = self.prior_log_var
-        inv_pv = self._inv_prior_var
-        kl_w = 0.5 * (
-            prior_log_var - torch.log(w_var)
-            + (w_var + self.weight_mu.square()) * inv_pv - 1.0
-        )
-        kl_b = 0.5 * (
-            prior_log_var - torch.log(b_var)
-            + (b_var + self.bias_mu.square()) * inv_pv - 1.0
-        )
-        return kl_w.sum() + kl_b.sum()
-
-    @staticmethod
-    def _accum_grad(param, grad):
-        if param.grad is None:
-            param.grad = grad.reshape_as(param)
-        else:
-            param.grad.add_(grad.reshape_as(param))
-
-    def add_kl_grads_single(self, scale):
-        """Add analytical KL gradients scaled by scale (= beta/dataset_size).
-
-        Reuses cached std/var from _compute_var(). Calls _compute_var() if caches are missing.
-        """
-        with torch.no_grad():
-            # Ensure caches are populated
-            if not hasattr(self, '_cached_w_std'):
-                self._compute_var()
-            inv_pv = self._inv_prior_var
-
-            self._accum_grad(self.weight_mu, self.weight_mu * inv_pv * scale)
-            self._accum_grad(self.bias_mu, self.bias_mu * inv_pv * scale)
-
-            w_std = self._cached_w_std
-            b_std = self._cached_b_std
-            w_sig = torch.sigmoid(self.weight_rho)
-            b_sig = torch.sigmoid(self.bias_rho)
-            self._accum_grad(
-                self.weight_rho,
-                (inv_pv * w_std - w_std.reciprocal()) * w_sig * scale,
-            )
-            self._accum_grad(
-                self.bias_rho,
-                (inv_pv * b_std - b_std.reciprocal()) * b_sig * scale,
-            )
-
-    def forward(self, x):
-        """Deterministic mean-weight forward. Returns (output, zero_kl)."""
-        return F.linear(x, self.weight_mu, self.bias_mu), self._zero_kl
-
-    def forward_probabilistic(self, input_mean, input_var):
-        """Propagate diagonal Gaussian moments through a Bayesian linear layer.
-
-        Marginal output moments are exact when input coordinates and the
-        factorized Gaussian weights are mutually independent. Output
-        covariance induced by shared inputs is intentionally not represented.
-        """
-        m = input_mean.to(torch.float32)
-        v = input_var.to(torch.float32)
-
-        out_mean = F.linear(m, self.weight_mu, self.bias_mu)
-
-        w_var, b_var = self._compute_var()
-
-        out_var = (
-            F.linear(v, w_var + self.weight_mu.square(), b_var)
-            + F.linear(m.square(), w_var)
-        )
-        return out_mean, out_var.clamp(min=0.0)
-
-    def forward_probabilistic_deterministic(self, input_mean):
-        """Exact linear moments for deterministic input.
-
-        This is the ``input_var == 0`` specialization of
-        :meth:`forward_probabilistic`; it avoids an all-zero tensor and one
-        matrix multiplication in the first PFP layer.
-        """
-        m = input_mean.to(torch.float32)
-        out_mean = F.linear(m, self.weight_mu, self.bias_mu)
-        w_var, b_var = self._compute_var()
-        out_var = F.linear(m.square(), w_var, b_var)
-        return out_mean, out_var.clamp(min=0.0)
+_ACTIVATIONS = {"npn": lambda: NPNActivation(1.0, 2.0, 1.0)}
 
 
 class BNN(nn.Module):
@@ -412,34 +136,16 @@ class BNN(nn.Module):
         moment-matched Student-t approximation.
         """
         df = self.student_t_df()
-        location_factor = self._horizon_location_factor
-        variance_factor = self._horizon_variance_factor
-        location = mean * location_factor
-        aleatoric_var = (
-            torch.exp(_raw_variance_to_log_var(raw_var)) * variance_factor
+        result = student_t_moment_match(
+            mean, mean_var, raw_var, df, self._horizon_location_factor,
+            self._horizon_variance_factor, self.uncertainty_scale,
         )
-        epistemic_var = mean_var.clamp(min=0.0) * location_factor.square()
-        total_var_raw = (aleatoric_var + epistemic_var).clamp_min(_EPS)
-        calibration2 = self.uncertainty_scale.square()
-        total_var = total_var_raw * calibration2
-        total_scale = torch.sqrt(total_var * (df - 2.0) / df)
-        result = {
-            "mean": location,
-            "location": location,
-            "student_t_df": df,
-            "student_t_scale": total_scale,
-            "epistemic_var": epistemic_var,
-            "aleatoric_var": aleatoric_var,
-            "uncalibrated_total_var": total_var_raw,
-            "total_var": total_var,
-            "total_std": torch.sqrt(total_var),
-        }
         if include_probabilities:
-            standardized = location / total_scale.clamp_min(_EPS)
-            raw_p_up = _student_t_cdf_general(standardized, df)
-            p_up = EPS_PROB + (1.0 - 2.0 * EPS_PROB) * raw_p_up
+            p_up, p_down = student_t_direction_probability(
+                result["location"], result["student_t_scale"], df
+            )
             result["p_up"] = p_up
-            result["p_down"] = 1.0 - p_up
+            result["p_down"] = p_down
         return result
 
     def predict_with_pfp(self, x_features, *, include_intervals=True):
