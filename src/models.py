@@ -47,7 +47,6 @@ def npn_moments(
     assumed-density approximation because cross-unit covariance is discarded
     and each post-activation marginal is represented as Gaussian again.
     """
-    log_q = math.log(q)
     tau_var = tau * var
     denom1 = 1.0 + tau_var
     denom2 = 2.0 * denom1 - 1.0
@@ -57,21 +56,15 @@ def npn_moments(
     stable_mu = mu.clamp(-1.0e10, 1.0e10)
     tau_mu_sq = tau * stable_mu.square()
 
-    log_eg = log_q - 0.5 * torch.log(denom1) - tau_mu_sq / (2.0 * denom1)
-    e_gauss = torch.exp(log_eg)
+    e_gauss = q * torch.rsqrt(denom1) * torch.exp(
+        -tau_mu_sq / (2.0 * denom1)
+    )
     out_mean = r - e_gauss
 
-    log_egsq = 2.0 * log_q - 0.5 * torch.log(denom2) - tau_mu_sq / denom2
-    # E[g^2] - E[g]^2.  Factoring by E[g]^2 is accurate near zero variance,
-    # but becomes 0 * inf for saturated activations.  Factoring by E[g^2]
-    # instead is stable in both limits.  Compute the non-negative log ratio
-    # algebraically, avoiding the indeterminate ``-inf - -inf`` as |mu| grows.
-    log_ratio = (
-        torch.log(denom1)
-        - 0.5 * torch.log(denom2)
-        + (tau_mu_sq / denom1) * (tau_var / denom2)
-    ).clamp(min=0.0)
-    out_var = torch.exp(log_egsq) * (-torch.expm1(-log_ratio))
+    e_gauss_sq = (q * q) * torch.rsqrt(denom2) * torch.exp(
+        -tau_mu_sq / denom2
+    )
+    out_var = (e_gauss_sq - e_gauss.square()).clamp(min=0.0)
 
     return out_mean, out_var
 
@@ -515,10 +508,8 @@ class BNN(nn.Module):
                 h_mean, h_var = layer.forward_probabilistic_deterministic(h_mean)
             else:
                 h_mean, h_var = layer.forward_probabilistic(h_mean, h_var)
-            h_var = h_var.clamp(min=0.0)
             if i < len(self.bnn_layers) - 1:
                 h_mean, h_var = npn_moments(h_mean, h_var, act.r, act.q, act.tau)
-                h_var = h_var.clamp(min=0.0)
 
         result = {"kl": self.kl_divergence()}
         if self.likelihood == "gaussian":
