@@ -74,13 +74,24 @@ _WORKER_N_FOLDS = None
 _WORKER_FOLD_CACHE = OrderedDict()
 _THREADPOOL_LIMITER = None
 FOLD_CACHE_SIZE = 1
-MAX_AUTO_WORKERS = 8
+MAX_AUTO_WORKERS = 12
 AUTO_PARALLEL_WORK_UNITS = 1_000_000
+AUTO_MEMORY_FRACTION = 0.70
+AUTO_WORKER_BASE_BYTES = 768 * 1024**2
+AUTO_WORKER_BYTES_PER_ROW = 768
+
+
+def _physical_memory_bytes():
+    """Return installed RAM without adding swap to the candidate budget."""
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 def _resolve_worker_count(
     requested, population, cpu_count=None, *, max_rows=None,
-    candidate_epochs=None, n_folds=None,
+    candidate_epochs=None, n_folds=None, total_memory_bytes=None,
 ):
     """Resolve candidate processes without oversubscribing numerical kernels."""
     population = int(population)
@@ -95,15 +106,14 @@ def _resolve_worker_count(
         work_units = int(max_rows) * int(candidate_epochs) * int(n_folds)
         if work_units < AUTO_PARALLEL_WORK_UNITS:
             return 1
-    # macOS uses spawn, so every process owns its expanded overlapping-window
-    # tensors. Full-history candidates can require several GiB apiece before
-    # training begins; do not multiply that footprint automatically.
-    if sys.platform == "darwin" and max_rows is not None and int(max_rows) > 500_000:
-        return 1
     available = int(cpu_count if cpu_count is not None else (os.cpu_count() or 1))
-    # Each process is single-threaded. Half the logical CPUs was the measured
-    # saturation point on Apple Silicon and leaves bandwidth for the parent.
-    return max(1, min(population, MAX_AUTO_WORKERS, available // 2))
+    cpu_budget = max(1, available - 2)
+    memory = total_memory_bytes if total_memory_bytes is not None else _physical_memory_bytes()
+    memory_budget = MAX_AUTO_WORKERS
+    if memory and max_rows is not None:
+        per_worker = AUTO_WORKER_BASE_BYTES + int(max_rows) * AUTO_WORKER_BYTES_PER_ROW
+        memory_budget = max(1, int(int(memory) * AUTO_MEMORY_FRACTION // per_worker))
+    return max(1, min(population, MAX_AUTO_WORKERS, cpu_budget, memory_budget))
 
 
 def _set_worker_preloaded_data(data, n_folds, reset_cache=False):
@@ -1957,15 +1967,9 @@ class CMAOptimizer:
             self.logger.warning("No purged train/validation data for held-out retrain.")
             return None, None
         train_loader, val_loader, asset_stats = fold
-        train_flat = train_loader.tensors[0].numpy()
-        train_y = train_loader.tensors[1].numpy()
-        val_flat = val_loader.tensors[0].numpy()
-        val_y = val_loader.tensors[1].numpy()
-        train_n = len(train_y)
-        val_n = len(val_y)
+        train_n = len(train_loader.dataset)
+        val_n = len(val_loader.dataset)
         train_W, train_F = asset_stats["_window_shape"]
-        train_x = train_flat.reshape(train_n, train_W, train_F)
-        val_x = val_flat.reshape(val_n, train_W, train_F)
         asset_names = [name for name in asset_stats if not name.startswith("_")]
         if len(asset_names) != 1:
             raise RuntimeError(
@@ -1974,13 +1978,11 @@ class CMAOptimizer:
         train_target_median, train_target_iqr = asset_stats[
             asset_names[0]
         ]["target_stats"]
-        all_train_medians_flat = np.full(train_n, train_target_median)
-        all_train_iqrs_flat = np.full(train_n, train_target_iqr)
         val_medians = asset_stats["_val_target_medians"].numpy()
         val_iqrs = asset_stats["_val_target_iqrs"].numpy()
 
         # Build test loader from held-out data
-        all_test_x, all_test_y = [], []
+        test_sources = []
         all_test_target_medians, all_test_target_iqrs = [], []
         test_asset_stats = {}
         for asset_name, df in self.held_out_data.items():
@@ -2007,34 +2009,31 @@ class CMAOptimizer:
                 df, config["window_size"], fit_stats=False
             )
             if len(tx) > 0:
-                from src.data_preparation import create_windows_from_features, evaluation_stride
+                from src.data_preparation import evaluation_stride, window_start_indices
                 mask = contiguous_target_mask(
                     df, lookback=config["window_size"], horizon=config["horizon"],
                     target_count=len(ty),
                 )
-                win_x, win_y = create_windows_from_features(
+                starts = window_start_indices(
                     tx, ty, config["window_size"],
                     stride=evaluation_stride(config["window_size"], config["horizon"]),
                     mask=mask,
                 )
-                if len(win_x) > 0:
-                    all_test_x.append(win_x)
-                    all_test_y.append(win_y)
+                if len(starts) > 0:
+                    test_sources.append((tx, ty, starts))
                     target_median, target_iqr = preprocessor.target_stats
                     all_test_target_medians.append(
-                        np.full(len(win_y), target_median, dtype=np.float32)
+                        np.full(len(starts), target_median, dtype=np.float32)
                     )
                     all_test_target_iqrs.append(
-                        np.full(len(win_y), target_iqr, dtype=np.float32)
+                        np.full(len(starts), target_iqr, dtype=np.float32)
                     )
 
-        if not all_test_x:
+        if not test_sources:
             self.logger.warning("No held-out test windows.")
             return None, None
 
-        test_x = np.concatenate(all_test_x, axis=0)
-        test_y = np.concatenate(all_test_y, axis=0)
-        test_N, test_W, test_F = test_x.shape
+        test_F = test_sources[0][0].shape[1]
 
         # Per-sample stats for test set
         if all_test_target_medians:
@@ -2045,9 +2044,8 @@ class CMAOptimizer:
                 np.concatenate(all_test_target_iqrs)
             ).float()
 
-        test_loader = TensorBatchLoader(
-            test_x.reshape(test_N, test_W * test_F).astype(np.float32),
-            test_y.astype(np.float32),
+        test_loader = IndexedWindowBatchLoader(
+            test_sources, window_size=config["window_size"],
             batch_size=config["batch_size"], shuffle=False,
         )
 
@@ -2109,20 +2107,35 @@ class CMAOptimizer:
         standardized = (test_target_raw - bnn_mean_raw) / bnn_scale_raw
         pit = scipy_t.cdf(standardized, df=bnn_df)
 
-        ridge_x = train_x[:train_n].reshape(train_n, -1).astype(np.float64)
-        ridge_y = train_y[:train_n].astype(np.float64)
-        ridge_x_mean = ridge_x.mean(axis=0)
-        ridge_y_mean = float(ridge_y.mean())
-        centered_x = ridge_x - ridge_x_mean
-        ridge_coef = np.linalg.solve(
-            centered_x.T @ centered_x + np.eye(centered_x.shape[1]),
-            centered_x.T @ (ridge_y - ridge_y_mean),
-        )
-        def _ridge_predict(values):
-            matrix = values.reshape(len(values), -1).astype(np.float64)
-            return (matrix - ridge_x_mean) @ ridge_coef + ridge_y_mean
-        ridge_val_n = _ridge_predict(val_x)
-        ridge_test_n = _ridge_predict(test_x)
+        feature_dim = train_W * train_F
+        sum_x = np.zeros(feature_dim, dtype=np.float64)
+        sum_y = 0.0
+        for flat_x, target in train_loader:
+            sum_x += flat_x.numpy().astype(np.float64, copy=False).sum(axis=0)
+            sum_y += float(target.double().sum())
+        ridge_x_mean = sum_x / train_n
+        ridge_y_mean = sum_y / train_n
+        gram = np.eye(feature_dim, dtype=np.float64)
+        cross = np.zeros(feature_dim, dtype=np.float64)
+        for flat_x, target in train_loader:
+            centered_x = flat_x.numpy().astype(np.float64, copy=False) - ridge_x_mean
+            centered_y = target.numpy().astype(np.float64, copy=False) - ridge_y_mean
+            gram += centered_x.T @ centered_x
+            cross += centered_x.T @ centered_y
+        ridge_coef = np.linalg.solve(gram, cross)
+
+        def _ridge_predict(loader):
+            predictions, targets = [], []
+            for flat_x, target in loader:
+                matrix = flat_x.numpy().astype(np.float64, copy=False)
+                predictions.append((matrix - ridge_x_mean) @ ridge_coef + ridge_y_mean)
+                targets.append(target.numpy())
+            return np.concatenate(predictions), np.concatenate(targets)
+
+        ridge_val_n, val_y = _ridge_predict(val_loader)
+        ridge_test_n, ridge_test_target = _ridge_predict(test_loader)
+        if not np.array_equal(ridge_test_target, test_target_n):
+            raise RuntimeError("held-out loader order changed between evaluations")
         ridge_sweep = compute_threshold_sweep(
             ridge_val_n, val_y, config.get("threshold_sweep", [0.0]),
             target_medians=val_medians,
@@ -2136,12 +2149,13 @@ class CMAOptimizer:
         )
         ridge_raw = ridge_test_n * target_iqr + target_median
 
-        train_median = all_train_medians_flat[:train_n]
-        train_iqr = all_train_iqrs_flat[:train_n]
-        train_target_raw = train_y[:train_n] * train_iqr + train_median
-        constant_raw = float(train_target_raw.mean())
+        constant_raw = float(ridge_y_mean * train_target_iqr + train_target_median)
         constant_pred = np.full_like(test_target_raw, constant_raw)
-        constant_var = max(float(train_target_raw.var()), 1e-12)
+        raw_squared_error = 0.0
+        for _, target in train_loader:
+            raw = target.numpy() * train_target_iqr + train_target_median
+            raw_squared_error += float(np.square(raw - constant_raw).sum())
+        constant_var = max(raw_squared_error / train_n, 1e-12)
         constant_nll = 0.5 * np.mean(
             np.log(2.0 * np.pi * constant_var)
             + (test_target_raw - constant_raw) ** 2 / constant_var

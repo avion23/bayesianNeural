@@ -439,9 +439,9 @@ def test_auto_device_prefers_measured_faster_cpu_over_mps(monkeypatch, tmp_path)
 
 
 def test_auto_worker_count_uses_measured_bandwidth_cap():
-    assert cma_module._resolve_worker_count("auto", 40, cpu_count=16) == 8
+    assert cma_module._resolve_worker_count("auto", 40, cpu_count=16) == 12
     assert cma_module._resolve_worker_count("auto", 4, cpu_count=16) == 4
-    assert cma_module._resolve_worker_count("auto", 40, cpu_count=6) == 3
+    assert cma_module._resolve_worker_count("auto", 40, cpu_count=6) == 4
     assert cma_module._resolve_worker_count("auto", 40, cpu_count=1) == 1
     assert cma_module._resolve_worker_count(
         "auto", 16, cpu_count=16, max_rows=30_000,
@@ -450,15 +450,18 @@ def test_auto_worker_count_uses_measured_bandwidth_cap():
     assert cma_module._resolve_worker_count(
         "auto", 16, cpu_count=16, max_rows=150_000,
         candidate_epochs=10, n_folds=2,
-    ) == 8
+    ) == 12
 
 
-def test_full_history_auto_workers_are_memory_safe_on_macos(monkeypatch):
-    monkeypatch.setattr(cma_module.sys, "platform", "darwin")
+def test_full_history_auto_workers_are_bounded_by_physical_ram():
     assert cma_module._resolve_worker_count(
         "auto", 40, cpu_count=16, max_rows=3_900_000,
-        candidate_epochs=50, n_folds=3,
-    ) == 1
+        candidate_epochs=50, n_folds=3, total_memory_bytes=64 * 1024**3,
+    ) == 12
+    assert cma_module._resolve_worker_count(
+        "auto", 40, cpu_count=16, max_rows=3_900_000,
+        candidate_epochs=50, n_folds=3, total_memory_bytes=16 * 1024**3,
+    ) == 3
     # An explicit override remains available to an operator who budgeted RAM.
     assert cma_module._resolve_worker_count(
         2, 40, cpu_count=16, max_rows=3_900_000,
