@@ -30,7 +30,6 @@ from collections import OrderedDict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 
-import cma
 import numpy as np
 import torch
 import polars as pl
@@ -2278,6 +2277,11 @@ class CMAOptimizer:
     # ------------------------------------------------------------------ #
 
     def optimize(self, output_dir="results/cma_optimization", resume_state=None):
+        # Workers import this module under the spawn start method but never use
+        # CMA itself.  Keep its comparatively expensive scipy/matplotlib import
+        # in the coordinator process only.
+        import cma
+
         os.makedirs(output_dir, exist_ok=True)
         self.output_dir = output_dir
 

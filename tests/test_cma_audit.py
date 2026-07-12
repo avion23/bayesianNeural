@@ -3,6 +3,8 @@ import polars as pl
 import pytest
 import torch
 import logging
+import subprocess
+import sys
 from collections import OrderedDict
 from concurrent.futures import Future
 
@@ -17,6 +19,15 @@ from src.models import BNN
 from src.preprocessing import BitcoinPreprocessor
 from src.utils.general import compute_metrics
 from src.utils.general import beta_schedule
+
+
+def test_candidate_worker_import_does_not_load_cma():
+    command = [
+        sys.executable, "-c",
+        "import sys; import scripts.cma_optimize; print('cma' in sys.modules)",
+    ]
+    completed = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert completed.stdout.strip() == "False"
 
 
 def _bars(n=6000):
