@@ -25,6 +25,7 @@ import cProfile
 import io
 import pstats
 import weakref
+import gc
 from collections import OrderedDict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -94,6 +95,11 @@ def _resolve_worker_count(
         work_units = int(max_rows) * int(candidate_epochs) * int(n_folds)
         if work_units < AUTO_PARALLEL_WORK_UNITS:
             return 1
+    # macOS uses spawn, so every process owns its expanded overlapping-window
+    # tensors. Full-history candidates can require several GiB apiece before
+    # training begins; do not multiply that footprint automatically.
+    if sys.platform == "darwin" and max_rows is not None and int(max_rows) > 500_000:
+        return 1
     available = int(cpu_count if cpu_count is not None else (os.cpu_count() or 1))
     # Each process is single-threaded. Half the logical CPUs was the measured
     # saturation point on Apple Silicon and leaves bandwidth for the parent.
@@ -129,6 +135,19 @@ def _configure_worker_threads():
     except ImportError:
         # Environment variables still constrain libraries loaded by workers.
         _THREADPOOL_LIMITER = None
+
+
+def _release_process_memory():
+    """Return freed large fold buffers to the OS between streamed folds."""
+    gc.collect()
+    if sys.platform != "darwin":
+        return
+    try:
+        import ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.malloc_zone_pressure_relief(None, 0)
+    except (AttributeError, OSError):
+        pass
 
 
 def _worker_init(preloaded_data, n_folds):
@@ -516,6 +535,24 @@ def _build_wf_folds_standalone(config, preloaded_data, n_folds, *, use_cache=Tru
     return folds
 
 
+def _iter_wf_folds_standalone(config, preloaded_data, n_folds):
+    """Yield prepared folds one at a time to bound peak window-tensor memory."""
+    gap = config["horizon"] + config["window_size"] + 100
+    min_len = min(len(df) for df in preloaded_data.values())
+    block = max(1, min_len // (n_folds + 2))
+    for i in range(n_folds):
+        train_end = block * (i + 1)
+        val_start = train_end + gap
+        val_end = min(train_end + block, min_len)
+        if val_start >= val_end:
+            continue
+        fold = _make_fold_from_slices_standalone(
+            config, 0, train_end, val_start, val_end, preloaded_data,
+        )
+        if fold is not None:
+            yield fold
+
+
 def _get_or_build_worker_folds(config, preloaded_data, n_folds):
     """Reuse immutable prepared folds for candidates with identical data shape."""
     key = _fold_cache_key(config, preloaded_data, n_folds)
@@ -762,19 +799,12 @@ def _eval_candidate_standalone(args_tuple):
     config = validate_config(config)
 
     fold_started = time.perf_counter()
-    folds, fold_cache_hit = _get_or_build_worker_folds(
-        config, preloaded_data, n_folds
-    )
+    # Candidate hyperparameters usually change the window tensors, so a full
+    # three-fold cache has almost no reuse under CMA and can exceed RAM. Build,
+    # consume, and release each fold instead.
+    folds = _iter_wf_folds_standalone(config, preloaded_data, n_folds)
+    fold_cache_hit = False
     fold_seconds = time.perf_counter() - fold_started
-    if not folds:
-        return _failed_candidate(
-            config, target_mode, "no_valid_folds",
-            timing={
-                "total_seconds": time.perf_counter() - candidate_started,
-                "fold_build_seconds": fold_seconds,
-                "fold_cache_hit": fold_cache_hit,
-            },
-        )
 
     # Set seeds per-candidate for reproducibility
     param_hash = hashlib.blake2b(
@@ -839,9 +869,18 @@ def _eval_candidate_standalone(args_tuple):
                 fold_coverage.append(coverage)
             coverage_seconds += time.perf_counter() - coverage_started
 
-        # Free non-last-fold models
-        if fold_idx < len(folds) - 1:
-            del model
+        del model, train_loader, val_loader, fold_stats
+        _release_process_memory()
+
+    if not fold_metrics_list:
+        return _failed_candidate(
+            config, target_mode, "no_valid_folds",
+            timing={
+                "total_seconds": time.perf_counter() - candidate_started,
+                "fold_build_seconds": fold_seconds,
+                "fold_cache_hit": fold_cache_hit,
+            },
+        )
 
     # Aggregate: mean fitness minus fold-variance penalty
     mean_fitness = float(np.mean(fold_fitnesses))
@@ -870,7 +909,11 @@ def _eval_candidate_standalone(args_tuple):
             seed_fold_fitnesses = []
             seed_fold_coverage = []
             seed_failure = None
-            for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(folds):
+            seed_fold_count = 0
+            for fold_idx, (train_loader, val_loader, fold_stats) in enumerate(
+                _iter_wf_folds_standalone(config, preloaded_data, n_folds)
+            ):
+                seed_fold_count += 1
                 fold_seed = (seed_candidate_seed + fold_idx) % (2**31)
                 try:
                     train_started = time.perf_counter()
@@ -905,7 +948,9 @@ def _eval_candidate_standalone(args_tuple):
                         seed_fold_coverage.append(seed_coverage)
                     coverage_seconds += time.perf_counter() - coverage_started
                 del seed_model
-            if seed_failure is not None or len(seed_fold_fitnesses) != len(folds):
+                del train_loader, val_loader, fold_stats
+                _release_process_memory()
+            if seed_failure is not None or len(seed_fold_fitnesses) != seed_fold_count:
                 return _failed_candidate(
                     config, target_mode,
                     seed_failure or f"seed_{s}_incomplete_folds",

@@ -453,6 +453,38 @@ def test_auto_worker_count_uses_measured_bandwidth_cap():
     ) == 8
 
 
+def test_full_history_auto_workers_are_memory_safe_on_macos(monkeypatch):
+    monkeypatch.setattr(cma_module.sys, "platform", "darwin")
+    assert cma_module._resolve_worker_count(
+        "auto", 40, cpu_count=16, max_rows=3_900_000,
+        candidate_epochs=50, n_folds=3,
+    ) == 1
+    # An explicit override remains available to an operator who budgeted RAM.
+    assert cma_module._resolve_worker_count(
+        2, 40, cpu_count=16, max_rows=3_900_000,
+        candidate_epochs=50, n_folds=3,
+    ) == 2
+
+
+def test_streaming_walk_forward_builder_is_lazy(monkeypatch):
+    config = _config()
+    built = []
+
+    def fake_make(*args):
+        built.append(args[2:6])
+        return object()
+
+    monkeypatch.setattr(cma_module, "_make_fold_from_slices_standalone", fake_make)
+    folds = cma_module._iter_wf_folds_standalone(
+        config, {"btc": list(range(10_000))}, n_folds=3,
+    )
+    assert built == []
+    next(folds)
+    assert len(built) == 1
+    next(folds)
+    assert len(built) == 2
+
+
 @pytest.mark.parametrize("value", ["all", "ALL", "none", "0", 0, None])
 def test_full_data_row_limit_spellings_are_unlimited(value):
     from src.cli_types import optional_positive_int
