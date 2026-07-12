@@ -2487,6 +2487,61 @@ class CMAOptimizer:
         self.phase_timings["evaluation_serialization_seconds"] = time.perf_counter() - serialization_started
         return evaluation
 
+    def evaluate_config_production(self, config_path, output_dir):
+        """Evaluate a fixed config with production walk-forward and held-out paths."""
+        os.makedirs(output_dir, exist_ok=True)
+        self.output_dir = output_dir
+        raw_config = self._read_config_file(config_path)
+        config = merge_configs(get_default_config(), raw_config)
+        normalized = self._config_to_normalized_params(config)
+        _set_worker_preloaded_data(self.preloaded_data, self.n_folds, reset_cache=True)
+
+        candidate_started = time.perf_counter()
+        result = _eval_candidate_standalone(self._build_payload(normalized, 1))
+        self.phase_timings["walk_forward_candidate_seconds"] = (
+            time.perf_counter() - candidate_started
+        )
+        if result.get("error"):
+            raise RuntimeError(result["error"])
+        if result.get("rejected"):
+            raise RuntimeError(f"fixed candidate rejected: {result['reject_reason']}")
+
+        self.best_metrics = result
+        held_out_started = time.perf_counter()
+        test_metrics, uncertainty_metrics = self._evaluate_held_out(result["config"])
+        self.phase_timings["held_out_retrain_evaluation_seconds"] = (
+            time.perf_counter() - held_out_started
+        )
+        if test_metrics is None:
+            raise RuntimeError("fixed candidate produced no held-out evaluation")
+        walk_forward_metrics = {
+            key: value for key, value in result.items()
+            if key not in {"timing", "config"}
+        }
+        evaluation = {
+            "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "config_path": config_path, "config": result["config"],
+            "fitness": result["fitness"],
+            "metrics": {
+                "walk_forward": walk_forward_metrics,
+                "held_out": test_metrics,
+                "held_out_uncertainty": uncertainty_metrics,
+            },
+            "asset_files": self.asset_files, "seed": self.seed,
+            "n_folds": self.n_folds, "held_out_frac": self.held_out_frac,
+            "data_manifest": self.data_manifest,
+            "execution": {
+                "requested_workers": self._n_workers_request,
+                "effective_workers": self.n_workers,
+                "candidate_worker_processes": 0,
+                "note": "A single fixed candidate runs in the profiling child process.",
+            },
+        }
+        serialization_started = time.perf_counter()
+        _atomic_json_write(evaluation, os.path.join(output_dir, "evaluation.json"))
+        self.phase_timings["evaluation_serialization_seconds"] = time.perf_counter() - serialization_started
+        return evaluation
+
 
 def run_cma_optimization(
     asset_files,
@@ -2498,6 +2553,7 @@ def run_cma_optimization(
     seed=42,
     start_config=None,
     evaluate_config=None,
+    evaluate_config_production=None,
     n_folds=N_FOLDS,
     n_seeds=1,
     held_out_frac=0.10,
@@ -2537,13 +2593,18 @@ def run_cma_optimization(
     )
     optimizer.phase_timings["optimizer_construction_seconds"] = time.perf_counter() - optimizer_started
     try:
-        if evaluate_config:
+        if evaluate_config_production:
+            result = optimizer.evaluate_config_production(
+                evaluate_config_production, full_output_dir,
+            )
+        elif evaluate_config:
             result = optimizer.evaluate_config(evaluate_config, full_output_dir)
         else:
             result = optimizer.optimize(full_output_dir, resume_state=resume_state)
     finally:
         if profiler is not None:
             profiler.disable()
+            profile_scope_wall_seconds = time.perf_counter() - optimizer_started
     if profiler is not None:
         profile_path = os.path.join(full_output_dir, "cma_profile.prof")
         profiler.dump_stats(profile_path)
@@ -2554,6 +2615,8 @@ def run_cma_optimization(
                 "and evaluation serialization; process startup is measured by the harness"
             ),
             "top_cumulative": _profile_summary(profiler),
+            "profile_scope_wall_seconds": profile_scope_wall_seconds,
+            "cprofile_total_function_seconds": pstats.Stats(profiler).total_tt,
             "phases": optimizer.phase_timings,
         }
         _atomic_json_write(
@@ -2605,6 +2668,10 @@ def main():
     parser.add_argument(
         "--evaluate-config",
         help="JSON config/checkpoint to train/evaluate once without CMA",
+    )
+    parser.add_argument(
+        "--evaluate-config-production",
+        help="Profile one config with walk-forward folds and final held-out evaluation",
     )
     parser.add_argument(
         "--n-folds", type=int, default=N_FOLDS,
@@ -2661,6 +2728,7 @@ def main():
         seed=args.seed,
         start_config=args.start_config,
         evaluate_config=args.evaluate_config,
+        evaluate_config_production=args.evaluate_config_production,
         n_folds=args.n_folds,
         n_seeds=args.n_seeds,
         held_out_frac=args.held_out_frac,

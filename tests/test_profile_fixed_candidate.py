@@ -23,6 +23,8 @@ def test_fingerprint_rejects_nan_and_metric_gate_reports_it():
         payload_fingerprint({"value": math.nan})
     with pytest.raises(RuntimeError, match="val_loss"):
         assert_finite_metrics({"val_loss": math.inf})
+    with pytest.raises(RuntimeError, match=r"held_out\.calibration\[0\]"):
+        assert_finite_metrics({"held_out": {"calibration": [math.nan]}})
 
 
 def test_sampled_file_fingerprint_detects_edge_changes(tmp_path):
@@ -57,7 +59,10 @@ def test_isolated_run_uses_fresh_python_process(monkeypatch, tmp_path):
     assert seen[0][1] is True
     assert seen[0][2]["DELAYED_REWARDS_DETERMINISTIC_PROFILE"] == "1"
     assert result["profile"] == {"scope": "child"}
-    assert result["outer_phases"]["child_process_startup_and_execution_seconds"] >= 0
+    assert result["outer_phases"]["external_unprofiled_process_wall_seconds"] >= 0
+    command = seen[0][0]
+    assert "--evaluate-config-production" in command
+    assert command[command.index("--n-folds") + 1] == "3"
 
 
 def test_cpu_benchmark_forces_single_thread_reductions(monkeypatch):

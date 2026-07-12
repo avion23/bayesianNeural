@@ -75,10 +75,19 @@ def assert_equivalent_payload(expected, actual, path="result"):
 
 
 def assert_finite_metrics(metrics):
-    bad = {
-        key: value for key, value in metrics.items()
-        if isinstance(value, (int, float)) and not math.isfinite(float(value))
-    }
+    bad = {}
+
+    def visit(value, path):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                visit(item, f"{path}.{key}" if path else str(key))
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, f"{path}[{index}]")
+        elif isinstance(value, (int, float)) and not math.isfinite(float(value)):
+            bad[path] = value
+
+    visit(metrics, "")
     if bad:
         raise RuntimeError(f"non-finite benchmark metrics: {bad}")
 
@@ -111,7 +120,7 @@ def run_isolated(args, assets, config_path, output_dir):
         sys.executable, str(Path(__file__).with_name("cma_optimize.py")),
         "--assets", ",".join(assets), "--output-dir", str(output_dir),
         "--target-mode", "delayed_reward", "--seed", str(args.seed),
-        "--evaluate-config", str(config_path), "--n-folds", "1",
+        "--evaluate-config-production", str(config_path), "--n-folds", "3",
         "--n-workers", "1", "--held-out-frac", "0.1",
         "--max-rows", str(args.max_rows), "--candidate-epochs", str(args.epochs),
         "--device", "cpu", "--profile",
@@ -133,16 +142,13 @@ def run_isolated(args, assets, config_path, output_dir):
     result = json.loads((run_dir / "evaluation.json").read_text())
     result["profile"] = json.loads((run_dir / "cma_profile.json").read_text())
     deserialize_seconds = time.perf_counter() - deserialize_started
-    child_phases = result["profile"].get("phases", {})
-    exclusive_child_seconds = sum(
-        seconds for name, seconds in child_phases.items()
-        if name != "parquet_preload_split_seconds"
-    )
+    profiled_wall = result["profile"].get("profile_scope_wall_seconds", 0.0)
     result["outer_phases"] = {
-        "child_process_startup_and_execution_seconds": process_seconds,
+        "external_unprofiled_process_wall_seconds": process_seconds,
+        "child_cprofile_scope_wall_seconds": profiled_wall,
         "result_deserialization_seconds": deserialize_seconds,
-        "process_startup_overhead_seconds": max(
-            0.0, process_seconds - exclusive_child_seconds,
+        "outside_cprofile_scope_and_process_startup_seconds": max(
+            0.0, process_seconds - profiled_wall,
         ),
     }
     return result
@@ -159,8 +165,8 @@ def main():
     parser.add_argument("--exchange")
     parser.add_argument("--symbol")
     args = parser.parse_args()
-    if args.iterations < 1 or args.epochs < 1 or args.max_rows < 1:
-        parser.error("iterations, epochs, and max-rows must be positive")
+    if args.iterations < 2 or args.epochs < 1 or args.max_rows < 1:
+        parser.error("iterations must be at least 2; epochs and max-rows must be positive")
     configure_reproducible_cpu()
 
     root = Path(args.output_dir) / time.strftime("profile_%Y%m%d_%H%M%S")
@@ -170,10 +176,17 @@ def main():
     assets = [item.strip() for item in args.assets.split(",")]
     report = {
         "schema_version": 2,
-        "scope": "end-to-end fixed candidate, including data loading and one training/evaluation",
-        "environment": {"python": sys.version, "platform": platform.platform(), "cpu_count": os.cpu_count()},
+        "scope": "end-to-end fixed candidate, including data loading, three walk-forward folds, and held-out retraining/evaluation",
+        "environment": {
+            "python": sys.version, "platform": platform.platform(),
+            "cpu_count": os.cpu_count(), "torch": torch.__version__,
+            "git": subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip(),
+        },
         "inputs": [sampled_file_fingerprint(path) for path in assets],
-        "parameters": vars(args), "runs": [],
+        "parameters": vars(args), "fixed_config": fixed_config(args.epochs), "runs": [],
     }
     expected = None
     expected_payload = None
@@ -199,6 +212,8 @@ def main():
             "fitness": payload["fitness"], "metrics": payload["metrics"],
             "profile": result["profile"],
             "outer_phases": result["outer_phases"],
+            "data_manifest": result["data_manifest"],
+            "execution": result["execution"],
         })
         (root / "benchmark.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"run {iteration}/{args.iterations}: {elapsed:.3f}s {fingerprint}", flush=True)
@@ -206,7 +221,7 @@ def main():
     report["summary"] = {
         "wall_mean_seconds": sum(walls) / len(walls), "wall_min_seconds": min(walls),
         "wall_max_seconds": max(walls),
-        "numerically_reproducible": args.iterations >= 2,
+        "numerically_reproducible": True,
         "reproducibility_runs": args.iterations,
         "outcome_sha256": expected,
     }
