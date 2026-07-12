@@ -74,7 +74,10 @@ _WORKER_N_FOLDS = None
 _WORKER_FOLD_CACHE = OrderedDict()
 _THREADPOOL_LIMITER = None
 FOLD_CACHE_SIZE = 1
-MAX_AUTO_WORKERS = 12
+# One-million-row end-to-end measurements on the target Apple Silicon host
+# saturated at four processes (6.85s versus 7.27s at twelve). Explicit worker
+# counts remain available for different machines and longer candidates.
+MAX_AUTO_WORKERS = 4
 AUTO_PARALLEL_WORK_UNITS = 1_000_000
 AUTO_MEMORY_FRACTION = 0.70
 AUTO_WORKER_BASE_BYTES = 768 * 1024**2

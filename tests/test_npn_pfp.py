@@ -60,6 +60,23 @@ def test_npn_variance_gradient_survives_near_deterministic_limit():
     assert var.grad.abs().item() > 1e-3
 
 
+def test_npn_float32_tiny_variance_retains_value_and_gradient():
+    mu = torch.tensor([0.3, 0.7, 1.5], dtype=torch.float32)
+    var = torch.full_like(mu, 1e-8, requires_grad=True)
+
+    _, out_var = npn_moments(mu, var)
+    out_var.sum().backward()
+
+    mu64 = mu.double()
+    var64 = var.detach().double().requires_grad_(True)
+    _, reference = npn_moments(mu64, var64)
+    reference.sum().backward()
+    torch.testing.assert_close(out_var.double(), reference, rtol=2e-5, atol=1e-12)
+    torch.testing.assert_close(var.grad.double(), var64.grad, rtol=2e-5, atol=2e-6)
+    assert torch.all(out_var > 0)
+    assert torch.isfinite(var.grad).all()
+
+
 def test_npn_moments_are_finite_when_activation_is_saturated():
     mu = torch.tensor([-1e10, -1e3, 1e3, 1e10], requires_grad=True)
     var = torch.tensor([0.1, 1.0, 10.0, 100.0], requires_grad=True)

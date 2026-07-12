@@ -61,10 +61,17 @@ def npn_moments(
     )
     out_mean = r - e_gauss
 
-    e_gauss_sq = (q * q) * torch.rsqrt(denom2) * torch.exp(
-        -tau_mu_sq / denom2
+    log_egsq = (
+        2.0 * math.log(q) - 0.5 * torch.log(denom2) - tau_mu_sq / denom2
     )
-    out_var = (e_gauss_sq - e_gauss.square()).clamp(min=0.0)
+    log_ratio = (
+        torch.log(denom1)
+        - 0.5 * torch.log(denom2)
+        + (tau_mu_sq / denom1) * (tau_var / denom2)
+    ).clamp(min=0.0)
+    out_var = torch.exp(log_egsq) * (
+        -torch.expm1(-log_ratio)
+    )
 
     return out_mean, out_var
 
