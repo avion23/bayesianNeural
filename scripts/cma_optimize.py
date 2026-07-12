@@ -2503,17 +2503,17 @@ class CMAOptimizer:
         )
         if result.get("error"):
             raise RuntimeError(result["error"])
-        if result.get("rejected"):
-            raise RuntimeError(f"fixed candidate rejected: {result['reject_reason']}")
-
-        self.best_metrics = result
-        held_out_started = time.perf_counter()
-        test_metrics, uncertainty_metrics = self._evaluate_held_out(result["config"])
-        self.phase_timings["held_out_retrain_evaluation_seconds"] = (
-            time.perf_counter() - held_out_started
-        )
-        if test_metrics is None:
-            raise RuntimeError("fixed candidate produced no held-out evaluation")
+        rejected = bool(result.get("rejected"))
+        test_metrics = uncertainty_metrics = None
+        if not rejected:
+            self.best_metrics = result
+            held_out_started = time.perf_counter()
+            test_metrics, uncertainty_metrics = self._evaluate_held_out(result["config"])
+            self.phase_timings["held_out_retrain_evaluation_seconds"] = (
+                time.perf_counter() - held_out_started
+            )
+            if test_metrics is None:
+                raise RuntimeError("fixed candidate produced no held-out evaluation")
         walk_forward_metrics = {
             key: value for key, value in result.items()
             if key not in {"timing", "config"}
@@ -2522,6 +2522,10 @@ class CMAOptimizer:
             "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "config_path": config_path, "config": result["config"],
             "fitness": result["fitness"],
+            "outcome": {
+                "status": "rejected" if rejected else "accepted",
+                "reject_reason": result.get("reject_reason", ""),
+            },
             "metrics": {
                 "walk_forward": walk_forward_metrics,
                 "held_out": test_metrics,

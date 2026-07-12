@@ -587,3 +587,38 @@ def test_resume_rejects_incompatible_current_parameter_dimension(tmp_path):
     }
     with pytest.raises(ValueError, match="parameterization is incompatible"):
         optimizer.optimize(tmp_path, resume_state=state)
+
+
+def test_production_profile_serializes_normal_candidate_rejection(monkeypatch, tmp_path):
+    optimizer = CMAOptimizer.__new__(CMAOptimizer)
+    optimizer.preloaded_data = {"asset": object()}
+    optimizer.n_folds = 3
+    optimizer.phase_timings = {}
+    optimizer.asset_files = ["asset.parquet"]
+    optimizer.seed = 42
+    optimizer.held_out_frac = 0.1
+    optimizer.data_manifest = {"asset": {"selected_rows": 150_000}}
+    optimizer._n_workers_request = 1
+    optimizer.n_workers = 1
+    optimizer._read_config_file = lambda path: {}
+    optimizer._config_to_normalized_params = lambda config: np.array([0.5])
+    optimizer._build_payload = lambda params, evaluation: (params, evaluation)
+    optimizer._evaluate_held_out = lambda config: pytest.fail(
+        "rejected candidates must not run final held-out retraining"
+    )
+    rejected = {
+        "fitness": cma_module.CMA_FAILURE_PENALTY,
+        "rejected": True, "reject_reason": "dir_acc=0.4375", "error": None,
+        "config": get_default_config(), "timing": {"total_seconds": 0.1},
+    }
+    monkeypatch.setattr(cma_module, "_eval_candidate_standalone", lambda payload: rejected)
+
+    evaluation = optimizer.evaluate_config_production("fixed.json", tmp_path)
+
+    assert evaluation["outcome"] == {
+        "status": "rejected", "reject_reason": "dir_acc=0.4375",
+    }
+    assert evaluation["metrics"]["held_out"] is None
+    assert evaluation["metrics"]["walk_forward"]["rejected"] is True
+    assert "timing" not in evaluation["metrics"]["walk_forward"]
+    assert (tmp_path / "evaluation.json").is_file()
