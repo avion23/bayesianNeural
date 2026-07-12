@@ -80,3 +80,34 @@ def test_indexed_loader_multi_source_preserves_global_order():
 
     expected = torch.from_numpy(np.concatenate((ya[sa], yb[sb])))
     assert torch.equal(actual_y, expected)
+
+
+def test_indexed_loader_multi_source_windows_match_with_shuffled_indices(monkeypatch):
+    a = torch.arange(60, dtype=torch.float32).reshape(15, 4).requires_grad_()
+    b = torch.arange(80, dtype=torch.float32).reshape(20, 4).requires_grad_()
+    sa = np.array([5, 0, 8], dtype=np.int64)
+    sb = np.array([10, 2], dtype=np.int64)
+    permutation = torch.tensor([4, 0, 3, 1, 2])
+    monkeypatch.setattr(torch, "randperm", lambda _n: permutation)
+    loader = IndexedWindowBatchLoader(
+        [(a, torch.arange(15), sa), (b, torch.arange(20), sb)],
+        window_size=3, batch_size=5, shuffle=True,
+    )
+
+    actual_x, actual_y = next(iter(loader))
+    expected_x = torch.stack([
+        b[2:5].flatten(), a[5:8].flatten(), b[10:13].flatten(),
+        a[0:3].flatten(), a[8:11].flatten(),
+    ])
+    assert torch.equal(actual_x, expected_x)
+    assert torch.equal(actual_y, torch.tensor([2, 5, 10, 0, 8]))
+    actual_x.sum().backward()
+    assert a.grad is not None and b.grad is not None
+
+
+def test_indexed_loader_rejects_invalid_unsorted_starts():
+    with np.testing.assert_raises_regex(ValueError, "outside feature array"):
+        IndexedWindowBatchLoader(
+            [(np.zeros((10, 2), np.float32), np.zeros(10), [8, 0])],
+            window_size=3, batch_size=2, shuffle=False,
+        )

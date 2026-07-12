@@ -468,7 +468,7 @@ def test_full_history_auto_workers_are_bounded_by_physical_ram():
     assert cma_module._resolve_worker_count(
         "auto", 40, cpu_count=16, max_rows=3_900_000,
         candidate_epochs=50, n_folds=3, total_memory_bytes=64 * 1024**3,
-    ) == 4
+    ) == 12
     assert cma_module._resolve_worker_count(
         "auto", 40, cpu_count=16, max_rows=3_900_000,
         candidate_epochs=50, n_folds=3, total_memory_bytes=16 * 1024**3,

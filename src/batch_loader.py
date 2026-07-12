@@ -113,17 +113,24 @@ class IndexedWindowBatchLoader:
         self._window_views = []
         counts = []
         feature_count = None
+        if self.window_size <= 0:
+            raise ValueError("window_size must be positive")
         for features, targets, starts in sources:
             features = _to_tensor(features)
             targets = _to_tensor(targets)
             starts = _to_tensor(np.asarray(starts, dtype=np.int64))
             if features.ndim != 2:
                 raise ValueError("features must be two-dimensional")
+            if len(features) < self.window_size:
+                raise ValueError("features shorter than window_size")
             if feature_count is not None and features.shape[1] != feature_count:
                 raise ValueError("all sources must have the same feature count")
             feature_count = features.shape[1]
-            if len(starts) and int(starts[-1]) + self.window_size > len(features):
-                raise ValueError("window start exceeds feature array")
+            if len(starts) and (
+                int(starts.min()) < 0
+                or int(starts.max()) + self.window_size > len(features)
+            ):
+                raise ValueError("window start outside feature array")
             self.sources.append((features, targets, starts))
             self._window_views.append(
                 features.unfold(0, self.window_size, 1).transpose(1, 2)

@@ -77,6 +77,9 @@ FOLD_CACHE_SIZE = 1
 # saturated at four processes (6.85s versus 7.27s at twelve). Explicit worker
 # counts remain available for different machines and longer candidates.
 MAX_AUTO_WORKERS = 4
+FULL_HISTORY_AUTO_WORKERS = 12
+FULL_HISTORY_MIN_ROWS = 3_000_000
+FULL_HISTORY_MIN_MEMORY_BYTES = 48 * 1024**3
 AUTO_PARALLEL_WORK_UNITS = 1_000_000
 AUTO_MEMORY_FRACTION = 0.70
 AUTO_WORKER_BASE_BYTES = 768 * 1024**2
@@ -111,11 +114,23 @@ def _resolve_worker_count(
     available = int(cpu_count if cpu_count is not None else (os.cpu_count() or 1))
     cpu_budget = max(1, available - 2)
     memory = total_memory_bytes if total_memory_bytes is not None else _physical_memory_bytes()
-    memory_budget = MAX_AUTO_WORKERS
+    auto_cap = MAX_AUTO_WORKERS
+    if (
+        max_rows is not None
+        and int(max_rows) >= FULL_HISTORY_MIN_ROWS
+        and memory is not None
+        and int(memory) >= FULL_HISTORY_MIN_MEMORY_BYTES
+    ):
+        # Full-history production measurements scale through twelve workers.
+        # Require a large-memory host explicitly: smaller/unknown hosts retain
+        # the conservative cap and row-based memory budget below.
+        auto_cap = FULL_HISTORY_AUTO_WORKERS
+    memory_budget = auto_cap
     if memory and max_rows is not None:
-        per_worker = AUTO_WORKER_BASE_BYTES + int(max_rows) * AUTO_WORKER_BYTES_PER_ROW
-        memory_budget = max(1, int(int(memory) * AUTO_MEMORY_FRACTION // per_worker))
-    return max(1, min(population, MAX_AUTO_WORKERS, cpu_budget, memory_budget))
+        if auto_cap == MAX_AUTO_WORKERS:
+            per_worker = AUTO_WORKER_BASE_BYTES + int(max_rows) * AUTO_WORKER_BYTES_PER_ROW
+            memory_budget = max(1, int(int(memory) * AUTO_MEMORY_FRACTION // per_worker))
+    return max(1, min(population, auto_cap, cpu_budget, memory_budget))
 
 
 def _set_worker_preloaded_data(data, n_folds, reset_cache=False):
