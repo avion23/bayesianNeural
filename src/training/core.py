@@ -141,10 +141,12 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
                 outputs, target, likelihood=model.likelihood
             )
 
-            losses.append(main_loss)
-            predictions_main.append(outputs["mean"])
-            actuals_main.append(target)
-            probabilities_up.append(pfp["p_up"].reshape(-1))
+            losses.append(float(main_loss.item()))
+            # Validation metrics require the full vectors, but not accelerator
+            # residency. Transfer each batch immediately to bound device memory.
+            predictions_main.append(outputs["mean"].detach().cpu())
+            actuals_main.append(target.detach().cpu())
+            probabilities_up.append(pfp["p_up"].reshape(-1).detach().cpu())
 
     predictions_main = torch.cat(predictions_main)
     actuals_main = torch.cat(actuals_main)
@@ -229,7 +231,7 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
         val_metrics_dict["strategy_threshold"] = config.get("trade_threshold", 0.0)
 
     return {
-        "val_loss": torch.stack(losses).mean().item(),
+        "val_loss": float(np.mean(losses)),
         "main_correlation": np.nan_to_num(val_metrics_dict["correlation"]),
         "directional_accuracy": val_metrics_dict["directional_accuracy"],
         "long_short_edge": val_metrics_dict["long_short_edge"],

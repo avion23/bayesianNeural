@@ -20,6 +20,7 @@ import json
 import math
 import pickle
 import tempfile
+import shutil
 import hashlib
 import cProfile
 import io
@@ -145,6 +146,34 @@ def _get_worker_preloaded_data():
     return _WORKER_PRELOADED_DATA, _WORKER_N_FOLDS
 
 
+def _stage_worker_data(preloaded_data, directory):
+    """Write immutable frames once for memory-mapped access by spawned workers."""
+    os.makedirs(directory, exist_ok=False)
+    assets = []
+    try:
+        for index, (name, frame) in enumerate(preloaded_data.items()):
+            path = os.path.join(directory, f"asset_{index}.arrow")
+            frame.write_ipc(path, compression="uncompressed")
+            assets.append((name, path))
+    except Exception:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return {"format": "polars_ipc_v1", "assets": tuple(assets)}
+
+
+def _open_worker_data(data_or_descriptor):
+    """Open staged Arrow data without copying its column buffers into each worker."""
+    if not (
+        isinstance(data_or_descriptor, dict)
+        and data_or_descriptor.get("format") == "polars_ipc_v1"
+    ):
+        return data_or_descriptor
+    return OrderedDict(
+        (name, pl.read_ipc(path, memory_map=True))
+        for name, path in data_or_descriptor["assets"]
+    )
+
+
 def _configure_worker_threads():
     """Use one numerical thread per candidate process to avoid oversubscription."""
     global _THREADPOOL_LIMITER
@@ -178,9 +207,11 @@ def _release_process_memory():
 
 
 def _worker_init(preloaded_data, n_folds):
-    """ProcessPoolExecutor initializer: send preloaded data + fold count once."""
+    """Initialize a worker from direct data or a memory-mapped Arrow descriptor."""
     _configure_worker_threads()
-    _set_worker_preloaded_data(preloaded_data, n_folds, reset_cache=True)
+    _set_worker_preloaded_data(
+        _open_worker_data(preloaded_data), n_folds, reset_cache=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1325,6 +1356,7 @@ class CMAOptimizer:
         self.output_dir = None
         self.results_log = deque(maxlen=250)
         self._executor = None
+        self._worker_data_dir = None
         self._candidate_cache = OrderedDict()
         self._objective_trace = []
         self._generation_timings = []
@@ -1725,17 +1757,33 @@ class CMAOptimizer:
             start_method = "fork" if sys.platform.startswith("linux") else "spawn"
             import torch.multiprocessing as _tmp
             ctx = _tmp.get_context(start_method)
+            worker_data = self.preloaded_data
+            if start_method == "spawn":
+                staging_started = time.perf_counter()
+                self._worker_data_dir = tempfile.mkdtemp(
+                    prefix="delayed_rewards_cma_", dir=None,
+                )
+                # mkdtemp creates the leaf; staging owns creation so an incomplete
+                # descriptor can never be observed by a worker.
+                os.rmdir(self._worker_data_dir)
+                worker_data = _stage_worker_data(
+                    self.preloaded_data, self._worker_data_dir,
+                )
+                self.phase_timings["worker_data_staging_seconds"] = (
+                    time.perf_counter() - staging_started
+                )
             self._executor = ProcessPoolExecutor(
                 max_workers=self.n_workers,
                 mp_context=ctx,
                 initializer=_worker_init,
-                initargs=(self.preloaded_data, self.n_folds),
+                initargs=(worker_data, self.n_folds),
             )
             self.logger.info(
                 "Parallel eval enabled: %d workers (start=%s)",
                 self.n_workers, start_method,
             )
         except Exception as e:
+            self._cleanup_worker_data()
             self.logger.warning(
                 "ProcessPoolExecutor unavailable (%s: %s); falling back to sequential.",
                 type(e).__name__, e,
@@ -1744,9 +1792,18 @@ class CMAOptimizer:
             self.n_workers = 1
 
     def _shutdown_executor(self):
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+        try:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
+        finally:
+            self._cleanup_worker_data()
+
+    def _cleanup_worker_data(self):
+        directory = getattr(self, "_worker_data_dir", None)
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+            self._worker_data_dir = None
 
     def _eval_generation(self, solutions):
         """Evaluate all candidates in a generation, parallel or sequential."""

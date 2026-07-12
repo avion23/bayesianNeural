@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import polars as pl
 import pytest
@@ -314,6 +316,50 @@ def test_worker_fold_cache_reuses_only_identical_preprocessing(monkeypatch):
     assert not changed_hit and third is not first
     assert len(built) == 2
     assert len(cma_module._WORKER_FOLD_CACHE) == 1
+
+
+def test_staged_worker_data_round_trips_via_memory_mapped_ipc(tmp_path):
+    first = pl.DataFrame({"timestamp": [1, 2], "close": [10.0, 11.0]})
+    second = pl.DataFrame({"timestamp": [3], "close": [12.0]})
+    directory = tmp_path / "worker_data"
+
+    descriptor = cma_module._stage_worker_data(
+        OrderedDict((("btc", first), ("eth", second))), str(directory),
+    )
+    opened = cma_module._open_worker_data(descriptor)
+
+    assert tuple(opened) == ("btc", "eth")
+    assert opened["btc"].equals(first)
+    assert opened["eth"].equals(second)
+    assert set(directory.iterdir()) == {
+        directory / "asset_0.arrow", directory / "asset_1.arrow",
+    }
+
+
+def test_staged_worker_data_failure_removes_partial_directory(tmp_path):
+    class BrokenFrame:
+        def write_ipc(self, path, compression):
+            with open(path, "wb") as file:
+                file.write(b"partial")
+            raise OSError("disk full")
+
+    directory = tmp_path / "worker_data"
+    with pytest.raises(OSError, match="disk full"):
+        cma_module._stage_worker_data({"btc": BrokenFrame()}, str(directory))
+    assert not directory.exists()
+
+
+def test_worker_data_cleanup_is_idempotent(tmp_path):
+    optimizer = CMAOptimizer.__new__(CMAOptimizer)
+    optimizer._worker_data_dir = str(tmp_path / "worker_data")
+    os.makedirs(optimizer._worker_data_dir)
+    (tmp_path / "worker_data" / "asset.arrow").write_bytes(b"data")
+
+    optimizer._cleanup_worker_data()
+    optimizer._cleanup_worker_data()
+
+    assert optimizer._worker_data_dir is None
+    assert not (tmp_path / "worker_data").exists()
 
 
 class _ImmediateExecutor:
