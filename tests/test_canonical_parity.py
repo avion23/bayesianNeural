@@ -202,3 +202,15 @@ def test_project_models_are_canonical_reexports_and_checkpoint_schema_is_stable(
     restored = BNN(window_size=2, num_features=2, bnn_sizes=[3, 2])
     restored.load_state_dict(model.state_dict(), strict=True)
     assert set(restored.state_dict()) == keys
+
+
+def test_canonical_layer_full_module_pickle_round_trip():
+    import io
+
+    layer = VariationalLayer(3, 2, prior_std=0.4)
+    payload = io.BytesIO()
+    torch.save(layer, payload)
+    payload.seek(0)
+    restored = torch.load(payload, weights_only=False)
+    assert type(restored) is CanonicalLayer
+    torch.testing.assert_close(restored.prior_log_var, layer.prior_log_var)

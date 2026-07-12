@@ -27,6 +27,11 @@ LOG_VARIANCE_MAX: Final = 2.0
 LOG_VARIANCE_RANGE: Final = LOG_VARIANCE_MAX - LOG_VARIANCE_MIN
 
 
+def _sync_inv_prior_var_after_load(module, _incompatible_keys):
+    """Refresh the non-persistent inverse-prior cache after state loading."""
+    module._inv_prior_var.copy_(torch.exp(-module.prior_log_var))
+
+
 def raw_variance_to_log_var(raw_var: torch.Tensor) -> torch.Tensor:
     """Map an unconstrained head to bounded log variance (not log std)."""
     return LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * torch.sigmoid(raw_var)
@@ -81,9 +86,7 @@ class VariationalLayer(nn.Module):
         self.register_buffer("prior_log_var", torch.tensor(2.0 * math.log(prior_std), dtype=torch.float32))
         self.register_buffer("_inv_prior_var", torch.exp(-self.prior_log_var), persistent=False)
 
-        def _sync_inv_prior_var(*_):
-            self._inv_prior_var.copy_(torch.exp(-self.prior_log_var))
-        self.register_load_state_dict_post_hook(_sync_inv_prior_var)
+        self.register_load_state_dict_post_hook(_sync_inv_prior_var_after_load)
         self._eb_a0 = eb_a0
         self._eb_b0 = eb_b0 if eb_b0 is not None else prior_var_init * (eb_a0 + 1.0)
         self._eb_alpha = eb_alpha
