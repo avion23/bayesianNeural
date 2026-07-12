@@ -453,6 +453,22 @@ def test_auto_worker_count_uses_measured_bandwidth_cap():
     ) == 8
 
 
+@pytest.mark.parametrize("value", ["all", "ALL", "none", "0", 0, None])
+def test_full_data_row_limit_spellings_are_unlimited(value):
+    from src.cli_types import optional_positive_int
+
+    assert optional_positive_int(value) is None
+
+
+def test_row_limit_parser_accepts_positive_limits_and_rejects_negative_values():
+    import argparse
+    from src.cli_types import optional_positive_int
+
+    assert optional_positive_int("150000") == 150000
+    with pytest.raises(argparse.ArgumentTypeError, match="positive integer"):
+        optional_positive_int("-1")
+
+
 def test_explicit_worker_count_is_validated_and_population_capped():
     assert cma_module._resolve_worker_count("12", 40, cpu_count=16) == 12
     assert cma_module._resolve_worker_count(12, 4, cpu_count=16) == 4

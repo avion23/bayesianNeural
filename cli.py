@@ -19,6 +19,7 @@ from src.training import (
 )
 from src.training.config import PRESETS
 from src.logging_utils import setup_logging
+from src.cli_types import optional_positive_int
 
 def parse_asset_files(assets_arg: str) -> list[str]:
     if not assets_arg:
@@ -334,7 +335,10 @@ Examples:
     opt_parser.add_argument("--held-out-frac", type=float, default=0.10)
     opt_parser.add_argument("--exchange", default=None)
     opt_parser.add_argument("--symbol", default=None)
-    opt_parser.add_argument("--max-rows", type=int, default=150000)
+    opt_parser.add_argument(
+        "--max-rows", type=optional_positive_int, default=150000,
+        help="Use the most recent N selected rows; all, none, or 0 uses all rows",
+    )
     opt_parser.add_argument("--candidate-epochs", type=int, default=50)
     opt_parser.add_argument(
         "--device", choices=["auto", "cpu", "cuda", "mps"], default="auto"

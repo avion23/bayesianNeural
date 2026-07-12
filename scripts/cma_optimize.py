@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.training import run_training, get_default_config, validate_config, merge_configs
 from src.training.config import return_horizon_kwargs
 from src.training.core import score_metrics
+from src.cli_types import optional_positive_int
 from src.preprocessing import BitcoinPreprocessor
 from src.batch_loader import TensorBatchLoader
 from src.market_data import (
@@ -2520,8 +2521,10 @@ def main():
     )
     parser.add_argument("--exchange", default=None, help="Select one exchange stream")
     parser.add_argument("--symbol", default=None, help="Select one symbol stream")
-    parser.add_argument("--max-rows", type=int, default=150000,
-                        help="Use the most recent N selected rows")
+    parser.add_argument(
+        "--max-rows", type=optional_positive_int, default=150000,
+        help="Use the most recent N selected rows; all, none, or 0 uses all rows",
+    )
     parser.add_argument("--candidate-epochs", type=int, default=50,
                         help="Training epochs per CMA candidate/fold")
     parser.add_argument(
