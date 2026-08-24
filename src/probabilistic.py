@@ -1,20 +1,18 @@
-"""Canonical analytical Student-t return distribution primitives."""
+"""Analytical Student-t return-distribution primitives."""
 from __future__ import annotations
+
 import math
+
 import torch
 import torch.nn as nn
+
 from .student_t_math import _student_t_cdf_general
 
 EPS_PROB = 1e-7
 EPS_LOG = 1e-6
 
-class StudentTPricer(nn.Module):
-    """Canonical differentiable Student-t probability transform.
 
-    ``sigma`` and optional ``mu`` are per five-minute return units. Location
-    accumulates linearly and scale in square-root time. ``sigma`` denotes
-    standard deviation, so it is converted to Student-t scale internally.
-    """
+class StudentTPricer(nn.Module):
     def __init__(self, nu: float = 3.0):
         super().__init__()
         if nu <= 2.0:
@@ -55,8 +53,39 @@ def student_t_nll(location, scale, df, target):
     return per.mean()
 
 
+def student_t_variational_nll_bound(
+    location,
+    scale,
+    df,
+    target,
+    epistemic_var,
+):
+    """Closed-form upper bound on expected Student-t NLL.
+
+    Let the latent location be Gaussian with mean ``location`` and variance
+    ``epistemic_var``. Concavity of ``log`` gives
+
+        E log(1 + (y-f)^2 / c)
+        <= log(1 + E[(y-f)^2] / c),
+
+    where E[(y-f)^2] is residual squared plus epistemic variance. Negating the
+    expected log likelihood therefore yields the deterministic upper bound
+    below. It is exact when epistemic variance is zero and, with analytical
+    Gaussian KL, forms a sampling-free lower bound on log evidence.
+    """
+    scale = scale.clamp_min(torch.finfo(scale.dtype).tiny)
+    epistemic_var = epistemic_var.clamp_min(0.0)
+    expected_squared_residual = (target - location).square() + epistemic_var
+    per = (
+        torch.lgamma(df / 2.0) - torch.lgamma((df + 1.0) / 2.0)
+        + 0.5 * torch.log(df * torch.pi) + torch.log(scale)
+        + 0.5 * (df + 1.0)
+        * torch.log1p(expected_squared_residual / (df * scale.square()))
+    )
+    return per.mean()
+
+
 def student_t_crps_numpy(location, scale, df, target):
-    """Closed-form CRPS for a Student-t location/scale distribution."""
     import numpy as np
     from scipy.special import beta
     from scipy.stats import t
