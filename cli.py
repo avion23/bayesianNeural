@@ -1,365 +1,212 @@
 #!/usr/bin/env python3
-"""
-Clean CLI interface for BNN crypto trading system
-"""
+"""Command line entry point for the canonical Bayesian return pipeline."""
+from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
-import sys
-import torch
 from datetime import datetime
+from pathlib import Path
 
+import numpy as np
+import torch
+
+from src.bayesian_last_layer import (
+    MODEL_SCHEMA_VERSION,
+    MODEL_TYPE,
+    supported_activations,
+)
 from src.training import (
-    run_training,
     get_default_config,
     get_preset_config,
-    validate_config,
     merge_configs,
+    run_training,
+    validate_config,
 )
 from src.training.config import PRESETS
-from src.logging_utils import setup_logging
-from src.cli_types import optional_positive_int
-
-def parse_asset_files(assets_arg: str) -> list[str]:
-    if not assets_arg:
-        raise ValueError("No asset files specified")
-
-    files = [f.strip() for f in assets_arg.split(",")]
-    missing_files = [f for f in files if not os.path.exists(f)]
-
-    if missing_files:
-        raise FileNotFoundError(f"Asset files not found: {missing_files}")
-
-    return [f for f in files if f]  # Filter out empty strings
 
 
-def setup_output_dir(output_dir: str, experiment_name: str | None = None) -> str:
-    if experiment_name:
-        dir_name = f"{experiment_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    else:
-        dir_name = f"training_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-
-    full_path = os.path.join(output_dir, dir_name)
-    os.makedirs(full_path, exist_ok=True)
-    return full_path
+def setup_logging():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    return logging.getLogger("bayesianNeural")
 
 
-def cmd_train(args: argparse.Namespace) -> None:
-    logger = setup_logging()
-
-    try:
-        asset_files = parse_asset_files(args.assets)
-        logger.info(f"Training on assets: {asset_files}")
-    except (ValueError, FileNotFoundError) as e:
-        logger.error(f"Asset file error: {e}")
-        sys.exit(1)
-
-    if args.preset:
-        config = get_preset_config(args.preset)
-        logger.info(f"Using preset: {args.preset}")
-    else:
-        config = get_default_config()
-
-    cli_overrides = {}
-    if args.epochs:
-        cli_overrides["epochs"] = args.epochs
-    if args.batch_size:
-        cli_overrides["batch_size"] = args.batch_size
-    if args.learning_rate:
-        cli_overrides["learning_rate"] = args.learning_rate
-    if args.hidden_size:
-        cli_overrides["hidden_size"] = args.hidden_size
-    if args.rho_init is not None:
-        cli_overrides["rho_init"] = args.rho_init
-    if args.likelihood:
-        cli_overrides["likelihood"] = args.likelihood
-    if args.activation:
-        cli_overrides["activation"] = args.activation
-    if args.target_mode:
-        cli_overrides["target_mode"] = args.target_mode
-        if args.target_mode == "delayed_reward":
-            cli_overrides["allow_discounted_return_target"] = True
-    if args.horizon:
-        cli_overrides["horizon"] = args.horizon
-    if args.volatility_window:
-        cli_overrides["volatility_window"] = args.volatility_window
-    if args.fee_bps is not None:
-        cli_overrides["fee_bps"] = args.fee_bps
-    if args.trade_threshold is not None:
-        cli_overrides["trade_threshold"] = args.trade_threshold
-    if args.threshold_sweep:
-        cli_overrides["threshold_sweep"] = [
-            float(value.strip())
-            for value in args.threshold_sweep.split(",")
-            if value.strip()
-        ]
-
-    config = merge_configs(config, cli_overrides)
-
-    config = validate_config(config)
-    output_dir = setup_output_dir(args.output_dir, args.name)
-    logger.info(f"Output directory: {output_dir}")
-
-    try:
-        result = run_training(config, asset_files, device=args.device)
-        logger.info("Training completed successfully")
-
-        model_path = os.path.join(output_dir, "model.pth")
-        torch.save({
-            'model_state_dict': result['model'].state_dict(),
-            'config': result['config'],
-            'asset_stats': result['asset_stats'],
-            'final_metrics': result['final_metrics']
-        }, model_path)
-        logger.info(f"Model saved: {model_path}")
-
-        history = result['history']
-        best_correlation = max(history['main_correlation']) if history['main_correlation'] else 0.0
-        best_fitness = max(history.get('combined_fitness', [])) if history.get('combined_fitness') else best_correlation
-        epochs_completed = len(history['train_loss'])
-
-        logger.info(f"\n{'='*60}")
-        logger.info(f"TRAINING COMPLETE")
-        logger.info(f"{'='*60}")
-        logger.info(f"Duration: {result['duration']:.1f}s ({epochs_completed} epochs)")
-        logger.info(f"Output: {output_dir}")
-        logger.info(f"")
-        logger.info(f"Final Metrics:")
-        logger.info(f"  Main Correlation: {result['final_metrics']['main_correlation']:.4f}")
-        logger.info(f"  Combined Fitness: {result['final_metrics']['combined_fitness']:.4f}")
-        logger.info(f"  Train Loss:       {result['final_metrics']['train_loss']:.4f}")
-        logger.info(f"  Val Loss:         {result['final_metrics']['val_loss']:.4f}")
-        logger.info(f"  Direction Acc:    {result['final_metrics'].get('directional_accuracy', 0.0):.4f}")
-        logger.info(f"  Long/Short Edge:  {result['final_metrics'].get('long_short_edge', 0.0):.4f}")
-        logger.info(f"  Net Strategy Ret: {result['final_metrics'].get('strategy_net_return', 0.0):.6f}")
-        logger.info(f"  Strategy Thresh:  {result['final_metrics'].get('strategy_threshold', 0.0):.6f}")
-        logger.info(f"  Trade Coverage:   {result['final_metrics'].get('trade_coverage', 0.0):.4f}")
-        logger.info(f"  KL Divergence:    {result['final_metrics']['kl_divergence']:.4e}")
-        logger.info(f"")
-        logger.info(f"Best Performance:")
-        logger.info(f"  Best Correlation: {best_correlation:.4f}")
-        logger.info(f"  Best Fitness:     {best_fitness:.4f}")
-        logger.info(f"{'='*60}")
-
-    except Exception as e:
-        logger.error(f"Training failed: {e}")
-        sys.exit(1)
-
-
-def cmd_optimize(args: argparse.Namespace) -> None:
-    logger = setup_logging()
-
-    try:
-        asset_files = parse_asset_files(args.assets)
-        logger.info(f"Starting CMA-ES optimization with assets: {asset_files}")
-    except (ValueError, FileNotFoundError) as e:
-        logger.error(f"Asset file error: {e}")
-        sys.exit(1)
-
-    from scripts.cma_optimize import run_cma_optimization
-
-    try:
-        if args.generations <= 0:
-            raise ValueError("--generations must be positive")
-        if args.population <= 0:
-            raise ValueError("--population must be positive")
-        if args.seed < 0:
-            raise ValueError("--seed must be non-negative")
-        result = run_cma_optimization(
-            asset_files=asset_files,
-            generations=args.generations,
-            population=args.population,
-            output_dir=args.output_dir,
-            target_mode=args.target_mode,
-            activation=args.activation,
-            seed=args.seed,
-            start_config=args.start_config,
-            evaluate_config=args.evaluate_config,
-            n_folds=args.n_folds,
-            n_seeds=args.n_seeds,
-            held_out_frac=args.held_out_frac,
-            n_workers=args.n_workers,
-            exchange=args.exchange,
-            symbol=args.symbol,
-            max_rows=args.max_rows,
-            candidate_epochs=args.candidate_epochs,
-            device=args.device,
-            profile=args.profile,
+def parse_asset_files(value: str) -> list[str]:
+    paths = [Path(item.strip()) for item in value.split(",") if item.strip()]
+    if not paths:
+        raise ValueError("at least one asset file is required")
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("asset files not found: " + ", ".join(missing))
+    wrong_format = [str(path) for path in paths if path.suffix.lower() != ".parquet"]
+    if wrong_format:
+        raise ValueError(
+            "production training accepts Parquet only: " + ", ".join(wrong_format)
         )
-
-        if args.evaluate_config:
-            logger.info("Config evaluation completed successfully")
-            logger.info(f"Fitness: {result['fitness']:.4f}")
-        elif result.get("performance"):
-            performance = result["performance"]
-            projected = performance["projected_default_search_seconds"]
-            logger.info(
-                "CMA throughput %.3f candidates/s; projected default search %s; "
-                "objective hash %s",
-                performance["candidates_per_second"],
-                f"{projected:.1f}s" if projected is not None else "unavailable",
-                performance["objective_trace_sha256"],
-            )
-        else:
-            logger.info("CMA-ES optimization completed successfully")
-            logger.info(f"Best fitness: {result['best_fitness']:.4f}")
-            logger.info(f"Total evaluations: {result['total_evaluations']}")
-        logger.info(f"Results saved to: {os.path.abspath(args.output_dir)}")
-
-    except Exception as e:
-        logger.error(f"Optimization failed: {e}")
-        sys.exit(1)
+    return [str(path) for path in paths]
 
 
-def cmd_analyze(args: argparse.Namespace) -> None:
-    cma_run = getattr(args, 'cma_run', None)
-    checkpoint = getattr(args, 'checkpoint', None)
-    data = getattr(args, 'data', None)
-
-    if cma_run:
-        print(f"CMA convergence dashboard: python scripts/viz_cma_convergence.py --cma-run {cma_run}")
-    if checkpoint:
-        print(f"Inference tracker: python scripts/viz_tracking.py --checkpoint {checkpoint}")
-    if data:
-        print(f"  --data {data}")
-    if not any([cma_run, checkpoint]):
-        print("Usage examples:")
-        print("  python scripts/viz_cma_convergence.py --cma-run results/cma_full_data/cma_opt_20260625_102734")
-        print("  python scripts/viz_tracking.py --checkpoint path/to/checkpoint.pth --data data/processed/btc_training.parquet")
+def _parse_thresholds(value: str | None) -> list[float] | None:
+    if value is None:
+        return None
+    thresholds = [float(item.strip()) for item in value.split(",") if item.strip()]
+    if not thresholds:
+        raise ValueError("--threshold-sweep must contain at least one value")
+    return thresholds
 
 
-def main():
+def _output_directory(root: str, name: str | None) -> Path:
+    prefix = name or "training"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output = Path(root) / f"{prefix}_{timestamp}"
+    output.mkdir(parents=True, exist_ok=False)
+    return output
+
+
+def _json_default(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().tolist()
+    raise TypeError(f"cannot serialize {type(value).__name__}")
+
+
+def _write_json(path: Path, value) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True, default=_json_default)
+        stream.write("\n")
+    os.replace(temporary, path)
+
+
+def _write_checkpoint(path: Path, result: dict) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    torch.save(
+        {
+            "model_state_dict": result["model"].state_dict(),
+            "config": result["config"],
+            "asset_stats": result["asset_stats"],
+            "final_metrics": result["final_metrics"],
+        },
+        temporary,
+    )
+    os.replace(temporary, path)
+
+
+def _training_overrides(args: argparse.Namespace) -> dict:
+    mapping = {
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "learning_rate": args.learning_rate,
+        "hidden_size": args.hidden_size,
+        "rho_init": args.rho_init,
+        "activation": args.activation,
+        "target_mode": args.target_mode,
+        "horizon": args.horizon,
+        "fee_bps": args.fee_bps,
+        "trade_threshold": args.trade_threshold,
+    }
+    overrides = {key: value for key, value in mapping.items() if value is not None}
+    thresholds = _parse_thresholds(args.threshold_sweep)
+    if thresholds is not None:
+        overrides["threshold_sweep"] = thresholds
+    if overrides.get("target_mode") == "delayed_reward":
+        overrides["allow_discounted_return_target"] = True
+    return overrides
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    logger = setup_logging()
+    assets = parse_asset_files(args.assets)
+    base = get_preset_config(args.preset) if args.preset else get_default_config()
+    config = validate_config(merge_configs(base, _training_overrides(args)))
+    output = _output_directory(args.output_dir, args.name)
+
+    logger.info("training %s on %d asset file(s)", MODEL_TYPE, len(assets))
+    result = run_training(config, assets, device=args.device)
+
+    _write_checkpoint(output / "checkpoint.pt", result)
+    _write_json(output / "config.json", result["config"])
+    _write_json(output / "history.json", result["history"])
+    _write_json(output / "final_metrics.json", result["final_metrics"])
+
+    metrics = result["final_metrics"]
+    logger.info("checkpoint: %s", output / "checkpoint.pt")
+    logger.info("validation NLL: %.6f", metrics["val_loss"])
+    logger.info("selection score: %.6f", metrics["selection_score"])
+    logger.info("fixed-policy net return: %.8f", metrics["strategy_net_return"])
+    logger.info("fixed-policy coverage: %.4f", metrics["trade_coverage"])
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    config = checkpoint.get("config", {})
+    schema = int(config.get("model_schema_version", 1))
+    model_type = config.get("model_type", "legacy_full_adf")
+    summary = {
+        "model_type": model_type,
+        "model_schema_version": schema,
+        "canonical": model_type == MODEL_TYPE and schema == MODEL_SCHEMA_VERSION,
+        "config": config,
+        "final_metrics": checkpoint.get("final_metrics", {}),
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True, default=_json_default))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="BNN Crypto Trading System",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  %(prog)s train --assets data/btc.csv --epochs 100 --likelihood gaussian
-  %(prog)s train --assets data/btc.csv,data/eth.csv --preset research --volatility-window 90
-  %(prog)s optimize --assets data/btc.csv --generations 50 --output results/optimized_runs
-        """,
+        description="Sampling-free Bayesian return forecasting"
     )
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers = parser.add_subparsers(dest="command", help="Commands")
-
-    train_parser = subparsers.add_parser("train", help="Run training")
-    train_parser.add_argument(
-        "--assets", required=True, help="Parquet files (comma-separated)"
+    train = subparsers.add_parser("train", help="train the canonical model")
+    train.add_argument("--assets", required=True, help="comma-separated Parquet files")
+    train.add_argument("--preset", choices=sorted(PRESETS))
+    train.add_argument("--epochs", type=int)
+    train.add_argument("--batch-size", type=int)
+    train.add_argument("--learning-rate", type=float)
+    train.add_argument("--hidden-size", type=int)
+    train.add_argument("--rho-init", type=float)
+    train.add_argument("--activation", choices=supported_activations())
+    train.add_argument(
+        "--target-mode", choices=("delayed_reward", "forward_return")
     )
-    train_parser.add_argument(
-        "--preset",
-        choices=sorted(PRESETS),
-        help="Configuration preset",
-    )
-    train_parser.add_argument("--epochs", type=int, help="Number of epochs")
-    train_parser.add_argument("--batch-size", type=int, help="Batch size")
-    train_parser.add_argument("--learning-rate", type=float, help="Learning rate")
-    train_parser.add_argument("--hidden-size", type=int, help="Hidden layer size")
-    train_parser.add_argument("--rho-init", type=float, help="Initial posterior rho")
-    train_parser.add_argument("--horizon", type=int, help="Prediction horizon in bars")
-    train_parser.add_argument(
-        "--likelihood",
-        choices=["gaussian"],
-        help="Two-head compatibility shape used by unified Student-t training",
-    )
-    train_parser.add_argument(
-        "--activation",
-        choices=["npn"],
-        help="Hidden activation function",
-    )
-    train_parser.add_argument(
-        "--target-mode",
-        choices=["delayed_reward", "forward_return"],
-        help="Training target construction",
-    )
-    train_parser.add_argument(
-        "--volatility-window",
-        type=int,
-        help="Window size for input volatility calculation",
-    )
-    train_parser.add_argument("--fee-bps", type=float, help="Round-trip fee in basis points")
-    train_parser.add_argument(
-        "--trade-threshold",
-        type=float,
-        help="Absolute raw-return prediction threshold for trading",
-    )
-    train_parser.add_argument(
+    train.add_argument("--horizon", type=int)
+    train.add_argument("--fee-bps", type=float)
+    train.add_argument("--trade-threshold", type=float)
+    train.add_argument(
         "--threshold-sweep",
-        help="Comma-separated absolute raw-return thresholds to select on validation net return",
+        help="comma-separated diagnostic thresholds; never selects checkpoints",
     )
-    train_parser.add_argument("--device", help="Device (mps/cpu/cuda)")
-    train_parser.add_argument(
-        "--output-dir", default="results", help="Output directory"
+    train.add_argument(
+        "--device", choices=("auto", "cpu", "cuda", "mps"), default="auto"
     )
-    train_parser.add_argument("--name", help="Experiment name")
-    train_parser.set_defaults(func=cmd_train)
+    train.add_argument("--output-dir", default="results")
+    train.add_argument("--name")
+    train.set_defaults(function=cmd_train)
 
-    opt_parser = subparsers.add_parser("optimize", help="CMA-ES optimization")
-    opt_parser.add_argument(
-        "--assets", required=True, help="Parquet files (comma-separated)"
-    )
-    opt_parser.add_argument(
-        "--generations", type=int, default=50, help="CMA-ES generations"
-    )
-    opt_parser.add_argument(
-        "--population", type=int, default=20, help="Population size"
-    )
-    opt_parser.add_argument(
-        "--output-dir", default="results/cma_optimization", help="Output directory"
-    )
-    opt_parser.add_argument(
-        "--target-mode",
-        choices=["delayed_reward", "forward_return"],
-        default="delayed_reward",
-        help="Training target construction",
-    )
-    opt_parser.add_argument(
-        "--activation",
-        choices=["npn"],
-        default="npn",
-        help="Hidden activation function",
-    )
-    opt_parser.add_argument("--seed", type=int, default=42, help="CMA/training seed")
-    opt_parser.add_argument(
-        "--start-config",
-        help="JSON config/checkpoint to use as CMA initial point",
-    )
-    opt_parser.add_argument(
-        "--evaluate-config",
-        help="JSON config/checkpoint to train/evaluate once without CMA",
-    )
-    opt_parser.add_argument("--n-folds", type=int, default=3)
-    opt_parser.add_argument("--n-seeds", type=int, default=1)
-    opt_parser.add_argument("--n-workers", type=int, default=1)
-    opt_parser.add_argument("--held-out-frac", type=float, default=0.10)
-    opt_parser.add_argument("--exchange", default=None)
-    opt_parser.add_argument("--symbol", default=None)
-    opt_parser.add_argument(
-        "--max-rows", type=optional_positive_int, default=150000,
-        help="Use the most recent N selected rows; all, none, or 0 uses all rows",
-    )
-    opt_parser.add_argument("--candidate-epochs", type=int, default=50)
-    opt_parser.add_argument(
-        "--device", choices=["auto", "cpu", "cuda", "mps"], default="auto"
-    )
-    opt_parser.add_argument("--profile", action="store_true")
-    opt_parser.set_defaults(func=cmd_optimize)
+    inspect = subparsers.add_parser("inspect", help="print checkpoint metadata")
+    inspect.add_argument("checkpoint")
+    inspect.set_defaults(function=cmd_inspect)
+    return parser
 
-    analyze_parser = subparsers.add_parser("analyze", help="Analyze results")
-    analyze_parser.add_argument("--cma-run", help="Path to CMA results directory")
-    analyze_parser.add_argument("--checkpoint", help="Path to BNN checkpoint .pth file")
-    analyze_parser.add_argument("--data", help="Path to BTC data file (.csv or .parquet)")
-    analyze_parser.set_defaults(func=cmd_analyze)
 
-    args = parser.parse_args()
-
-    if not args.command:
-        parser.print_help()
-        sys.exit(1)
-
-    args.func(args)
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return int(args.function(args))
+    except (FileNotFoundError, TypeError, ValueError) as error:
+        build_parser().error(str(error))
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
