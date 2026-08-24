@@ -48,6 +48,7 @@ checkpoints/
 *.npy
 *.bin
 *.onnx
+*.pdf
 *.log
 *.png
 *.jpg
@@ -79,5 +80,7 @@ training_*/
 Thumbs.db
 .preprocessing_cache/
 *.preprocessing_cache/
-docs/
+
+# Local notes / scratch
 HANDOFF.md
+docs/breakout_strategy_criteria_from_conversation.md
