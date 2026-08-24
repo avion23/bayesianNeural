@@ -111,6 +111,7 @@ def _training_overrides(args: argparse.Namespace) -> dict:
         "horizon": args.horizon,
         "fee_bps": args.fee_bps,
         "trade_threshold": args.trade_threshold,
+        "seed": args.seed,
     }
     overrides = {key: value for key, value in mapping.items() if value is not None}
     thresholds = _parse_thresholds(args.threshold_sweep)
@@ -126,10 +127,10 @@ def cmd_train(args: argparse.Namespace) -> int:
     assets = parse_asset_files(args.assets)
     base = get_preset_config(args.preset) if args.preset else get_default_config()
     config = validate_config(merge_configs(base, _training_overrides(args)))
-    output = _output_directory(args.output_dir, args.name)
 
     logger.info("training %s on %d asset file(s)", MODEL_TYPE, len(assets))
     result = run_training(config, assets, device=args.device)
+    output = _output_directory(args.output_dir, args.name)
 
     _write_checkpoint(output / "checkpoint.pt", result)
     _write_json(output / "config.json", result["config"])
@@ -182,6 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--horizon", type=int)
     train.add_argument("--fee-bps", type=float)
     train.add_argument("--trade-threshold", type=float)
+    train.add_argument("--seed", type=int)
     train.add_argument(
         "--threshold-sweep",
         help="comma-separated diagnostic thresholds; never selects checkpoints",

@@ -8,7 +8,6 @@ from ..bayesian_last_layer import (
     MODEL_TYPE,
     supported_activations,
 )
-from ..target_spec import return_horizon_factors, return_horizon_kwargs
 
 
 def get_default_config() -> dict:
@@ -16,33 +15,27 @@ def get_default_config() -> dict:
     return {
         "model_type": MODEL_TYPE,
         "model_schema_version": MODEL_SCHEMA_VERSION,
-        # Historical data/target defaults are retained. They are starting
-        # values, not evidence that this horizon is profitable.
-        "window_size": 61,
+        # Conservative engineering defaults only; they are not evidence of edge.
+        "window_size": 60,
         "batch_size": 256,
-        "learning_rate": 0.003,
+        "learning_rate": 0.001,
         "epochs": 100,
-        "gamma": 0.9998,
-        "horizon": 549,
+        "gamma": 1.0,
+        "horizon": 5,
         "hidden_size": 128,
         "patience": 20,
         "min_epochs": 5,
         "beta_warmup_epochs": 10,
         "beta_schedule": "cosine",
-        # The final objective is the ordinary variational objective. Values
-        # below one are generalized/tempered Bayes, not the stated model.
-        "max_beta": 1.0,
         "prior_std": 0.05,
         "rho_init": -3.0,
         "eval_interval": 1,
         "num_threads": 1,
         "data_loader_workers": 0,
-        "rho_grad_clip": 0.0,
         "grad_clip": 1.0,
-        "likelihood": "gaussian",
         "activation": "silu",
-        "target_mode": "delayed_reward",
-        "allow_discounted_return_target": True,
+        "target_mode": "forward_return",
+        "allow_discounted_return_target": False,
         "target_price_col": "close",
         "target_parameterization": "aggregate_normalized",
         "fee_bps": 0.0,
@@ -50,14 +43,9 @@ def get_default_config() -> dict:
         # Sweeps are diagnostics only. They never select checkpoints or replace
         # metrics at the fixed threshold.
         "threshold_sweep": [],
-        "selection_metric": "predictive_nll",
         "num_features": 6,
-        "volatility_window": 30,
+        "seed": 0,
         "student_t_df": 3.0,
-        "predict_mu": True,
-        # Changing the prior from posterior moments changes the model during
-        # optimization and is deliberately unsupported in the canonical path.
-        "eb_enabled": False,
     }
 
 
@@ -77,21 +65,11 @@ PRESETS = {
         "horizon": 10,
         "learning_rate": 0.0005,
     },
-    "cma_optimized": {
-        "epochs": 50,
-        "hidden_size": 210,
-        "batch_size": 200,
-        "learning_rate": 0.0092,
-        "gamma": 0.9998,
-        "horizon": 10,
-        "patience": 15,
-        "window_size": 61,
-    },
     "short_directional": {
         "epochs": 50,
         "hidden_size": 96,
         "batch_size": 512,
-        "learning_rate": 0.003,
+        "learning_rate": 0.001,
         "gamma": 1.0,
         "horizon": 5,
         "patience": 12,
@@ -99,16 +77,6 @@ PRESETS = {
         "target_mode": "forward_return",
         "fee_bps": 4.0,
         "threshold_sweep": [0.0, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005],
-    },
-    "breakthrough": {
-        "epochs": 100,
-        "hidden_size": 67,
-        "batch_size": 256,
-        "learning_rate": 0.0039,
-        "gamma": 0.9004,
-        "horizon": 10,
-        "patience": 20,
-        "window_size": 60,
     },
     "microstructure": {
         "window_size": 30,
@@ -132,6 +100,8 @@ _REMOVED_PRESETS = {
     "reversal_with_features",
     "reversal_enhanced",
     "volatility",
+    "cma_optimized",
+    "breakthrough",
 }
 
 
@@ -173,7 +143,6 @@ def validate_config(config: dict) -> dict:
         "gamma",
         "horizon",
         "hidden_size",
-        "likelihood",
     )
     missing = [key for key in required if key not in config]
     if missing:
@@ -194,10 +163,16 @@ def validate_config(config: dict) -> dict:
         "beta_warmup_epochs",
         "eval_interval",
         "num_threads",
-        "volatility_window",
         "num_features",
     ):
         _positive_int(config, key)
+
+    if config["hidden_size"] < 4:
+        raise ValueError("hidden_size must be at least 4")
+
+    config["seed"] = int(config.get("seed", 0))
+    if config["seed"] < 0:
+        raise ValueError("seed must be non-negative")
 
     config["data_loader_workers"] = int(config.get("data_loader_workers", 0))
     if config["data_loader_workers"] < 0:
@@ -220,15 +195,15 @@ def validate_config(config: dict) -> dict:
     if config["student_t_df"] <= 2.0001:
         raise ValueError("student_t_df must be greater than 2.0001")
 
-    for key in ("fee_bps", "trade_threshold", "grad_clip", "rho_grad_clip"):
+    for key in ("fee_bps", "trade_threshold", "grad_clip"):
         _non_negative_float(config, key)
 
-    config["max_beta"] = float(config.get("max_beta", 1.0))
-    if config["max_beta"] != 1.0:
+    if "max_beta" in config and float(config["max_beta"]) != 1.0:
         raise ValueError(
             "max_beta must be 1.0; smaller values are tempered Bayes, not the "
             "declared variational model"
         )
+    config.pop("max_beta", None)
 
     if str(config.get("model_type", MODEL_TYPE)) != MODEL_TYPE:
         raise ValueError(f"model_type must be {MODEL_TYPE!r}")
@@ -242,14 +217,7 @@ def validate_config(config: dict) -> dict:
         )
     config["activation"] = activation
 
-    if config["likelihood"] != "gaussian":
-        raise ValueError(
-            "unified Student-t training requires a positive scale head"
-        )
-    if config.get("predict_mu", True) is not True:
-        raise ValueError("unified Student-t directional BNN requires predict_mu=True")
-
-    target_mode = str(config.get("target_mode", "delayed_reward"))
+    target_mode = str(config.get("target_mode", "forward_return"))
     if target_mode not in {"delayed_reward", "forward_return"}:
         raise ValueError(
             "binary and volatility targets are not conditional return distributions"
@@ -278,9 +246,6 @@ def validate_config(config: dict) -> dict:
         )
     config["target_parameterization"] = parameterization
 
-    if config.get("selection_metric", "predictive_nll") != "predictive_nll":
-        raise ValueError("selection_metric must be 'predictive_nll'")
-
     beta_schedule = str(config.get("beta_schedule", "cosine"))
     if beta_schedule not in {"linear", "cosine", "exponential"}:
         raise ValueError(
@@ -301,7 +266,7 @@ def validate_config(config: dict) -> dict:
             "empirical-Bayes prior updates are disabled because they change the "
             "prior and objective during training"
         )
-    config["eb_enabled"] = False
+    config.pop("eb_enabled", None)
     return config
 
 

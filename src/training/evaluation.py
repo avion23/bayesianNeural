@@ -4,6 +4,10 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from ..target_distribution import (
+    denormalize_predictive_distribution,
+    denormalize_target,
+)
 from ..utils import compute_loss, compute_metrics, compute_threshold_sweep
 
 
@@ -16,19 +20,36 @@ def _validation_normalization(asset_stats):
     )
 
 
+def _batch_stat(values, offset, count, device, default, name):
+    if values is None:
+        return torch.tensor(default, device=device, dtype=torch.float32)
+    tensor = torch.as_tensor(values, dtype=torch.float32)
+    if tensor.numel() == 1:
+        return tensor.to(device)
+    if offset + count > tensor.numel():
+        raise ValueError(
+            f"{name} has {tensor.numel()} values for at least "
+            f"{offset + count} validation rows"
+        )
+    return tensor.reshape(-1)[offset : offset + count].to(device)
+
+
 def evaluate_model(model, loader, device, asset_stats=None, config=None):
     """Evaluate predictive scores and one fixed trading policy.
 
-    Threshold sweeps are returned as diagnostics. They never replace the fixed
-    policy and never participate in checkpoint selection.
+    The density score is evaluated in normalized target coordinates. Raw-return
+    metrics and sign probabilities are transformed with each row's train-fitted
+    target median and IQR before they are reported.
     """
     config = config or {}
     device = torch.device(device)
+    target_medians, target_iqrs = _validation_normalization(asset_stats)
     weighted_loss = 0.0
     sample_count = 0
     predictions = []
     targets = []
     probabilities_up = []
+    offset = 0
     was_training = model.training
     model.eval()
     try:
@@ -36,37 +57,67 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
             for x_price, target in loader:
                 x_price = x_price.to(device)
                 target = target.to(device)
+                batch_size = int(target.numel())
                 predictive = model.predict_with_pfp(
                     x_price, include_intervals=False
                 )
                 output = {
-                    "mean": predictive["mean"],
-                    "log_var": predictive["total_var"].clamp_min(1e-8).log(),
                     "location": predictive["location"],
                     "student_t_scale": predictive["student_t_scale"],
                     "student_t_df": predictive["student_t_df"],
                     "kl": target.new_zeros(()),
                 }
-                loss, _ = compute_loss(output, target, model.likelihood)
-                batch_size = int(target.numel())
+                loss, _ = compute_loss(output, target)
                 weighted_loss += float(loss) * batch_size
                 sample_count += batch_size
-                predictions.append(predictive["mean"].detach().cpu())
-                targets.append(target.detach().cpu())
-                probabilities_up.append(
-                    predictive["p_up"].reshape(-1).detach().cpu()
+
+                median = _batch_stat(
+                    target_medians,
+                    offset,
+                    batch_size,
+                    device,
+                    0.0,
+                    "target medians",
                 )
+                iqr = _batch_stat(
+                    target_iqrs,
+                    offset,
+                    batch_size,
+                    device,
+                    1.0,
+                    "target IQRs",
+                )
+                raw_predictive = denormalize_predictive_distribution(
+                    predictive, median, iqr
+                )
+                raw_target = denormalize_target(target, median, iqr)
+                predictions.append(raw_predictive["mean"].reshape(-1).cpu())
+                targets.append(raw_target.reshape(-1).cpu())
+                probabilities_up.append(
+                    raw_predictive["p_up"].reshape(-1).cpu()
+                )
+                offset += batch_size
     finally:
         model.train(was_training)
 
     if sample_count == 0:
         raise ValueError("validation loader is empty")
+    for values, name in (
+        (target_medians, "target medians"),
+        (target_iqrs, "target IQRs"),
+    ):
+        if values is not None and torch.as_tensor(values).numel() not in {
+            1,
+            sample_count,
+        }:
+            raise ValueError(
+                f"{name} must be scalar or contain exactly {sample_count} rows"
+            )
 
     predictions = torch.cat(predictions)
     targets = torch.cat(targets)
     probabilities_up = torch.cat(probabilities_up)
-    target_medians, target_iqrs = _validation_normalization(asset_stats)
-    binary_target = (targets > 0).float()
+    binary_target = (targets > 0.0).float()
     directional_log_loss = float(
         torch.nn.functional.binary_cross_entropy(
             probabilities_up.clamp(1e-7, 1.0 - 1e-7), binary_target
@@ -76,8 +127,6 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
     metrics = compute_metrics(
         predictions,
         targets,
-        target_medians=target_medians,
-        target_iqrs=target_iqrs,
         fee_bps=config.get("fee_bps", 0.0),
         trade_threshold=config.get("trade_threshold", 0.0),
     )
@@ -92,8 +141,6 @@ def evaluate_model(model, loader, device, asset_stats=None, config=None):
             predictions,
             targets,
             diagnostic_sweep,
-            target_medians=target_medians,
-            target_iqrs=target_iqrs,
             fee_bps=config.get("fee_bps", 0.0),
         )
         threshold_rows = sweep["thresholds"]
@@ -138,10 +185,6 @@ def score_metrics(metrics, target_mode="forward_return"):
         if net_return > 0.0:
             return net_return * coverage_penalty * direction_quality
         return net_return
-    if target_mode in ("direction", "reversal"):
-        hit_rate = metrics.get("hit_rate", 0.5)
-        coverage = metrics.get("trade_coverage", 0.0)
-        return (hit_rate - 0.5) * min(1.0, coverage / 0.05)
     correlation = metrics.get("main_correlation", 0.0)
     coverage = metrics.get("trade_coverage", 0.0)
     return correlation * min(1.0, coverage / 0.05)
@@ -190,7 +233,7 @@ def _finite_predictive_rows(arrays, uncertainty_key):
 
 @torch.no_grad()
 def calibrate_uncertainty(model, val_loader, device):
-    """Fit one post-hoc scale with CRPS without changing posterior parameters."""
+    """Fit one post-hoc scale with normalized-target CRPS."""
     from scipy.optimize import minimize_scalar
 
     from ..probabilistic import student_t_crps_numpy
@@ -233,38 +276,43 @@ def calibrate_uncertainty(model, val_loader, device):
 
 
 def compute_coverage_metrics(model, val_loader, device):
+    """Calibrate once, then report coverage of actual Student-t intervals."""
+    from scipy.stats import t
+
     if not hasattr(model, "predict_with_pfp"):
         return {}
     scale, crps = calibrate_uncertainty(model, val_loader, device)
     arrays = _collect_predictive_arrays(model, val_loader, torch.device(device))
+    empty = {
+        "coverage_80": 0.0,
+        "coverage_95": 0.0,
+        "normalized_crps": crps,
+        "calibration_scale": scale,
+    }
     if arrays is None:
-        return {
-            "coverage_1sigma": 0.0,
-            "coverage_2sigma": 0.0,
-            "crps": crps,
-            "calibration_scale": scale,
-        }
-    values = _finite_predictive_rows(arrays, "std")
-    if values is None:
-        return {
-            "coverage_1sigma": 0.0,
-            "coverage_2sigma": 0.0,
-            "crps": crps,
-            "calibration_scale": scale,
-        }
-    mean, std, target = values
+        return empty
+    scale_values = _finite_predictive_rows(arrays, "scale")
+    std_values = _finite_predictive_rows(arrays, "std")
+    if scale_values is None or std_values is None:
+        return empty
+
+    mean, predictive_scale, target = scale_values
+    _, predictive_std, _ = std_values
     error = np.abs(target - mean)
     correlation = 0.0
-    if np.std(std) > 1e-10 and np.std(error) > 1e-10:
-        correlation = float(np.nan_to_num(np.corrcoef(std, error)[0, 1]))
+    if np.std(predictive_std) > 1e-10 and np.std(error) > 1e-10:
+        correlation = float(
+            np.nan_to_num(np.corrcoef(predictive_std, error)[0, 1])
+        )
+
+    quantile_80 = float(t.ppf(0.90, df=arrays["df"]))
+    quantile_95 = float(t.ppf(0.975, df=arrays["df"]))
+    half_width_80 = predictive_scale * quantile_80
+    half_width_95 = predictive_scale * quantile_95
     return {
-        "coverage_1sigma": float(
-            ((target >= mean - std) & (target <= mean + std)).mean()
-        ),
-        "coverage_2sigma": float(
-            ((target >= mean - 2.0 * std) & (target <= mean + 2.0 * std)).mean()
-        ),
-        "crps": crps,
+        "coverage_80": float((error <= half_width_80).mean()),
+        "coverage_95": float((error <= half_width_95).mean()),
+        "normalized_crps": crps,
         "calibration_scale": scale,
         "uncertainty_error_correlation": correlation,
     }

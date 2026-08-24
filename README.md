@@ -1,10 +1,10 @@
 # bayesianNeural
 
-A sampling-free Bayesian return-forecasting pipeline for time-ordered market data.
+A deterministic, sampling-free Bayesian return-forecasting pipeline for time-ordered market data.
 
-The supported pipeline predicts a **conditional distribution of a future return target**, not a point estimate and not a guaranteed trading edge. It uses a deterministic feature extractor, one Gaussian Bayesian last layer for return location, a deterministic conditional-scale head, and a Student-t observation model. Training and inference do not draw network-weight samples.
+The supported path estimates a **conditional distribution of a future continuous return**. It does not treat a point forecast, direction hit rate, or validation PnL as a posterior. The model uses a deterministic feature extractor, a dense full-covariance Gaussian Bayesian last layer for return location, a deterministic Student-t scale head, and one analytical forward pass. The production path contains no Monte Carlo integration.
 
-## What the software does
+## Architecture
 
 ```text
 Parquet OHLCV
@@ -17,53 +17,53 @@ canonicalize -> causal features -> purged chronological split
 fixed-length windows
     |
     v
-Deterministic MLP feature extractor
+Deterministic MLP -> fixed-L2 feature vector
     |                         |
     |                         +-> conditional Student-t scale
     v
-Gaussian Bayesian location head
+Full-covariance Gaussian Bayesian location head
     |
     v
-analytical location moments + Student-t predictive approximation
+exact location moments + deterministic Student-t bound
     |
     +-> predictive NLL / CRPS / calibration diagnostics
     +-> fixed-threshold, fee-aware strategy diagnostics
 ```
 
-The implementation separates four concerns:
+The supported modules have narrow responsibilities:
 
-- `src/preprocessing.py`, `src/market_data.py`, `src/data_preparation.py`: causal data and target construction.
-- `src/bayesian_last_layer.py`, `src/probabilistic.py`: probabilistic model and closed-form objective.
-- `src/training/`: validated configuration, optimization, and evaluation.
-- `src/inference.py`: strict schema-3 checkpoint loading and one-pass inference.
+- `src/market_data.py`, `src/preprocessing.py`, `src/data_preparation.py`: causal data, targets, purged splits, and train-fitted normalization.
+- `src/bayesian_last_layer.py`: deterministic feature map plus dense Gaussian Bayesian linear head.
+- `src/probabilistic.py`: Student-t NLL, the closed-form variational bound, and CRPS.
+- `src/target_distribution.py`: the only normalized-target-to-raw-return transform used by evaluation and inference.
+- `src/training/`: validated configuration, optimization, proper-score checkpoint selection, and calibration.
+- `src/inference.py`: strict schema-4 loading and raw-return inference.
 
-The mathematical and architectural decisions are documented in [`docs/bayesian_pipeline.md`](docs/bayesian_pipeline.md).
+The mathematical audit and design rationale are in [`docs/bayesian_pipeline.md`](docs/bayesian_pipeline.md).
 
-## Why a Bayesian last layer
+## Why this model
 
-Exact posterior inference for a generic nonlinear neural network is not available in closed form. Repeatedly approximating every hidden layer as an independent Gaussian compounds covariance and non-Gaussianity errors. The supported model instead makes the final location layer Bayesian and keeps the feature extractor deterministic:
+Exact Bayesian inference for a generic nonlinear neural network is not closed form. Repeated diagonal Gaussian projection through every hidden layer discards dependence and compounds approximation error. Under the no-Monte-Carlo constraint, the smallest honest model is a deterministic feature extractor with a Bayesian last layer:
 
-- posterior location mean and variance are analytical;
+- `q(w) = N(mu, L L^T)` has a dense covariance, including correlations between final-layer weights;
+- location mean and variance are exact conditional on the learned feature vector;
 - Gaussian posterior KL is analytical;
-- the Student-t expected-NLL term uses a deterministic Jensen bound;
+- the Student-t expected-NLL term uses a deterministic Jensen upper bound;
 - inference is one forward pass;
-- epistemic and aleatoric variance remain separate;
-- every Bayesian parameter receives a data gradient as well as a KL gradient.
+- epistemic and aleatoric uncertainty remain separate;
+- every posterior parameter receives both data and KL gradients.
 
-The old full diagonal-ADF model remains in `src/models.py` only for historical research code. The CLI exposes only canonical training and checkpoint inspection; it does not expose the legacy CMA/full-ADF experiment path. The training loop, package-level `BNN`, and schema-3 checkpoints use `BayesianReturnModel`.
+The old full diagonal assumed-density model remains only as historical research code. The supported CLI, training loop, package-level `BNN`, and schema-4 checkpoints use `BayesianReturnModel`. Legacy and schema-3 checkpoints are rejected rather than interpreted under different mathematics.
 
-## Data contract
+## Data and target contract
 
-Production input is Parquet OHLCV. Rows are canonicalized and checked for duplicate timestamps, mixed market streams, and gaps. Splits are chronological and purge the complete lookback plus target horizon. Normalization and return-clipping statistics are fitted on training data only.
+Production input is Parquet OHLCV. Rows are canonicalized and checked for duplicate timestamps, mixed market streams, and gaps. Splits are chronological and purge the complete lookback plus target horizon. Feature, clipping, and target-normalization statistics are fitted on training data only.
 
-Two continuous targets are supported:
+The default target is `forward_return`: the aggregate future log return over `horizon` bars. `delayed_reward`, a discounted path-dependent sum of future log returns, remains available only through explicit opt-in. Binary direction/reversal labels and volatility magnitudes are rejected by the unified return-distribution model.
 
-- `forward_return`: the future aggregate log return over `horizon` bars;
-- `delayed_reward`: a discounted sum of future log returns. This is path-dependent and is not the same event as “terminal price is higher.” It requires explicit opt-in in configuration.
+The network is trained in normalized target coordinates. `src/target_distribution.py` transforms location, scale, variance, intervals, and `P(return > 0)` back into raw log-return units. This avoids using zero in normalized space as though it were zero economic return.
 
-Binary direction/reversal labels and volatility magnitudes are rejected by the unified return-distribution model rather than being forced through the same output contract.
-
-## Training objective
+## Objective and model selection
 
 For latent location `f ~ N(m, v)` and conditional Student-t observation scale `s`, training minimizes
 
@@ -71,28 +71,37 @@ For latent location `f ~ N(m, v)` and conditional Student-t observation scale `s
 J = U_student_t(y; m, v, s, nu) + KL[q(w) || p(w)] / N
 ```
 
-where `U_student_t` is a closed-form upper bound on expected Student-t negative log likelihood. The final KL weight is exactly one. A warm-up may change optimization transients, but the declared model does not use a permanently tempered KL coefficient.
+`U_student_t` is a closed-form upper bound on expected Student-t negative log likelihood. The final KL coefficient is one; permanently underweighted KL is rejected as tempered rather than ordinary Bayes.
 
-Checkpoint selection minimizes validation predictive NLL. Trading PnL, threshold sweeps, correlation, direction accuracy, Brier score, and CRPS are diagnostics; they do not choose the inner-loop checkpoint.
+Checkpoint selection minimizes validation predictive NLL. The scheduler and early stopping use the same score. Correlation, direction accuracy, Brier score, CRPS, threshold sweeps, turnover, and fee-adjusted PnL are diagnostics. A threshold sweep cannot rewrite the fixed policy or select an inner-loop checkpoint.
 
-## Usage
+After checkpoint selection, one scalar uncertainty multiplier is fitted on validation CRPS. Final claims still require untouched later data or prospective operation.
+
+## Installation and use
 
 ```bash
+python -m pip install -e '.[test]'
+pytest -q
+
 python cli.py train --assets data/BTC_USDT_1m.parquet --device auto
-python cli.py train --preset short_directional --assets data/BTC_USDT_1m.parquet
+python cli.py train --preset short_directional --assets data/BTC_USDT_1m.parquet --seed 7
 python cli.py inspect results/training_YYYYMMDD_HHMMSS/checkpoint.pt
 ```
 
-A training command writes `checkpoint.pt`, configuration, history, and final metrics under `results/`. Legacy full-ADF checkpoints are rejected explicitly; retraining is required because their state and probabilistic semantics differ.
+Training writes a schema-4 checkpoint, configuration, history, and final metrics below `results/`. The optimizer itself returns in-memory artifacts; filesystem persistence belongs to the CLI.
 
 ## Tests
 
-```bash
-pytest -q
-```
+The focused probabilistic suite checks:
 
-The focused probabilistic tests cover the Student-t variational bound, analytical last-layer moments, posterior gradients, deterministic inference, configuration invariants, fixed-threshold evaluation, and an end-to-end synthetic training run.
+- the Student-t bound against deterministic Gauss-Hermite quadrature;
+- dense-covariance location moments and analytical KL gradients;
+- deterministic repeated training and inference;
+- normalized-to-raw distribution transforms and sign probabilities;
+- configuration and checkpoint-schema invariants;
+- fixed-threshold evaluation and diagnostic-only sweeps;
+- an end-to-end synthetic training run without optimizer filesystem side effects.
 
-## Current limits
+## Limits
 
-A Bayesian last layer does not represent feature-extractor uncertainty, and the Gaussian-plus-Student-t predictive convolution is moment-matched for reporting probabilities and intervals. These approximations must be judged prospectively with rolling or walk-forward held-out data. No result in this repository establishes profitability.
+The feature extractor is still a point estimate, so last-layer uncertainty generally understates uncertainty caused by representation drift. The dense Gaussian posterior is unimodal. The reported predictive Student-t is a moment match to the Gaussian-location/Student-t convolution, not the exact convolution. Static Bayesian uncertainty also does not solve financial non-stationarity. These are model limits and must be measured with rolling or walk-forward held-out periods; nothing in this repository establishes profitability.

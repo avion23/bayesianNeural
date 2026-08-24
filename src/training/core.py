@@ -11,7 +11,6 @@ from ..model_builder import build_model
 from ..utils import beta_schedule, compute_loss
 from .config import validate_config
 from .evaluation import (
-    calibrate_uncertainty,
     compute_coverage_metrics,
     evaluate_model,
     predictive_selection_score,
@@ -44,24 +43,6 @@ def _validate_and_clip_gradients(model, config: dict | None) -> None:
     else:
         _assert_finite_gradients(model)
 
-    rho_clip = 0.0 if config is None else float(config.get("rho_grad_clip", 0.0))
-    if rho_clip <= 0.0:
-        return
-    parameters = [
-        parameter
-        for name, parameter in model.named_parameters()
-        if "rho" in name and parameter.grad is not None
-    ]
-    if not parameters:
-        return
-    try:
-        torch.nn.utils.clip_grad_norm_(
-            parameters, rho_clip, error_if_nonfinite=True
-        )
-    except RuntimeError as error:
-        _assert_finite_gradients(model)
-        raise FloatingPointError("Non-finite gradients in rho parameters") from error
-
 
 def _batch_train_step(
     model,
@@ -81,16 +62,14 @@ def _batch_train_step(
         enabled=scaler is not None,
     ):
         output = model.forward_pfp_train(x_price)
-        data_loss, kl_divergence = compute_loss(
-            output, target, likelihood=model.likelihood
-        )
+        data_loss, kl_divergence = compute_loss(output, target)
         total_loss = data_loss + beta * kl_divergence / dataset_size
 
     if not torch.isfinite(total_loss):
         raise FloatingPointError(
             "Non-finite training loss: "
             f"total={float(total_loss.detach())}, "
-            f"likelihood={float(data_loss.detach())}, "
+            f"data_loss={float(data_loss.detach())}, "
             f"kl={float(kl_divergence.detach())}, beta={beta}, "
             f"dataset_size={dataset_size}"
         )
@@ -135,22 +114,22 @@ def _infer_input_shape(config, train_dataset) -> None:
 
 def _optimizer(model, learning_rate):
     posterior_mean = []
-    posterior_rho = []
+    posterior_scale = []
     point_parameters = []
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if "rho" in name:
-            posterior_rho.append(parameter)
-        elif "location_head" in name and "mu" in name:
+        if name == "location_head.mean":
             posterior_mean.append(parameter)
+        elif name == "location_head.raw_scale_tril":
+            posterior_scale.append(parameter)
         else:
             point_parameters.append(parameter)
     groups = []
     if posterior_mean:
         groups.append({"params": posterior_mean, "weight_decay": 0.0})
-    if posterior_rho:
-        groups.append({"params": posterior_rho, "weight_decay": 0.0})
+    if posterior_scale:
+        groups.append({"params": posterior_scale, "weight_decay": 0.0})
     if point_parameters:
         groups.append({"params": point_parameters, "weight_decay": 1e-5})
     return torch.optim.AdamW(groups, lr=learning_rate)
@@ -174,8 +153,11 @@ def _data_loaders(train_dataset, validation_dataset, config, device):
         "pin_memory": device.type == "cuda",
         "persistent_workers": workers > 0,
     }
+    generator = torch.Generator().manual_seed(config["seed"])
     return (
-        DataLoader(train_dataset, shuffle=True, **common),
+        DataLoader(
+            train_dataset, shuffle=True, generator=generator, **common
+        ),
         DataLoader(validation_dataset, shuffle=False, **common),
     )
 
@@ -202,7 +184,9 @@ def run_training(config, asset_files=None, device=None, preloaded_data=None):
         train_dataset, validation_dataset, config, device
     )
 
-    model = build_model(config).to(device)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(config["seed"])
+        model = build_model(config).to(device)
     optimizer = _optimizer(model, config["learning_rate"])
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.8, patience=10
@@ -238,14 +222,8 @@ def run_training(config, asset_files=None, device=None, preloaded_data=None):
             model.train()
             beta = beta_schedule(
                 epoch + 1,
-                config["epochs"],
-                len(train_dataset),
-                by="epoch",
-                schedule_type=config["beta_schedule"],
-                warmup_ratio=min(
-                    1.0, config["beta_warmup_epochs"] / config["epochs"]
-                ),
-                max_beta=1.0,
+                config["beta_warmup_epochs"],
+                config["beta_schedule"],
             )
             weighted_train_loss = 0.0
             trained_samples = 0
@@ -326,6 +304,7 @@ def run_training(config, asset_files=None, device=None, preloaded_data=None):
     validation = best_metrics or last_metrics or {}
     with torch.no_grad():
         final_kl = float(model.kl_divergence().detach())
+    calibration = compute_coverage_metrics(model, validation_loader, device)
     final_metrics = {
         "train_loss": (
             best_train_loss
@@ -336,6 +315,7 @@ def run_training(config, asset_files=None, device=None, preloaded_data=None):
         "combined_fitness": score_metrics(validation, config["target_mode"]),
         "kl_divergence": final_kl,
         **validation,
+        **calibration,
     }
     return {
         "model": model,

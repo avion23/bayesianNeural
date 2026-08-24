@@ -2,101 +2,50 @@
 from __future__ import annotations
 
 import logging
-import warnings
-
 import numpy as np
 import torch
 
 from ..probabilistic import student_t_nll, student_t_variational_nll_bound
 
 
-def compute_loss(outputs, targets, likelihood="gaussian"):
-    """Return data loss and analytical KL.
-
-    Bayesian-last-layer training exposes a conditional Student-t scale and the
-    Gaussian location variance. That path uses the closed-form variational
-    bound. Evaluation dictionaries expose only the moment-matched predictive
-    scale and therefore use the proper predictive log score.
-    """
+def compute_loss(outputs, targets):
+    """Return the canonical Student-t data loss and analytical KL."""
     targets = targets.reshape(-1)
     if "conditional_student_t_scale" in outputs:
-        main_loss = student_t_variational_nll_bound(
+        epistemic_var = outputs.get(
+            "uncalibrated_epistemic_var", outputs["epistemic_var"]
+        )
+        data_loss = student_t_variational_nll_bound(
             outputs["location"].reshape(-1),
             outputs["conditional_student_t_scale"].reshape(-1),
             outputs["student_t_df"],
             targets,
-            outputs["epistemic_var"].reshape(-1),
+            epistemic_var.reshape(-1),
         )
     elif "student_t_scale" in outputs:
-        main_loss = student_t_nll(
+        data_loss = student_t_nll(
             outputs["location"].reshape(-1),
             outputs["student_t_scale"].reshape(-1),
             outputs["student_t_df"],
             targets,
         )
-    elif likelihood == "gaussian":
-        mean = outputs["mean"].reshape(-1)
-        log_var = outputs["log_var"].reshape(-1)
-        variance = torch.exp(log_var)
-        main_loss = (
-            0.5
-            * (
-                log_var
-                + (targets - mean).square() / variance
-                + np.log(2.0 * np.pi)
-            )
-        ).mean()
-    elif likelihood == "mse":
-        main_loss = torch.nn.functional.mse_loss(
-            outputs["mean"].reshape(-1), targets
-        )
     else:
-        raise ValueError(f"unsupported likelihood: {likelihood}")
-    return main_loss, outputs["kl"]
+        raise ValueError("outputs do not describe a Student-t distribution")
+    return data_loss, outputs["kl"]
 
 
-def beta_schedule(
-    step_or_epoch,
-    total_steps_or_epochs,
-    dataset_size,
-    by="step",
-    schedule_type="linear",
-    warmup_ratio=0.5,
-    min_beta=0.0,
-    max_beta=1.0,
-    smooth=False,
-):
-    del dataset_size, by
-    warmup_threshold = max(1, int(total_steps_or_epochs * warmup_ratio))
-    progress = min(1.0, max(0.0, step_or_epoch / warmup_threshold))
-    if smooth and schedule_type == "sigmoid":
-        import math
-
-        factor = 1.0 / (1.0 + math.exp(-10.0 * (progress - 0.5)))
-    elif schedule_type == "cosine":
-        factor = 0.5 * (1.0 - np.cos(np.pi * progress))
-    elif schedule_type == "cyclical":
-        cycle_progress = (progress * 4.0) % 1.0
-        factor = 0.5 * (1.0 - np.cos(np.pi * cycle_progress))
-    elif schedule_type == "exponential":
-        factor = progress**2
-    else:
-        factor = progress
-    return min_beta + (max_beta - min_beta) * factor
-
-
-def sample_predictions(model, x_price, n_samples=None, return_samples=False):
-    """Deprecated name for one deterministic analytical prediction."""
-    if n_samples is not None or return_samples:
-        warnings.warn(
-            "sampling arguments are deprecated; inference uses exactly one "
-            "deterministic pass",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-    if hasattr(model, "predict_with_pfp"):
-        return model.predict_with_pfp(x_price)
-    raise ValueError("model must implement predict_with_pfp")
+def beta_schedule(epoch: int, warmup_epochs: int, schedule_type: str) -> float:
+    """Return a monotone KL warm-up that reaches one."""
+    if epoch <= 0 or warmup_epochs <= 0:
+        raise ValueError("epoch and warmup_epochs must be positive")
+    progress = min(1.0, epoch / warmup_epochs)
+    if schedule_type == "linear":
+        return progress
+    if schedule_type == "cosine":
+        return float(0.5 * (1.0 - np.cos(np.pi * progress)))
+    if schedule_type == "exponential":
+        return progress**2
+    raise ValueError(f"unsupported beta schedule: {schedule_type}")
 
 
 def _as_flat_tensor(values, device=None):
@@ -118,7 +67,11 @@ def _denormalize_targets(
         predictions = torch.from_numpy(predictions)
     if isinstance(targets, np.ndarray):
         targets = torch.from_numpy(targets)
-    device = predictions.device if hasattr(predictions, "device") else torch.device("cpu")
+    device = (
+        predictions.device
+        if hasattr(predictions, "device")
+        else torch.device("cpu")
+    )
     predictions = _as_flat_tensor(predictions, device)
     targets = _as_flat_tensor(targets, device)
     raw_predictions = predictions
@@ -223,7 +176,11 @@ def compute_threshold_sweep(
             }
         )
     best = max(rows, key=lambda row: row["net_return"])
-    return {"thresholds": rows, "best_threshold": best["threshold"], "best_metrics": best}
+    return {
+        "thresholds": rows,
+        "best_threshold": best["threshold"],
+        "best_metrics": best,
+    }
 
 
 def compute_metrics(

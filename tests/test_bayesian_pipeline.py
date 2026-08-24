@@ -3,9 +3,20 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.bayesian_last_layer import MODEL_SCHEMA_VERSION, MODEL_TYPE
+from src.inference import _validate_checkpoint_schema
 from src.model_builder import build_model
-from src.training.config import PRESETS, get_default_config, get_preset_config, validate_config
-from src.training.core import evaluate_model, predictive_selection_score, run_training
+from src.training.config import (
+    PRESETS,
+    get_default_config,
+    get_preset_config,
+    validate_config,
+)
+from src.training.core import (
+    evaluate_model,
+    predictive_selection_score,
+    run_training,
+)
+from src.utils import beta_schedule
 from cli import build_parser, parse_asset_files
 
 
@@ -64,6 +75,25 @@ def test_variational_model_rejects_tempered_kl_and_moving_prior():
         validate_config(config)
 
 
+def test_beta_warmup_is_monotone_and_reaches_one():
+    for schedule in ("linear", "cosine", "exponential"):
+        values = [beta_schedule(epoch, 4, schedule) for epoch in range(1, 7)]
+        assert values == sorted(values)
+        assert values[3:] == [1.0, 1.0, 1.0]
+
+
+def test_schema_and_feature_width_fail_closed():
+    with pytest.raises(ValueError, match="model_schema_version=4"):
+        _validate_checkpoint_schema(
+            {"model_type": MODEL_TYPE, "model_schema_version": 3}
+        )
+
+    config = get_default_config()
+    config["hidden_size"] = 2
+    with pytest.raises(ValueError, match="at least 4"):
+        validate_config(config)
+
+
 def test_supported_cli_has_no_legacy_optimizer(tmp_path):
     asset = tmp_path / "asset.parquet"
     asset.write_bytes(b"parquet-placeholder")
@@ -80,7 +110,7 @@ def test_model_builder_has_one_bayesian_head():
     model = build_model(_small_config())
     assert model.model_type == MODEL_TYPE
     assert not hasattr(model, "bnn_layers")
-    assert model.location_head.weight_mu.shape == (1, 8 // 2)
+    assert model.location_head.mean.shape == (8 // 2 + 1,)
 
 
 def test_threshold_sweep_is_diagnostic_not_a_selected_policy():
@@ -115,10 +145,22 @@ def test_small_training_run_is_end_to_end_and_side_effect_free(tmp_path, monkeyp
         device="cpu",
         preloaded_data=(train, validation, {}),
     )
+    repeated = run_training(
+        config,
+        device="cpu",
+        preloaded_data=(train, validation, {}),
+    )
 
+    for key, value in result["model"].state_dict().items():
+        torch.testing.assert_close(
+            value, repeated["model"].state_dict()[key], rtol=0, atol=0
+        )
     assert result["config"]["num_features"] == 2
     assert result["config"]["model_schema_version"] == MODEL_SCHEMA_VERSION
     assert result["final_metrics"]["n_samples"] == 11
-    assert result["final_metrics"]["selection_score"] == -result["final_metrics"]["val_loss"]
+    assert (
+        result["final_metrics"]["selection_score"]
+        == -result["final_metrics"]["val_loss"]
+    )
     assert "selection_score" in result["history"]
     assert list(tmp_path.iterdir()) == []

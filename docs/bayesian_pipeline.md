@@ -8,15 +8,15 @@ For a causal market window `x_t`, training history `D_t`, and future continuous 
 p(y_t | x_t, D_t)
 ```
 
-and expose enough of that distribution to make a later decision under transaction costs. The Bayesian posterior predictive is
+and expose that distribution to a later decision rule that accounts for fees, turnover, and risk. The Bayesian posterior predictive is
 
 ```text
 p(y* | x*, D) = integral p(y* | x*, w) p(w | D) dw.
 ```
 
-The hard part is the integral. It is closed form for a few conjugate linear models. It is not closed form for a generic nonlinear neural network. Any practical nonlinear Bayesian neural network therefore chooses an approximation: posterior family, moment projection, local linearization, deterministic bound, numerical quadrature, or random sampling.
+The integral is closed form for a small class of conjugate linear models. It is not closed form for a generic nonlinear neural network. A practical Bayesian neural network must therefore declare an approximation: a posterior family, a local linearization, moment projection, deterministic bound, numerical quadrature, or random sampling.
 
-This project has an additional hard constraint: random-sampling inference is forbidden. The design must therefore make the approximation visible and deterministic rather than hiding stochastic integration behind an API.
+This project has a hard constraint: Monte Carlo is not allowed. The approximation must therefore be deterministic, differentiable, explicit in the model contract, and testable without pretending that a generic deep posterior has become exact.
 
 ## 2. High-level components
 
@@ -57,13 +57,13 @@ This project has an additional hard constraint: random-sampling inference is for
 +-----------------------+
 ```
 
-The module borders are deliberately data-oriented:
+The module borders are intentionally small:
 
-- preprocessing produces tensors and fitted statistics;
-- the model maps a tensor batch to a distribution dictionary;
-- the objective consumes only that dictionary and targets;
-- evaluation consumes predictions and a fixed decision policy;
-- persistence belongs to the CLI/caller, not the optimizer loop.
+- preprocessing produces tensors and immutable fitted statistics;
+- the model maps one tensor batch to a distribution dictionary;
+- the objective consumes only that distribution and targets;
+- evaluation transforms distributions into raw target units before event probabilities and economic metrics;
+- persistence belongs to the CLI, not the optimizer loop.
 
 ## 3. Canonical model
 
@@ -78,30 +78,43 @@ window [B,T,F]
       +-----+--------------------+
       |                          |
       v                          v
-+-------------+           +--------------+
-| q(w)=N(mu,s)|           | scale head   |
-| location BLL|           | deterministic|
-+------+------+           +------+-------+
-       |                         |
-       v                         v
-m = h mu + b             aleatoric variance
-v = h^2 sigma^2 + ...
-       |                         |
-       +------------+------------+
-                    v
-          Student-t observation model
-                    |
-          one-pass predictive report
++------------------+      +--------------+
+| q(w)=N(mu,L L^T) |      | scale head   |
+| Bayesian location|      | deterministic|
++---------+---------+      +------+-------+
+          |                       |
+          v                       v
+m = z^T mu                 aleatoric scale
+v = ||z^T L||^2
+          |                       |
+          +-----------+-----------+
+                      v
+            Student-t observation model
+                      |
+            one-pass predictive report
 ```
 
-Only the location head is Bayesian. Conditional on the learned feature vector `h`, its moments are exact for the factorized Gaussian posterior:
+`z` is the learned feature vector with an appended constant for the bias. The feature vector is normalized to a fixed L2 norm before the Bayesian head. Without a scale constraint, a point-estimated backbone can inflate `h` while shrinking `w`, reducing the apparent KL without changing the function.
+
+Only the location head is Bayesian. Conditional on `z`, the dense Gaussian posterior gives exact moments:
 
 ```text
-E[f]   = h^T mu_w + mu_b
-Var[f] = (h^2)^T sigma_w^2 + sigma_b^2.
+E[f]   = z^T mu
+Var[f] = z^T (L L^T) z = ||z^T L||^2.
 ```
 
-The KL from the factorized Gaussian posterior to the fixed zero-mean Gaussian prior is also analytical.
+For an isotropic Gaussian prior `p(w) = N(0, sigma_p^2 I)`, the KL is analytical:
+
+```text
+KL[q || p] = 1/2 [
+    (tr(L L^T) + mu^T mu) / sigma_p^2
+    - d
+    + d log(sigma_p^2)
+    - log det(L L^T)
+].
+```
+
+A dense last-layer covariance is affordable because there is one scalar location output. It represents correlations among final-layer weights without introducing sampling or curvature infrastructure.
 
 ## 4. Closed-form Student-t training bound
 
@@ -144,147 +157,205 @@ Therefore
 -U - KL[q(w)||p(w)]
 ```
 
-is a deterministic lower bound on the ordinary variational evidence lower bound. The bound equals ordinary Student-t NLL when `v=0`. The implementation tests the inequality against high-order deterministic Gauss-Hermite quadrature; quadrature is a test oracle, not a production inference path.
+is a deterministic lower bound on the ordinary variational evidence lower bound. The bound equals ordinary Student-t NLL when `v=0`. The implementation tests the inequality against high-order deterministic Gauss-Hermite quadrature. Quadrature is a test oracle, not a production inference path.
 
-## 5. What is exact and what is approximate
+The training objective is
+
+```text
+J = U + KL[q(w)||p(w)] / N.
+```
+
+KL warm-up may change early optimization dynamics, but it reaches one. A permanent coefficient below one is tempered or generalized Bayes and is rejected rather than mislabeled as the declared posterior.
+
+## 5. What is exact and what remains approximate
 
 | Operation | Status |
 |---|---|
-| Linear last-layer location moments | Exact under the factorized Gaussian posterior |
+| Dense Bayesian last-layer location moments | Exact conditional on the learned feature vector |
 | Gaussian posterior KL | Exact |
-| Scalar NPN activation moments in `canonical_bnn` | Exact for a scalar Gaussian input |
-| Student-t expected-NLL objective | Valid deterministic Jensen bound, not equality for `v>0` |
+| Student-t expected-NLL term | Valid deterministic Jensen bound; not equality when `v > 0` |
 | Deep feature extractor | Point estimate, not Bayesian |
-| Factorized last-layer posterior | Variational approximation |
-| Predictive Gaussian + Student-t convolution | Moment-matched Student-t for reported CDF/intervals |
-| Probability of positive return | CDF of the moment-matched predictive distribution |
-| Full old diagonal-ADF network | Layerwise approximation; hidden covariance is discarded |
+| Dense Gaussian last-layer posterior | Variational, unimodal approximation |
+| Gaussian-location plus Student-t convolution | Moment-matched Student-t for reported CDFs and intervals |
+| Probability of positive raw return | CDF of the raw-unit moment-matched predictive distribution |
+| Historical deep diagonal ADF model | Layerwise projection; dependence and non-Gaussianity are discarded |
 
-The earlier implementation was correct about several local formulas but overclaimed the composition. Exact scalar activation moments do not make a deep diagonal moment-propagation network exact. Dependence between hidden units and non-Gaussian hidden distributions are lost after every projection.
+The previous work got several local formulas right. Linear Gaussian moment propagation, scalar activation moments, Gaussian KL, and Student-t CDF calculations were individually useful. The error was treating their composition as an exact or coherent deep Bayesian posterior. Exact scalar moments do not make a deep diagonal moment-propagation network exact.
 
 ## 6. Violations found and corrected
 
 ### 6.1 Predictive score plus KL was called variational training
 
-The old full-ADF path optimized Student-t NLL of a moment-matched predictive distribution plus a small KL term. That is not the expected log likelihood of a declared variational model and is not a standard ELBO.
+The historical full-ADF path optimized a Student-t score for a moment-matched predictive distribution plus a separately weighted KL. That expression was not the expected log likelihood of a declared variational model and therefore was not a standard ELBO.
 
-**Correction:** the canonical last-layer path uses the explicit Student-t expected-NLL bound plus analytical KL.
+**Correction:** the canonical last-layer path uses the explicit deterministic upper bound on expected Student-t NLL plus analytical Gaussian KL.
 
 ### 6.2 Permanently underweighted KL
 
-A final coefficient such as `0.01` is tempered/generalized Bayes. It may be useful as a heuristic, but it is not the ordinary posterior implied by the stated prior and likelihood.
+A final KL coefficient such as `0.01` changes the posterior temperature. It can be a heuristic, but it is not ordinary Bayes under the stated prior and likelihood.
 
-**Correction:** final `max_beta` is fixed at `1.0`; warm-up affects optimization only.
+**Correction:** the final coefficient is one. Configuration rejects a permanently tempered objective.
 
 ### 6.3 The prior silently moved during optimization
 
-Empirical-Bayes updates were enabled through a default hidden inside the training loop, even when configuration did not declare them. This changes the objective and makes runs difficult to reproduce.
+Empirical-Bayes prior updates were enabled by training-loop behavior rather than by an explicit model definition. This changed the objective over time and made runs difficult to reproduce or compare.
 
-**Correction:** the canonical validator rejects moving-prior updates.
+**Correction:** the canonical path uses a fixed prior and rejects moving-prior updates.
 
-### 6.4 Model selection used threshold-optimized PnL
+### 6.4 Full diagonal covariance was used where dense covariance is cheap
 
-The validation threshold sweep selected the best threshold on the same observations and then replaced the fixed-policy metrics. Checkpoint selection also used the resulting noisy strategy score.
+A scalar Bayesian output over a modest feature vector does not require a factorized posterior. Ignoring final-layer weight correlations threw away uncertainty structure without buying a meaningful simplification.
 
-**Correction:** checkpoints minimize predictive NLL, a proper probabilistic score. `trade_threshold` is fixed. A sweep is diagnostic data with a `diagnostic_` prefix and cannot overwrite the policy or select the model.
+**Correction:** the last layer uses a dense Cholesky-parameterized Gaussian posterior, including its bias.
 
-### 6.5 Different objectives controlled optimizer, scheduler, and early stopping
+### 6.5 Model selection used threshold-optimized PnL
 
-Correlation drove the scheduler while thresholded PnL drove early stopping. The trained density and the selection mechanism therefore optimized different objects.
+A validation threshold sweep selected the best threshold on the same observations and then replaced the fixed-policy metrics. Checkpoint selection also used the resulting noisy strategy score. This is model-selection leakage.
 
-**Correction:** optimizer likelihood, scheduler, and checkpoint selection all use predictive log score; economic metrics remain separate diagnostics.
+**Correction:** checkpoints minimize predictive Student-t NLL, a proper probabilistic score. The scheduler and early stopping use the same score. Economic scores are reported separately.
 
-### 6.6 Advertised presets could not pass validation
+### 6.6 Zero in normalized target space was treated as zero economic return
 
-Classification, reversal, volatility, and disabled multiframe presets were mixed into one continuous-return model.
+A return target is normalized before training. Unless the fitted target median is exactly zero, `P(y_normalized > 0)` is not `P(return > 0)`. The old path could therefore report a direction probability for the wrong event while computing PnL in raw units.
 
-**Correction:** only runnable continuous-return presets are advertised. Invalid target families fail at configuration validation.
+**Correction:** one affine distribution transform converts location, scale, variance, intervals, and direction probability into raw log-return units. Evaluation and checkpoint inference share this module.
 
-### 6.7 Training had filesystem side effects
+### 6.7 Calibration could mutate the training objective
 
-The optimization function created directories, plots, JSON, model files, and checkpoints. This coupled model tests to the working directory.
+A post-hoc uncertainty multiplier was stored on the model and also flowed through quantities consumed by the training loss. Reusing a calibrated model for continued training could therefore change the objective.
 
-**Correction:** `run_training` returns in-memory artifacts. The CLI owns persistence.
+**Correction:** the model exposes uncalibrated epistemic and aleatoric quantities for the variational objective. The calibration multiplier affects reporting only.
 
-### 6.8 Batch means were averaged without batch-size weighting
+### 6.8 Different objectives controlled optimizer, scheduler, and early stopping
 
-A smaller final batch had the same weight as every full batch in reported train and validation loss.
+Likelihood trained the model, correlation drove the scheduler, and thresholded PnL drove early stopping. These components optimized incompatible targets.
+
+**Correction:** likelihood training, scheduler updates, and checkpoint selection are aligned around predictive log score. PnL remains a downstream diagnostic.
+
+### 6.9 Advertised presets could not pass the canonical validator
+
+Classification, reversal, volatility, disabled multiframe paths, and historically optimized configurations were mixed into one continuous-return interface.
+
+**Correction:** only runnable continuous-return presets are advertised. Other target families fail early rather than being coerced into the same output contract.
+
+### 6.10 Training had filesystem side effects
+
+The optimization function created directories, plots, JSON, and checkpoints. This coupled mathematical tests to the current working directory and could leave empty result directories after failures.
+
+**Correction:** `run_training` returns in-memory artifacts. The CLI creates and writes an output directory only after successful training.
+
+### 6.11 Batch means were averaged without sample weighting
+
+A smaller final batch had the same influence as every full batch in reported train and validation loss.
 
 **Correction:** losses are accumulated by sample count.
 
-### 6.9 The supported CLI exposed a second, inconsistent optimizer path
+### 6.12 The supported CLI exposed a second probabilistic architecture
 
-The CMA command constructed the historical full-ADF model directly and selected candidates with economic validation metrics. It therefore bypassed the canonical model builder and reintroduced both probabilistic-model drift and search-on-validation bias.
+The CMA command constructed the historical full-ADF model directly and selected candidates using economic validation metrics. It bypassed the canonical builder and reintroduced both model drift and search-on-validation bias.
 
-**Correction:** the supported CLI now exposes only canonical training and checkpoint inspection. The old experiment script remains readable for research provenance but is not a production entry point. A future hyperparameter search must call the canonical builder and use nested chronological evaluation with an untouched outer period.
+**Correction:** the supported CLI exposes only canonical training and checkpoint inspection. Historical scripts remain as research provenance, not production entry points. A future hyperparameter search must call the canonical builder and use nested chronological evaluation with an untouched outer period.
 
-## 7. Why not keep the full network Bayesian?
+### 6.13 Repeated runs were not fully reproducible
 
-Under the no-random-sampling constraint, the main alternatives are:
+Model initialization and shuffled loader order did not share one explicit run seed.
 
-1. layerwise variance propagation / assumed-density filtering;
+**Correction:** configuration contains one seed used for initialization and the training loader generator. The focused suite compares complete repeated state dictionaries bit for bit on CPU.
+
+## 7. Why this architecture fits the constraint
+
+Under a strict no-random-sampling rule, the main defensible choices are:
+
+1. layerwise variance propagation or assumed-density filtering;
 2. a Bayesian last layer or neural-linear model;
 3. a Laplace or linearized-network approximation;
-4. deterministic numerical integration for selected low-dimensional latent variables.
+4. deterministic numerical integration over a deliberately low-dimensional latent state.
 
-Layerwise propagation is fast, but its approximation error compounds with depth and diagonal covariance. Linearized Laplace methods can model more network uncertainty but require curvature machinery and additional approximation choices. A Bayesian last layer is the smallest model that is Bayesian, single-pass, differentiable, testable, and honest about where uncertainty exists.
+Layerwise propagation is fast, but diagonal projection loses dependence after every layer. Linearized Laplace methods capture a broader form of network uncertainty but introduce curvature, linearization, and approximation choices. Deterministic quadrature becomes expensive with dimension. A dense Bayesian last layer is the smallest architecture that is Bayesian, one-pass, differentiable, reviewable, and honest about where uncertainty exists.
 
-Relevant work:
+The architecture follows a functional-core/imperative-shell split:
 
-- Hernández-Lobato and Adams, *Probabilistic Backpropagation for Scalable Learning of Bayesian Neural Networks* (ICML 2015).
-- Haußmann, Hamprecht, and Kandemir, *Sampling-Free Variational Inference of Bayesian Neural Networks by Variance Backpropagation* (UAI 2020).
-- Harrison, Willes, and Snoek, *Variational Bayesian Last Layers* (ICLR 2024).
-- Ortega, Rodriguez Santana, and Hernández-Lobato, *Variational Linearized Laplace Approximation for Bayesian Deep Learning* (ICML 2024).
-- Klein et al., *Accelerated Execution of Bayesian Neural Networks using a Single Probabilistic Forward Pass and Code Generation* (2025 preprint).
-- Wieczorek et al., *Calibrated Sampling-Free Uncertainty Estimation in Bayesian Deep Learning* (2026 preprint).
+```text
+pure tensor math
+    target transform
+    NLL bound
+    KL
+    metrics
+        |
+        v
+imperative shell
+    data loading
+    optimizer steps
+    checkpoint persistence
+```
 
-The 2026 NTK-projected last-layer work is a plausible next step because it addresses the principal weakness of a standard last layer: underestimated feature uncertainty. It is not adopted here because the NTK projection and subsampling machinery would materially enlarge the trusted core; a deterministic implementation can be evaluated separately against this smaller baseline.
+It also follows a libcurl/Quake-style preference: explicit data flow, few abstraction layers, one construction point, no service locator, no hidden global state, no compatibility wrapper around incompatible checkpoint mathematics, and narrow modules whose invariants can be tested directly.
 
 ## 8. Evaluation protocol
 
-The inner model loop follows these rules:
+The inner loop follows this separation:
 
 ```text
-train data       -> gradient updates
-validation data  -> predictive NLL checkpoint selection
-fixed policy     -> economic diagnostics
-threshold sweep  -> diagnostic only
-held-out future  -> final claim, outside the inner loop
+training period   -> gradient updates
+validation period -> predictive NLL checkpoint selection
+fixed policy      -> economic diagnostics
+threshold sweep   -> diagnostic only
+untouched future  -> final claim, outside the inner loop
 ```
 
-A validation result is not a trading result. Hyperparameter search, threshold search, feature search, and repeated strategy trials all consume statistical degrees of freedom. A final trading claim requires untouched later data or prospective operation, with the number of attempted variants recorded.
+A validation result is not a trading result. Hyperparameter search, feature search, threshold search, and repeated strategy trials consume statistical degrees of freedom. Final claims require untouched later data or prospective operation, with the number of attempted variants recorded.
 
-Use at least:
+At minimum, report:
 
 - predictive NLL and CRPS;
-- Brier/log loss for the sign event;
-- empirical interval coverage and calibration slope/scale;
+- Brier score and log loss for the positive-return event;
+- 80% and 95% interval coverage after the declared calibration step;
 - fixed-policy turnover and net return after realistic costs;
 - walk-forward or rolling held-out periods;
-- performance by asset and regime rather than only pooled averages.
+- results by asset and regime, not only pooled averages.
+
+The single post-hoc uncertainty multiplier is fitted after checkpoint selection. It corrects global scale only; it cannot repair wrong conditional means, missing regimes, or feature-extractor uncertainty.
 
 ## 9. Testability
 
-The core tests avoid implementation trivia and test mathematical behavior:
+Tests target mathematical behavior rather than interfaces:
 
-- the Student-t bound equals NLL at zero epistemic variance;
-- the bound dominates deterministic quadrature;
-- last-layer moments match direct algebra;
+- the Student-t bound equals ordinary NLL at zero epistemic variance;
+- the bound dominates deterministic Gauss-Hermite integration;
+- dense-covariance head moments match direct matrix algebra;
 - every posterior parameter receives finite nonzero gradient;
-- repeated inference is bitwise deterministic;
-- probabilities are complementary;
+- calibration does not alter the training objective;
+- repeated inference and repeated seeded CPU training are deterministic;
+- raw-unit positive-return probabilities are complementary;
 - all advertised presets validate;
-- moving priors and tempered final KL are rejected;
+- moving priors, tempered final KL, and old checkpoint schemas are rejected;
 - threshold sweeps do not change the fixed policy;
-- a complete synthetic training run writes no files.
+- a complete synthetic training run creates no files.
 
-## 10. Remaining limits
+The test suite deliberately avoids asserting constructor trivia or mirroring implementation line by line. Module interfaces are kept small enough to exercise through behavior.
 
-- The feature extractor is a point estimate. Last-layer epistemic variance is usually narrower than full-network uncertainty.
-- The factorized posterior cannot represent correlations between final-layer weights.
+## 10. State of the art and next candidates
+
+The design sits in the sampling-free Bayesian neural-network family but deliberately chooses a smaller trusted core than a full deep approximation. Relevant lines of work include:
+
+- probabilistic backpropagation and assumed-density propagation through networks;
+- variance backpropagation for sampling-free variational inference;
+- variational Bayesian last layers;
+- variational linearized Laplace approximations;
+- single probabilistic forward-pass execution and code generation;
+- calibrated sampling-free uncertainty estimation;
+- NTK-projected last-layer methods intended to recover some feature uncertainty.
+
+The most plausible next experiment is an NTK-projected or linearized last-layer method evaluated against this schema-4 baseline. It should be added only if it improves rolling proper scores and calibration enough to justify curvature or Jacobian machinery. It must not replace the baseline merely because it is more sophisticated.
+
+## 11. Remaining limits
+
+- The feature extractor is a point estimate. Last-layer uncertainty normally understates representation and feature uncertainty.
+- The dense Gaussian posterior is still unimodal.
 - The reported Student-t predictive is a moment match, not the exact convolution of Gaussian location uncertainty and Student-t observation noise.
-- A global learned degrees-of-freedom parameter and conditional scale can be weakly identified on small samples.
-- Financial returns are non-stationary; Bayesian uncertainty under a static training distribution does not by itself solve regime shift.
-- The repository still contains historical experiment scripts. They are not exposed by the supported CLI. The production path is `cli.py train` plus `src/training`, `src/bayesian_last_layer.py`, and `src/inference.py`.
+- Learned global degrees of freedom and conditional scale can be weakly identified on small samples.
+- A static posterior does not solve distribution shift or changing market microstructure.
+- Historical scripts remain in the repository for provenance and may use retired assumptions; they are not supported production entry points.
+- Bayesian uncertainty does not create signal. A well-calibrated model can correctly conclude that the conditional edge is indistinguishable from zero.
 
-These limits are model facts, not implementation bugs. They should be measured prospectively rather than hidden behind more knobs.
+These are model facts, not implementation defects. They should be measured prospectively against simpler baselines.

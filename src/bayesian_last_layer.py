@@ -12,25 +12,21 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from .canonical_bnn import (
+from canonical_bnn import (
     EPS_VARIANCE,
     LOG_VARIANCE_MAX,
     LOG_VARIANCE_MIN,
     LOG_VARIANCE_RANGE,
-    NPNActivation,
-    VariationalLayer,
-    raw_variance_to_log_var,
-    student_t_direction_probability,
     student_t_moment_match,
 )
-from .student_t_math import student_t_quantile
+from canonical_bnn.student_t_math import student_t_quantile
 
 MODEL_TYPE = "bayesian_last_layer"
-MODEL_SCHEMA_VERSION = 3
+MODEL_SCHEMA_VERSION = 4
 
 _ACTIVATIONS: dict[str, Callable[[], nn.Module]] = {
-    "npn": NPNActivation,
     "relu": nn.ReLU,
     "silu": nn.SiLU,
     "tanh": nn.Tanh,
@@ -57,13 +53,108 @@ def _inverse_softplus(value: float) -> float:
     return math.log(math.expm1(value))
 
 
-class BayesianReturnModel(nn.Module):
-    """Deterministic MLP plus one analytical Bayesian location head.
+class FullCovarianceGaussianHead(nn.Module):
+    """Scalar Bayesian linear head with a dense Gaussian posterior.
 
-    ``bnn_sizes`` keeps the historical constructor shape: all entries except
-    the final ``2`` are deterministic hidden widths. The two logical outputs
-    are location and conditional variance; only location weights are Bayesian.
+    Bias is represented by appending one constant feature. The covariance is
+    ``L L^T`` with an unconstrained lower triangle and softplus diagonal. This
+    keeps every posterior parameter identifiable and gives exact location
+    moments and analytical KL for an isotropic Gaussian prior.
     """
+
+    def __init__(
+        self,
+        input_features: int,
+        *,
+        prior_std: float,
+        rho_init: float,
+        std_floor: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if input_features <= 0:
+            raise ValueError("input_features must be positive")
+        if prior_std <= 0.0:
+            raise ValueError("prior_std must be positive")
+        if std_floor <= 0.0:
+            raise ValueError("std_floor must be positive")
+
+        self.input_features = int(input_features)
+        self.dimension = self.input_features + 1
+        self.rho_init = float(rho_init)
+        rows, columns = torch.tril_indices(self.dimension, self.dimension)
+        diagonal = rows == columns
+        self.register_buffer("tril_rows", rows)
+        self.register_buffer("tril_columns", columns)
+        self.register_buffer("tril_diagonal", diagonal)
+        self.register_buffer("std_floor", torch.tensor(float(std_floor)))
+        prior_variance = float(prior_std) ** 2
+        self.register_buffer("prior_var", torch.tensor(prior_variance))
+        self.register_buffer("prior_log_var", torch.tensor(math.log(prior_variance)))
+
+        self.mean = nn.Parameter(torch.zeros(self.dimension))
+        self.raw_scale_tril = nn.Parameter(torch.zeros(rows.numel()))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        with torch.no_grad():
+            self.mean.zero_()
+            self.raw_scale_tril.zero_()
+            self.raw_scale_tril[self.tril_diagonal] = self.rho_init
+
+    def scale_tril(self) -> torch.Tensor:
+        values = torch.where(
+            self.tril_diagonal,
+            self.std_floor + F.softplus(self.raw_scale_tril),
+            self.raw_scale_tril,
+        )
+        result = values.new_zeros((self.dimension, self.dimension))
+        return result.index_put(
+            (self.tril_rows, self.tril_columns), values
+        )
+
+    def _augment(self, features: torch.Tensor) -> torch.Tensor:
+        features = features.to(device=self.mean.device, dtype=torch.float32)
+        if features.dim() != 2 or features.shape[1] != self.input_features:
+            raise ValueError(
+                f"expected features [batch, {self.input_features}], "
+                f"got {tuple(features.shape)}"
+            )
+        return torch.cat(
+            (features, torch.ones_like(features[:, :1])), dim=1
+        )
+
+    def forward_probabilistic_deterministic(
+        self, features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        augmented = self._augment(features)
+        scale_tril = self.scale_tril()
+        location = augmented @ self.mean
+        projected = augmented @ scale_tril
+        variance = projected.square().sum(dim=1)
+        return location.unsqueeze(1), variance.unsqueeze(1)
+
+    def kl_divergence(self) -> torch.Tensor:
+        scale_tril = self.scale_tril()
+        trace = scale_tril.square().sum()
+        squared_mean = self.mean.square().sum()
+        log_determinant = 2.0 * torch.log(
+            torch.diagonal(scale_tril)
+        ).sum()
+        dimension = self.mean.new_tensor(float(self.dimension))
+        return 0.5 * (
+            (trace + squared_mean) / self.prior_var
+            - dimension
+            + dimension * self.prior_log_var
+            - log_determinant
+        )
+
+    def marginal_std(self) -> torch.Tensor:
+        scale_tril = self.scale_tril()
+        return torch.sqrt(scale_tril.square().sum(dim=1))
+
+
+class BayesianReturnModel(nn.Module):
+    """Deterministic MLP plus one analytical Bayesian location head."""
 
     model_type = MODEL_TYPE
     schema_version = MODEL_SCHEMA_VERSION
@@ -71,24 +162,18 @@ class BayesianReturnModel(nn.Module):
     def __init__(
         self,
         window_size: int,
-        bnn_sizes: list[int] | tuple[int, ...] | None = None,
+        hidden_sizes: list[int] | tuple[int, ...] | None = None,
         prior_std: float = 0.1,
-        likelihood: str = "gaussian",
         num_features: int = 5,
         activation: str = "silu",
         rho_init: float = -2.0,
         horizon_steps: float = 1.0,
         horizon_variance_steps: float | None = None,
         student_t_df: float = 4.0,
-        predict_mu: bool = True,
     ) -> None:
         super().__init__()
         if window_size <= 0 or num_features <= 0:
             raise ValueError("window_size and num_features must be positive")
-        if likelihood != "gaussian":
-            raise ValueError("BayesianReturnModel requires a positive scale head")
-        if not predict_mu:
-            raise ValueError("BayesianReturnModel requires predict_mu=True")
         if prior_std <= 0.0:
             raise ValueError("prior_std must be positive")
         if student_t_df <= 2.0001:
@@ -96,12 +181,9 @@ class BayesianReturnModel(nn.Module):
         if horizon_steps <= 0.0:
             raise ValueError("horizon_steps must be positive")
 
-        sizes = list(bnn_sizes or [128, 64, 2])
-        if not sizes or sizes[-1] != 2:
-            raise ValueError("bnn_sizes must end in 2: location and scale")
-        hidden_sizes = sizes[:-1]
-        if any(width <= 0 for width in hidden_sizes):
-            raise ValueError("hidden widths must be positive")
+        hidden_sizes = list(hidden_sizes or [128, 64])
+        if not hidden_sizes or any(width <= 0 for width in hidden_sizes):
+            raise ValueError("hidden_sizes must contain positive widths")
 
         variance_steps = (
             float(horizon_steps)
@@ -113,7 +195,6 @@ class BayesianReturnModel(nn.Module):
 
         self.window_size = int(window_size)
         self.num_features = int(num_features)
-        self.likelihood = likelihood
         self.activation_name = activation
 
         widths = [self.window_size * self.num_features, *hidden_sizes]
@@ -123,15 +204,14 @@ class BayesianReturnModel(nn.Module):
             modules.append(_make_activation(activation))
         self.backbone = nn.Sequential(*modules)
         feature_width = widths[-1]
-        # Fix the feature scale seen by the Bayesian prior. Without this, a
+        # Fix the norm seen by the Bayesian prior. Without this constraint, a
         # point-estimated backbone can inflate h and shrink w, evading the KL.
-        self.feature_norm = nn.LayerNorm(
-            feature_width, elementwise_affine=False
+        self.register_buffer(
+            "feature_norm_target", torch.tensor(math.sqrt(feature_width))
         )
 
-        self.location_head = VariationalLayer(
+        self.location_head = FullCovarianceGaussianHead(
             feature_width,
-            1,
             prior_std=prior_std,
             rho_init=rho_init,
         )
@@ -174,7 +254,7 @@ class BayesianReturnModel(nn.Module):
         )
 
     def student_t_df(self) -> torch.Tensor:
-        return 2.0001 + torch.nn.functional.softplus(self.nu_raw)
+        return 2.0001 + F.softplus(self.nu_raw)
 
     def _features(self, x: torch.Tensor) -> torch.Tensor:
         x = x.to(device=self.nu_raw.device, dtype=torch.float32)
@@ -194,15 +274,14 @@ class BayesianReturnModel(nn.Module):
                 )
         else:
             raise ValueError("input must be a 2D batch or a 3D window batch")
-        return self.feature_norm(self.backbone(x))
+        features = self.backbone(x)
+        return F.normalize(features, dim=1, eps=1e-8) * self.feature_norm_target
 
     def _return_distribution(
         self,
         location_mean: torch.Tensor,
         location_variance: torch.Tensor,
         raw_scale: torch.Tensor,
-        *,
-        include_probabilities: bool,
     ) -> dict[str, torch.Tensor]:
         df = self.student_t_df()
         result = student_t_moment_match(
@@ -214,17 +293,22 @@ class BayesianReturnModel(nn.Module):
             self.horizon_variance_factor,
             self.uncertainty_scale,
         )
+        uncalibrated_aleatoric = result["aleatoric_var"]
+        uncalibrated_epistemic = result["epistemic_var"]
+        calibration_variance = self.uncertainty_scale.square()
+        result["uncalibrated_aleatoric_var"] = uncalibrated_aleatoric
+        result["uncalibrated_epistemic_var"] = uncalibrated_epistemic
+        result["aleatoric_var"] = (
+            uncalibrated_aleatoric * calibration_variance
+        )
+        result["epistemic_var"] = (
+            uncalibrated_epistemic * calibration_variance
+        )
         result["conditional_student_t_scale"] = torch.sqrt(
-            result["aleatoric_var"].clamp_min(EPS_VARIANCE)
+            uncalibrated_aleatoric.clamp_min(EPS_VARIANCE)
             * (df - 2.0)
             / df
         )
-        if include_probabilities:
-            p_up, p_down = student_t_direction_probability(
-                result["location"], result["student_t_scale"], df
-            )
-            result["p_up"] = p_up
-            result["p_down"] = p_down
         return result
 
     def forward_pfp_train(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -236,7 +320,6 @@ class BayesianReturnModel(nn.Module):
             location_mean,
             location_variance,
             self.scale_head(features),
-            include_probabilities=False,
         )
         result["log_var"] = result["total_var"].clamp_min(EPS_VARIANCE).log()
         result["kl"] = self.location_head.kl_divergence()
@@ -263,7 +346,6 @@ class BayesianReturnModel(nn.Module):
                 location_mean,
                 location_variance,
                 self.scale_head(features),
-                include_probabilities=True,
             )
             if include_intervals:
                 for probability, key in (
@@ -287,13 +369,7 @@ class BayesianReturnModel(nn.Module):
 
     def posterior_width_diagnostics(self) -> dict[str, float]:
         with torch.no_grad():
-            weight_std = self.location_head.std_floor + torch.nn.functional.softplus(
-                self.location_head.weight_rho
-            )
-            bias_std = self.location_head.std_floor + torch.nn.functional.softplus(
-                self.location_head.bias_rho
-            )
-            posterior_std = torch.cat((weight_std.flatten(), bias_std.flatten()))
+            posterior_std = self.location_head.marginal_std()
             return {
                 "posterior_std_mean": float(posterior_std.mean()),
                 "posterior_std_min": float(posterior_std.min()),
