@@ -1,69 +1,98 @@
-# Closed-form probabilistic Bitcoin BNN
+# bayesianNeural
 
-This project predicts a forward Bitcoin log-return distribution with a single
-deterministic probabilistic forward pass. The unified model produces a
-Student-t return distribution, derives direction probability from that same
-distribution, and reports aleatoric, epistemic, and total uncertainty.
+A sampling-free Bayesian return-forecasting pipeline for time-ordered market data.
 
-## Mathematical scope
+The supported pipeline predicts a **conditional distribution of a future return target**, not a point estimate and not a guaranteed trading edge. It uses a deterministic feature extractor, one Gaussian Bayesian last layer for return location, a deterministic conditional-scale head, and a Student-t observation model. Training and inference do not draw network-weight samples.
 
-For a horizon of `T` one-minute bars, the default target is the discounted
-sum of future log returns, `sum(gamma**i * r[t+i])`. It is normalized as a
-complete aggregate target, so the model head predicts that aggregate directly:
+## What the software does
 
 ```text
-location = aggregate normalized delayed return
-aleatoric_scale = aggregate normalized delayed-return scale
-P(positive delayed return) = P(delayed_return > 0)
-P(down) = 1 - P(up)
+Parquet OHLCV
+    |
+    v
+canonicalize -> causal features -> purged chronological split
+    |                                  |
+    |                                  +-> train-only normalization
+    v
+fixed-length windows
+    |
+    v
+Deterministic MLP feature extractor
+    |                         |
+    |                         +-> conditional Student-t scale
+    v
+Gaussian Bayesian location head
+    |
+    v
+analytical location moments + Student-t predictive approximation
+    |
+    +-> predictive NLL / CRPS / calibration diagnostics
+    +-> fixed-threshold, fee-aware strategy diagnostics
 ```
 
-Linear Gaussian moment propagation is exact under the layer's independence
-assumptions. Nonlinear NPN activation moments and the diagonal treatment of
-hidden-unit covariance are assumed-density approximations, not exact Bayesian
-inference. Gaussian epistemic variance is combined with Student-t aleatoric
-variance by moment matching. There are no repeated stochastic prediction
-passes and no dropout.
+The implementation separates four concerns:
 
-The target is derived from raw, unclipped close prices and never read from an
-input `reward` column. Because discounting changes the terminal-price event,
-this probability is not automatically `P(S[t+T] > S[t])` or executable P&L.
+- `src/preprocessing.py`, `src/market_data.py`, `src/data_preparation.py`: causal data and target construction.
+- `src/bayesian_last_layer.py`, `src/probabilistic.py`: probabilistic model and closed-form objective.
+- `src/training/`: validated configuration, optimization, and evaluation.
+- `src/inference.py`: strict schema-3 checkpoint loading and one-pass inference.
 
-## Data policy
+The mathematical and architectural decisions are documented in [`docs/bayesian_pipeline.md`](docs/bayesian_pipeline.md).
 
-The canonical BTC production dataset is:
+## Why a Bayesian last layer
+
+Exact posterior inference for a generic nonlinear neural network is not available in closed form. Repeatedly approximating every hidden layer as an independent Gaussian compounds covariance and non-Gaussianity errors. The supported model instead makes the final location layer Bayesian and keeps the feature extractor deterministic:
+
+- posterior location mean and variance are analytical;
+- Gaussian posterior KL is analytical;
+- the Student-t expected-NLL term uses a deterministic Jensen bound;
+- inference is one forward pass;
+- epistemic and aleatoric variance remain separate;
+- every Bayesian parameter receives a data gradient as well as a KL gradient.
+
+The old full diagonal-ADF model remains in `src/models.py` only for historical research code. The CLI exposes only canonical training and checkpoint inspection; it does not expose the legacy CMA/full-ADF experiment path. The training loop, package-level `BNN`, and schema-3 checkpoints use `BayesianReturnModel`.
+
+## Data contract
+
+Production input is Parquet OHLCV. Rows are canonicalized and checked for duplicate timestamps, mixed market streams, and gaps. Splits are chronological and purge the complete lookback plus target horizon. Normalization and return-clipping statistics are fitted on training data only.
+
+Two continuous targets are supported:
+
+- `forward_return`: the future aggregate log return over `horizon` bars;
+- `delayed_reward`: a discounted sum of future log returns. This is path-dependent and is not the same event as “terminal price is higher.” It requires explicit opt-in in configuration.
+
+Binary direction/reversal labels and volatility magnitudes are rejected by the unified return-distribution model rather than being forced through the same output contract.
+
+## Training objective
+
+For latent location `f ~ N(m, v)` and conditional Student-t observation scale `s`, training minimizes
 
 ```text
-data/processed/btc_training.parquet
+J = U_student_t(y; m, v, s, nu) + KL[q(w) || p(w)] / N
 ```
 
-It contains only market identity, UTC timestamp, and OHLCV. Production BTC
-ingestion rejects CSV inputs. The canonical hash, schema, date range, duplicate
-count, and source gaps are recorded in
-`docs/audits/btc_training_parquet_manifest.json`. Training splits unique market
-timestamps chronologically before window construction and uses a purge that
-covers both feature lookback and prediction horizon. Normalization is fitted on
-training data only.
+where `U_student_t` is a closed-form upper bound on expected Student-t negative log likelihood. The final KL weight is exactly one. A warm-up may change optimization transients, but the declared model does not use a permanently tempered KL coefficient.
 
-## Commands
+Checkpoint selection minimizes validation predictive NLL. Trading PnL, threshold sweeps, correlation, direction accuracy, Brier score, and CRPS are diagnostics; they do not choose the inner-loop checkpoint.
 
-Install the Python 3.12 dependencies, then run:
+## Usage
 
 ```bash
-python3.12 -m pytest -q
-python3.12 cli.py train --assets data/processed/btc_training.parquet --epochs 100
-python3.12 scripts/audit_btc_data.py data/processed/btc_training.parquet
-python3.12 scripts/diagnose_forward_signal.py \
-  data/processed/btc_training.parquet --exchange binance --symbol BTC_USDT
+python cli.py train --assets data/BTC_USDT_1m.parquet --device auto
+python cli.py train --preset short_directional --assets data/BTC_USDT_1m.parquet
+python cli.py inspect results/training_YYYYMMDD_HHMMSS/checkpoint.pt
 ```
 
-The signal diagnostic, methodology, and machine-readable output are in
-`docs/audits/forward_signal_diagnostic.md` and
-`docs/audits/forward_signal_diagnostic.json`. Current evidence does not show a
-statistically secure directional log-loss improvement over the constant prior;
-do not treat the PFP BNN as deployable based only on its uncertainty output.
+A training command writes `checkpoint.pt`, configuration, history, and final metrics under `results/`. Legacy full-ADF checkpoints are rejected explicitly; retraining is required because their state and probabilistic semantics differ.
 
-See `docs/audits/unified_bnn_migration_audit.md` for the architecture and
-mathematical audit and `docs/audits/bitcoin_data_audit.md` for data-quality and
-leakage findings. CMA profiling, deterministic multiprocessing, and bounded
-scaling measurements are documented in `docs/audits/cma_performance.md`.
+## Tests
+
+```bash
+pytest -q
+```
+
+The focused probabilistic tests cover the Student-t variational bound, analytical last-layer moments, posterior gradients, deterministic inference, configuration invariants, fixed-threshold evaluation, and an end-to-end synthetic training run.
+
+## Current limits
+
+A Bayesian last layer does not represent feature-extractor uncertainty, and the Gaussian-plus-Student-t predictive convolution is moment-matched for reporting probabilities and intervals. These approximations must be judged prospectively with rolling or walk-forward held-out data. No result in this repository establishes profitability.
