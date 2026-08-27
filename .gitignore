@@ -1,85 +1,12 @@
-# Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-
-# Virtual environments
-.env
-.venv
-env/
+.pytest_cache/
+.venv/
 venv/
-ENV/
-env.bak/
-venv.bak/
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Jupyter
-.ipynb_checkpoints
-
-# Results and outputs
-results/
-checkpoints/
-*.pth
+build/
+dist/
+*.egg-info/
 *.pt
-*.prof
-*.npy
-*.bin
-*.onnx
-*.pdf
-*.log
-*.png
-*.jpg
-*.jpeg
-*.gif
-*.svg
-
-# Data files (large - but keep structure)
-data/raw/
-data/processed/
-data/state_store.db/
-data/stream_store/
-archive/
-
-# Logs and temporary files
-*.jsonl
-/tmp/
-*_log.csv
-cma_opt_*/
-training_*/
-
-# Tooling / local state
-.opencode/
-.claude/
-.worktrees/
-
-# OS
-.DS_Store
-Thumbs.db
-.preprocessing_cache/
-*.preprocessing_cache/
-
-# Local notes / scratch
-HANDOFF.md
+*.pth
+*.parquet
+results/

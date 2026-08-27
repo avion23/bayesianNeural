@@ -1,8 +1,0 @@
-{
-  "command": "python3.12 scripts/cma_optimize.py --assets btc_training.parquet --generations 1 --population 2 --n-folds 1 --n-seeds 1 --held-out-frac 0.1 --target-mode forward_return --activation npn --seed 42",
-  "data": "primary parquet, final 150000 rows, Binance BTC_USDT",
-  "candidate_1": {"validation_loss": 5.1313, "directional_accuracy": 0.5381, "net_return": 0.000156, "avg_posterior_std": null, "rejected": true},
-  "candidate_2": {"validation_loss": null, "rejected": true},
-  "held_out": null,
-  "interpretation": "Numerical smoke test only. Non-finite posterior diagnostics or loss are rejected; no improvement claim."
-}

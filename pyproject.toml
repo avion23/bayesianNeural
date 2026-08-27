@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bayesian-neural-return"
-version = "0.1.0"
-description = "Sampling-free Bayesian return forecasting"
+version = "1.0.0"
+description = "Sampling-free Bayesian forward-return forecasting"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
-    "polars>=1.0",
+    "polars>=1.0,<2",
     "scipy>=1.11",
     "torch>=2.4",
 ]
@@ -17,8 +18,12 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
+[project.scripts]
+bayesian-neural = "bayesian_neural.cli:main"
+
 [tool.setuptools.packages.find]
-include = ["canonical_bnn*", "src*"]
+include = ["bayesian_neural*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-q"
