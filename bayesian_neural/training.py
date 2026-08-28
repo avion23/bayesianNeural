@@ -5,8 +5,9 @@ import copy
 import math
 import random
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 import numpy as np
 import torch
@@ -24,7 +25,7 @@ from .evaluation import (
 from .model import BayesianReturnModel
 from .probability import (
     DynamicState,
-    StaticPosterior,
+    _filter_no_grad,
     filter_nll,
     filter_sequence,
     initial_dynamic_state,
@@ -223,6 +224,44 @@ def _static_objective_gradients(
     return float(objective.detach()), tuple(value.detach() for value in gradients)
 
 
+def _static_objective(
+    model: BayesianReturnModel,
+    inputs: torch.Tensor,
+    target: torch.Tensor,
+    config: RunConfig,
+    device: torch.device,
+) -> torch.Tensor:
+    target = target.to(device).double().reshape(-1)
+    design, relative_std, log_std, features = model.design_and_noise(
+        inputs.to(device)
+    )
+    inverse_variance = relative_std.square().reciprocal()
+    gram = design.T @ (inverse_variance[:, None] * design)
+    information = design.T @ (inverse_variance * target)
+    target_square = torch.sum(inverse_variance * target.square())
+    logdet = 2.0 * torch.log(relative_std).sum()
+    prior = _fixed_prior(model, gram)
+    sample_count = int(target.numel())
+    objective = normal_inverse_gamma_negative_log_evidence(
+        gram + torch.diag(prior),
+        information,
+        target_square,
+        logdet,
+        prior,
+        config.variance_shape_prior,
+        config.variance_scale_prior,
+        sample_count,
+    ) / sample_count
+    return objective + (
+        config.noise_log_regularization
+        * log_std.double().square().sum()
+        / sample_count
+        + config.feature_energy_regularization
+        * features.double().square().sum()
+        / (sample_count * model.feature_width)
+    )
+
+
 def _replay_static_gradients(
     model: BayesianReturnModel,
     inputs: torch.Tensor,
@@ -398,28 +437,40 @@ def train_static_stage(
     optimizer = _optimizer(model, config)
     best_state: dict[str, torch.Tensor] | None = None
     best_nll = float("inf")
+    single_batch = 0 < len(train_inputs) <= config.evidence_batch_size
     for epoch in range(1, config.static_epochs + 1):
-        statistics = collect_static_statistics(
-            model,
-            train_inputs,
-            train_target,
-            config.evidence_batch_size,
-            device,
-        )
-        objective, statistic_gradients = _static_objective_gradients(
-            model,
-            statistics,
-            config,
-        )
         optimizer.zero_grad(set_to_none=True)
-        _replay_static_gradients(
-            model,
-            train_inputs,
-            train_target,
-            config.evidence_batch_size,
-            device,
-            statistic_gradients,
-        )
+        if single_batch:
+            objective_tensor = _static_objective(
+                model,
+                train_inputs,
+                train_target,
+                config,
+                device,
+            )
+            objective = float(objective_tensor.detach())
+            objective_tensor.backward()
+        else:
+            statistics = collect_static_statistics(
+                model,
+                train_inputs,
+                train_target,
+                config.evidence_batch_size,
+                device,
+            )
+            objective, statistic_gradients = _static_objective_gradients(
+                model,
+                statistics,
+                config,
+            )
+            _replay_static_gradients(
+                model,
+                train_inputs,
+                train_target,
+                config.evidence_batch_size,
+                device,
+                statistic_gradients,
+            )
         _clip_gradients(model, config.gradient_clip)
         optimizer.step()
         train_evidence = condition_static_posterior(
@@ -482,43 +533,6 @@ def _initial_state(
     )
 
 
-def _dynamic_chunk(
-    model: BayesianReturnModel,
-    mean: torch.Tensor,
-    covariance: torch.Tensor,
-    shape: torch.Tensor,
-    scale: torch.Tensor,
-    design: torch.Tensor,
-    relative_std: torch.Tensor,
-    log_std: torch.Tensor,
-    features: torch.Tensor,
-    target: torch.Tensor,
-    transition_steps: torch.Tensor,
-    config: RunConfig,
-    device: torch.device,
-) -> tuple[torch.Tensor, ...]:
-    target = target.to(device).double().reshape(-1)
-    transition_steps = transition_steps.to(device).double().reshape(-1)
-    state, nll = filter_nll(
-        design,
-        relative_std,
-        target,
-        DynamicState(mean, covariance, shape, scale),
-        model.process_variance().double(),
-        config.covariance_jitter,
-        transition_steps,
-        model.variance_discount().double(),
-    )
-    return (
-        state.mean,
-        state.covariance_scale,
-        state.variance_shape,
-        state.variance_scale,
-        nll,
-        log_std.double().square().sum(),
-        features.double().square().sum(),
-    )
-
 
 def dynamic_objective(
     model: BayesianReturnModel,
@@ -528,12 +542,21 @@ def dynamic_objective(
     config: RunConfig,
     device: torch.device,
 ) -> tuple[torch.Tensor, DynamicState]:
+    inputs = inputs.to(device)
+    target = target.to(device).double().reshape(-1)
+    transition_steps = transition_steps.to(device).double().reshape(-1)
+    process_variance = model.process_variance().double()
+    variance_discount = model.variance_discount().double()
     state = _initial_state(model, config, device)
     total_nll = torch.zeros((), dtype=torch.float64, device=device)
     noise_penalty = torch.zeros_like(total_nll)
     feature_penalty = torch.zeros_like(total_nll)
     design, relative_std, log_std, features = model.design_and_noise(inputs.to(device))
     for start, end in _ranges(len(inputs), config.filter_chunk_size):
+        design, relative_std, log_std, features = model.design_and_noise(
+            inputs[start:end]
+        )
+
         def function(
             mean: torch.Tensor,
             covariance: torch.Tensor,
@@ -541,25 +564,29 @@ def dynamic_objective(
             scale: torch.Tensor,
             local_design: torch.Tensor,
             local_relative_std: torch.Tensor,
-            local_log_std: torch.Tensor,
-            local_features: torch.Tensor,
+
             local_target: torch.Tensor,
             local_transition: torch.Tensor,
+            local_process_variance: torch.Tensor,
+            local_variance_discount: torch.Tensor,
         ) -> tuple[torch.Tensor, ...]:
-            return _dynamic_chunk(
-                model,
-                mean,
-                covariance,
-                shape,
-                scale,
+            updated, nll = filter_nll(
                 local_design,
                 local_relative_std,
-                local_log_std,
-                local_features,
+
                 local_target,
+                DynamicState(mean, covariance, shape, scale),
+                local_process_variance,
+                config.covariance_jitter,
                 local_transition,
-                config,
-                device,
+                local_variance_discount,
+            )
+            return (
+                updated.mean,
+                updated.covariance_scale,
+                updated.variance_shape,
+                updated.variance_scale,
+                nll,
             )
 
         outputs = checkpoint(
@@ -568,18 +595,19 @@ def dynamic_objective(
             state.covariance_scale,
             state.variance_shape,
             state.variance_scale,
-            design[start:end],
-            relative_std[start:end],
-            log_std[start:end],
-            features[start:end],
+            design,
+            relative_std,
+
             target[start:end],
             transition_steps[start:end],
+            process_variance,
+            variance_discount,
             use_reentrant=False,
         )
         state = DynamicState(outputs[0], outputs[1], outputs[2], outputs[3])
         total_nll = total_nll + outputs[4]
-        noise_penalty = noise_penalty + outputs[5]
-        feature_penalty = feature_penalty + outputs[6]
+        noise_penalty = noise_penalty + log_std.double().square().sum()
+        feature_penalty = feature_penalty + features.double().square().sum()
     count = len(target)
     objective = total_nll / count
     objective = objective + (
@@ -664,6 +692,42 @@ def dynamic_predictions(
 
 
 @torch.no_grad()
+def _dynamic_state_and_nll(
+    model: BayesianReturnModel,
+    inputs: torch.Tensor,
+    target: torch.Tensor,
+    transition_steps: torch.Tensor,
+    initial_state: DynamicState,
+    config: RunConfig,
+    device: torch.device,
+) -> tuple[DynamicState, torch.Tensor]:
+    target = target.to(device).double().reshape(-1)
+    transition_steps = transition_steps.to(device).double().reshape(-1)
+    state = initial_state
+    total = torch.zeros((), dtype=torch.float64, device=device)
+    process_variance = model.process_variance().double()
+    variance_discount = model.variance_discount().double()
+    for start, end in _ranges(len(inputs), config.filter_chunk_size):
+        design, relative_std, _, _ = model.design_and_noise(
+            inputs[start:end].to(device)
+        )
+        state, _, nll = _filter_no_grad(
+            design,
+            relative_std,
+            target[start:end],
+            state,
+            process_variance,
+            config.covariance_jitter,
+            transition_steps[start:end],
+            variance_discount,
+            collect_prediction=False,
+            compute_nll=True,
+        )
+        total.add_(nll)
+    return state, total
+
+
+@torch.no_grad()
 def prequential_nll(
     model: BayesianReturnModel,
     inputs: torch.Tensor,
@@ -672,23 +736,15 @@ def prequential_nll(
     config: RunConfig,
     device: torch.device,
 ) -> float:
-    state = _initial_state(model, config, device)
-    total = torch.zeros((), dtype=torch.float64, device=device)
-    for start, end in _ranges(len(inputs), config.filter_chunk_size):
-        design, relative_std, _, _ = model.design_and_noise(
-            inputs[start:end].to(device)
-        )
-        state, nll = filter_nll(
-            design,
-            relative_std,
-            target[start:end].to(device).double(),
-            state,
-            model.process_variance().double(),
-            config.covariance_jitter,
-            transition_steps[start:end].to(device).double(),
-            model.variance_discount().double(),
-        )
-        total.add_(nll)
+    _, total = _dynamic_state_and_nll(
+        model,
+        inputs,
+        target,
+        transition_steps,
+        _initial_state(model, config, device),
+        config,
+        device,
+    )
     return float(total / len(target))
 
 
@@ -734,7 +790,7 @@ def train_dynamic_stage(
         optimizer.step()
 
         initial = _initial_state(model, config, device)
-        _, train_state = dynamic_predictions(
+        train_state, _ = _dynamic_state_and_nll(
             model,
             train_inputs,
             train_target,
@@ -743,7 +799,7 @@ def train_dynamic_stage(
             config,
             device,
         )
-        validation_predictions, _ = dynamic_predictions(
+        _, validation_total_nll = _dynamic_state_and_nll(
             model,
             validation_inputs,
             validation_target,
@@ -752,7 +808,7 @@ def train_dynamic_stage(
             config,
             device,
         )
-        validation_nll = predictive_nll(validation_predictions)
+        validation_nll = float(validation_total_nll / len(validation_target))
         scheduler.step(validation_nll)
         history.append(
             {
@@ -801,15 +857,44 @@ def optimize_dynamic_hyperparameters(
 
     train_inputs, train_target, train_transition = train
 
+    # The encoder is fixed throughout this scalar search.  Compute its design
+    # once; each objective evaluation only changes the two filter scalars.
+    cached = []
+    cached_target = train_target.to(device).double().reshape(-1)
+    cached_transition = train_transition.to(device).double().reshape(-1)
+    with torch.no_grad():
+        for start, end in _ranges(len(train_inputs), config.filter_chunk_size):
+            design, relative_std, _, _ = model.design_and_noise(
+                train_inputs[start:end].to(device)
+            )
+            cached.append(
+                (
+                    design,
+                    relative_std,
+                    cached_target[start:end],
+                    cached_transition[start:end],
+                )
+            )
+
+    @torch.no_grad()
     def score() -> float:
-        return prequential_nll(
-            model,
-            train_inputs,
-            train_target,
-            train_transition,
-            config,
-            device,
-        )
+        state = _initial_state(model, config, device)
+        total = torch.zeros((), dtype=torch.float64, device=device)
+        process_variance = model.process_variance().double()
+        variance_discount = model.variance_discount().double()
+        for design, relative_std, target, transition in cached:
+            state, nll = filter_nll(
+                design,
+                relative_std,
+                target,
+                state,
+                process_variance,
+                config.covariance_jitter,
+                transition,
+                variance_discount,
+            )
+            total.add_(nll)
+        return float(total / len(cached_target))
 
     initial_std = float(model.process_std().detach())
     initial_discount = float(model.variance_discount().detach())
@@ -887,6 +972,7 @@ def optimize_dynamic_hyperparameters(
     }
 
 
+@torch.no_grad()
 def _unconditional_dynamic_predictions(
     target: torch.Tensor,
     transition_steps: torch.Tensor,
