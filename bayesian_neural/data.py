@@ -125,20 +125,6 @@ class ExampleSplit:
     def __len__(self) -> int:
         return len(self.targets)
 
-    def take_stride(self, stride: int) -> "ExampleSplit":
-        if stride <= 0:
-            raise ValueError("stride must be positive")
-        selection = slice(None, None, stride)
-        return ExampleSplit(
-            self.inputs[selection],
-            self.targets[selection],
-            self.start_bar[selection],
-            self.end_bar[selection],
-            self.target_end_bar[selection],
-            self.end_time_ns[selection],
-            self.transition_steps[selection],
-        )
-
     def with_transition_steps(
         self,
         *,
@@ -355,7 +341,7 @@ def compute_features(market: MarketSeries) -> np.ndarray:
     return features.astype(np.float32)
 
 
-def build_examples(market: MarketSeries, config: RunConfig) -> tuple[ExampleSplit, int]:
+def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     if market.bars <= config.window_size + config.horizon:
         raise ValueError("not enough bars for one complete example")
     interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
@@ -368,11 +354,10 @@ def build_examples(market: MarketSeries, config: RunConfig) -> tuple[ExampleSpli
     )
 
     features = compute_features(market)
-    all_windows = np.lib.stride_tricks.sliding_window_view(
-        features, config.window_size, axis=0
-    ).transpose(0, 2, 1)
     count = market.bars - config.window_size - config.horizon
-    windows = all_windows[:count]
+    windows = np.lib.stride_tricks.sliding_window_view(
+        features, config.window_size, axis=0
+    ).transpose(0, 2, 1)[:count]
     end_bar = np.arange(
         config.window_size, market.bars - config.horizon, dtype=np.int64
     )
@@ -381,61 +366,53 @@ def build_examples(market: MarketSeries, config: RunConfig) -> tuple[ExampleSpli
     target = np.log(
         market.close[target_end_bar] / market.close[end_bar]
     ).astype(np.float32)
+    end_time_ns = market.timestamp_ns[end_bar]
     valid = (bad_prefix[target_end_bar] - bad_prefix[start_bar - 1]) == 0
-    examples = ExampleSplit(
-        windows[valid],
-        target[valid],
-        start_bar[valid],
-        end_bar[valid],
-        target_end_bar[valid],
-        market.timestamp_ns[end_bar[valid]],
-        np.ones(int(np.sum(valid)), dtype=np.float64),
-    )
-    if len(examples) == 0:
+    if not np.any(valid):
         raise ValueError("no gap-free examples remain")
-    return examples, interval
 
-
-def split_examples(
-    examples: ExampleSplit,
-    bars: int,
-    config: RunConfig,
-    expected_interval_ns: int,
-) -> tuple[ExampleSplit, ExampleSplit, ExampleSplit]:
-    train_boundary = int(bars * config.train_fraction)
+    train_boundary = int(market.bars * config.train_fraction)
     validation_boundary = int(
-        bars * (config.train_fraction + config.validation_fraction)
+        market.bars * (config.train_fraction + config.validation_fraction)
     )
-    if not 0 < train_boundary < validation_boundary < bars:
+    if not 0 < train_boundary < validation_boundary < market.bars:
         raise ValueError("split boundaries are invalid")
-    train_mask = examples.target_end_bar < train_boundary
-    validation_mask = (
-        (examples.start_bar >= train_boundary)
-        & (examples.target_end_bar < validation_boundary)
-    )
-    test_mask = examples.start_bar >= validation_boundary
 
-    def select(mask: np.ndarray) -> ExampleSplit:
+    def gather(rows: np.ndarray) -> ExampleSplit:
         return ExampleSplit(
-            examples.inputs[mask],
-            examples.targets[mask],
-            examples.start_bar[mask],
-            examples.end_bar[mask],
-            examples.target_end_bar[mask],
-            examples.end_time_ns[mask],
-            np.ones(int(np.sum(mask)), dtype=np.float64),
+            windows[rows],
+            target[rows],
+            start_bar[rows],
+            end_bar[rows],
+            target_end_bar[rows],
+            end_time_ns[rows],
+            np.ones(len(rows), dtype=np.float64),
         )
 
-    train = select(train_mask).take_stride(config.resolved_train_stride)
-    validation = select(validation_mask).take_stride(
-        config.resolved_evaluation_stride
-    )
-    test = select(test_mask).take_stride(config.resolved_evaluation_stride)
-    for name, split in (("training", train), ("validation", validation), ("test", test)):
-        if len(split) == 0:
+    train_rows = np.flatnonzero(valid & (target_end_bar < train_boundary))[
+        :: config.resolved_train_stride
+    ]
+    validation_rows = np.flatnonzero(
+        valid
+        & (start_bar >= train_boundary)
+        & (target_end_bar < validation_boundary)
+    )[:: config.resolved_evaluation_stride]
+    test_rows = np.flatnonzero(valid & (start_bar >= validation_boundary))[
+        :: config.resolved_evaluation_stride
+    ]
+    for name, rows in (
+        ("training", train_rows),
+        ("validation", validation_rows),
+        ("test", test_rows),
+    ):
+        if len(rows) == 0:
             raise ValueError(f"{name} split has no examples")
 
-    horizon_ns = expected_interval_ns * config.horizon
+    train = gather(train_rows)
+    validation = gather(validation_rows)
+    test = gather(test_rows)
+
+    horizon_ns = interval * config.horizon
     train = train.with_transition_steps(
         previous_end_time_ns=None,
         horizon_ns=horizon_ns,
@@ -452,17 +429,6 @@ def split_examples(
     for split in (train, validation, test):
         if len(split) > 1 and np.any(split.end_bar[1:] < split.target_end_bar[:-1]):
             raise ValueError("target intervals overlap after striding")
-    return train, validation, test
-
-
-def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
-    examples, interval = build_examples(market, config)
-    train, validation, test = split_examples(
-        examples,
-        market.bars,
-        config,
-        interval,
-    )
     normalizer = Normalizer.fit(train.inputs, train.targets)
     return PreparedData(train, validation, test, normalizer, interval)
 
