@@ -56,10 +56,21 @@ class CausalResidualBlock(nn.Module):
         nn.init.zeros_(self.mix.bias)
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
-        hidden = F.pad(value, (self.left_padding, 0))
-        hidden = self.depthwise(hidden)
+        padded = F.pad(value, (self.left_padding, 0))
+        length = value.shape[-1]
+        weights = self.depthwise.weight[:, 0]
+        hidden = padded[:, :, :length] * weights[:, 0].view(1, -1, 1)
+        dilation = self.depthwise.dilation[0]
+        for index in range(1, weights.shape[1]):
+            hidden = torch.addcmul(
+                hidden,
+                padded[:, :, index * dilation : index * dilation + length],
+                weights[:, index].view(1, -1, 1),
+            )
         hidden = self.activation(hidden)
-        hidden = self.mix(hidden)
+        hidden = F.linear(
+            hidden.transpose(1, 2), self.mix.weight[:, :, 0], self.mix.bias
+        ).transpose(1, 2)
         return (value + hidden) * (2.0**-0.5)
 
 
@@ -96,7 +107,9 @@ class TemporalEncoder(nn.Module):
         return 3 * self.input_projection.out_channels + 2
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        hidden = self.input_projection(inputs.transpose(1, 2))
+        hidden = F.linear(
+            inputs, self.input_projection.weight[:, :, 0], self.input_projection.bias
+        ).transpose(1, 2)
         hidden = self.activation(hidden)
         for block in self.blocks:
             hidden = block(hidden)

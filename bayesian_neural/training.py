@@ -488,16 +488,17 @@ def _dynamic_chunk(
     covariance: torch.Tensor,
     shape: torch.Tensor,
     scale: torch.Tensor,
-    inputs: torch.Tensor,
+    design: torch.Tensor,
+    relative_std: torch.Tensor,
+    log_std: torch.Tensor,
+    features: torch.Tensor,
     target: torch.Tensor,
     transition_steps: torch.Tensor,
     config: RunConfig,
     device: torch.device,
 ) -> tuple[torch.Tensor, ...]:
-    inputs = inputs.to(device)
     target = target.to(device).double().reshape(-1)
     transition_steps = transition_steps.to(device).double().reshape(-1)
-    design, relative_std, log_std, features = model.design_and_noise(inputs)
     state, nll = filter_nll(
         design,
         relative_std,
@@ -531,13 +532,17 @@ def dynamic_objective(
     total_nll = torch.zeros((), dtype=torch.float64, device=device)
     noise_penalty = torch.zeros_like(total_nll)
     feature_penalty = torch.zeros_like(total_nll)
+    design, relative_std, log_std, features = model.design_and_noise(inputs.to(device))
     for start, end in _ranges(len(inputs), config.filter_chunk_size):
         def function(
             mean: torch.Tensor,
             covariance: torch.Tensor,
             shape: torch.Tensor,
             scale: torch.Tensor,
-            local_inputs: torch.Tensor,
+            local_design: torch.Tensor,
+            local_relative_std: torch.Tensor,
+            local_log_std: torch.Tensor,
+            local_features: torch.Tensor,
             local_target: torch.Tensor,
             local_transition: torch.Tensor,
         ) -> tuple[torch.Tensor, ...]:
@@ -547,7 +552,10 @@ def dynamic_objective(
                 covariance,
                 shape,
                 scale,
-                local_inputs,
+                local_design,
+                local_relative_std,
+                local_log_std,
+                local_features,
                 local_target,
                 local_transition,
                 config,
@@ -560,7 +568,10 @@ def dynamic_objective(
             state.covariance_scale,
             state.variance_shape,
             state.variance_scale,
-            inputs[start:end],
+            design[start:end],
+            relative_std[start:end],
+            log_std[start:end],
+            features[start:end],
             target[start:end],
             transition_steps[start:end],
             use_reentrant=False,
