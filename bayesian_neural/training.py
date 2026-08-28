@@ -1048,6 +1048,82 @@ def _unconditional_dynamic_predictions(
     return arrays, state
 
 
+def _unconditional_dynamic_nll(
+    target: torch.Tensor,
+    transition_steps: torch.Tensor,
+    initial_state: DynamicState,
+    process_std: float,
+    variance_discount: float,
+    config: RunConfig,
+    device: torch.device,
+) -> float:
+    """Score the intercept-only filter without constructing prediction tensors."""
+    if device.type != "cpu":
+        prediction, _ = _unconditional_dynamic_predictions(
+            target,
+            transition_steps,
+            initial_state,
+            process_std,
+            variance_discount,
+            config,
+            device,
+        )
+        return predictive_nll(prediction)
+
+    targets = target.detach().double().reshape(-1).numpy()
+    transitions = transition_steps.detach().double().reshape(-1).numpy()
+    mean = float(initial_state.mean[0])
+    covariance = float(initial_state.covariance_scale[0, 0])
+    shape = float(initial_state.variance_shape)
+    scale_parameter = float(initial_state.variance_scale)
+    process_variance = float(process_std) ** 2
+    discount = float(variance_discount)
+    tiny = np.finfo(np.float64).tiny
+    nll = 0.0
+
+    for value, elapsed in zip(targets, transitions, strict=True):
+        prior_shape = discount * shape
+        prior_scale = discount * scale_parameter
+        prior_covariance = covariance + (
+            process_variance * elapsed + config.covariance_jitter
+        )
+        prior_covariance = 0.5 * (prior_covariance + prior_covariance)
+        leverage = max(prior_covariance, 0.0)
+        predictive_factor = max(1.0 + leverage, tiny)
+        update_factor = max(1.0 + prior_covariance, tiny)
+        location = mean
+        degrees_of_freedom = 2.0 * prior_shape
+        predictive_scale = math.sqrt(
+            max(
+                prior_scale / prior_shape * predictive_factor,
+                tiny,
+            )
+        )
+        residual = value - location
+        gain = prior_covariance / update_factor
+        mean = mean + gain * residual
+        correction = 1.0 - gain
+        covariance = (
+            correction * prior_covariance * correction + gain * gain
+        )
+        covariance = 0.5 * (covariance + covariance)
+        shape = prior_shape + 0.5
+        scale_parameter = prior_scale + 0.5 * residual * residual / update_factor
+
+        squared = ((value - location) / predictive_scale) ** 2
+        nll -= (
+            math.lgamma((degrees_of_freedom + 1.0) / 2.0)
+            - math.lgamma(degrees_of_freedom / 2.0)
+            - 0.5 * math.log(degrees_of_freedom * math.pi)
+            - math.log(predictive_scale)
+            - 0.5
+            * (degrees_of_freedom + 1.0)
+            * math.log1p(squared / degrees_of_freedom)
+        )
+
+    return nll / len(targets)
+
+
 def _fit_dynamic_unconditional_baseline(
     train: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     validation: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -1073,7 +1149,7 @@ def _fit_dynamic_unconditional_baseline(
         )
 
     def train_nll(process_std: float, variance_discount: float) -> float:
-        prediction, _ = _unconditional_dynamic_predictions(
+        return _unconditional_dynamic_nll(
             train_target,
             train_transition,
             initial_state(),
@@ -1082,7 +1158,6 @@ def _fit_dynamic_unconditional_baseline(
             config,
             device,
         )
-        return predictive_nll(prediction)
 
     initial_std = config.process_std_init
     initial_discount = config.variance_discount_init
