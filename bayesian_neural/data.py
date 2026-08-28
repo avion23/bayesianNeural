@@ -1,9 +1,11 @@
 """Causal market-data preparation with non-overlapping return targets."""
+
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import numpy as np
 
@@ -64,9 +66,13 @@ class MarketSeries:
         return len(self.close)
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> "MarketSeries":
+    def from_mapping(cls, value: Mapping[str, Any]) -> MarketSeries:
         key = next(
-            (name for name in ("timestamp_ns", "timestamp", "time", "open_time") if name in value),
+            (
+                name
+                for name in ("timestamp_ns", "timestamp", "time", "open_time")
+                if name in value
+            ),
             None,
         )
         if key is None:
@@ -130,7 +136,7 @@ class ExampleSplit:
         *,
         previous_end_time_ns: int | None,
         horizon_ns: int,
-    ) -> "ExampleSplit":
+    ) -> ExampleSplit:
         """Attach elapsed real-time horizon units for the dynamic state.
 
         Using bar indices underestimates state evolution across missing source
@@ -146,9 +152,9 @@ class ExampleSplit:
             else previous_end_time_ns
         )
         previous[1:] = self.end_time_ns[:-1]
-        transition = (
-            self.end_time_ns.astype(np.float64) - previous
-        ) / float(horizon_ns)
+        transition = (self.end_time_ns.astype(np.float64) - previous) / float(
+            horizon_ns
+        )
         if np.any(transition < 1.0 - 1e-12):
             raise ValueError("dynamic observations overlap in time")
         return ExampleSplit(
@@ -184,7 +190,7 @@ class Normalizer:
         object.__setattr__(self, "target_scale", float(self.target_scale))
 
     @classmethod
-    def fit(cls, inputs: np.ndarray, targets: np.ndarray) -> "Normalizer":
+    def fit(cls, inputs: np.ndarray, targets: np.ndarray) -> Normalizer:
         if len(inputs) == 0:
             raise ValueError("cannot fit normalization on empty inputs")
         flattened = np.asarray(inputs, dtype=np.float64).reshape(-1, inputs.shape[-1])
@@ -210,9 +216,9 @@ class Normalizer:
         ).astype(np.float32, copy=False)
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
-        return (
-            np.asarray(targets, dtype=np.float32) / self.target_scale
-        ).astype(np.float32, copy=False)
+        return (np.asarray(targets, dtype=np.float32) / self.target_scale).astype(
+            np.float32, copy=False
+        )
 
     def denormalize_targets(self, targets: np.ndarray) -> np.ndarray:
         return np.asarray(targets) * self.target_scale
@@ -225,7 +231,7 @@ class Normalizer:
         }
 
     @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> "Normalizer":
+    def from_dict(cls, value: Mapping[str, Any]) -> Normalizer:
         if set(value) != {"feature_center", "feature_scale", "target_scale"}:
             raise ValueError("invalid normalizer keys")
         return cls(
@@ -264,7 +270,9 @@ def _coerce_timestamp_ns(values: Any) -> np.ndarray:
     try:
         return array.astype("datetime64[ns]").astype(np.int64)
     except (TypeError, ValueError) as error:
-        raise ValueError("timestamps must be datetime-like or integer epochs") from error
+        raise ValueError(
+            "timestamps must be datetime-like or integer epochs"
+        ) from error
 
 
 def read_parquet(
@@ -363,9 +371,9 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     )
     start_bar = end_bar - config.window_size + 1
     target_end_bar = end_bar + config.horizon
-    target = np.log(
-        market.close[target_end_bar] / market.close[end_bar]
-    ).astype(np.float32)
+    target = np.log(market.close[target_end_bar] / market.close[end_bar]).astype(
+        np.float32
+    )
     end_time_ns = market.timestamp_ns[end_bar]
     valid = (bad_prefix[target_end_bar] - bad_prefix[start_bar - 1]) == 0
     if not np.any(valid):
@@ -393,9 +401,7 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         :: config.resolved_train_stride
     ]
     validation_rows = np.flatnonzero(
-        valid
-        & (start_bar >= train_boundary)
-        & (target_end_bar < validation_boundary)
+        valid & (start_bar >= train_boundary) & (target_end_bar < validation_boundary)
     )[:: config.resolved_evaluation_stride]
     test_rows = np.flatnonzero(valid & (start_bar >= validation_boundary))[
         :: config.resolved_evaluation_stride
