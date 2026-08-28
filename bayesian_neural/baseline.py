@@ -70,9 +70,9 @@ def fit_unconditional_student_t(
     values = torch.as_tensor(target, dtype=torch.float64).reshape(-1)
     if values.numel() == 0:
         raise ValueError("cannot fit an empty baseline")
-    design = torch.ones((values.numel(), 1), dtype=torch.float64)
-    gram = design.T @ design
-    information = design.T @ values
+    sample_count = values.numel()
+    gram = values.new_tensor([[sample_count]])
+    information = values.sum().reshape(1)
     target_square = values.square().sum()
     prior = torch.tensor([prior_precision], dtype=torch.float64)
     posterior = solve_static_posterior(
@@ -83,7 +83,7 @@ def fit_unconditional_student_t(
         prior,
         variance_shape_prior,
         variance_scale_prior,
-        values.numel(),
+        sample_count,
     )
     predictive = static_predictive(
         torch.ones((1, 1), dtype=torch.float64),
