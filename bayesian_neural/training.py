@@ -176,6 +176,44 @@ def _fixed_prior(model: BayesianReturnModel, like: torch.Tensor) -> torch.Tensor
     return model.prior_precision().to(like).expand(model.posterior_dimension)
 
 
+def _static_objective(
+    model: BayesianReturnModel,
+    inputs: torch.Tensor,
+    target: torch.Tensor,
+    config: RunConfig,
+    device: torch.device,
+) -> torch.Tensor:
+    target = target.to(device).double().reshape(-1)
+    design, relative_std, log_std, features = model.design_and_noise(
+        inputs.to(device)
+    )
+    inverse_variance = relative_std.square().reciprocal()
+    gram = design.T @ (inverse_variance[:, None] * design)
+    information = design.T @ (inverse_variance * target)
+    target_square = torch.sum(inverse_variance * target.square())
+    logdet = 2.0 * torch.log(relative_std).sum()
+    prior = _fixed_prior(model, gram)
+    sample_count = int(target.numel())
+    objective = normal_inverse_gamma_negative_log_evidence(
+        gram + torch.diag(prior),
+        information,
+        target_square,
+        logdet,
+        prior,
+        config.variance_shape_prior,
+        config.variance_scale_prior,
+        sample_count,
+    ) / sample_count
+    return objective + (
+        config.noise_log_regularization
+        * log_std.double().square().sum()
+        / sample_count
+        + config.feature_energy_regularization
+        * features.double().square().sum()
+        / (sample_count * model.feature_width)
+    )
+
+
 def _static_objective_gradients(
     model: BayesianReturnModel,
     statistics: StaticStatistics,
@@ -398,28 +436,40 @@ def train_static_stage(
     optimizer = _optimizer(model, config)
     best_state: dict[str, torch.Tensor] | None = None
     best_nll = float("inf")
+    single_batch = 0 < len(train_inputs) <= config.evidence_batch_size
     for epoch in range(1, config.static_epochs + 1):
-        statistics = collect_static_statistics(
-            model,
-            train_inputs,
-            train_target,
-            config.evidence_batch_size,
-            device,
-        )
-        objective, statistic_gradients = _static_objective_gradients(
-            model,
-            statistics,
-            config,
-        )
         optimizer.zero_grad(set_to_none=True)
-        _replay_static_gradients(
-            model,
-            train_inputs,
-            train_target,
-            config.evidence_batch_size,
-            device,
-            statistic_gradients,
-        )
+        if single_batch:
+            objective_tensor = _static_objective(
+                model,
+                train_inputs,
+                train_target,
+                config,
+                device,
+            )
+            objective = float(objective_tensor.detach())
+            objective_tensor.backward()
+        else:
+            statistics = collect_static_statistics(
+                model,
+                train_inputs,
+                train_target,
+                config.evidence_batch_size,
+                device,
+            )
+            objective, statistic_gradients = _static_objective_gradients(
+                model,
+                statistics,
+                config,
+            )
+            _replay_static_gradients(
+                model,
+                train_inputs,
+                train_target,
+                config.evidence_batch_size,
+                device,
+                statistic_gradients,
+            )
         _clip_gradients(model, config.gradient_clip)
         optimizer.step()
         train_evidence = condition_static_posterior(
