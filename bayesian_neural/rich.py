@@ -100,7 +100,7 @@ def _diverse_anchor_indices(
         chosen.append(next_index)
         distance = (points - points[next_index]).square().sum(dim=1)
         minimum_distance = torch.minimum(minimum_distance, distance)
-        minimum_distance[torch.tensor(chosen, dtype=torch.long)] = -1.0
+        minimum_distance[next_index] = -1.0
     selected = candidates[torch.tensor(chosen, dtype=torch.long)]
     return torch.sort(selected).values, pool_size, chronological_count
 
@@ -163,6 +163,7 @@ def fit_rich_transform(
     was_training = model.training
     model.eval()
     designs: list[torch.Tensor] = []
+    static_mean = model.static_mean.detach().to(device)
     cross = torch.zeros(
         (dimension, parameter_count), dtype=torch.float64
     )
@@ -173,7 +174,7 @@ def fit_rich_transform(
             raw_design, _, _, _ = model.raw_design_and_noise(item)
             design = raw_design.squeeze(0).detach().cpu().double()
             designs.append(design)
-            output = model.map_output_for_rich(item).reshape(())
+            output = (raw_design.double() @ static_mean).reshape(())
             gradients = torch.autograd.grad(
                 output,
                 encoder_parameters,

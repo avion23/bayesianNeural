@@ -366,7 +366,9 @@ class BayesianReturnModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         raw_design, relative_std, log_std, features = self.raw_design_and_noise(inputs)
         # Preserve the float64 Rich metric in the trusted Bayesian core.
-        design = raw_design.double() @ self.rich_transform.to(raw_design.device)
+        design = raw_design.double()
+        if bool(self.rich_fitted):
+            design = design @ self.rich_transform
         return design, relative_std.double(), log_std, features
 
     def set_rich_transform(self, transform: torch.Tensor) -> None:
