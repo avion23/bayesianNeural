@@ -1,4 +1,4 @@
-"""Proper-score evaluation, calibration, and fixed-policy diagnostics."""
+"""Proper-score evaluation and fixed-policy diagnostics."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -23,30 +23,33 @@ from .probability import (
 class PredictionArrays:
     location: np.ndarray
     predictive_scale: np.ndarray
-    location_variance: np.ndarray
+    epistemic_variance: np.ndarray
     aleatoric_variance: np.ndarray
     total_variance: np.ndarray
     target: np.ndarray
     degrees_of_freedom: float
 
     def __post_init__(self) -> None:
-        count = len(self.target)
+        target = np.asarray(self.target, dtype=np.float64).reshape(-1)
+        count = len(target)
+        if count == 0:
+            raise ValueError("prediction arrays must not be empty")
+        object.__setattr__(self, "target", target)
         for name in (
             "location",
             "predictive_scale",
-            "location_variance",
+            "epistemic_variance",
             "aleatoric_variance",
             "total_variance",
         ):
             value = np.asarray(getattr(self, name), dtype=np.float64).reshape(-1)
             if len(value) != count:
                 raise ValueError("prediction arrays must have equal length")
+            if not np.isfinite(value).all():
+                raise ValueError(f"{name} contains non-finite values")
             object.__setattr__(self, name, value)
-        object.__setattr__(
-            self, "target", np.asarray(self.target, dtype=np.float64).reshape(-1)
-        )
-        if count == 0:
-            raise ValueError("prediction arrays must not be empty")
+        if np.any(self.predictive_scale <= 0.0):
+            raise ValueError("predictive_scale must be positive")
         if self.degrees_of_freedom <= 2.0:
             raise ValueError("degrees_of_freedom must be greater than two")
 
@@ -65,12 +68,11 @@ def collect_predictions(
 ) -> PredictionArrays:
     locations: list[torch.Tensor] = []
     scales: list[torch.Tensor] = []
-    location_variances: list[torch.Tensor] = []
-    aleatoric_variances: list[torch.Tensor] = []
-    total_variances: list[torch.Tensor] = []
+    epistemic: list[torch.Tensor] = []
+    aleatoric: list[torch.Tensor] = []
+    total: list[torch.Tensor] = []
     targets: list[torch.Tensor] = []
     degrees_of_freedom = None
-
     was_training = model.training
     model.eval()
     try:
@@ -78,79 +80,35 @@ def collect_predictions(
             output = model(inputs.to(device))
             locations.append(output.location.cpu())
             scales.append(output.predictive_scale.cpu())
-            location_variances.append(output.location_variance.cpu())
-            aleatoric_variances.append(output.aleatoric_variance.cpu())
-            total_variances.append(output.total_variance.cpu())
+            epistemic.append(output.epistemic_variance.cpu())
+            aleatoric.append(output.aleatoric_variance.cpu())
+            total.append(output.total_variance.cpu())
             targets.append(target.reshape(-1).cpu())
             degrees_of_freedom = float(output.degrees_of_freedom.cpu())
     finally:
         model.train(was_training)
-
     if not targets or degrees_of_freedom is None:
         raise ValueError("evaluation loader is empty")
     return PredictionArrays(
-        location=torch.cat(locations).numpy(),
-        predictive_scale=torch.cat(scales).numpy(),
-        location_variance=torch.cat(location_variances).numpy(),
-        aleatoric_variance=torch.cat(aleatoric_variances).numpy(),
-        total_variance=torch.cat(total_variances).numpy(),
-        target=torch.cat(targets).numpy(),
-        degrees_of_freedom=degrees_of_freedom,
+        torch.cat(locations).numpy(),
+        torch.cat(scales).numpy(),
+        torch.cat(epistemic).numpy(),
+        torch.cat(aleatoric).numpy(),
+        torch.cat(total).numpy(),
+        torch.cat(targets).numpy(),
+        degrees_of_freedom,
     )
 
 
-def predictive_nll(
-    predictions: PredictionArrays,
-    calibration_scale: float = 1.0,
-) -> float:
-    if calibration_scale <= 0.0:
-        raise ValueError("calibration_scale must be positive")
+def predictive_nll(predictions: PredictionArrays) -> float:
     return float(
         student_t_nll(
             torch.from_numpy(predictions.location),
-            torch.from_numpy(predictions.predictive_scale * calibration_scale),
+            torch.from_numpy(predictions.predictive_scale),
             predictions.degrees_of_freedom,
             torch.from_numpy(predictions.target),
         )
     )
-
-
-def fit_calibration_scale(predictions: PredictionArrays) -> tuple[float, float]:
-    """Fit one deterministic post-hoc scale on validation CRPS."""
-    from scipy.optimize import minimize_scalar
-
-    valid = (
-        np.isfinite(predictions.location)
-        & np.isfinite(predictions.predictive_scale)
-        & np.isfinite(predictions.target)
-        & (predictions.predictive_scale > 0.0)
-    )
-    if valid.sum() < 10:
-        return 1.0, float("inf")
-
-    location = predictions.location[valid]
-    scale = predictions.predictive_scale[valid]
-    target = predictions.target[valid]
-
-    def objective(multiplier: float) -> float:
-        return float(
-            student_t_crps_numpy(
-                location,
-                scale * multiplier,
-                predictions.degrees_of_freedom,
-                target,
-            ).mean()
-        )
-
-    result = minimize_scalar(
-        objective,
-        bounds=(0.1, 20.0),
-        method="bounded",
-        options={"xatol": 1e-6},
-    )
-    if not result.success or not np.isfinite(result.fun):
-        return 1.0, objective(1.0)
-    return float(result.x), float(result.fun)
 
 
 def _strategy_metrics(
@@ -195,7 +153,6 @@ def threshold_sweep(
     thresholds: tuple[float, ...],
     fee_bps: float,
 ) -> list[dict[str, Any]]:
-    """Diagnostic sweep; callers must not use it for checkpoint selection."""
     return [
         _strategy_metrics(location, target, threshold, fee_bps)
         for threshold in thresholds
@@ -207,31 +164,24 @@ def evaluate_predictions(
     normalizer: Normalizer,
     config: RunConfig,
     *,
-    calibration_scale: float = 1.0,
     include_threshold_sweep: bool = False,
     baseline: UnconditionalStudentT | None = None,
 ) -> EvaluationResult:
-    if calibration_scale <= 0.0:
-        raise ValueError("calibration_scale must be positive")
-
     target_scale = normalizer.target_scale
     location = predictions.location * target_scale
     target = predictions.target * target_scale
-    predictive_scale = (
-        predictions.predictive_scale * calibration_scale * target_scale
-    )
+    predictive_scale = predictions.predictive_scale * target_scale
     probability_up = probability_positive(
         torch.from_numpy(location),
         torch.from_numpy(predictive_scale),
         predictions.degrees_of_freedom,
     ).numpy()
-    probability_down = 1.0 - probability_up
     binary_target = (target > 0.0).astype(np.float64)
-    clipped_probability = np.clip(probability_up, 1e-7, 1.0 - 1e-7)
+    clipped = np.clip(probability_up, 1e-7, 1.0 - 1e-7)
     directional_log_loss = float(
         -np.mean(
-            binary_target * np.log(clipped_probability)
-            + (1.0 - binary_target) * np.log(1.0 - clipped_probability)
+            binary_target * np.log(clipped)
+            + (1.0 - binary_target) * np.log(1.0 - clipped)
         )
     )
     brier = float(np.mean((probability_up - binary_target) ** 2))
@@ -244,18 +194,12 @@ def evaluate_predictions(
         correlation = float(np.nan_to_num(np.corrcoef(location, target)[0, 1]))
     directional_accuracy = float(np.mean(location * target > 0.0))
 
-    quantile_80 = student_t_quantile(
-        0.90, predictions.degrees_of_freedom
-    )
-    quantile_95 = student_t_quantile(
-        0.975, predictions.degrees_of_freedom
-    )
+    q80 = student_t_quantile(0.90, predictions.degrees_of_freedom)
+    q95 = student_t_quantile(0.975, predictions.degrees_of_freedom)
     absolute_error = np.abs(error)
-    half_width_80 = quantile_80 * predictive_scale
-    half_width_95 = quantile_95 * predictive_scale
-    coverage_80 = float(np.mean(absolute_error <= half_width_80))
-    coverage_95 = float(np.mean(absolute_error <= half_width_95))
-    raw_crps = float(
+    half_width_80 = q80 * predictive_scale
+    half_width_95 = q95 * predictive_scale
+    crps = float(
         student_t_crps_numpy(
             location,
             predictive_scale,
@@ -264,18 +208,10 @@ def evaluate_predictions(
         ).mean()
     )
 
-    strategy = _strategy_metrics(
-        location,
-        target,
-        config.trade_threshold,
-        config.fee_bps,
-    )
     metrics: dict[str, Any] = {
         "n_samples": int(len(target)),
-        "predictive_nll_normalized": predictive_nll(
-            predictions, calibration_scale
-        ),
-        "crps_raw_return": raw_crps,
+        "predictive_nll_normalized": predictive_nll(predictions),
+        "crps_raw_return": crps,
         "mse_raw_return": mse,
         "rmse_raw_return": float(np.sqrt(mse)),
         "mae_raw_return": mae,
@@ -283,54 +219,50 @@ def evaluate_predictions(
         "directional_accuracy": directional_accuracy,
         "directional_log_loss": directional_log_loss,
         "brier_score": brier,
-        "coverage_80": coverage_80,
-        "coverage_95": coverage_95,
+        "coverage_80": float(np.mean(absolute_error <= half_width_80)),
+        "coverage_95": float(np.mean(absolute_error <= half_width_95)),
         "mean_interval_width_80": float(np.mean(2.0 * half_width_80)),
         "mean_interval_width_95": float(np.mean(2.0 * half_width_95)),
-        "calibration_scale": float(calibration_scale),
         "degrees_of_freedom": predictions.degrees_of_freedom,
         "mean_aleatoric_std_raw": float(
-            np.mean(np.sqrt(predictions.aleatoric_variance) * target_scale)
+            np.mean(np.sqrt(predictions.aleatoric_variance)) * target_scale
         ),
         "mean_epistemic_std_raw": float(
-            np.mean(np.sqrt(predictions.location_variance) * target_scale)
+            np.mean(np.sqrt(predictions.epistemic_variance)) * target_scale
         ),
-        "mean_total_std_raw_calibrated": float(
-            np.mean(np.sqrt(predictions.total_variance) * calibration_scale * target_scale)
+        "mean_total_std_raw": float(
+            np.mean(np.sqrt(predictions.total_variance)) * target_scale
         ),
-        **strategy,
+        **_strategy_metrics(
+            location,
+            target,
+            config.trade_threshold,
+            config.fee_bps,
+        ),
     }
+
     if baseline is not None:
         baseline_nll = baseline.nll(predictions.target)
-        baseline_probability_up = baseline.probability_up()
-        baseline_probability_up = float(
-            np.clip(baseline_probability_up, 1e-7, 1.0 - 1e-7)
+        baseline_probability = float(
+            np.clip(baseline.probability_up(), 1e-7, 1.0 - 1e-7)
         )
         baseline_directional_log_loss = float(
             -np.mean(
-                binary_target * np.log(baseline_probability_up)
-                + (1.0 - binary_target)
-                * np.log(1.0 - baseline_probability_up)
+                binary_target * np.log(baseline_probability)
+                + (1.0 - binary_target) * np.log(1.0 - baseline_probability)
             )
         )
         baseline_brier = float(
-            np.mean((baseline_probability_up - binary_target) ** 2)
+            np.mean((baseline_probability - binary_target) ** 2)
         )
-        baseline_crps = float(
-            student_t_crps_numpy(
-                np.full_like(target, baseline.location * target_scale),
-                np.full_like(target, baseline.scale * target_scale),
-                baseline.degrees_of_freedom,
-                target,
-            ).mean()
-        )
+        baseline_crps = baseline.crps(predictions.target) * target_scale
         metrics.update(
             {
                 "baseline_predictive_nll_normalized": baseline_nll,
                 "nll_improvement_vs_unconditional": baseline_nll
                 - metrics["predictive_nll_normalized"],
                 "baseline_crps_raw_return": baseline_crps,
-                "crps_improvement_vs_unconditional": baseline_crps - raw_crps,
+                "crps_improvement_vs_unconditional": baseline_crps - crps,
                 "baseline_directional_log_loss": baseline_directional_log_loss,
                 "directional_log_loss_improvement_vs_unconditional":
                     baseline_directional_log_loss - directional_log_loss,
@@ -341,6 +273,9 @@ def evaluate_predictions(
 
     if include_threshold_sweep and config.threshold_sweep:
         metrics["diagnostic_threshold_sweep"] = threshold_sweep(
-            location, target, config.threshold_sweep, config.fee_bps
+            location,
+            target,
+            config.threshold_sweep,
+            config.fee_bps,
         )
     return EvaluationResult(metrics, predictions)

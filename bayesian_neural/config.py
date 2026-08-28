@@ -1,4 +1,4 @@
-"""Validated configuration for one deterministic Bayesian return model."""
+"""Validated configuration for one collapsed Bayesian neural-linear model."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
@@ -6,17 +6,19 @@ from typing import Any
 
 
 _ACTIVATIONS = ("relu", "silu", "tanh")
-_BETA_SCHEDULES = ("linear", "cosine")
 _DEVICES = ("auto", "cpu", "cuda", "mps")
 
 
 @dataclass(frozen=True, slots=True)
 class RunConfig:
-    """Complete, serializable configuration.
+    """Complete configuration for one forward-return model.
 
-    The rewrite deliberately supports one market stream and one target:
-    aggregate forward log return over ``horizon`` bars.  There are no hidden
-    target modes, compatibility flags, moving priors, or Monte Carlo options.
+    The finite neural backbone is deterministic.  The complete final linear
+    layer and its global observation variance use a conjugate
+    Normal-Inverse-Gamma posterior and are integrated analytically.  The
+    backbone, relative-noise head, and empirical-Bayes prior precisions are
+    trained through the exact log marginal likelihood.  No stochastic
+    posterior estimator or KL annealing exists in this configuration.
     """
 
     window_size: int = 64
@@ -24,10 +26,13 @@ class RunConfig:
     hidden_sizes: tuple[int, ...] = (128, 64)
     activation: str = "silu"
 
-    prior_std: float = 0.10
-    posterior_std_init: float = 0.10
-    student_t_df: float = 5.0
-    minimum_scale: float = 1e-4
+    prior_precision_init: float = 100.0
+    variance_shape_prior: float = 2.5
+    variance_scale_prior: float = 1.5
+    minimum_relative_noise_std: float = 0.05
+    posterior_jitter: float = 1e-6
+    noise_log_regularization: float = 1e-4
+    prior_log_regularization: float = 1e-5
 
     train_fraction: float = 0.70
     validation_fraction: float = 0.15
@@ -36,12 +41,10 @@ class RunConfig:
     expected_interval_ns: int = 0
     gap_tolerance: float = 0.01
 
-    batch_size: int = 256
+    evidence_batch_size: int = 4096
     learning_rate: float = 1e-3
-    weight_decay: float = 1e-5
+    weight_decay: float = 0.0
     epochs: int = 100
-    beta_warmup_epochs: int = 10
-    beta_schedule: str = "cosine"
     patience: int = 15
     minimum_epochs: int = 5
     gradient_clip: float = 1.0
@@ -54,10 +57,8 @@ class RunConfig:
     threshold_sweep: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.window_size <= 0:
-            raise ValueError("window_size must be positive")
-        if self.horizon <= 0:
-            raise ValueError("horizon must be positive")
+        if self.window_size <= 0 or self.horizon <= 0:
+            raise ValueError("window_size and horizon must be positive")
         if not self.hidden_sizes or any(width <= 0 for width in self.hidden_sizes):
             raise ValueError("hidden_sizes must contain positive widths")
         if self.hidden_sizes[-1] < 2:
@@ -65,14 +66,20 @@ class RunConfig:
         if self.activation not in _ACTIVATIONS:
             raise ValueError(f"activation must be one of: {', '.join(_ACTIVATIONS)}")
 
-        if self.prior_std <= 0.0:
-            raise ValueError("prior_std must be positive")
-        if self.posterior_std_init <= 1e-6:
-            raise ValueError("posterior_std_init must exceed 1e-6")
-        if self.student_t_df <= 2.0:
-            raise ValueError("student_t_df must be greater than two")
-        if self.minimum_scale <= 0.0:
-            raise ValueError("minimum_scale must be positive")
+        if self.prior_precision_init <= 0.0:
+            raise ValueError("prior_precision_init must be positive")
+        if self.variance_shape_prior <= 1.0:
+            raise ValueError("variance_shape_prior must be greater than one")
+        if self.variance_scale_prior <= 0.0:
+            raise ValueError("variance_scale_prior must be positive")
+        if self.minimum_relative_noise_std <= 0.0:
+            raise ValueError("minimum_relative_noise_std must be positive")
+        if self.posterior_jitter <= 0.0:
+            raise ValueError("posterior_jitter must be positive")
+        if self.noise_log_regularization < 0.0:
+            raise ValueError("noise_log_regularization must be non-negative")
+        if self.prior_log_regularization < 0.0:
+            raise ValueError("prior_log_regularization must be non-negative")
 
         if not 0.0 < self.train_fraction < 1.0:
             raise ValueError("train_fraction must be between zero and one")
@@ -89,20 +96,14 @@ class RunConfig:
         if not 0.0 <= self.gap_tolerance < 1.0:
             raise ValueError("gap_tolerance must be in [0, 1)")
 
-        if self.batch_size <= 0:
-            raise ValueError("batch_size must be positive")
+        if self.evidence_batch_size <= 0:
+            raise ValueError("evidence_batch_size must be positive")
         if self.learning_rate <= 0.0:
             raise ValueError("learning_rate must be positive")
         if self.weight_decay < 0.0:
             raise ValueError("weight_decay must be non-negative")
         if self.epochs <= 0:
             raise ValueError("epochs must be positive")
-        if not 1 <= self.beta_warmup_epochs <= self.epochs:
-            raise ValueError("beta_warmup_epochs must be in [1, epochs]")
-        if self.beta_schedule not in _BETA_SCHEDULES:
-            raise ValueError(
-                f"beta_schedule must be one of: {', '.join(_BETA_SCHEDULES)}"
-            )
         if self.patience <= 0:
             raise ValueError("patience must be positive")
         if not 1 <= self.minimum_epochs <= self.epochs:
@@ -116,16 +117,13 @@ class RunConfig:
         if self.device not in _DEVICES:
             raise ValueError(f"device must be one of: {', '.join(_DEVICES)}")
 
-        if self.fee_bps < 0.0:
-            raise ValueError("fee_bps must be non-negative")
-        if self.trade_threshold < 0.0:
-            raise ValueError("trade_threshold must be non-negative")
+        if self.fee_bps < 0.0 or self.trade_threshold < 0.0:
+            raise ValueError("fee_bps and trade_threshold must be non-negative")
         if any(value < 0.0 for value in self.threshold_sweep):
             raise ValueError("threshold_sweep values must be non-negative")
 
     @property
     def resolved_evaluation_stride(self) -> int:
-        """Non-overlapping target stride used for validation and test."""
         return self.evaluation_stride or self.horizon
 
     def to_dict(self) -> dict[str, Any]:
@@ -144,14 +142,11 @@ class RunConfig:
         if "hidden_sizes" in data:
             data["hidden_sizes"] = tuple(int(width) for width in data["hidden_sizes"])
         if "threshold_sweep" in data:
-            data["threshold_sweep"] = tuple(
-                float(threshold) for threshold in data["threshold_sweep"]
-            )
+            data["threshold_sweep"] = tuple(float(x) for x in data["threshold_sweep"])
         return cls(**data)
 
 
 def override_config(config: RunConfig, **overrides: Any) -> RunConfig:
-    """Return a new validated configuration with explicit overrides."""
     value = config.to_dict()
     value.update({key: item for key, item in overrides.items() if item is not None})
     return RunConfig.from_dict(value)

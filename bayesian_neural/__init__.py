@@ -1,22 +1,12 @@
-"""Canonical public API for the sampling-free Bayesian return model."""
-from .baseline import UnconditionalStudentT, fit_unconditional_student_t
-from .checkpoint import (
-    CHECKPOINT_SCHEMA,
-    LoadedCheckpoint,
-    Prediction,
-    load_checkpoint,
-    save_checkpoint,
-)
+"""Exact-evidence Bayesian neural-linear return forecasting."""
+from .checkpoint import LoadedCheckpoint, Prediction, load_checkpoint, save_checkpoint
 from .config import RunConfig
-from .data import FEATURE_NAMES, MarketSeries, Normalizer, PreparedData, prepare_data
-from .model import BayesianReturnModel, FullCovarianceGaussianHead, ModelOutput
+from .data import MarketSeries, Normalizer, PreparedData, prepare_data, read_parquet
+from .model import BayesianReturnModel, ModelOutput
 from .training import TrainingResult, train_model
 
 __all__ = [
-    "CHECKPOINT_SCHEMA",
-    "FEATURE_NAMES",
     "BayesianReturnModel",
-    "FullCovarianceGaussianHead",
     "LoadedCheckpoint",
     "MarketSeries",
     "ModelOutput",
@@ -25,10 +15,9 @@ __all__ = [
     "PreparedData",
     "RunConfig",
     "TrainingResult",
-    "UnconditionalStudentT",
-    "fit_unconditional_student_t",
     "load_checkpoint",
     "prepare_data",
+    "read_parquet",
     "save_checkpoint",
     "train_model",
 ]

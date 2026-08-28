@@ -1,4 +1,4 @@
-"""Small command-line shell around the deterministic Bayesian core."""
+"""Small command-line shell around the analytic Bayesian core."""
 from __future__ import annotations
 
 import argparse
@@ -45,13 +45,15 @@ def _parse_thresholds(value: str | None) -> list[float] | None:
 
 
 def _config_from_args(args: argparse.Namespace) -> RunConfig:
-    config = _load_config(args.config)
     return override_config(
-        config,
+        _load_config(args.config),
         window_size=args.window_size,
         horizon=args.horizon,
         hidden_sizes=_parse_hidden_sizes(args.hidden_sizes),
-        batch_size=args.batch_size,
+        prior_precision_init=args.prior_precision,
+        variance_shape_prior=args.variance_shape_prior,
+        variance_scale_prior=args.variance_scale_prior,
+        evidence_batch_size=args.evidence_batch_size,
         learning_rate=args.learning_rate,
         epochs=args.epochs,
         seed=args.seed,
@@ -64,11 +66,8 @@ def _config_from_args(args: argparse.Namespace) -> RunConfig:
 
 def _train(args: argparse.Namespace) -> int:
     config = _config_from_args(args)
-    market = read_parquet(
-        args.asset, exchange=args.exchange, symbol=args.symbol
-    )
-    data = prepare_data(market, config)
-    result = train_model(config, data)
+    market = read_parquet(args.asset, exchange=args.exchange, symbol=args.symbol)
+    result = train_model(config, prepare_data(market, config))
     save_checkpoint(args.checkpoint, result)
     print(_json(result.summary()))
     return 0
@@ -76,24 +75,17 @@ def _train(args: argparse.Namespace) -> int:
 
 def _inspect(args: argparse.Namespace) -> int:
     checkpoint = load_checkpoint(args.checkpoint)
-    print(
-        _json(
-            {
-                "config": checkpoint.config.to_dict(),
-                "calibration_scale": checkpoint.calibration_scale,
-                "expected_interval_ns": checkpoint.expected_interval_ns,
-                "summary": checkpoint.metrics,
-            }
-        )
-    )
+    print(_json({
+        "config": checkpoint.config.to_dict(),
+        "expected_interval_ns": checkpoint.expected_interval_ns,
+        "summary": checkpoint.metrics,
+    }))
     return 0
 
 
 def _predict(args: argparse.Namespace) -> int:
     checkpoint = load_checkpoint(args.checkpoint, device=args.device)
-    market = read_parquet(
-        args.asset, exchange=args.exchange, symbol=args.symbol
-    )
+    market = read_parquet(args.asset, exchange=args.exchange, symbol=args.symbol)
     print(_json(checkpoint.predict(market).to_dict()))
     return 0
 
@@ -106,7 +98,7 @@ def _add_market_filters(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bayesian-neural",
-        description="Sampling-free Bayesian forward-return forecasting",
+        description="Exact-evidence Bayesian neural-linear return forecasting",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -117,7 +109,10 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--window-size", type=int)
     train.add_argument("--horizon", type=int)
     train.add_argument("--hidden-sizes", help="comma-separated widths")
-    train.add_argument("--batch-size", type=int)
+    train.add_argument("--prior-precision", type=float)
+    train.add_argument("--variance-shape-prior", type=float)
+    train.add_argument("--variance-scale-prior", type=float)
+    train.add_argument("--evidence-batch-size", type=int)
     train.add_argument("--learning-rate", type=float)
     train.add_argument("--epochs", type=int)
     train.add_argument("--seed", type=int)
@@ -138,9 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict = commands.add_parser("predict", help="predict from the latest window")
     predict.add_argument("--checkpoint", required=True)
     predict.add_argument("--asset", required=True)
-    predict.add_argument(
-        "--device", choices=("cpu", "cuda", "mps"), default="cpu"
-    )
+    predict.add_argument("--device", choices=("cpu", "cuda", "mps"), default="cpu")
     _add_market_filters(predict)
     predict.set_defaults(function=_predict)
     return parser

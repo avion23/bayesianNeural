@@ -7,17 +7,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 
 from .config import RunConfig
 from .data import FEATURE_NAMES, MarketSeries, Normalizer, latest_window
 from .model import BayesianReturnModel
-from .probability import probability_positive, student_t_quantile
+from .probability import (
+    probability_positive,
+    student_t_quantile,
+)
 from .training import TrainingResult, build_model
 
 
-CHECKPOINT_SCHEMA = 1
+CHECKPOINT_SCHEMA = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +34,8 @@ class Prediction:
     interval_80_upper: float
     interval_95_lower: float
     interval_95_upper: float
-    aleatoric_std_uncalibrated: float
-    epistemic_std_uncalibrated: float
+    aleatoric_std: float
+    epistemic_std: float
     degrees_of_freedom: float
 
     def to_dict(self) -> dict[str, Any]:
@@ -52,8 +54,8 @@ class Prediction:
                 "lower": self.interval_95_lower,
                 "upper": self.interval_95_upper,
             },
-            "aleatoric_std_uncalibrated": self.aleatoric_std_uncalibrated,
-            "epistemic_std_uncalibrated": self.epistemic_std_uncalibrated,
+            "aleatoric_std": self.aleatoric_std,
+            "epistemic_std": self.epistemic_std,
             "degrees_of_freedom": self.degrees_of_freedom,
         }
 
@@ -63,62 +65,50 @@ class LoadedCheckpoint:
     model: BayesianReturnModel
     config: RunConfig
     normalizer: Normalizer
-    calibration_scale: float
     expected_interval_ns: int
     metrics: dict[str, Any]
 
     @torch.no_grad()
     def predict(self, market: MarketSeries) -> Prediction:
         window = latest_window(
-            market, self.config, self.expected_interval_ns
+            market,
+            self.config,
+            self.expected_interval_ns,
         )
         normalized = self.normalizer.normalize_inputs(window)
-        inputs = torch.from_numpy(normalized).unsqueeze(0)
-        output = self.model.predict(inputs)
-
+        output = self.model.predict(torch.from_numpy(normalized).unsqueeze(0))
         target_scale = self.normalizer.target_scale
         location = float(output.location[0]) * target_scale
-        predictive_scale = (
-            float(output.predictive_scale[0])
-            * self.calibration_scale
-            * target_scale
-        )
-        total_std = (
-            float(torch.sqrt(output.total_variance[0]))
-            * self.calibration_scale
-            * target_scale
-        )
+        predictive_scale = float(output.predictive_scale[0]) * target_scale
+        total_std = float(output.total_std[0]) * target_scale
+        degrees_of_freedom = float(output.degrees_of_freedom)
         probability_up = float(
             probability_positive(
                 torch.tensor(location),
                 torch.tensor(predictive_scale),
-                float(output.degrees_of_freedom),
+                degrees_of_freedom,
             )
         )
-        probability_down = 1.0 - probability_up
-        df = float(output.degrees_of_freedom)
-        quantile_80 = student_t_quantile(0.90, df)
-        quantile_95 = student_t_quantile(0.975, df)
-        half_width_80 = quantile_80 * predictive_scale
-        half_width_95 = quantile_95 * predictive_scale
+        q80 = student_t_quantile(0.90, degrees_of_freedom)
+        q95 = student_t_quantile(0.975, degrees_of_freedom)
         return Prediction(
             horizon_bars=self.config.horizon,
             location=location,
             total_std=total_std,
             predictive_scale=predictive_scale,
             probability_up=probability_up,
-            probability_down=probability_down,
-            interval_80_lower=location - half_width_80,
-            interval_80_upper=location + half_width_80,
-            interval_95_lower=location - half_width_95,
-            interval_95_upper=location + half_width_95,
-            aleatoric_std_uncalibrated=(
+            probability_down=1.0 - probability_up,
+            interval_80_lower=location - q80 * predictive_scale,
+            interval_80_upper=location + q80 * predictive_scale,
+            interval_95_lower=location - q95 * predictive_scale,
+            interval_95_upper=location + q95 * predictive_scale,
+            aleatoric_std=(
                 float(torch.sqrt(output.aleatoric_variance[0])) * target_scale
             ),
-            epistemic_std_uncalibrated=(
-                float(torch.sqrt(output.location_variance[0])) * target_scale
+            epistemic_std=(
+                float(torch.sqrt(output.epistemic_variance[0])) * target_scale
             ),
-            degrees_of_freedom=df,
+            degrees_of_freedom=degrees_of_freedom,
         )
 
 
@@ -128,7 +118,6 @@ def _payload(result: TrainingResult) -> dict[str, Any]:
         "feature_names": list(FEATURE_NAMES),
         "config": result.config.to_dict(),
         "normalizer": result.data.normalizer.to_dict(),
-        "calibration_scale": result.calibration_scale,
         "expected_interval_ns": result.data.expected_interval_ns,
         "model_state": result.model.state_dict(),
         "summary": result.summary(),
@@ -137,7 +126,6 @@ def _payload(result: TrainingResult) -> dict[str, Any]:
 
 
 def save_checkpoint(path: str | Path, result: TrainingResult) -> None:
-    """Atomically save one complete, strict-schema checkpoint."""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -164,7 +152,6 @@ def load_checkpoint(
         "feature_names",
         "config",
         "normalizer",
-        "calibration_scale",
         "expected_interval_ns",
         "model_state",
         "summary",
@@ -182,21 +169,19 @@ def load_checkpoint(
 
     config = RunConfig.from_dict(payload["config"])
     normalizer = Normalizer.from_dict(payload["normalizer"])
-    calibration_scale = float(payload["calibration_scale"])
     expected_interval_ns = int(payload["expected_interval_ns"])
-    if calibration_scale <= 0.0:
-        raise ValueError("checkpoint calibration_scale must be positive")
     if expected_interval_ns <= 0:
         raise ValueError("checkpoint expected_interval_ns must be positive")
 
     model = build_model(config).to(device)
     model.load_state_dict(payload["model_state"], strict=True)
+    if not bool(model.posterior_fitted):
+        raise ValueError("checkpoint does not contain a conditioned posterior")
     model.eval()
     return LoadedCheckpoint(
         model=model,
         config=config,
         normalizer=normalizer,
-        calibration_scale=calibration_scale,
         expected_interval_ns=expected_interval_ns,
         metrics=dict(payload["summary"]),
     )

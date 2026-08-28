@@ -1,49 +1,73 @@
-"""Train-only unconditional probabilistic baseline."""
+"""Train-fitted exact conjugate unconditional baseline."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from scipy.optimize import minimize
-from scipy.stats import t
+import torch
+
+from .probability import (
+    probability_positive,
+    solve_normal_inverse_gamma_posterior,
+    student_t_crps_numpy,
+    student_t_nll,
+    student_t_predictive_parameters,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class UnconditionalStudentT:
-    """One location/scale distribution fitted only on training targets."""
-
     location: float
     scale: float
     degrees_of_freedom: float
+    epistemic_variance: float
+    aleatoric_variance: float
 
     def __post_init__(self) -> None:
-        if not np.isfinite(self.location):
-            raise ValueError("baseline location must be finite")
-        if not np.isfinite(self.scale) or self.scale <= 0.0:
-            raise ValueError("baseline scale must be positive and finite")
-        if self.degrees_of_freedom <= 2.0:
-            raise ValueError("baseline degrees_of_freedom must exceed two")
+        values = (
+            self.location,
+            self.scale,
+            self.degrees_of_freedom,
+            self.epistemic_variance,
+            self.aleatoric_variance,
+        )
+        if not np.isfinite(values).all():
+            raise ValueError("baseline parameters must be finite")
+        if self.scale <= 0.0 or self.degrees_of_freedom <= 2.0:
+            raise ValueError("baseline scale/df are invalid")
+        if self.epistemic_variance < 0.0 or self.aleatoric_variance <= 0.0:
+            raise ValueError("baseline variances are invalid")
 
     def nll(self, target: np.ndarray) -> float:
         target = np.asarray(target, dtype=np.float64)
         return float(
-            -np.mean(
-                t.logpdf(
-                    target,
-                    df=self.degrees_of_freedom,
-                    loc=self.location,
-                    scale=self.scale,
-                )
+            student_t_nll(
+                torch.full_like(torch.from_numpy(target), self.location),
+                torch.full_like(torch.from_numpy(target), self.scale),
+                self.degrees_of_freedom,
+                torch.from_numpy(target),
             )
         )
 
     def probability_up(self) -> float:
         return float(
-            t.cdf(
-                self.location / self.scale,
-                df=self.degrees_of_freedom,
+            probability_positive(
+                torch.tensor(self.location, dtype=torch.float64),
+                torch.tensor(self.scale, dtype=torch.float64),
+                self.degrees_of_freedom,
             )
+        )
+
+    def crps(self, target: np.ndarray) -> float:
+        target = np.asarray(target, dtype=np.float64)
+        return float(
+            student_t_crps_numpy(
+                np.full_like(target, self.location),
+                np.full_like(target, self.scale),
+                self.degrees_of_freedom,
+                target,
+            ).mean()
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -51,50 +75,57 @@ class UnconditionalStudentT:
             "location": self.location,
             "scale": self.scale,
             "degrees_of_freedom": self.degrees_of_freedom,
+            "epistemic_variance": self.epistemic_variance,
+            "aleatoric_variance": self.aleatoric_variance,
         }
 
 
 def fit_unconditional_student_t(
     target: np.ndarray,
-    degrees_of_freedom: float,
+    *,
+    prior_precision: float,
+    variance_shape_prior: float,
+    variance_scale_prior: float,
 ) -> UnconditionalStudentT:
-    """Fit deterministic location and scale by maximum likelihood."""
-    target = np.asarray(target, dtype=np.float64).reshape(-1)
-    if len(target) == 0 or not np.isfinite(target).all():
-        raise ValueError("baseline target must be finite and non-empty")
-    if degrees_of_freedom <= 2.0:
-        raise ValueError("degrees_of_freedom must exceed two")
-
-    initial_location = float(np.median(target))
-    initial_std = max(float(np.std(target)), 1e-4)
-    initial_scale = initial_std * np.sqrt(
-        (degrees_of_freedom - 2.0) / degrees_of_freedom
+    target_array = np.asarray(target, dtype=np.float64).reshape(-1)
+    if len(target_array) < 2 or not np.isfinite(target_array).all():
+        raise ValueError("baseline target must contain at least two finite values")
+    y = torch.from_numpy(target_array)
+    design = torch.ones((len(y), 1), dtype=torch.float64)
+    relative_noise = torch.ones(len(y), dtype=torch.float64)
+    alpha = torch.tensor([float(prior_precision)], dtype=torch.float64)
+    precision = torch.diag(alpha) + design.T @ design
+    information = design.T @ y
+    posterior = solve_normal_inverse_gamma_posterior(
+        precision,
+        information,
+        torch.dot(y, y),
+        torch.zeros((), dtype=torch.float64),
+        alpha,
+        variance_shape_prior,
+        variance_scale_prior,
+        len(y),
     )
-
-    def objective(parameters: np.ndarray) -> float:
-        location = float(parameters[0])
-        scale = float(np.exp(parameters[1]))
-        value = -np.mean(
-            t.logpdf(
-                target,
-                df=degrees_of_freedom,
-                loc=location,
-                scale=scale,
-            )
-        )
-        return float(value) if np.isfinite(value) else 1e100
-
-    result = minimize(
-        objective,
-        np.array([initial_location, np.log(initial_scale)], dtype=np.float64),
-        method="L-BFGS-B",
-        bounds=((None, None), (np.log(1e-6), np.log(1e3))),
-        options={"maxiter": 500, "ftol": 1e-12},
+    (
+        location,
+        predictive_scale,
+        degrees_of_freedom,
+        epistemic,
+        aleatoric,
+        _total,
+        _leverage,
+    ) = student_t_predictive_parameters(
+        torch.ones((1, 1), dtype=torch.float64),
+        torch.ones(1, dtype=torch.float64),
+        posterior.mean,
+        posterior.precision_cholesky,
+        posterior.variance_shape,
+        posterior.variance_scale,
     )
-    if result.success and np.isfinite(result.fun):
-        location = float(result.x[0])
-        scale = float(np.exp(result.x[1]))
-    else:
-        location = initial_location
-        scale = initial_scale
-    return UnconditionalStudentT(location, scale, degrees_of_freedom)
+    return UnconditionalStudentT(
+        location=float(location[0]),
+        scale=float(predictive_scale[0]),
+        degrees_of_freedom=float(degrees_of_freedom),
+        epistemic_variance=float(epistemic[0]),
+        aleatoric_variance=float(aleatoric[0]),
+    )

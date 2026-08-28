@@ -38,10 +38,8 @@ class MarketSeries:
             "volume": np.asarray(self.volume, dtype=np.float64),
         }
         lengths = {len(value) for value in arrays.values()}
-        if len(lengths) != 1:
-            raise ValueError("market columns must have equal length")
-        if not lengths or next(iter(lengths)) < 3:
-            raise ValueError("market series must contain at least three bars")
+        if len(lengths) != 1 or not lengths or next(iter(lengths)) < 3:
+            raise ValueError("market columns must have one equal length >= 3")
         for name, value in arrays.items():
             if value.ndim != 1:
                 raise ValueError(f"{name} must be one-dimensional")
@@ -52,19 +50,17 @@ class MarketSeries:
         if not np.all(np.diff(self.timestamp_ns) > 0):
             raise ValueError("timestamps must be strictly increasing and unique")
         for name in ("open", "high", "low", "close", "volume"):
-            if not np.isfinite(getattr(self, name)).all():
+            value = getattr(self, name)
+            if not np.isfinite(value).all():
                 raise ValueError(f"{name} contains non-finite values")
         for name in ("open", "high", "low", "close"):
             if np.any(getattr(self, name) <= 0.0):
                 raise ValueError(f"{name} must be strictly positive")
         if np.any(self.volume < 0.0):
             raise ValueError("volume must be non-negative")
-        if np.any(self.high < self.low):
-            raise ValueError("high must be greater than or equal to low")
-        tolerance = 1e-12
-        if np.any(self.high + tolerance < np.maximum(self.open, self.close)):
+        if np.any(self.high < np.maximum(self.open, self.close)):
             raise ValueError("high is below open or close")
-        if np.any(self.low - tolerance > np.minimum(self.open, self.close)):
+        if np.any(self.low > np.minimum(self.open, self.close)):
             raise ValueError("low is above open or close")
 
     @property
@@ -74,11 +70,7 @@ class MarketSeries:
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "MarketSeries":
         timestamp_key = next(
-            (
-                key
-                for key in ("timestamp_ns", "timestamp", "time", "open_time")
-                if key in value
-            ),
+            (key for key in ("timestamp_ns", "timestamp", "time", "open_time") if key in value),
             None,
         )
         if timestamp_key is None:
@@ -103,14 +95,14 @@ class ExampleSplit:
 
     def __post_init__(self) -> None:
         inputs = np.asarray(self.inputs, dtype=np.float32)
-        targets = np.asarray(self.targets, dtype=np.float32)
-        start = np.asarray(self.start_bar, dtype=np.int64)
-        end = np.asarray(self.end_bar, dtype=np.int64)
-        target_end = np.asarray(self.target_end_bar, dtype=np.int64)
+        targets = np.asarray(self.targets, dtype=np.float32).reshape(-1)
+        start = np.asarray(self.start_bar, dtype=np.int64).reshape(-1)
+        end = np.asarray(self.end_bar, dtype=np.int64).reshape(-1)
+        target_end = np.asarray(self.target_end_bar, dtype=np.int64).reshape(-1)
         count = len(targets)
         if inputs.ndim != 3:
             raise ValueError("inputs must have shape [examples, window, features]")
-        if len(inputs) != count or len(start) != count or len(end) != count or len(target_end) != count:
+        if any(len(value) != count for value in (inputs, start, end, target_end)):
             raise ValueError("example arrays must have equal length")
         for name, value in (
             ("inputs", inputs),
@@ -162,38 +154,28 @@ class Normalizer:
     def fit(cls, inputs: np.ndarray, targets: np.ndarray) -> "Normalizer":
         if len(inputs) == 0:
             raise ValueError("cannot fit normalization on empty inputs")
-        flattened = np.asarray(inputs, dtype=np.float64).reshape(
-            -1, inputs.shape[-1]
-        )
+        flattened = np.asarray(inputs, dtype=np.float64).reshape(-1, inputs.shape[-1])
         center = np.median(flattened, axis=0)
         lower = np.percentile(flattened, 25.0, axis=0)
         upper = np.percentile(flattened, 75.0, axis=0)
-        feature_scale = upper - lower
+        scale = upper - lower
         standard = np.std(flattened, axis=0)
-        feature_scale = np.where(feature_scale > 1e-8, feature_scale, standard)
-        feature_scale = np.maximum(feature_scale, 1e-6)
+        scale = np.where(scale > 1e-8, scale, standard)
+        scale = np.maximum(scale, 1e-6)
 
         target = np.asarray(targets, dtype=np.float64)
-        target_iqr = float(
-            np.percentile(target, 75.0) - np.percentile(target, 25.0)
-        )
+        target_iqr = float(np.percentile(target, 75.0) - np.percentile(target, 25.0))
         robust_sigma = target_iqr / 1.3489795003921634
         zero_mad_sigma = float(np.median(np.abs(target))) / 0.6744897501960817
         standard_sigma = float(np.std(target))
         target_scale = max(robust_sigma, zero_mad_sigma, standard_sigma, 1e-8)
-        return cls(center, feature_scale, target_scale)
+        return cls(center, scale, target_scale)
 
     def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
-        return (
-            (np.asarray(inputs, dtype=np.float32) - self.feature_center)
-            / self.feature_scale
-        ).astype(np.float32, copy=False)
+        return ((np.asarray(inputs, dtype=np.float32) - self.feature_center) / self.feature_scale).astype(np.float32, copy=False)
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
-        # Scale only: zero normalized return remains zero economic return.
-        return (
-            np.asarray(targets, dtype=np.float32) / self.target_scale
-        ).astype(np.float32, copy=False)
+        return (np.asarray(targets, dtype=np.float32) / self.target_scale).astype(np.float32, copy=False)
 
     def denormalize_targets(self, targets: np.ndarray) -> np.ndarray:
         return np.asarray(targets) * self.target_scale
@@ -207,8 +189,7 @@ class Normalizer:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "Normalizer":
-        required = {"feature_center", "feature_scale", "target_scale"}
-        if set(value) != required:
+        if set(value) != {"feature_center", "feature_scale", "target_scale"}:
             raise ValueError("invalid normalizer keys")
         return cls(
             np.asarray(value["feature_center"], dtype=np.float32),
@@ -248,24 +229,11 @@ def _coerce_timestamp_ns(values: Any) -> np.ndarray:
         raise ValueError("timestamps must be datetime-like or integer epochs") from error
 
 
-def read_parquet(
-    path: str | Path,
-    *,
-    exchange: str | None = None,
-    symbol: str | None = None,
-) -> MarketSeries:
-    """Read one market stream from Parquet.
-
-    Polars is imported here rather than at package import time. This keeps the
-    mathematical core usable in small environments while production installs
-    receive Polars through ``pyproject.toml``.
-    """
+def read_parquet(path: str | Path, *, exchange: str | None = None, symbol: str | None = None) -> MarketSeries:
     try:
         import polars as pl
     except ImportError as error:
-        raise RuntimeError(
-            "Parquet input requires the project dependency 'polars'"
-        ) from error
+        raise RuntimeError("Parquet input requires the project dependency 'polars'") from error
 
     frame = pl.read_parquet(path)
     if exchange is not None:
@@ -278,34 +246,21 @@ def read_parquet(
         frame = frame.filter(pl.col("symbol") == symbol)
     if frame.height == 0:
         raise ValueError("market filter produced no rows")
-
     for identity in ("exchange", "symbol", "timeframe"):
         if identity in frame.columns and frame[identity].n_unique() != 1:
-            raise ValueError(
-                f"Parquet contains multiple {identity} values; select one stream"
-            )
-    timestamp_key = next(
-        (
-            key
-            for key in ("timestamp", "time", "open_time")
-            if key in frame.columns
-        ),
-        None,
-    )
+            raise ValueError(f"Parquet contains multiple {identity} values; select one stream")
+    timestamp_key = next((key for key in ("timestamp", "time", "open_time") if key in frame.columns), None)
     if timestamp_key is None:
         raise ValueError("Parquet requires timestamp, time, or open_time")
     required = ("open", "high", "low", "close", "volume")
     missing = [name for name in required if name not in frame.columns]
     if missing:
         raise ValueError("missing OHLCV columns: " + ", ".join(missing))
-
     frame = frame.sort(timestamp_key)
-    return MarketSeries.from_mapping(
-        {
-            "timestamp": frame[timestamp_key].to_numpy(),
-            **{name: frame[name].to_numpy() for name in required},
-        }
-    )
+    return MarketSeries.from_mapping({
+        "timestamp": frame[timestamp_key].to_numpy(),
+        **{name: frame[name].to_numpy() for name in required},
+    })
 
 
 def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
@@ -319,118 +274,69 @@ def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
 
 
 def compute_features(market: MarketSeries) -> np.ndarray:
-    """Return five causal features for bars 1..N-1."""
     previous_close = market.close[:-1]
     current_open = market.open[1:]
     current_high = market.high[1:]
     current_low = market.low[1:]
     current_close = market.close[1:]
-
-    close_return = np.log(current_close / previous_close)
-    open_gap = np.log(current_open / previous_close)
-    intrabar_return = np.log(current_close / current_open)
-    log_range = np.log(current_high / current_low)
-    volume_change = np.diff(np.log1p(market.volume))
-    features = np.column_stack(
-        (
-            close_return,
-            open_gap,
-            intrabar_return,
-            log_range,
-            volume_change,
-        )
-    )
+    features = np.column_stack((
+        np.log(current_close / previous_close),
+        np.log(current_open / previous_close),
+        np.log(current_close / current_open),
+        np.log(current_high / current_low),
+        np.diff(np.log1p(market.volume)),
+    ))
     if not np.isfinite(features).all():
         raise ValueError("feature construction produced non-finite values")
     return features.astype(np.float32)
 
 
-def build_examples(
-    market: MarketSeries,
-    config: RunConfig,
-) -> tuple[ExampleSplit, int]:
-    """Build all gap-free causal windows and aggregate forward returns."""
+def build_examples(market: MarketSeries, config: RunConfig) -> tuple[ExampleSplit, int]:
     if market.bars <= config.window_size + config.horizon:
-        raise ValueError(
-            "not enough bars for one complete feature window and target horizon"
-        )
-    interval = config.expected_interval_ns or infer_interval_ns(
-        market.timestamp_ns
-    )
+        raise ValueError("not enough bars for one complete feature window and target horizon")
+    interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
     differences = np.diff(market.timestamp_ns)
-    relative_error = np.abs(differences - interval) / float(interval)
-    contiguous = relative_error <= config.gap_tolerance
-    bad_prefix = np.concatenate(
-        (np.zeros(1, dtype=np.int64), np.cumsum(~contiguous, dtype=np.int64))
-    )
+    contiguous = np.abs(differences - interval) / float(interval) <= config.gap_tolerance
+    bad_prefix = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(~contiguous, dtype=np.int64)))
 
     features = compute_features(market)
-    all_windows = np.lib.stride_tricks.sliding_window_view(
-        features, config.window_size, axis=0
-    ).transpose(0, 2, 1)
+    all_windows = np.lib.stride_tricks.sliding_window_view(features, config.window_size, axis=0).transpose(0, 2, 1)
     count = market.bars - config.window_size - config.horizon
     windows = all_windows[:count]
-    end_bar = np.arange(
-        config.window_size, market.bars - config.horizon, dtype=np.int64
-    )
+    end_bar = np.arange(config.window_size, market.bars - config.horizon, dtype=np.int64)
     start_bar = end_bar - config.window_size + 1
     target_end_bar = end_bar + config.horizon
-    target = np.log(
-        market.close[target_end_bar] / market.close[end_bar]
-    ).astype(np.float32)
-
-    bad_count = bad_prefix[target_end_bar] - bad_prefix[start_bar]
-    valid = bad_count == 0
-    examples = ExampleSplit(
-        windows[valid],
-        target[valid],
-        start_bar[valid],
-        end_bar[valid],
-        target_end_bar[valid],
-    )
+    target = np.log(market.close[target_end_bar] / market.close[end_bar]).astype(np.float32)
+    # The first feature at start_bar uses close[start_bar - 1], so the
+    # continuity interval begins one bar before the visible feature window.
+    valid = (
+        bad_prefix[target_end_bar] - bad_prefix[start_bar - 1]
+    ) == 0
+    examples = ExampleSplit(windows[valid], target[valid], start_bar[valid], end_bar[valid], target_end_bar[valid])
     if len(examples) == 0:
         raise ValueError("no gap-free examples remain")
     return examples, interval
 
 
-def split_examples(
-    examples: ExampleSplit,
-    bars: int,
-    config: RunConfig,
-) -> tuple[ExampleSplit, ExampleSplit, ExampleSplit]:
-    """Chronological split with feature/target overlap purged at boundaries."""
+def split_examples(examples: ExampleSplit, bars: int, config: RunConfig) -> tuple[ExampleSplit, ExampleSplit, ExampleSplit]:
     train_boundary = int(bars * config.train_fraction)
-    validation_boundary = int(
-        bars * (config.train_fraction + config.validation_fraction)
-    )
+    validation_boundary = int(bars * (config.train_fraction + config.validation_fraction))
     if not 0 < train_boundary < validation_boundary < bars:
         raise ValueError("split boundaries are invalid")
-
     train_mask = examples.target_end_bar < train_boundary
-    validation_mask = (
-        (examples.start_bar >= train_boundary)
-        & (examples.target_end_bar < validation_boundary)
-    )
+    validation_mask = (examples.start_bar >= train_boundary) & (examples.target_end_bar < validation_boundary)
     test_mask = examples.start_bar >= validation_boundary
 
     def select(mask: np.ndarray) -> ExampleSplit:
         return ExampleSplit(
-            examples.inputs[mask],
-            examples.targets[mask],
-            examples.start_bar[mask],
-            examples.end_bar[mask],
-            examples.target_end_bar[mask],
+            examples.inputs[mask], examples.targets[mask], examples.start_bar[mask],
+            examples.end_bar[mask], examples.target_end_bar[mask]
         )
 
     train = select(train_mask).take_stride(config.train_stride)
-    stride = config.resolved_evaluation_stride
-    validation = select(validation_mask).take_stride(stride)
-    test = select(test_mask).take_stride(stride)
-    for name, split in (
-        ("training", train),
-        ("validation", validation),
-        ("test", test),
-    ):
+    validation = select(validation_mask).take_stride(config.resolved_evaluation_stride)
+    test = select(test_mask).take_stride(config.resolved_evaluation_stride)
+    for name, split in (("training", train), ("validation", validation), ("test", test)):
         if len(split) == 0:
             raise ValueError(f"{name} split has no examples")
     return train, validation, test
@@ -439,22 +345,13 @@ def split_examples(
 def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     examples, interval = build_examples(market, config)
     train, validation, test = split_examples(examples, market.bars, config)
-    normalizer = Normalizer.fit(train.inputs, train.targets)
-    return PreparedData(train, validation, test, normalizer, interval)
+    return PreparedData(train, validation, test, Normalizer.fit(train.inputs, train.targets), interval)
 
 
-def latest_window(
-    market: MarketSeries,
-    config: RunConfig,
-    expected_interval_ns: int,
-) -> np.ndarray:
-    """Return the latest gap-free feature window for checkpoint inference."""
+def latest_window(market: MarketSeries, config: RunConfig, expected_interval_ns: int) -> np.ndarray:
     if market.bars < config.window_size + 1:
         raise ValueError("not enough bars for one inference window")
-    differences = np.diff(market.timestamp_ns[-(config.window_size + 1) :])
-    relative_error = np.abs(differences - expected_interval_ns) / float(
-        expected_interval_ns
-    )
-    if np.any(relative_error > config.gap_tolerance):
+    differences = np.diff(market.timestamp_ns[-(config.window_size + 1):])
+    if np.any(np.abs(differences - expected_interval_ns) / float(expected_interval_ns) > config.gap_tolerance):
         raise ValueError("latest inference window crosses a timestamp gap")
-    return compute_features(market)[-config.window_size :]
+    return compute_features(market)[-config.window_size:]

@@ -1,11 +1,12 @@
-"""Deterministic optimization for the canonical Bayesian return model."""
+"""Exact-evidence training for the collapsed Bayesian neural-linear model."""
 from __future__ import annotations
 
 import copy
+import math
 import random
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 import torch
@@ -18,11 +19,31 @@ from .evaluation import (
     EvaluationResult,
     collect_predictions,
     evaluate_predictions,
-    fit_calibration_scale,
     predictive_nll,
 )
 from .model import BayesianReturnModel
-from .probability import kl_warmup, student_t_expected_nll_upper_bound
+from .probability import (
+    normal_inverse_gamma_negative_log_evidence,
+    solve_normal_inverse_gamma_posterior,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SufficientStatistics:
+    gram: torch.Tensor
+    information: torch.Tensor
+    weighted_target_square: torch.Tensor
+    log_relative_variance_determinant: torch.Tensor
+    noise_log_square: torch.Tensor
+    sample_count: int
+
+    def posterior_precision(
+        self,
+        prior_precision: torch.Tensor,
+    ) -> torch.Tensor:
+        if prior_precision.shape != (self.gram.shape[0],):
+            raise ValueError("prior precision has the wrong shape")
+        return self.gram + torch.diag(prior_precision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +51,6 @@ class TrainingResult:
     model: BayesianReturnModel
     config: RunConfig
     data: PreparedData
-    calibration_scale: float
     baseline: UnconditionalStudentT
     validation: EvaluationResult
     test: EvaluationResult
@@ -42,7 +62,6 @@ class TrainingResult:
         return {
             "best_epoch": self.best_epoch,
             "duration_seconds": self.duration_seconds,
-            "calibration_scale": self.calibration_scale,
             "unconditional_baseline": self.baseline.to_dict(),
             "model_parameters": self.model.count_parameters(),
             "posterior": self.model.posterior_diagnostics(),
@@ -72,65 +91,261 @@ def build_model(config: RunConfig) -> BayesianReturnModel:
         num_features=len(FEATURE_NAMES),
         hidden_sizes=config.hidden_sizes,
         activation=config.activation,
-        prior_std=config.prior_std,
-        posterior_std_init=config.posterior_std_init,
-        student_t_df=config.student_t_df,
-        minimum_scale=config.minimum_scale,
+        prior_precision_init=config.prior_precision_init,
+        minimum_relative_noise_std=config.minimum_relative_noise_std,
     )
 
 
 def _tensor_dataset(split: ExampleSplit, data: PreparedData) -> TensorDataset:
-    inputs = data.normalizer.normalize_inputs(split.inputs)
-    targets = data.normalizer.normalize_targets(split.targets)
     return TensorDataset(
-        torch.from_numpy(inputs),
-        torch.from_numpy(targets),
+        torch.from_numpy(data.normalizer.normalize_inputs(split.inputs)),
+        torch.from_numpy(data.normalizer.normalize_targets(split.targets)),
     )
 
 
-def _loaders(
+def _loader(
+    split: ExampleSplit,
     data: PreparedData,
     config: RunConfig,
     device: torch.device,
-) -> tuple[DataLoader, DataLoader, DataLoader]:
-    generator = torch.Generator().manual_seed(config.seed)
-    common = {
-        "batch_size": config.batch_size,
-        "num_workers": config.workers,
-        "pin_memory": device.type == "cuda",
-        "persistent_workers": config.workers > 0,
-    }
-    train = DataLoader(
-        _tensor_dataset(data.train, data),
-        shuffle=True,
-        generator=generator,
-        **common,
-    )
-    validation = DataLoader(
-        _tensor_dataset(data.validation, data),
+) -> DataLoader:
+    return DataLoader(
+        _tensor_dataset(split, data),
+        batch_size=config.evidence_batch_size,
         shuffle=False,
-        **common,
+        num_workers=config.workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=config.workers > 0,
     )
-    test = DataLoader(
-        _tensor_dataset(data.test, data),
-        shuffle=False,
-        **common,
-    )
-    return train, validation, test
 
 
-def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Optimizer:
-    posterior_parameters = list(model.location_head.parameters())
-    posterior_ids = {id(parameter) for parameter in posterior_parameters}
-    point_parameters = [
+def _statistics_dtype(device: torch.device) -> torch.dtype:
+    # MPS currently lacks reliable float64 linear algebra.  The posterior is
+    # small, so CPU/CUDA use float64 sufficient statistics by default.
+    return torch.float32 if device.type == "mps" else torch.float64
+
+
+@torch.no_grad()
+def collect_sufficient_statistics(
+    model: BayesianReturnModel,
+    loader: Iterable,
+    device: torch.device,
+) -> SufficientStatistics:
+    """Accumulate the exact conjugate sufficient statistics in one pass."""
+    dimension = model.posterior_dimension
+    dtype = _statistics_dtype(device)
+    gram = torch.zeros((dimension, dimension), dtype=dtype, device=device)
+    information = torch.zeros(dimension, dtype=dtype, device=device)
+    weighted_target_square = torch.zeros((), dtype=dtype, device=device)
+    log_relative_variance_determinant = torch.zeros(
+        (), dtype=dtype, device=device
+    )
+    noise_log_square = torch.zeros((), dtype=dtype, device=device)
+    sample_count = 0
+
+    was_training = model.training
+    model.eval()
+    try:
+        for inputs, target in loader:
+            inputs = inputs.to(device, non_blocking=device.type == "cuda")
+            target = target.to(
+                device,
+                non_blocking=device.type == "cuda",
+            ).reshape(-1)
+            design, relative_noise_std, _ = model.design_and_noise(inputs)
+            design = design.to(dtype)
+            target = target.to(dtype)
+            relative_noise_std = relative_noise_std.to(dtype)
+            inverse_relative_variance = relative_noise_std.square().reciprocal()
+            weighted_design = inverse_relative_variance.unsqueeze(1) * design
+            gram.add_(design.T @ weighted_design)
+            information.add_(
+                design.T @ (inverse_relative_variance * target)
+            )
+            weighted_target_square.add_(
+                torch.sum(inverse_relative_variance * target.square())
+            )
+            log_relative_noise = torch.log(relative_noise_std)
+            log_relative_variance_determinant.add_(
+                2.0 * log_relative_noise.sum()
+            )
+            noise_log_square.add_(log_relative_noise.square().sum())
+            sample_count += int(target.numel())
+    finally:
+        model.train(was_training)
+
+    if sample_count == 0:
+        raise ValueError("cannot condition on an empty dataset")
+    return SufficientStatistics(
+        gram,
+        information,
+        weighted_target_square,
+        log_relative_variance_determinant,
+        noise_log_square,
+        sample_count,
+    )
+
+
+def _effective_prior_precision(
+    model: BayesianReturnModel,
+    config: RunConfig,
+) -> torch.Tensor:
+    return model.prior_precision() + model.raw_prior_precision.new_tensor(
+        config.posterior_jitter
+    )
+
+
+@torch.no_grad()
+def condition_exact_posterior(
+    model: BayesianReturnModel,
+    statistics: SufficientStatistics,
+    config: RunConfig,
+) -> float:
+    prior_precision = _effective_prior_precision(model, config).to(
+        statistics.gram.dtype
+    )
+    precision = statistics.posterior_precision(prior_precision)
+    posterior = solve_normal_inverse_gamma_posterior(
+        precision,
+        statistics.information,
+        statistics.weighted_target_square,
+        statistics.log_relative_variance_determinant,
+        prior_precision,
+        config.variance_shape_prior,
+        config.variance_scale_prior,
+        statistics.sample_count,
+    )
+    model.set_posterior(
+        posterior.mean,
+        posterior.precision_cholesky,
+        posterior.variance_shape,
+        posterior.variance_scale,
+    )
+    return float(posterior.negative_log_evidence)
+
+
+def _evidence_statistic_gradients(
+    model: BayesianReturnModel,
+    statistics: SufficientStatistics,
+    config: RunConfig,
+) -> tuple[float, tuple[torch.Tensor, ...], torch.Tensor]:
+    """Differentiate exact evidence with respect to additive statistics."""
+    gram = statistics.gram.detach().requires_grad_(True)
+    information = statistics.information.detach().requires_grad_(True)
+    target_square = statistics.weighted_target_square.detach().requires_grad_(True)
+    logdet = (
+        statistics.log_relative_variance_determinant.detach().requires_grad_(True)
+    )
+    noise_penalty = statistics.noise_log_square.detach().requires_grad_(True)
+
+    prior_precision = _effective_prior_precision(model, config).to(gram.dtype)
+    precision = gram + torch.diag(prior_precision)
+    negative_log_evidence = normal_inverse_gamma_negative_log_evidence(
+        precision,
+        information,
+        target_square,
+        logdet,
+        prior_precision,
+        config.variance_shape_prior,
+        config.variance_scale_prior,
+        statistics.sample_count,
+    )
+    objective = negative_log_evidence / statistics.sample_count
+    if config.noise_log_regularization > 0.0:
+        objective = objective + (
+            config.noise_log_regularization
+            * noise_penalty
+            / statistics.sample_count
+        )
+    if config.prior_log_regularization > 0.0:
+        reference = prior_precision.new_tensor(
+            math.log(config.prior_precision_init)
+        )
+        objective = objective + config.prior_log_regularization * (
+            (torch.log(prior_precision) - reference).square().mean()
+        )
+
+    gradients = torch.autograd.grad(
+        objective,
+        (
+            gram,
+            information,
+            target_square,
+            logdet,
+            noise_penalty,
+            model.raw_prior_precision,
+        ),
+        allow_unused=False,
+    )
+    statistic_gradients = tuple(value.detach() for value in gradients[:-1])
+    return float(objective.detach()), statistic_gradients, gradients[-1].detach()
+
+
+def _backpropagate_statistic_gradients(
+    model: BayesianReturnModel,
+    loader: Iterable,
+    device: torch.device,
+    statistic_gradients: tuple[torch.Tensor, ...],
+    prior_gradient: torch.Tensor,
+    statistics_dtype: torch.dtype,
+) -> None:
+    """Replay chunks and apply the exact evidence VJP with bounded memory."""
+    g_gram, g_information, g_target_square, g_logdet, g_noise_penalty = (
+        statistic_gradients
+    )
+    for inputs, target in loader:
+        inputs = inputs.to(device, non_blocking=device.type == "cuda")
+        target = target.to(
+            device,
+            non_blocking=device.type == "cuda",
+        ).reshape(-1)
+        design, relative_noise_std, _ = model.design_and_noise(inputs)
+        design = design.to(statistics_dtype)
+        target = target.to(statistics_dtype)
+        relative_noise_std = relative_noise_std.to(statistics_dtype)
+        inverse_relative_variance = relative_noise_std.square().reciprocal()
+        local_gram = design.T @ (
+            inverse_relative_variance.unsqueeze(1) * design
+        )
+        local_information = design.T @ (
+            inverse_relative_variance * target
+        )
+        local_target_square = torch.sum(
+            inverse_relative_variance * target.square()
+        )
+        local_log_noise = torch.log(relative_noise_std)
+        local_logdet = 2.0 * local_log_noise.sum()
+        local_noise_penalty = local_log_noise.square().sum()
+
+        surrogate = (
+            (g_gram.to(local_gram) * local_gram).sum()
+            + (g_information.to(local_information) * local_information).sum()
+            + g_target_square.to(local_target_square) * local_target_square
+            + g_logdet.to(local_logdet) * local_logdet
+            + g_noise_penalty.to(local_noise_penalty) * local_noise_penalty
+        )
+        surrogate.backward()
+
+    model.raw_prior_precision.grad = prior_gradient.to(
+        model.raw_prior_precision
+    ).reshape_as(model.raw_prior_precision)
+
+
+def _optimizer(
+    model: BayesianReturnModel,
+    config: RunConfig,
+) -> torch.optim.Optimizer:
+    prior = [model.raw_prior_precision]
+    prior_ids = {id(value) for value in prior}
+    point = [
         parameter
         for parameter in model.parameters()
-        if id(parameter) not in posterior_ids
+        if id(parameter) not in prior_ids
     ]
     return torch.optim.AdamW(
         [
-            {"params": posterior_parameters, "weight_decay": 0.0},
-            {"params": point_parameters, "weight_decay": config.weight_decay},
+            {"params": point, "weight_decay": config.weight_decay},
+            {"params": prior, "weight_decay": 0.0},
         ],
         lr=config.learning_rate,
     )
@@ -148,51 +363,8 @@ def _assert_finite_gradients(model: BayesianReturnModel) -> None:
         )
 
 
-def _training_step(
-    model: BayesianReturnModel,
-    optimizer: torch.optim.Optimizer,
-    inputs: torch.Tensor,
-    target: torch.Tensor,
-    dataset_size: int,
-    beta: float,
-    gradient_clip: float,
-) -> tuple[float, float, float]:
-    if dataset_size <= 0:
-        raise ValueError("dataset_size must be positive")
-    optimizer.zero_grad(set_to_none=True)
-    output = model(inputs)
-    data_loss = student_t_expected_nll_upper_bound(
-        output.location,
-        output.conditional_scale,
-        output.degrees_of_freedom,
-        target.reshape(-1),
-        output.location_variance,
-    )
-    objective = data_loss + beta * output.kl_divergence / dataset_size
-    if not torch.isfinite(objective):
-        raise FloatingPointError(
-            "non-finite objective: "
-            f"total={float(objective.detach())}, "
-            f"data={float(data_loss.detach())}, "
-            f"kl={float(output.kl_divergence.detach())}, beta={beta}"
-        )
-    objective.backward()
-    if gradient_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(), gradient_clip, error_if_nonfinite=True
-        )
-    else:
-        _assert_finite_gradients(model)
-    optimizer.step()
-    return (
-        float(objective.detach()),
-        float(data_loss.detach()),
-        float(output.kl_divergence.detach()),
-    )
-
-
 def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
-    """Train in memory, calibrate on validation, and evaluate once on test."""
+    """Train by exact marginal likelihood and evaluate once on held-out test."""
     device = resolve_device(config.device)
     random.seed(config.seed)
     np.random.seed(config.seed)
@@ -204,17 +376,22 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
     torch.use_deterministic_algorithms(True)
     started = time.perf_counter()
     try:
-        train_loader, validation_loader, test_loader = _loaders(
-            data, config, device
-        )
+        train_loader = _loader(data.train, data, config, device)
+        validation_loader = _loader(data.validation, data, config, device)
+        test_loader = _loader(data.test, data, config, device)
         baseline = fit_unconditional_student_t(
             data.normalizer.normalize_targets(data.train.targets),
-            config.student_t_df,
+            prior_precision=config.prior_precision_init,
+            variance_shape_prior=config.variance_shape_prior,
+            variance_scale_prior=config.variance_scale_prior,
         )
         model = build_model(config).to(device)
         optimizer = _optimizer(model, config)
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="min", factor=0.5, patience=max(2, config.patience // 3)
+            optimizer,
+            mode="min",
+            factor=0.5,
+            patience=max(2, config.patience // 3),
         )
 
         history: list[dict[str, float]] = []
@@ -222,48 +399,69 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
         best_validation_nll = float("inf")
         best_epoch = 0
         stale = 0
-        train_count = len(train_loader.dataset)
+        statistics_dtype = _statistics_dtype(device)
 
         for epoch in range(1, config.epochs + 1):
             model.train()
-            beta = kl_warmup(
-                epoch, config.beta_warmup_epochs, config.beta_schedule
+            model.clear_posterior(
+                config.variance_shape_prior,
+                config.variance_scale_prior,
             )
-            weighted_objective = 0.0
-            weighted_data_loss = 0.0
-            samples = 0
-            last_kl = 0.0
-
-            for inputs, target in train_loader:
-                inputs = inputs.to(device, non_blocking=device.type == "cuda")
-                target = target.to(device, non_blocking=device.type == "cuda")
-                objective, data_loss, last_kl = _training_step(
-                    model,
-                    optimizer,
-                    inputs,
-                    target,
-                    train_count,
-                    beta,
+            statistics = collect_sufficient_statistics(
+                model,
+                train_loader,
+                device,
+            )
+            objective, gradients, prior_gradient = (
+                _evidence_statistic_gradients(model, statistics, config)
+            )
+            optimizer.zero_grad(set_to_none=True)
+            _backpropagate_statistic_gradients(
+                model,
+                train_loader,
+                device,
+                gradients,
+                prior_gradient,
+                statistics_dtype,
+            )
+            if config.gradient_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(),
                     config.gradient_clip,
+                    error_if_nonfinite=True,
                 )
-                batch = int(target.numel())
-                weighted_objective += objective * batch
-                weighted_data_loss += data_loss * batch
-                samples += batch
+            else:
+                _assert_finite_gradients(model)
+            optimizer.step()
 
+            updated_statistics = collect_sufficient_statistics(
+                model,
+                train_loader,
+                device,
+            )
+            train_nle = condition_exact_posterior(
+                model,
+                updated_statistics,
+                config,
+            )
             validation_predictions = collect_predictions(
-                model, validation_loader, device
+                model,
+                validation_loader,
+                device,
             )
             validation_nll = predictive_nll(validation_predictions)
             scheduler.step(validation_nll)
+            prior_precision = model.prior_precision().detach()
             history.append(
                 {
                     "epoch": float(epoch),
-                    "beta": beta,
                     "learning_rate": float(optimizer.param_groups[0]["lr"]),
-                    "train_objective": weighted_objective / samples,
-                    "train_data_loss": weighted_data_loss / samples,
-                    "kl_divergence": last_kl,
+                    "negative_log_evidence_per_sample": train_nle
+                    / updated_statistics.sample_count,
+                    "optimization_objective": objective,
+                    "prior_precision_min": float(prior_precision.min()),
+                    "prior_precision_mean": float(prior_precision.mean()),
+                    "prior_precision_max": float(prior_precision.max()),
                     "validation_nll": validation_nll,
                 }
             )
@@ -278,7 +476,6 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
                 stale = 0
             else:
                 stale += 1
-
             if epoch >= config.minimum_epochs and stale >= config.patience:
                 break
 
@@ -286,16 +483,22 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
             raise RuntimeError("training produced no checkpoint candidate")
         model.load_state_dict(best_state, strict=True)
         model.to(device)
+        final_statistics = collect_sufficient_statistics(
+            model,
+            train_loader,
+            device,
+        )
+        condition_exact_posterior(model, final_statistics, config)
 
         validation_predictions = collect_predictions(
-            model, validation_loader, device
+            model,
+            validation_loader,
+            device,
         )
-        calibration_scale, _ = fit_calibration_scale(validation_predictions)
         validation = evaluate_predictions(
             validation_predictions,
             data.normalizer,
             config,
-            calibration_scale=calibration_scale,
             include_threshold_sweep=True,
             baseline=baseline,
         )
@@ -304,23 +507,20 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
             test_predictions,
             data.normalizer,
             config,
-            calibration_scale=calibration_scale,
             include_threshold_sweep=False,
             baseline=baseline,
         )
         model.to("cpu")
-        duration = time.perf_counter() - started
         return TrainingResult(
             model=model,
             config=config,
             data=data,
-            calibration_scale=calibration_scale,
             baseline=baseline,
             validation=validation,
             test=test,
             history=tuple(copy.deepcopy(history)),
             best_epoch=best_epoch,
-            duration_seconds=duration,
+            duration_seconds=time.perf_counter() - started,
         )
     finally:
         torch.use_deterministic_algorithms(previous_determinism)

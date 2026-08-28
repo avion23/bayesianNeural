@@ -1,169 +1,149 @@
-# Architecture and invariants
+# Architecture
 
-## Design goal
+## Design target
 
-Estimate a conditional forward-return distribution with no random integration and with one reviewable production path.
+The system estimates a conditional distribution for a forward log return from
+one causal market window. It must satisfy four hard constraints:
 
-```text
-p(r[t,t+H] | x[t-W+1:t], D_train)
-```
+1. Bayesian posterior uncertainty must be represented explicitly.
+2. Training and inference must not use Monte Carlo.
+3. The probabilistic core must have a closed-form posterior and evidence.
+4. Data leakage and validation reuse must fail closed.
 
-The implementation follows a functional-core / imperative-shell split.
+The resulting model is a collapsed Bayesian neural-linear model: a deterministic
+neural representation followed by an exact conjugate Bayesian layer.
 
-```text
-pure core                         imperative shell
--------------------------------   ---------------------------
-feature equations                 Parquet loading
-window/target alignment           DataLoader iteration
-Student-t functions               optimizer steps
-Gaussian posterior moments        atomic checkpoint writes
-KL and loss bound                 CLI parsing
-metrics
-```
-
-## Module boundaries
-
-### `baseline.py`
-
-Fits one unconditional Student-t location/scale distribution on training targets. Validation and test reports must show whether the conditional model improves proper scores over this reference.
-
-### `config.py`
-
-Owns every supported knob and rejects unknown JSON keys. There are no hidden defaults in training code.
-
-### `data.py`
-
-Owns timestamp ordering, OHLCV validation, feature construction, target alignment, gap exclusion, chronological boundaries, and train-fitted normalization.
-
-It emits plain contiguous arrays. It does not know about optimizers or checkpoints.
-
-### `probability.py`
-
-Owns pure numerical functions:
+## Components
 
 ```text
-positive Student-t scale
-Student-t NLL
-sampling-free expected-NLL bound
-Student-t CDF and quantiles
-CRPS
-KL warm-up
++-------------------------+
+| data.py                 |
+| market contract         |
+| causal features         |
+| gaps / windows / splits |
+| train-only normalizer   |
++------------+------------+
+             |
+             v
++-------------------------+
+| model.py                |
+| deterministic features  |
+| relative noise r(x)     |
+| posterior buffers       |
++------------+------------+
+             |
+             v
++-------------------------+
+| probability.py          |
+| exact evidence          |
+| exact NIG posterior     |
+| exact Student-t predict |
++------------+------------+
+             |
+             v
++-------------------------+
+| training.py             |
+| sufficient statistics   |
+| exact evidence VJP      |
+| validation NLL select   |
++------------+------------+
+             |
+       +-----+-----+
+       |           |
+       v           v
+ evaluation.py   checkpoint.py
+ proper scores   strict persistence
+ fixed policy    one-pass inference
 ```
-
-It owns no model state.
-
-### `model.py`
-
-Owns the deterministic feature map and the one Bayesian head. It returns a typed `ModelOutput`; it does not compute trading metrics or write files.
-
-### `evaluation.py`
-
-Owns proper predictive scores, calibration, intervals, sign-event probabilities, and one fixed position rule. Threshold sweeps are labeled diagnostic and cannot alter fixed-policy metrics.
-
-### `training.py`
-
-Owns optimizer sequencing, early stopping, and scheduler state. Checkpoint selection uses validation predictive NLL only. The function returns in-memory artifacts.
-
-### `checkpoint.py`
-
-Owns schema validation, atomic persistence, reconstruction, and raw-market one-pass inference. It does not contain a compatibility branch for old mathematics.
-
-### `cli.py`
-
-Owns user-facing I/O only.
-
-## Invariants
-
-### D1 — Causality
-
-Every feature in a window ending at bar `t` is computable at or before `t`. The target begins after the final feature bar.
-
-### D2 — No split crossing
-
-A training target ends before the training boundary. A validation feature window starts at or after that boundary. The same rule separates validation and test.
-
-### D3 — No gap crossing
-
-A valid example contains no broken timestamp delta between its first feature bar and target-end bar.
-
-### D4 — Train-only statistics
-
-Feature center/scale and target scale are fitted on training examples only.
-
-### D5 — Zero-event preservation
-
-Target normalization divides by a positive scale and never subtracts a location. Hence:
-
-```text
-normalized_target > 0  <=>  raw_forward_return > 0
-```
-
-### M1 — One Bayesian state
-
-Only `FullCovarianceGaussianHead` owns posterior parameters.
-
-### M2 — Positive covariance
-
-Posterior covariance is always `L L^T`, with a positive softplus diagonal.
-
-### M3 — Fixed prior
-
-The prior does not move during optimization.
-
-### M4 — Ordinary final KL weight
-
-The KL warm-up reaches one. A permanently reduced coefficient is not supported.
-
-### M5 — No stochastic inference
-
-Prediction calls the model exactly once. There is no dropout, posterior draw, sample count, or averaging loop.
-
-### E0 — Baseline accountability
-
-Every validation and test report includes proper-score improvement versus an unconditional Student-t distribution fitted only on training targets.
-
-### E1 — Proper checkpoint selection
-
-Validation predictive NLL selects the checkpoint. PnL, accuracy, correlation, and threshold sweeps do not.
-
-### E2 — Untouched test policy
-
-Calibration is fitted on validation. Test uses the configured threshold once and never runs a threshold sweep.
-
-### C1 — Strict checkpoint schema
-
-A checkpoint has one exact key set, schema version, and feature-name contract. Incompatible checkpoints fail closed.
 
 ## Data flow
 
+No module reaches backwards across this graph. `probability.py` knows nothing
+about market data or files. `model.py` knows nothing about split boundaries.
+`training.py` owns mutation of optimizer and posterior state. `checkpoint.py`
+owns persistence. This is the functional-core / imperative-shell split in a
+small procedural form.
+
+## Training pass
+
+Each epoch is deterministic:
+
 ```text
-MarketSeries
-  timestamp_ns[N]
-  open/high/low/close/volume[N]
-          |
-          v
-features[N-1, 5]
-          |
-          v
-windows[M, W, 5] + raw targets[M]
-          |
-          v
-purged train / validation / test
-          |
-          v
-Normalizer fitted on train
-          |
-          v
-TensorDataset -> BayesianReturnModel -> ModelOutput
+pass 1, no graph:
+    for each contiguous chunk
+        phi, r = network(x)
+        G += phi^T R^-1 phi
+        q += phi^T R^-1 y
+        c += y^T R^-1 y
+        d += log|R|
+
+small dense operation:
+    differentiate exact evidence with respect to G, q, c, d and alpha
+
+pass 2, graph enabled:
+    replay each chunk
+    contract local statistics with those exact derivatives
+    accumulate the exact vector-Jacobian product into network parameters
+
+update deterministic parameters
+recompute sufficient statistics
+condition exact posterior by Cholesky solve
+score validation posterior predictive
 ```
+
+The second pass is algebraically equivalent to differentiating one full graph.
+It exists only to cap activation memory. The test suite checks this equivalence.
+
+## Posterior state
+
+The model stores:
+
+```text
+posterior_mean                 [r]
+posterior_precision_cholesky   [r, r]
+posterior_variance_shape       scalar
+posterior_variance_scale       scalar
+posterior_fitted               boolean
+```
+
+The posterior covariance is not a trainable parameter. It is derived from all
+training observations. ARD prior precisions are positive empirical-Bayes
+hyperparameters and cover every weight plus the bias.
+
+## Numerical rules
+
+- Cholesky factorization is the only matrix factorization in the posterior path.
+- Training never calls a general matrix inverse.
+- Sufficient statistics use float64 on CPU and CUDA.
+- MPS uses float32 because its float64 support is incomplete; jitter remains
+  part of the effective prior precision.
+- Features are RMS-normalized before the Bayesian prior to remove scale
+  non-identifiability.
+- The relative-noise head is regularized around geometric scale one; the
+  integrated global variance owns the overall observation scale.
+- Checkpoints fail closed on schema or feature-contract mismatch.
 
 ## Complexity
 
-For final feature width `F`, the Bayesian posterior contains:
+Let `N` be the number of training examples and `r` the Bayesian design width.
 
 ```text
-mean:        F + 1
-Cholesky:   (F + 1)(F + 2) / 2
+feature evaluation: O(N * backbone_cost)
+sufficient stats:   O(N r^2)
+posterior solve:     O(r^3)
+posterior memory:    O(r^2)
+inference:           one backbone pass + O(r^2)
 ```
 
-Location moments cost `O(B F^2)` for batch size `B`. Keeping `F` modest makes a dense final covariance practical and avoids the information loss of a diagonal posterior.
+There is no dependence on a number of posterior draws.
+
+## Intentionally absent
+
+- full-network mean-field Gaussian weights;
+- diagonal assumed-density propagation;
+- Monte-Carlo dropout;
+- posterior ensembles;
+- sampled variational objectives;
+- CMA or threshold-based checkpoint selection;
+- compatibility adapters for mathematically incompatible checkpoints;
+- filesystem writes from the optimizer core.

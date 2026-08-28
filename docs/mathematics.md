@@ -1,168 +1,150 @@
-# Mathematical contract
+# Mathematics
 
-## Target
+## Model
 
-For final observed bar `t` and horizon `H`:
-
-```text
-y_t = log(close[t+H] / close[t])
-```
-
-The model consumes a causal feature window `x_t` and estimates a conditional distribution for `y_t`.
-
-## Posterior family
-
-The deterministic feature extractor produces `z = phi(x; theta)`. Append one constant coordinate for the bias:
+For a deterministic neural feature vector `phi_i` augmented with a bias and a
+deterministic positive relative noise `r_i`, define
 
 ```text
-z_bar = [z, 1].
+sigma^2 ~ InverseGamma(a0, b0)
+w | sigma^2 ~ Normal(0, sigma^2 Lambda0^-1)
+y_i | w, sigma^2 ~ Normal(phi_i^T w, sigma^2 r_i^2)
 ```
 
-The location head uses:
+`Lambda0 = diag(alpha)` is a positive ARD prior precision. The neural backbone,
+relative-noise function, and `alpha` are empirical-Bayes hyperparameters.
+Conditional on them, all posterior operations below are exact.
+
+## Sufficient statistics
+
+Let `R = diag(r_i^2)` and stack feature rows into `Phi`:
 
 ```text
-q(w) = Normal(mu, Sigma)
-Sigma = L L^T.
+G = Phi^T R^-1 Phi
+q = Phi^T R^-1 y
+c = y^T R^-1 y
+d = log |R|
 ```
 
-Conditional on `z_bar`:
+These are additive over observations. Chunking does not change their values.
+
+## Posterior
 
 ```text
-m = E[f]   = z_bar^T mu
-v = Var[f] = z_bar^T Sigma z_bar
-            = ||z_bar^T L||^2.
+LambdaN = Lambda0 + G
+mN       = LambdaN^-1 q
+aN       = a0 + N/2
+bN       = b0 + 1/2 (c - q^T mN)
 ```
 
-These two moments are exact under the declared final-layer posterior.
-
-For prior
+Then
 
 ```text
-p(w) = Normal(0, sigma_p^2 I),
+sigma^2 | D ~ InverseGamma(aN, bN)
+w | sigma^2, D ~ Normal(mN, sigma^2 LambdaN^-1)
 ```
 
-the analytical KL is:
+The marginal posterior of `w` is multivariate Student-t. The implementation
+stores `mN`, the Cholesky factor of `LambdaN`, `aN`, and `bN`.
+
+## Exact marginal likelihood
+
+Integrating both `w` and `sigma^2` gives
 
 ```text
-KL[q || p] = 1/2 [
-    (tr(Sigma) + mu^T mu) / sigma_p^2
-    - d
-    + d log(sigma_p^2)
-    - log det(Sigma)
-].
+-log p(y | Phi, R, alpha, a0, b0)
+  = N/2 log(2 pi)
+  + 1/2 log |R|
+  - 1/2 log |Lambda0|
+  + 1/2 log |LambdaN|
+  - a0 log b0
+  + aN log bN
+  - lgamma(aN)
+  + lgamma(a0).
 ```
 
-Because `Sigma = L L^T`:
+This is the training score. It is not an ELBO and has no KL coefficient. The
+network is updated by exact derivatives of this expression.
+
+## Bounded-memory exact gradient
+
+The evidence is a scalar function
 
 ```text
-log det(Sigma) = 2 sum_i log(L_ii).
+L = F(G, q, c, d, alpha).
 ```
 
-## Observation model
-
-The deterministic scale head produces positive Student-t scale `s(x)`:
+First compute the small derivatives
 
 ```text
-s = minimum_scale + softplus(raw_scale).
+dL/dG, dL/dq, dL/dc, dL/dd, dL/dalpha.
 ```
 
-The likelihood is:
+For each data chunk, recompute its local sufficient statistics and backpropagate
 
 ```text
-y | f, x ~ StudentT(nu, location=f, scale=s(x)),  nu > 2.
+<dL/dG, G_chunk>
++ <dL/dq, q_chunk>
++ (dL/dc) c_chunk
++ (dL/dd) d_chunk.
 ```
 
-Its conditional variance is:
+Summing those vector-Jacobian products is exactly the derivative of `L` because
+all statistics are sums. The procedure is checkpointing at the sufficient-
+statistic boundary, not stochastic optimization.
+
+## Posterior predictive
+
+For a new design vector `phi_*` and relative noise `r_*`, define
 
 ```text
-Var[y | f, x] = s^2 * nu / (nu - 2).
+h_* = phi_*^T LambdaN^-1 phi_*.
 ```
 
-The implementation keeps `nu` fixed by configuration. This avoids weak scale/shape identification and keeps the likelihood contract stable.
-
-## Sampling-free variational bound
-
-The Student-t negative log likelihood contains:
+The posterior predictive distribution is exactly
 
 ```text
-(nu+1)/2 * log(1 + (y-f)^2 / (nu s^2)).
+StudentT(
+    nu       = 2 aN,
+    location = phi_*^T mN,
+    scale^2  = (bN/aN) (r_*^2 + h_*)
+).
 ```
 
-For `f ~ Normal(m,v)`, concavity of `log(1+u)` gives:
+For `aN > 1`, its variance is
 
 ```text
-E log(1 + U) <= log(1 + E[U]).
+Var[y_* | D] = bN/(aN - 1) (r_*^2 + h_*).
 ```
 
-Since:
+The implementation reports the decomposition
 
 ```text
-E[(y-f)^2] = (y-m)^2 + v,
+aleatoric = bN/(aN - 1) r_*^2
+epistemic = bN/(aN - 1) h_*.
 ```
 
-an upper bound on expected negative log likelihood is:
+The Student-t CDF provides `P(y_* > 0)`. Intervals use Student-t quantiles, not
+Gaussian multipliers.
 
-```text
-U(y;m,v,s,nu) =
-    lgamma(nu/2) - lgamma((nu+1)/2)
-  + 1/2 log(nu*pi)
-  + log(s)
-  + (nu+1)/2 * log(
-        1 + ((y-m)^2 + v) / (nu*s^2)
-    ).
-```
+## Exactness statement
 
-The optimizer minimizes:
+Exact:
 
-```text
-J = mean(U) + beta * KL[q||p] / N.
-```
+- conjugate posterior over the complete final layer and global variance;
+- collapsed evidence;
+- posterior predictive Student-t;
+- full last-layer covariance;
+- gradients of evidence through sufficient statistics;
+- CDF, NLL, and CRPS up to ordinary floating-point special-function error.
 
-When `v=0`, `U` equals ordinary Student-t NLL. The test suite verifies the bound against deterministic Gauss-Hermite quadrature.
+Not Bayesian-integrated:
 
-## Predictive approximation
+- nonlinear backbone parameters;
+- relative-noise-network parameters;
+- ARD hyperparameters.
 
-A Gaussian latent location convolved with Student-t observation noise is not generally Student-t. The code reports a moment-matched Student-t:
-
-```text
-aleatoric_variance = s^2 * nu/(nu-2)
-epistemic_variance = v
-total_variance      = aleatoric_variance + epistemic_variance
-predictive_scale^2  = total_variance * (nu-2)/nu.
-```
-
-This approximation preserves location and variance. It does not claim to preserve every tail property of the exact convolution.
-
-## Positive-return event
-
-For a Student-t distribution with location `m` and scale `a`:
-
-```text
-P(Y > 0) = F_nu(m / a),
-```
-
-where `F_nu` is the standard Student-t CDF. Target normalization is scale-only, so this is the same event in normalized and raw return units.
-
-## Calibration
-
-After checkpoint selection, validation CRPS fits one positive multiplier `c`:
-
-```text
-calibrated_predictive_scale = c * predictive_scale.
-```
-
-The multiplier changes reported total uncertainty. It does not identify a new aleatoric/epistemic decomposition, so component standard deviations remain explicitly labeled uncalibrated.
-
-## Exact versus approximate
-
-| Quantity | Status |
-|---|---|
-| Final-layer Gaussian location moments | Exact under `q(w)` |
-| Gaussian KL | Exact |
-| Student-t expected-NLL expression | Deterministic Jensen bound |
-| Feature extractor parameters | Point estimate |
-| Weight posterior | Dense Gaussian variational approximation |
-| Predictive Gaussian/Student-t convolution | Moment-matched Student-t |
-| Post-hoc scale | Validation-fitted calibration approximation |
-
-The implementation is therefore Bayesian and sampling-free, but not an exact nonlinear-network posterior.
+Those are point estimates chosen by exact evidence. A generic finite nonlinear
+all-layer BNN has no closed-form posterior. Any method claiming otherwise must
+be using a restricted architecture or an approximation such as linearization,
+Laplace, assumed-density propagation, or variational moment matching.

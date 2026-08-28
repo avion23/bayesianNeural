@@ -1,7 +1,8 @@
-"""Sampling-free probability primitives used by training and inference."""
+"""Closed-form conjugate Bayesian-linear probability primitives."""
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -18,9 +19,222 @@ def inverse_softplus(value: float) -> float:
     return math.log(math.expm1(value))
 
 
-def positive_scale(raw: torch.Tensor, minimum: float) -> torch.Tensor:
-    """Map an unconstrained tensor to a strictly positive Student-t scale."""
+def positive_std(raw: torch.Tensor, minimum: float) -> torch.Tensor:
+    if minimum <= 0.0:
+        raise ValueError("minimum must be positive")
     return raw.new_tensor(float(minimum)) + F.softplus(raw)
+
+
+def positive_precision(raw: torch.Tensor, minimum: float = 1e-8) -> torch.Tensor:
+    if minimum <= 0.0:
+        raise ValueError("minimum must be positive")
+    return raw.new_tensor(float(minimum)) + F.softplus(raw)
+
+
+@dataclass(frozen=True, slots=True)
+class ConjugatePosterior:
+    mean: torch.Tensor
+    precision_cholesky: torch.Tensor
+    variance_shape: torch.Tensor
+    variance_scale: torch.Tensor
+    negative_log_evidence: torch.Tensor
+
+
+def normal_inverse_gamma_negative_log_evidence(
+    posterior_precision: torch.Tensor,
+    information: torch.Tensor,
+    weighted_target_square: torch.Tensor,
+    log_relative_variance_determinant: torch.Tensor,
+    prior_precision: torch.Tensor,
+    variance_shape_prior: torch.Tensor | float,
+    variance_scale_prior: torch.Tensor | float,
+    sample_count: int,
+) -> torch.Tensor:
+    """Exact collapsed evidence for a heteroscedastic neural-linear model.
+
+    Model::
+
+        sigma^2 ~ InverseGamma(a0, b0)
+        w | sigma^2 ~ Normal(0, sigma^2 diag(alpha)^-1)
+        y_i | w, sigma^2 ~ Normal(phi_i^T w, sigma^2 r_i^2)
+
+    ``posterior_precision`` is ``diag(alpha) + Phi^T R^-1 Phi`` and
+    ``information`` is ``Phi^T R^-1 y``.  The function integrates both ``w``
+    and ``sigma^2`` exactly.  All inputs may remain attached to autograd.
+    """
+    if sample_count <= 0:
+        raise ValueError("sample_count must be positive")
+    if posterior_precision.dim() != 2 or (
+        posterior_precision.shape[0] != posterior_precision.shape[1]
+    ):
+        raise ValueError("posterior_precision must be square")
+    dimension = posterior_precision.shape[0]
+    if information.shape != (dimension,):
+        raise ValueError("information shape does not match precision")
+    if prior_precision.shape != (dimension,):
+        raise ValueError("prior_precision must match the posterior dimension")
+    if bool(torch.any(prior_precision <= 0.0)):
+        raise ValueError("prior_precision must be positive")
+
+    a0 = torch.as_tensor(
+        variance_shape_prior,
+        dtype=posterior_precision.dtype,
+        device=posterior_precision.device,
+    )
+    b0 = torch.as_tensor(
+        variance_scale_prior,
+        dtype=posterior_precision.dtype,
+        device=posterior_precision.device,
+    )
+    if bool(torch.any(a0 <= 0.0)) or bool(torch.any(b0 <= 0.0)):
+        raise ValueError("inverse-gamma prior parameters must be positive")
+
+    cholesky = torch.linalg.cholesky(posterior_precision)
+    posterior_mean = torch.cholesky_solve(
+        information.unsqueeze(1), cholesky
+    ).squeeze(1)
+    residual_quadratic = (
+        weighted_target_square - torch.dot(information, posterior_mean)
+    ).clamp_min(0.0)
+    posterior_shape = a0 + 0.5 * float(sample_count)
+    posterior_scale = b0 + 0.5 * residual_quadratic
+
+    logdet_posterior_precision = 2.0 * torch.log(
+        torch.diagonal(cholesky)
+    ).sum()
+    logdet_prior_precision = torch.log(prior_precision).sum()
+    return (
+        0.5 * float(sample_count) * posterior_precision.new_tensor(
+            math.log(2.0 * math.pi)
+        )
+        + 0.5 * log_relative_variance_determinant
+        - 0.5 * logdet_prior_precision
+        + 0.5 * logdet_posterior_precision
+        - a0 * torch.log(b0)
+        + posterior_shape * torch.log(posterior_scale)
+        - torch.lgamma(posterior_shape)
+        + torch.lgamma(a0)
+    )
+
+
+def solve_normal_inverse_gamma_posterior(
+    posterior_precision: torch.Tensor,
+    information: torch.Tensor,
+    weighted_target_square: torch.Tensor,
+    log_relative_variance_determinant: torch.Tensor,
+    prior_precision: torch.Tensor,
+    variance_shape_prior: torch.Tensor | float,
+    variance_scale_prior: torch.Tensor | float,
+    sample_count: int,
+) -> ConjugatePosterior:
+    negative_log_evidence = normal_inverse_gamma_negative_log_evidence(
+        posterior_precision,
+        information,
+        weighted_target_square,
+        log_relative_variance_determinant,
+        prior_precision,
+        variance_shape_prior,
+        variance_scale_prior,
+        sample_count,
+    )
+    cholesky = torch.linalg.cholesky(posterior_precision)
+    mean = torch.cholesky_solve(
+        information.unsqueeze(1), cholesky
+    ).squeeze(1)
+    a0 = torch.as_tensor(
+        variance_shape_prior,
+        dtype=posterior_precision.dtype,
+        device=posterior_precision.device,
+    )
+    b0 = torch.as_tensor(
+        variance_scale_prior,
+        dtype=posterior_precision.dtype,
+        device=posterior_precision.device,
+    )
+    residual_quadratic = (
+        weighted_target_square - torch.dot(information, mean)
+    ).clamp_min(0.0)
+    shape = a0 + 0.5 * float(sample_count)
+    scale = b0 + 0.5 * residual_quadratic
+    return ConjugatePosterior(
+        mean,
+        cholesky,
+        shape,
+        scale,
+        negative_log_evidence,
+    )
+
+
+def student_t_predictive_parameters(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    posterior_mean: torch.Tensor,
+    posterior_precision_cholesky: torch.Tensor,
+    variance_shape: torch.Tensor,
+    variance_scale: torch.Tensor,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Exact posterior predictive for the conjugate neural-linear head.
+
+    Returns location, Student-t scale, degrees of freedom, epistemic variance,
+    aleatoric variance, total variance, and the dimensionless leverage term.
+    """
+    if design.dim() != 2:
+        raise ValueError("design must have shape [batch, dimension]")
+    if relative_noise_std.shape != (design.shape[0],):
+        raise ValueError("relative_noise_std must have shape [batch]")
+    if posterior_mean.shape != (design.shape[1],):
+        raise ValueError("posterior_mean shape does not match design")
+    if posterior_precision_cholesky.shape != (
+        design.shape[1],
+        design.shape[1],
+    ):
+        raise ValueError("posterior precision Cholesky has the wrong shape")
+    if variance_shape.numel() != 1 or variance_scale.numel() != 1:
+        raise ValueError("posterior variance parameters must be scalar")
+    if bool(variance_shape <= 1.0) or bool(variance_scale <= 0.0):
+        raise ValueError("posterior variance parameters are invalid")
+
+    location = design @ posterior_mean
+    whitened = torch.linalg.solve_triangular(
+        posterior_precision_cholesky,
+        design.T,
+        upper=False,
+    )
+    leverage = whitened.square().sum(dim=0)
+    relative_noise_variance = relative_noise_std.square()
+    joint_factor = relative_noise_variance + leverage
+
+    degrees_of_freedom = 2.0 * variance_shape
+    predictive_scale_squared = (
+        variance_scale / variance_shape
+    ) * joint_factor
+    predictive_scale = torch.sqrt(
+        predictive_scale_squared.clamp_min(
+            torch.finfo(predictive_scale_squared.dtype).tiny
+        )
+    )
+
+    expected_global_variance = variance_scale / (variance_shape - 1.0)
+    aleatoric_variance = expected_global_variance * relative_noise_variance
+    epistemic_variance = expected_global_variance * leverage
+    total_variance = aleatoric_variance + epistemic_variance
+    return (
+        location,
+        predictive_scale,
+        degrees_of_freedom,
+        epistemic_variance,
+        aleatoric_variance,
+        total_variance,
+        leverage,
+    )
 
 
 def student_t_nll(
@@ -29,14 +243,12 @@ def student_t_nll(
     degrees_of_freedom: torch.Tensor | float,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    """Mean Student-t negative log likelihood.
-
-    ``scale`` is the Student-t scale parameter, not its standard deviation.
-    """
     location, scale, target = torch.broadcast_tensors(location, scale, target)
     scale = scale.clamp_min(torch.finfo(scale.dtype).tiny)
     df = torch.as_tensor(
-        degrees_of_freedom, dtype=location.dtype, device=location.device
+        degrees_of_freedom,
+        dtype=location.dtype,
+        device=location.device,
     )
     squared = ((target - location) / scale).square()
     loss = (
@@ -49,77 +261,6 @@ def student_t_nll(
     return loss.mean()
 
 
-def student_t_expected_nll_upper_bound(
-    location_mean: torch.Tensor,
-    conditional_scale: torch.Tensor,
-    degrees_of_freedom: torch.Tensor | float,
-    target: torch.Tensor,
-    location_variance: torch.Tensor,
-) -> torch.Tensor:
-    """Closed-form upper bound on expected Student-t negative log likelihood.
-
-    Let ``f ~ Normal(location_mean, location_variance)`` and
-    ``y | f ~ StudentT(df, f, conditional_scale)``. Concavity of ``log`` gives
-
-        E log(1 + (y-f)^2 / c)
-        <= log(1 + E[(y-f)^2] / c).
-
-    Since ``E[(y-f)^2] = (y-location_mean)^2 + location_variance``, the
-    expression below is deterministic, differentiable, and exact when the
-    location variance is zero. Together with an analytical Gaussian KL, its
-    negative is a valid sampling-free lower bound on log evidence.
-    """
-    location_mean, conditional_scale, target, location_variance = (
-        torch.broadcast_tensors(
-            location_mean, conditional_scale, target, location_variance
-        )
-    )
-    conditional_scale = conditional_scale.clamp_min(
-        torch.finfo(conditional_scale.dtype).tiny
-    )
-    location_variance = location_variance.clamp_min(0.0)
-    df = torch.as_tensor(
-        degrees_of_freedom,
-        dtype=location_mean.dtype,
-        device=location_mean.device,
-    )
-    expected_squared_residual = (
-        target - location_mean
-    ).square() + location_variance
-    loss = (
-        torch.lgamma(df / 2.0)
-        - torch.lgamma((df + 1.0) / 2.0)
-        + 0.5 * torch.log(df * torch.pi)
-        + torch.log(conditional_scale)
-        + 0.5
-        * (df + 1.0)
-        * torch.log1p(
-            expected_squared_residual
-            / (df * conditional_scale.square())
-        )
-    )
-    return loss.mean()
-
-
-def predictive_scale_from_variance(
-    total_variance: torch.Tensor,
-    degrees_of_freedom: torch.Tensor | float,
-) -> torch.Tensor:
-    """Student-t scale whose variance equals ``total_variance``."""
-    df = torch.as_tensor(
-        degrees_of_freedom,
-        dtype=total_variance.dtype,
-        device=total_variance.device,
-    )
-    if bool(torch.any(df <= 2.0)):
-        raise ValueError("degrees_of_freedom must be greater than two")
-    return torch.sqrt(
-        total_variance.clamp_min(torch.finfo(total_variance.dtype).tiny)
-        * (df - 2.0)
-        / df
-    )
-
-
 def _log_beta(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.lgamma(a) + torch.lgamma(b) - torch.lgamma(a + b)
 
@@ -130,46 +271,48 @@ def _beta_continued_fraction(
     x: torch.Tensor,
     iterations: int = 64,
 ) -> torch.Tensor:
-    """Regularized incomplete beta on its convergent branch."""
     tiny = torch.full_like(x, torch.finfo(x.dtype).tiny)
     qab = a + b
     qap = a + 1.0
     qam = a - 1.0
-
     c = torch.ones_like(x)
     d = 1.0 - qab * x / qap
-    d = torch.where(d.abs() < tiny, tiny, d)
-    d = d.reciprocal()
+    d = torch.where(d.abs() < tiny, tiny, d).reciprocal()
     h = d
-
     for index in range(1, iterations + 1):
         twice = 2 * index
-        coefficient = (
-            index
-            * (b - index)
-            * x
-            / ((qam + twice) * (a + twice))
+        coefficient = index * (b - index) * x / (
+            (qam + twice) * (a + twice)
         )
-        d = 1.0 + coefficient * d
-        d = torch.where(d.abs() < tiny, tiny, d)
-        c = 1.0 + coefficient / c
-        c = torch.where(c.abs() < tiny, tiny, c)
+        d = torch.where(
+            (1.0 + coefficient * d).abs() < tiny,
+            tiny,
+            1.0 + coefficient * d,
+        )
+        c = torch.where(
+            (1.0 + coefficient / c).abs() < tiny,
+            tiny,
+            1.0 + coefficient / c,
+        )
         d = d.reciprocal()
         h = h * d * c
 
         coefficient = -(
-            (a + index)
-            * (qab + index)
-            * x
+            (a + index) * (qab + index) * x
             / ((a + twice) * (qap + twice))
         )
-        d = 1.0 + coefficient * d
-        d = torch.where(d.abs() < tiny, tiny, d)
-        c = 1.0 + coefficient / c
-        c = torch.where(c.abs() < tiny, tiny, c)
+        d = torch.where(
+            (1.0 + coefficient * d).abs() < tiny,
+            tiny,
+            1.0 + coefficient * d,
+        )
+        c = torch.where(
+            (1.0 + coefficient / c).abs() < tiny,
+            tiny,
+            1.0 + coefficient / c,
+        )
         d = d.reciprocal()
         h = h * d * c
-
     log_front = (
         a * torch.log(x)
         + b * torch.log1p(-x)
@@ -183,15 +326,15 @@ def student_t_cdf(
     value: torch.Tensor,
     degrees_of_freedom: torch.Tensor | float,
 ) -> torch.Tensor:
-    """Differentiable Student-t CDF without numerical sampling."""
+    """Differentiable Student-t CDF with deterministic special functions."""
     df = torch.as_tensor(
-        degrees_of_freedom, dtype=value.dtype, device=value.device
+        degrees_of_freedom,
+        dtype=value.dtype,
+        device=value.device,
     )
     if bool(torch.any(df <= 0.0)):
         raise ValueError("degrees_of_freedom must be positive")
 
-    # For very large df use the first-order Gaussian-limit expansion. The beta
-    # continued fraction loses float32 precision in this regime.
     clipped = value.clamp(-12.0, 12.0)
     normal_cdf = 0.5 * (
         1.0 + torch.erf(value / torch.sqrt(value.new_tensor(2.0)))
@@ -199,11 +342,11 @@ def student_t_cdf(
     normal_pdf = torch.exp(-0.5 * clipped.square()) / torch.sqrt(
         value.new_tensor(2.0 * torch.pi)
     )
-    correction = (
-        (clipped.pow(3) + clipped) * normal_pdf / (4.0 * df)
-    )
+    correction = (clipped.pow(3) + clipped) * normal_pdf / (4.0 * df)
     correction = torch.where(
-        value.abs() < 12.0, correction, torch.zeros_like(correction)
+        value.abs() < 12.0,
+        correction,
+        torch.zeros_like(correction),
     )
     asymptotic = normal_cdf - correction
 
@@ -214,13 +357,12 @@ def student_t_cdf(
     b = torch.as_tensor(0.5, dtype=value.dtype, device=value.device)
     pivot = (a + 1.0) / (a + b + 2.0)
     complement = x >= pivot
-
     finfo = torch.finfo(value.dtype)
     x_direct = x.clamp(finfo.tiny, 1.0 - finfo.eps)
-    x_complement = (
-        stable_value.square() / denominator
-    ).clamp(finfo.tiny, 1.0 - finfo.eps)
-    x_argument = torch.where(complement, x_complement, x_direct)
+    x_flip = (stable_value.square() / denominator).clamp(
+        finfo.tiny, 1.0 - finfo.eps
+    )
+    x_argument = torch.where(complement, x_flip, x_direct)
     a_argument = torch.where(complement, b, a)
     b_argument = torch.where(complement, a, b)
     fraction = _beta_continued_fraction(
@@ -232,9 +374,6 @@ def student_t_cdf(
         1.0 - 0.5 * regularized,
         0.5 * regularized,
     )
-
-    # The beta representation is even before the sign branch. Use the analytic
-    # derivative at zero to retain the correct local slope.
     log_density_zero = (
         torch.lgamma((df + 1.0) / 2.0)
         - torch.lgamma(df / 2.0)
@@ -251,7 +390,6 @@ def probability_positive(
     predictive_scale: torch.Tensor,
     degrees_of_freedom: torch.Tensor | float,
 ) -> torch.Tensor:
-    """Return ``P(Y > 0)`` for a Student-t location/scale distribution."""
     standardized = location / predictive_scale.clamp_min(
         torch.finfo(predictive_scale.dtype).tiny
     )
@@ -277,7 +415,6 @@ def student_t_crps_numpy(
     degrees_of_freedom: float,
     target: np.ndarray,
 ) -> np.ndarray:
-    """Closed-form CRPS for a Student-t location/scale distribution."""
     from scipy.special import beta
     from scipy.stats import t
 
@@ -288,10 +425,9 @@ def student_t_crps_numpy(
         raise ValueError("scale must be positive")
     if degrees_of_freedom <= 1.0:
         raise ValueError("CRPS requires degrees_of_freedom greater than one")
-
-    standardized = (target - location) / scale
-    cdf = t.cdf(standardized, df=degrees_of_freedom)
-    density = t.pdf(standardized, df=degrees_of_freedom)
+    z = (target - location) / scale
+    cdf = t.cdf(z, df=degrees_of_freedom)
+    density = t.pdf(z, df=degrees_of_freedom)
     constant = (
         2.0
         * np.sqrt(degrees_of_freedom)
@@ -300,22 +436,10 @@ def student_t_crps_numpy(
         / beta(0.5, degrees_of_freedom / 2.0) ** 2
     )
     return scale * (
-        standardized * (2.0 * cdf - 1.0)
+        z * (2.0 * cdf - 1.0)
         + 2.0
         * density
-        * (degrees_of_freedom + standardized**2)
+        * (degrees_of_freedom + z**2)
         / (degrees_of_freedom - 1.0)
         - constant
     )
-
-
-def kl_warmup(epoch: int, warmup_epochs: int, schedule: str) -> float:
-    """Monotone KL warm-up that reaches exactly one."""
-    if epoch <= 0 or warmup_epochs <= 0:
-        raise ValueError("epoch and warmup_epochs must be positive")
-    progress = min(1.0, epoch / warmup_epochs)
-    if schedule == "linear":
-        return progress
-    if schedule == "cosine":
-        return 0.5 * (1.0 - math.cos(math.pi * progress))
-    raise ValueError(f"unsupported KL schedule: {schedule}")
