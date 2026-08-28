@@ -177,6 +177,44 @@ def _fixed_prior(model: BayesianReturnModel, like: torch.Tensor) -> torch.Tensor
     return model.prior_precision().to(like).expand(model.posterior_dimension)
 
 
+def _static_objective(
+    model: BayesianReturnModel,
+    inputs: torch.Tensor,
+    target: torch.Tensor,
+    config: RunConfig,
+    device: torch.device,
+) -> torch.Tensor:
+    target = target.to(device).double().reshape(-1)
+    design, relative_std, log_std, features = model.design_and_noise(
+        inputs.to(device)
+    )
+    inverse_variance = relative_std.square().reciprocal()
+    gram = design.T @ (inverse_variance[:, None] * design)
+    information = design.T @ (inverse_variance * target)
+    target_square = torch.sum(inverse_variance * target.square())
+    logdet = 2.0 * torch.log(relative_std).sum()
+    prior = _fixed_prior(model, gram)
+    sample_count = int(target.numel())
+    objective = normal_inverse_gamma_negative_log_evidence(
+        gram + torch.diag(prior),
+        information,
+        target_square,
+        logdet,
+        prior,
+        config.variance_shape_prior,
+        config.variance_scale_prior,
+        sample_count,
+    ) / sample_count
+    return objective + (
+        config.noise_log_regularization
+        * log_std.double().square().sum()
+        / sample_count
+        + config.feature_energy_regularization
+        * features.double().square().sum()
+        / (sample_count * model.feature_width)
+    )
+
+
 def _static_objective_gradients(
     model: BayesianReturnModel,
     statistics: StaticStatistics,
