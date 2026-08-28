@@ -100,7 +100,7 @@ def _diverse_anchor_indices(
         chosen.append(next_index)
         distance = (points - points[next_index]).square().sum(dim=1)
         minimum_distance = torch.minimum(minimum_distance, distance)
-        minimum_distance[torch.tensor(chosen, dtype=torch.long)] = -1.0
+        minimum_distance[next_index] = -1.0
     selected = candidates[torch.tensor(chosen, dtype=torch.long)]
     return torch.sort(selected).values, pool_size, chronological_count
 
