@@ -1,4 +1,4 @@
-"""Causal market-data preparation for one forward-return model."""
+"""Causal market-data preparation with non-overlapping return targets."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,7 +8,6 @@ from typing import Any, Mapping
 import numpy as np
 
 from .config import RunConfig
-
 
 FEATURE_NAMES = (
     "close_return",
@@ -29,7 +28,7 @@ class MarketSeries:
     volume: np.ndarray
 
     def __post_init__(self) -> None:
-        arrays = {
+        values = {
             "timestamp_ns": np.asarray(self.timestamp_ns, dtype=np.int64),
             "open": np.asarray(self.open, dtype=np.float64),
             "high": np.asarray(self.high, dtype=np.float64),
@@ -37,16 +36,13 @@ class MarketSeries:
             "close": np.asarray(self.close, dtype=np.float64),
             "volume": np.asarray(self.volume, dtype=np.float64),
         }
-        lengths = {len(value) for value in arrays.values()}
+        lengths = {len(value) for value in values.values()}
         if len(lengths) != 1 or not lengths or next(iter(lengths)) < 3:
             raise ValueError("market columns must have one equal length >= 3")
-        for name, value in arrays.items():
+        for name, value in values.items():
             if value.ndim != 1:
                 raise ValueError(f"{name} must be one-dimensional")
             object.__setattr__(self, name, np.ascontiguousarray(value))
-        self._validate()
-
-    def _validate(self) -> None:
         if not np.all(np.diff(self.timestamp_ns) > 0):
             raise ValueError("timestamps must be strictly increasing and unique")
         for name in ("open", "high", "low", "close", "volume"):
@@ -69,19 +65,19 @@ class MarketSeries:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "MarketSeries":
-        timestamp_key = next(
-            (key for key in ("timestamp_ns", "timestamp", "time", "open_time") if key in value),
+        key = next(
+            (name for name in ("timestamp_ns", "timestamp", "time", "open_time") if name in value),
             None,
         )
-        if timestamp_key is None:
+        if key is None:
             raise ValueError("market data requires a timestamp column")
         return cls(
-            timestamp_ns=_coerce_timestamp_ns(value[timestamp_key]),
-            open=value["open"],
-            high=value["high"],
-            low=value["low"],
-            close=value["close"],
-            volume=value["volume"],
+            _coerce_timestamp_ns(value[key]),
+            value["open"],
+            value["high"],
+            value["low"],
+            value["close"],
+            value["volume"],
         )
 
 
@@ -92,6 +88,8 @@ class ExampleSplit:
     start_bar: np.ndarray
     end_bar: np.ndarray
     target_end_bar: np.ndarray
+    end_time_ns: np.ndarray
+    transition_steps: np.ndarray
 
     def __post_init__(self) -> None:
         inputs = np.asarray(self.inputs, dtype=np.float32)
@@ -99,17 +97,28 @@ class ExampleSplit:
         start = np.asarray(self.start_bar, dtype=np.int64).reshape(-1)
         end = np.asarray(self.end_bar, dtype=np.int64).reshape(-1)
         target_end = np.asarray(self.target_end_bar, dtype=np.int64).reshape(-1)
-        count = len(targets)
+        end_time = np.asarray(self.end_time_ns, dtype=np.int64).reshape(-1)
+        transition = np.asarray(self.transition_steps, dtype=np.float64).reshape(-1)
         if inputs.ndim != 3:
             raise ValueError("inputs must have shape [examples, window, features]")
-        if any(len(value) != count for value in (inputs, start, end, target_end)):
+        count = len(targets)
+        if any(
+            len(value) != count
+            for value in (inputs, start, end, target_end, end_time, transition)
+        ):
             raise ValueError("example arrays must have equal length")
+        if count > 1 and not np.all(np.diff(end_time) > 0):
+            raise ValueError("example end timestamps must be strictly increasing")
+        if not np.isfinite(transition).all() or np.any(transition <= 0.0):
+            raise ValueError("transition_steps must be finite and positive")
         for name, value in (
             ("inputs", inputs),
             ("targets", targets),
             ("start_bar", start),
             ("end_bar", end),
             ("target_end_bar", target_end),
+            ("end_time_ns", end_time),
+            ("transition_steps", transition),
         ):
             object.__setattr__(self, name, np.ascontiguousarray(value))
 
@@ -126,6 +135,44 @@ class ExampleSplit:
             self.start_bar[selection],
             self.end_bar[selection],
             self.target_end_bar[selection],
+            self.end_time_ns[selection],
+            self.transition_steps[selection],
+        )
+
+    def with_transition_steps(
+        self,
+        *,
+        previous_end_time_ns: int | None,
+        horizon_ns: int,
+    ) -> "ExampleSplit":
+        """Attach elapsed real-time horizon units for the dynamic state.
+
+        Using bar indices underestimates state evolution across missing source
+        bars.  Wall-clock timestamps preserve the intended process variance
+        even when a gap lies between two otherwise valid examples.
+        """
+        if horizon_ns <= 0 or len(self) == 0:
+            raise ValueError("horizon_ns and split length must be positive")
+        previous = np.empty(len(self), dtype=np.float64)
+        previous[0] = (
+            self.end_time_ns[0] - horizon_ns
+            if previous_end_time_ns is None
+            else previous_end_time_ns
+        )
+        previous[1:] = self.end_time_ns[:-1]
+        transition = (
+            self.end_time_ns.astype(np.float64) - previous
+        ) / float(horizon_ns)
+        if np.any(transition < 1.0 - 1e-12):
+            raise ValueError("dynamic observations overlap in time")
+        return ExampleSplit(
+            self.inputs,
+            self.targets,
+            self.start_bar,
+            self.end_bar,
+            self.target_end_bar,
+            self.end_time_ns,
+            transition,
         )
 
 
@@ -139,7 +186,7 @@ class Normalizer:
         center = np.asarray(self.feature_center, dtype=np.float32)
         scale = np.asarray(self.feature_scale, dtype=np.float32)
         if center.ndim != 1 or scale.shape != center.shape:
-            raise ValueError("feature normalization arrays must be equal 1D shapes")
+            raise ValueError("feature normalization arrays must have equal 1D shapes")
         if not np.isfinite(center).all() or not np.isfinite(scale).all():
             raise ValueError("feature normalization contains non-finite values")
         if np.any(scale <= 0.0):
@@ -156,26 +203,30 @@ class Normalizer:
             raise ValueError("cannot fit normalization on empty inputs")
         flattened = np.asarray(inputs, dtype=np.float64).reshape(-1, inputs.shape[-1])
         center = np.median(flattened, axis=0)
-        lower = np.percentile(flattened, 25.0, axis=0)
-        upper = np.percentile(flattened, 75.0, axis=0)
-        scale = upper - lower
+        iqr = np.percentile(flattened, 75.0, axis=0) - np.percentile(
+            flattened, 25.0, axis=0
+        )
         standard = np.std(flattened, axis=0)
-        scale = np.where(scale > 1e-8, scale, standard)
-        scale = np.maximum(scale, 1e-6)
+        scale = np.maximum(np.where(iqr > 1e-8, iqr, standard), 1e-6)
 
         target = np.asarray(targets, dtype=np.float64)
         target_iqr = float(np.percentile(target, 75.0) - np.percentile(target, 25.0))
         robust_sigma = target_iqr / 1.3489795003921634
-        zero_mad_sigma = float(np.median(np.abs(target))) / 0.6744897501960817
+        zero_centered_sigma = float(np.median(np.abs(target))) / 0.6744897501960817
         standard_sigma = float(np.std(target))
-        target_scale = max(robust_sigma, zero_mad_sigma, standard_sigma, 1e-8)
+        target_scale = max(robust_sigma, zero_centered_sigma, standard_sigma, 1e-8)
         return cls(center, scale, target_scale)
 
     def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
-        return ((np.asarray(inputs, dtype=np.float32) - self.feature_center) / self.feature_scale).astype(np.float32, copy=False)
+        return (
+            (np.asarray(inputs, dtype=np.float32) - self.feature_center)
+            / self.feature_scale
+        ).astype(np.float32, copy=False)
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
-        return (np.asarray(targets, dtype=np.float32) / self.target_scale).astype(np.float32, copy=False)
+        return (
+            np.asarray(targets, dtype=np.float32) / self.target_scale
+        ).astype(np.float32, copy=False)
 
     def denormalize_targets(self, targets: np.ndarray) -> np.ndarray:
         return np.asarray(targets) * self.target_scale
@@ -214,14 +265,15 @@ def _coerce_timestamp_ns(values: Any) -> np.ndarray:
     if np.issubdtype(array.dtype, np.integer):
         integer = array.astype(np.int64)
         magnitude = float(np.median(np.abs(integer)))
-        if magnitude < 1e11:
-            multiplier = 1_000_000_000
-        elif magnitude < 1e14:
-            multiplier = 1_000_000
-        elif magnitude < 1e17:
-            multiplier = 1_000
-        else:
-            multiplier = 1
+        multiplier = (
+            1_000_000_000
+            if magnitude < 1e11
+            else 1_000_000
+            if magnitude < 1e14
+            else 1_000
+            if magnitude < 1e17
+            else 1
+        )
         return integer * multiplier
     try:
         return array.astype("datetime64[ns]").astype(np.int64)
@@ -229,11 +281,16 @@ def _coerce_timestamp_ns(values: Any) -> np.ndarray:
         raise ValueError("timestamps must be datetime-like or integer epochs") from error
 
 
-def read_parquet(path: str | Path, *, exchange: str | None = None, symbol: str | None = None) -> MarketSeries:
+def read_parquet(
+    path: str | Path,
+    *,
+    exchange: str | None = None,
+    symbol: str | None = None,
+) -> MarketSeries:
     try:
         import polars as pl
     except ImportError as error:
-        raise RuntimeError("Parquet input requires the project dependency 'polars'") from error
+        raise RuntimeError("Parquet input requires 'polars'") from error
 
     frame = pl.read_parquet(path)
     if exchange is not None:
@@ -248,19 +305,24 @@ def read_parquet(path: str | Path, *, exchange: str | None = None, symbol: str |
         raise ValueError("market filter produced no rows")
     for identity in ("exchange", "symbol", "timeframe"):
         if identity in frame.columns and frame[identity].n_unique() != 1:
-            raise ValueError(f"Parquet contains multiple {identity} values; select one stream")
-    timestamp_key = next((key for key in ("timestamp", "time", "open_time") if key in frame.columns), None)
-    if timestamp_key is None:
+            raise ValueError(f"Parquet contains multiple {identity} values")
+    timestamp = next(
+        (name for name in ("timestamp", "time", "open_time") if name in frame.columns),
+        None,
+    )
+    if timestamp is None:
         raise ValueError("Parquet requires timestamp, time, or open_time")
     required = ("open", "high", "low", "close", "volume")
     missing = [name for name in required if name not in frame.columns]
     if missing:
         raise ValueError("missing OHLCV columns: " + ", ".join(missing))
-    frame = frame.sort(timestamp_key)
-    return MarketSeries.from_mapping({
-        "timestamp": frame[timestamp_key].to_numpy(),
-        **{name: frame[name].to_numpy() for name in required},
-    })
+    frame = frame.sort(timestamp)
+    return MarketSeries.from_mapping(
+        {
+            "timestamp": frame[timestamp].to_numpy(),
+            **{name: frame[name].to_numpy() for name in required},
+        }
+    )
 
 
 def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
@@ -279,13 +341,15 @@ def compute_features(market: MarketSeries) -> np.ndarray:
     current_high = market.high[1:]
     current_low = market.low[1:]
     current_close = market.close[1:]
-    features = np.column_stack((
-        np.log(current_close / previous_close),
-        np.log(current_open / previous_close),
-        np.log(current_close / current_open),
-        np.log(current_high / current_low),
-        np.diff(np.log1p(market.volume)),
-    ))
+    features = np.column_stack(
+        (
+            np.log(current_close / previous_close),
+            np.log(current_open / previous_close),
+            np.log(current_close / current_open),
+            np.log(current_high / current_low),
+            np.diff(np.log1p(market.volume)),
+        )
+    )
     if not np.isfinite(features).all():
         raise ValueError("feature construction produced non-finite values")
     return features.astype(np.float32)
@@ -293,65 +357,128 @@ def compute_features(market: MarketSeries) -> np.ndarray:
 
 def build_examples(market: MarketSeries, config: RunConfig) -> tuple[ExampleSplit, int]:
     if market.bars <= config.window_size + config.horizon:
-        raise ValueError("not enough bars for one complete feature window and target horizon")
+        raise ValueError("not enough bars for one complete example")
     interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
     differences = np.diff(market.timestamp_ns)
-    contiguous = np.abs(differences - interval) / float(interval) <= config.gap_tolerance
-    bad_prefix = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(~contiguous, dtype=np.int64)))
+    contiguous = (
+        np.abs(differences - interval) / float(interval) <= config.gap_tolerance
+    )
+    bad_prefix = np.concatenate(
+        (np.zeros(1, dtype=np.int64), np.cumsum(~contiguous, dtype=np.int64))
+    )
 
     features = compute_features(market)
-    all_windows = np.lib.stride_tricks.sliding_window_view(features, config.window_size, axis=0).transpose(0, 2, 1)
+    all_windows = np.lib.stride_tricks.sliding_window_view(
+        features, config.window_size, axis=0
+    ).transpose(0, 2, 1)
     count = market.bars - config.window_size - config.horizon
     windows = all_windows[:count]
-    end_bar = np.arange(config.window_size, market.bars - config.horizon, dtype=np.int64)
+    end_bar = np.arange(
+        config.window_size, market.bars - config.horizon, dtype=np.int64
+    )
     start_bar = end_bar - config.window_size + 1
     target_end_bar = end_bar + config.horizon
-    target = np.log(market.close[target_end_bar] / market.close[end_bar]).astype(np.float32)
-    # The first feature at start_bar uses close[start_bar - 1], so the
-    # continuity interval begins one bar before the visible feature window.
-    valid = (
-        bad_prefix[target_end_bar] - bad_prefix[start_bar - 1]
-    ) == 0
-    examples = ExampleSplit(windows[valid], target[valid], start_bar[valid], end_bar[valid], target_end_bar[valid])
+    target = np.log(
+        market.close[target_end_bar] / market.close[end_bar]
+    ).astype(np.float32)
+    valid = (bad_prefix[target_end_bar] - bad_prefix[start_bar - 1]) == 0
+    examples = ExampleSplit(
+        windows[valid],
+        target[valid],
+        start_bar[valid],
+        end_bar[valid],
+        target_end_bar[valid],
+        market.timestamp_ns[end_bar[valid]],
+        np.ones(int(np.sum(valid)), dtype=np.float64),
+    )
     if len(examples) == 0:
         raise ValueError("no gap-free examples remain")
     return examples, interval
 
 
-def split_examples(examples: ExampleSplit, bars: int, config: RunConfig) -> tuple[ExampleSplit, ExampleSplit, ExampleSplit]:
+def split_examples(
+    examples: ExampleSplit,
+    bars: int,
+    config: RunConfig,
+    expected_interval_ns: int,
+) -> tuple[ExampleSplit, ExampleSplit, ExampleSplit]:
     train_boundary = int(bars * config.train_fraction)
-    validation_boundary = int(bars * (config.train_fraction + config.validation_fraction))
+    validation_boundary = int(
+        bars * (config.train_fraction + config.validation_fraction)
+    )
     if not 0 < train_boundary < validation_boundary < bars:
         raise ValueError("split boundaries are invalid")
     train_mask = examples.target_end_bar < train_boundary
-    validation_mask = (examples.start_bar >= train_boundary) & (examples.target_end_bar < validation_boundary)
+    validation_mask = (
+        (examples.start_bar >= train_boundary)
+        & (examples.target_end_bar < validation_boundary)
+    )
     test_mask = examples.start_bar >= validation_boundary
 
     def select(mask: np.ndarray) -> ExampleSplit:
         return ExampleSplit(
-            examples.inputs[mask], examples.targets[mask], examples.start_bar[mask],
-            examples.end_bar[mask], examples.target_end_bar[mask]
+            examples.inputs[mask],
+            examples.targets[mask],
+            examples.start_bar[mask],
+            examples.end_bar[mask],
+            examples.target_end_bar[mask],
+            examples.end_time_ns[mask],
+            np.ones(int(np.sum(mask)), dtype=np.float64),
         )
 
-    train = select(train_mask).take_stride(config.train_stride)
-    validation = select(validation_mask).take_stride(config.resolved_evaluation_stride)
+    train = select(train_mask).take_stride(config.resolved_train_stride)
+    validation = select(validation_mask).take_stride(
+        config.resolved_evaluation_stride
+    )
     test = select(test_mask).take_stride(config.resolved_evaluation_stride)
     for name, split in (("training", train), ("validation", validation), ("test", test)):
         if len(split) == 0:
             raise ValueError(f"{name} split has no examples")
+
+    horizon_ns = expected_interval_ns * config.horizon
+    train = train.with_transition_steps(
+        previous_end_time_ns=None,
+        horizon_ns=horizon_ns,
+    )
+    validation = validation.with_transition_steps(
+        previous_end_time_ns=int(train.end_time_ns[-1]),
+        horizon_ns=horizon_ns,
+    )
+    test = test.with_transition_steps(
+        previous_end_time_ns=int(validation.end_time_ns[-1]),
+        horizon_ns=horizon_ns,
+    )
+
+    for split in (train, validation, test):
+        if len(split) > 1 and np.any(split.end_bar[1:] < split.target_end_bar[:-1]):
+            raise ValueError("target intervals overlap after striding")
     return train, validation, test
 
 
 def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     examples, interval = build_examples(market, config)
-    train, validation, test = split_examples(examples, market.bars, config)
-    return PreparedData(train, validation, test, Normalizer.fit(train.inputs, train.targets), interval)
+    train, validation, test = split_examples(
+        examples,
+        market.bars,
+        config,
+        interval,
+    )
+    normalizer = Normalizer.fit(train.inputs, train.targets)
+    return PreparedData(train, validation, test, normalizer, interval)
 
 
-def latest_window(market: MarketSeries, config: RunConfig, expected_interval_ns: int) -> np.ndarray:
+def latest_window(
+    market: MarketSeries,
+    config: RunConfig,
+    expected_interval_ns: int,
+) -> np.ndarray:
     if market.bars < config.window_size + 1:
         raise ValueError("not enough bars for one inference window")
-    differences = np.diff(market.timestamp_ns[-(config.window_size + 1):])
-    if np.any(np.abs(differences - expected_interval_ns) / float(expected_interval_ns) > config.gap_tolerance):
+    differences = np.diff(market.timestamp_ns[-(config.window_size + 1) :])
+    invalid = (
+        np.abs(differences - expected_interval_ns) / float(expected_interval_ns)
+        > config.gap_tolerance
+    )
+    if np.any(invalid):
         raise ValueError("latest inference window crosses a timestamp gap")
-    return compute_features(market)[-config.window_size:]
+    return compute_features(market)[-config.window_size :]

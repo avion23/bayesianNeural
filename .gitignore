@@ -2,10 +2,12 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.egg-info/
+.venv/
+venv/
 build/
 dist/
-.venv/
-checkpoints/
 results/
 *.pt
 *.pth
+*.parquet
+.DS_Store

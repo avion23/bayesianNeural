@@ -1,4 +1,4 @@
-"""Closed-form conjugate Bayesian-linear probability primitives."""
+"""Closed-form static and dynamic Normal-Inverse-Gamma primitives."""
 from __future__ import annotations
 
 import math
@@ -14,9 +14,7 @@ _EPS_PROBABILITY = 1e-7
 def inverse_softplus(value: float) -> float:
     if value <= 0.0:
         raise ValueError("inverse_softplus requires a positive value")
-    if value > 20.0:
-        return value
-    return math.log(math.expm1(value))
+    return value if value > 20.0 else math.log(math.expm1(value))
 
 
 def positive_std(raw: torch.Tensor, minimum: float) -> torch.Tensor:
@@ -25,19 +23,162 @@ def positive_std(raw: torch.Tensor, minimum: float) -> torch.Tensor:
     return raw.new_tensor(float(minimum)) + F.softplus(raw)
 
 
-def positive_precision(raw: torch.Tensor, minimum: float = 1e-8) -> torch.Tensor:
+def positive_scalar(raw: torch.Tensor, minimum: float = 1e-8) -> torch.Tensor:
     if minimum <= 0.0:
         raise ValueError("minimum must be positive")
     return raw.new_tensor(float(minimum)) + F.softplus(raw)
 
 
+def bounded_value(
+    raw: torch.Tensor,
+    minimum: float,
+    maximum: float,
+) -> torch.Tensor:
+    """Smoothly map one unconstrained scalar to an open bounded interval."""
+    if not 0.0 < minimum < maximum:
+        raise ValueError("0 < minimum < maximum required")
+    return raw.new_tensor(minimum) + (maximum - minimum) * torch.sigmoid(raw)
+
+
+def inverse_bounded_value(value: float, minimum: float, maximum: float) -> float:
+    if not minimum < value < maximum:
+        raise ValueError("minimum < value < maximum required")
+    probability = (value - minimum) / (maximum - minimum)
+    return math.log(probability / (1.0 - probability))
+
+
+def _stable_nonnegative_quadratic(
+    weighted_target_square: torch.Tensor,
+    information: torch.Tensor,
+    posterior_mean: torch.Tensor,
+) -> torch.Tensor:
+    """Return y'Wy-h'P^-1h, rejecting material negative roundoff.
+
+    The Schur complement is non-negative in exact arithmetic. Silently clamping
+    a materially negative value would manufacture evidence, so only errors at
+    floating-point roundoff scale are projected back to zero.
+    """
+    fitted = torch.dot(information, posterior_mean)
+    residual = weighted_target_square - fitted
+    tolerance = (
+        256.0
+        * torch.finfo(residual.dtype).eps
+        * (weighted_target_square.abs() + fitted.abs() + 1.0)
+    )
+    if float(residual.detach()) < -float(tolerance.detach()):
+        raise FloatingPointError(
+            "negative conjugate residual quadratic exceeds roundoff tolerance"
+        )
+    return residual.clamp_min(0.0)
+
+
 @dataclass(frozen=True, slots=True)
-class ConjugatePosterior:
+class StaticPosterior:
     mean: torch.Tensor
     precision_cholesky: torch.Tensor
     variance_shape: torch.Tensor
     variance_scale: torch.Tensor
     negative_log_evidence: torch.Tensor
+
+    def validate(self) -> None:
+        dimension = self.mean.numel()
+        if self.mean.shape != (dimension,):
+            raise ValueError("static posterior mean must be one-dimensional")
+        if self.precision_cholesky.shape != (dimension, dimension):
+            raise ValueError("static posterior precision has the wrong shape")
+        if self.variance_shape.numel() != 1 or self.variance_scale.numel() != 1:
+            raise ValueError("static posterior variance parameters must be scalar")
+        values = (
+            self.mean,
+            self.precision_cholesky,
+            self.variance_shape,
+            self.variance_scale,
+        )
+        if any(not torch.isfinite(value).all() for value in values):
+            raise ValueError("static posterior contains non-finite values")
+        tolerance = 64.0 * torch.finfo(self.precision_cholesky.dtype).eps
+        if not torch.allclose(
+            self.precision_cholesky,
+            torch.tril(self.precision_cholesky),
+            rtol=0.0,
+            atol=tolerance,
+        ):
+            raise ValueError("static posterior precision must be lower triangular")
+        if bool(torch.any(torch.diagonal(self.precision_cholesky) <= 0.0)):
+            raise ValueError("static posterior precision diagonal must be positive")
+        if bool(self.variance_shape <= 1.0) or bool(self.variance_scale <= 0.0):
+            raise ValueError("static posterior variance parameters are invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicState:
+    mean: torch.Tensor
+    covariance_scale: torch.Tensor
+    variance_shape: torch.Tensor
+    variance_scale: torch.Tensor
+
+    def validate(self, *, check_psd: bool = False) -> None:
+        dimension = self.mean.numel()
+        if self.mean.shape != (dimension,):
+            raise ValueError("dynamic mean must be one-dimensional")
+        if self.covariance_scale.shape != (dimension, dimension):
+            raise ValueError("dynamic covariance has the wrong shape")
+        if self.variance_shape.numel() != 1 or self.variance_scale.numel() != 1:
+            raise ValueError("dynamic variance parameters must be scalar")
+        values = (
+            self.mean,
+            self.covariance_scale,
+            self.variance_shape,
+            self.variance_scale,
+        )
+        if any(not torch.isfinite(value).all() for value in values):
+            raise ValueError("dynamic state contains non-finite values")
+        tolerance = 64.0 * torch.finfo(self.covariance_scale.dtype).eps
+        if not torch.allclose(
+            self.covariance_scale,
+            self.covariance_scale.T,
+            rtol=0.0,
+            atol=tolerance,
+        ):
+            raise ValueError("dynamic covariance must be symmetric")
+        if bool(torch.any(torch.diagonal(self.covariance_scale) < -tolerance)):
+            raise ValueError("dynamic covariance has a negative diagonal")
+        if check_psd:
+            symmetric = 0.5 * (
+                self.covariance_scale + self.covariance_scale.T
+            )
+            scale = max(
+                1.0,
+                float(torch.diagonal(symmetric).abs().max()),
+            )
+            psd_tolerance = (
+                256.0
+                * torch.finfo(symmetric.dtype).eps
+                * max(1, dimension)
+                * scale
+            )
+            if float(torch.linalg.eigvalsh(symmetric).min()) < -psd_tolerance:
+                raise ValueError("dynamic covariance is not positive semidefinite")
+        if bool(self.variance_shape <= 1.0) or bool(self.variance_scale <= 0.0):
+            raise ValueError("dynamic variance parameters are invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicPrior:
+    covariance_scale: torch.Tensor
+    variance_shape: torch.Tensor
+    variance_scale: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class PredictiveMoments:
+    location: torch.Tensor
+    scale: torch.Tensor
+    degrees_of_freedom: torch.Tensor
+    epistemic_variance: torch.Tensor
+    aleatoric_variance: torch.Tensor
+    total_variance: torch.Tensor
+    leverage: torch.Tensor
 
 
 def normal_inverse_gamma_negative_log_evidence(
@@ -50,18 +191,7 @@ def normal_inverse_gamma_negative_log_evidence(
     variance_scale_prior: torch.Tensor | float,
     sample_count: int,
 ) -> torch.Tensor:
-    """Exact collapsed evidence for a heteroscedastic neural-linear model.
-
-    Model::
-
-        sigma^2 ~ InverseGamma(a0, b0)
-        w | sigma^2 ~ Normal(0, sigma^2 diag(alpha)^-1)
-        y_i | w, sigma^2 ~ Normal(phi_i^T w, sigma^2 r_i^2)
-
-    ``posterior_precision`` is ``diag(alpha) + Phi^T R^-1 Phi`` and
-    ``information`` is ``Phi^T R^-1 y``.  The function integrates both ``w``
-    and ``sigma^2`` exactly.  All inputs may remain attached to autograd.
-    """
+    """Exact collapsed evidence for a heteroscedastic Bayesian linear model."""
     if sample_count <= 0:
         raise ValueError("sample_count must be positive")
     if posterior_precision.dim() != 2 or (
@@ -69,10 +199,8 @@ def normal_inverse_gamma_negative_log_evidence(
     ):
         raise ValueError("posterior_precision must be square")
     dimension = posterior_precision.shape[0]
-    if information.shape != (dimension,):
-        raise ValueError("information shape does not match precision")
-    if prior_precision.shape != (dimension,):
-        raise ValueError("prior_precision must match the posterior dimension")
+    if information.shape != (dimension,) or prior_precision.shape != (dimension,):
+        raise ValueError("information/prior precision dimensions do not match")
     if bool(torch.any(prior_precision <= 0.0)):
         raise ValueError("prior_precision must be positive")
 
@@ -86,38 +214,31 @@ def normal_inverse_gamma_negative_log_evidence(
         dtype=posterior_precision.dtype,
         device=posterior_precision.device,
     )
-    if bool(torch.any(a0 <= 0.0)) or bool(torch.any(b0 <= 0.0)):
+    if bool(a0 <= 0.0) or bool(b0 <= 0.0):
         raise ValueError("inverse-gamma prior parameters must be positive")
 
     cholesky = torch.linalg.cholesky(posterior_precision)
-    posterior_mean = torch.cholesky_solve(
-        information.unsqueeze(1), cholesky
-    ).squeeze(1)
-    residual_quadratic = (
-        weighted_target_square - torch.dot(information, posterior_mean)
-    ).clamp_min(0.0)
-    posterior_shape = a0 + 0.5 * float(sample_count)
-    posterior_scale = b0 + 0.5 * residual_quadratic
-
-    logdet_posterior_precision = 2.0 * torch.log(
-        torch.diagonal(cholesky)
-    ).sum()
-    logdet_prior_precision = torch.log(prior_precision).sum()
+    mean = torch.cholesky_solve(information[:, None], cholesky).squeeze(1)
+    residual = _stable_nonnegative_quadratic(
+        weighted_target_square, information, mean
+    )
+    shape = a0 + 0.5 * sample_count
+    scale = b0 + 0.5 * residual
+    logdet_posterior = 2.0 * torch.log(torch.diagonal(cholesky)).sum()
+    logdet_prior = torch.log(prior_precision).sum()
     return (
-        0.5 * float(sample_count) * posterior_precision.new_tensor(
-            math.log(2.0 * math.pi)
-        )
+        0.5 * sample_count * posterior_precision.new_tensor(math.log(2.0 * math.pi))
         + 0.5 * log_relative_variance_determinant
-        - 0.5 * logdet_prior_precision
-        + 0.5 * logdet_posterior_precision
+        - 0.5 * logdet_prior
+        + 0.5 * logdet_posterior
         - a0 * torch.log(b0)
-        + posterior_shape * torch.log(posterior_scale)
-        - torch.lgamma(posterior_shape)
+        + shape * torch.log(scale)
+        - torch.lgamma(shape)
         + torch.lgamma(a0)
     )
 
 
-def solve_normal_inverse_gamma_posterior(
+def solve_static_posterior(
     posterior_precision: torch.Tensor,
     information: torch.Tensor,
     weighted_target_square: torch.Tensor,
@@ -126,7 +247,7 @@ def solve_normal_inverse_gamma_posterior(
     variance_shape_prior: torch.Tensor | float,
     variance_scale_prior: torch.Tensor | float,
     sample_count: int,
-) -> ConjugatePosterior:
+) -> StaticPosterior:
     negative_log_evidence = normal_inverse_gamma_negative_log_evidence(
         posterior_precision,
         information,
@@ -138,9 +259,7 @@ def solve_normal_inverse_gamma_posterior(
         sample_count,
     )
     cholesky = torch.linalg.cholesky(posterior_precision)
-    mean = torch.cholesky_solve(
-        information.unsqueeze(1), cholesky
-    ).squeeze(1)
+    mean = torch.cholesky_solve(information[:, None], cholesky).squeeze(1)
     a0 = torch.as_tensor(
         variance_shape_prior,
         dtype=posterior_precision.dtype,
@@ -151,93 +270,221 @@ def solve_normal_inverse_gamma_posterior(
         dtype=posterior_precision.dtype,
         device=posterior_precision.device,
     )
-    residual_quadratic = (
-        weighted_target_square - torch.dot(information, mean)
-    ).clamp_min(0.0)
-    shape = a0 + 0.5 * float(sample_count)
-    scale = b0 + 0.5 * residual_quadratic
-    return ConjugatePosterior(
-        mean,
-        cholesky,
-        shape,
-        scale,
-        negative_log_evidence,
+    residual = _stable_nonnegative_quadratic(
+        weighted_target_square, information, mean
+    )
+    return StaticPosterior(
+        mean=mean,
+        precision_cholesky=cholesky,
+        variance_shape=a0 + 0.5 * sample_count,
+        variance_scale=b0 + 0.5 * residual,
+        negative_log_evidence=negative_log_evidence,
     )
 
 
-def student_t_predictive_parameters(
+def static_predictive(
     design: torch.Tensor,
     relative_noise_std: torch.Tensor,
-    posterior_mean: torch.Tensor,
-    posterior_precision_cholesky: torch.Tensor,
-    variance_shape: torch.Tensor,
-    variance_scale: torch.Tensor,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]:
-    """Exact posterior predictive for the conjugate neural-linear head.
-
-    Returns location, Student-t scale, degrees of freedom, epistemic variance,
-    aleatoric variance, total variance, and the dimensionless leverage term.
-    """
-    if design.dim() != 2:
-        raise ValueError("design must have shape [batch, dimension]")
-    if relative_noise_std.shape != (design.shape[0],):
-        raise ValueError("relative_noise_std must have shape [batch]")
-    if posterior_mean.shape != (design.shape[1],):
-        raise ValueError("posterior_mean shape does not match design")
-    if posterior_precision_cholesky.shape != (
-        design.shape[1],
-        design.shape[1],
-    ):
-        raise ValueError("posterior precision Cholesky has the wrong shape")
-    if variance_shape.numel() != 1 or variance_scale.numel() != 1:
-        raise ValueError("posterior variance parameters must be scalar")
-    if bool(variance_shape <= 1.0) or bool(variance_scale <= 0.0):
-        raise ValueError("posterior variance parameters are invalid")
-
-    location = design @ posterior_mean
+    posterior: StaticPosterior,
+) -> PredictiveMoments:
+    posterior.validate()
+    if design.dim() != 2 or relative_noise_std.shape != (design.shape[0],):
+        raise ValueError("invalid static predictive shapes")
+    location = design @ posterior.mean
     whitened = torch.linalg.solve_triangular(
-        posterior_precision_cholesky,
+        posterior.precision_cholesky,
         design.T,
         upper=False,
     )
     leverage = whitened.square().sum(dim=0)
-    relative_noise_variance = relative_noise_std.square()
-    joint_factor = relative_noise_variance + leverage
-
-    degrees_of_freedom = 2.0 * variance_shape
-    predictive_scale_squared = (
-        variance_scale / variance_shape
-    ) * joint_factor
-    predictive_scale = torch.sqrt(
-        predictive_scale_squared.clamp_min(
-            torch.finfo(predictive_scale_squared.dtype).tiny
+    relative_variance = relative_noise_std.square()
+    joint = relative_variance + leverage
+    df = 2.0 * posterior.variance_shape
+    scale = torch.sqrt(
+        ((posterior.variance_scale / posterior.variance_shape) * joint).clamp_min(
+            torch.finfo(design.dtype).tiny
         )
     )
-
-    expected_global_variance = variance_scale / (variance_shape - 1.0)
-    aleatoric_variance = expected_global_variance * relative_noise_variance
-    epistemic_variance = expected_global_variance * leverage
-    total_variance = aleatoric_variance + epistemic_variance
-    return (
+    expected_variance = posterior.variance_scale / (
+        posterior.variance_shape - 1.0
+    )
+    aleatoric = expected_variance * relative_variance
+    epistemic = expected_variance * leverage
+    return PredictiveMoments(
         location,
-        predictive_scale,
-        degrees_of_freedom,
-        epistemic_variance,
-        aleatoric_variance,
-        total_variance,
+        scale,
+        df,
+        epistemic,
+        aleatoric,
+        epistemic + aleatoric,
         leverage,
     )
 
 
-def student_t_nll(
+def initial_dynamic_state(
+    dimension: int,
+    prior_precision: torch.Tensor | float,
+    variance_shape_prior: torch.Tensor | float,
+    variance_scale_prior: torch.Tensor | float,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> DynamicState:
+    if dimension <= 0:
+        raise ValueError("dimension must be positive")
+    precision = torch.as_tensor(prior_precision, dtype=dtype, device=device)
+    if precision.numel() == 1:
+        precision = precision.expand(dimension)
+    if precision.shape != (dimension,) or bool(torch.any(precision <= 0.0)):
+        raise ValueError("prior_precision must be positive scalar or vector")
+    state = DynamicState(
+        mean=torch.zeros(dimension, dtype=dtype, device=device),
+        covariance_scale=torch.diag(precision.reciprocal()),
+        variance_shape=torch.as_tensor(
+            variance_shape_prior, dtype=dtype, device=device
+        ),
+        variance_scale=torch.as_tensor(
+            variance_scale_prior, dtype=dtype, device=device
+        ),
+    )
+    state.validate(check_psd=True)
+    return state
+
+
+def dynamic_predict(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    state: DynamicState,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float = 0.0,
+    transition_steps: torch.Tensor | float = 1.0,
+    variance_discount: torch.Tensor | float = 1.0,
+) -> tuple[PredictiveMoments, DynamicPrior]:
+    """Exact one-step forecast for a beta-gamma variance-discount DLM.
+
+    ``process_variance`` is defined per target horizon and is scaled by elapsed
+    horizon units. Before each observation, the precision posterior evolves by
+    the conjugate beta-gamma law, mapping ``Gamma(a, b)`` to
+    ``Gamma(delta*a, delta*b)``. ``delta=1`` recovers a constant global
+    variance; values below one preserve exact closed-form stochastic volatility
+    and prevent the Student-t degrees of freedom from diverging.
+    """
+    state.validate()
+    if design.dim() != 1 or design.shape != state.mean.shape:
+        raise ValueError("design has the wrong shape")
+    if relative_noise_std.numel() != 1 or bool(relative_noise_std <= 0.0):
+        raise ValueError("relative_noise_std must be one positive scalar")
+    process = torch.as_tensor(
+        process_variance, dtype=design.dtype, device=design.device
+    )
+    elapsed = torch.as_tensor(
+        transition_steps, dtype=design.dtype, device=design.device
+    ).reshape(())
+    discount = torch.as_tensor(
+        variance_discount, dtype=design.dtype, device=design.device
+    ).reshape(())
+    if (
+        bool(process < 0.0)
+        or bool(elapsed < 0.0)
+        or bool(discount <= 0.0)
+        or bool(discount > 1.0)
+        or covariance_jitter < 0.0
+    ):
+        raise ValueError(
+            "process variance, elapsed time, variance discount, and jitter "
+            "are invalid"
+        )
+    prior_shape = discount * state.variance_shape
+    prior_scale = discount * state.variance_scale
+    if bool(prior_shape <= 1.0):
+        raise ValueError(
+            "variance discount produced a predictive distribution without "
+            "finite variance"
+        )
+    identity = torch.eye(design.numel(), dtype=design.dtype, device=design.device)
+    prior_covariance = state.covariance_scale + (
+        process * elapsed + design.new_tensor(covariance_jitter)
+    ) * identity
+    prior_covariance = 0.5 * (prior_covariance + prior_covariance.T)
+    projected = prior_covariance @ design
+    leverage = torch.dot(design, projected).clamp_min(0.0)
+    relative_variance = relative_noise_std.square().reshape(())
+    forecast_factor = (relative_variance + leverage).clamp_min(
+        torch.finfo(design.dtype).tiny
+    )
+    location = torch.dot(design, state.mean)
+    df = 2.0 * prior_shape
+    scale = torch.sqrt(
+        (prior_scale / prior_shape * forecast_factor).clamp_min(
+            torch.finfo(design.dtype).tiny
+        )
+    )
+    expected_variance = prior_scale / (prior_shape - 1.0)
+    aleatoric = expected_variance * relative_variance
+    epistemic = expected_variance * leverage
+    return (
+        PredictiveMoments(
+            location,
+            scale,
+            df,
+            epistemic,
+            aleatoric,
+            epistemic + aleatoric,
+            leverage,
+        ),
+        DynamicPrior(prior_covariance, prior_shape, prior_scale),
+    )
+
+
+def dynamic_update(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    target: torch.Tensor,
+    state: DynamicState,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float = 0.0,
+    transition_steps: torch.Tensor | float = 1.0,
+    variance_discount: torch.Tensor | float = 1.0,
+) -> tuple[PredictiveMoments, DynamicState]:
+    predictive, prior = dynamic_predict(
+        design,
+        relative_noise_std,
+        state,
+        process_variance,
+        covariance_jitter,
+        transition_steps,
+        variance_discount,
+    )
+    prior_covariance = prior.covariance_scale
+    relative_variance = relative_noise_std.square().reshape(())
+    projected = prior_covariance @ design
+    forecast_factor = (relative_variance + torch.dot(design, projected)).clamp_min(
+        torch.finfo(design.dtype).tiny
+    )
+    residual = target.reshape(()) - predictive.location
+    gain = projected / forecast_factor
+    mean = state.mean + gain * residual
+
+    # Joseph form is algebraically identical to the rank-one covariance update
+    # but preserves symmetry and positive semidefiniteness much better.
+    identity = torch.eye(design.numel(), dtype=design.dtype, device=design.device)
+    correction = identity - torch.outer(gain, design)
+    covariance = (
+        correction @ prior_covariance @ correction.T
+        + relative_variance * torch.outer(gain, gain)
+    )
+    covariance = 0.5 * (covariance + covariance.T)
+    next_state = DynamicState(
+        mean=mean,
+        covariance_scale=covariance,
+        variance_shape=prior.variance_shape + 0.5,
+        variance_scale=prior.variance_scale
+        + 0.5 * residual.square() / forecast_factor,
+    )
+    return predictive, next_state
+
+
+def student_t_log_prob(
     location: torch.Tensor,
     scale: torch.Tensor,
     degrees_of_freedom: torch.Tensor | float,
@@ -251,14 +498,141 @@ def student_t_nll(
         device=location.device,
     )
     squared = ((target - location) / scale).square()
-    loss = (
-        torch.lgamma(df / 2.0)
-        - torch.lgamma((df + 1.0) / 2.0)
-        + 0.5 * torch.log(df * torch.pi)
-        + torch.log(scale)
-        + 0.5 * (df + 1.0) * torch.log1p(squared / df)
+    return (
+        torch.lgamma((df + 1.0) / 2.0)
+        - torch.lgamma(df / 2.0)
+        - 0.5 * torch.log(df * torch.pi)
+        - torch.log(scale)
+        - 0.5 * (df + 1.0) * torch.log1p(squared / df)
     )
-    return loss.mean()
+
+
+def student_t_nll(
+    location: torch.Tensor,
+    scale: torch.Tensor,
+    degrees_of_freedom: torch.Tensor | float,
+    target: torch.Tensor,
+) -> torch.Tensor:
+    return -student_t_log_prob(location, scale, degrees_of_freedom, target).mean()
+
+
+def _transition_vector(
+    design: torch.Tensor,
+    transition_steps: torch.Tensor | None,
+) -> torch.Tensor:
+    if transition_steps is None:
+        return torch.ones(
+            design.shape[0], dtype=design.dtype, device=design.device
+        )
+    value = torch.as_tensor(
+        transition_steps, dtype=design.dtype, device=design.device
+    ).reshape(-1)
+    if value.shape != (design.shape[0],) or bool(torch.any(value <= 0.0)):
+        raise ValueError("transition_steps must be one positive value per row")
+    return value
+
+
+def filter_sequence(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    target: torch.Tensor,
+    state: DynamicState,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float = 0.0,
+    transition_steps: torch.Tensor | None = None,
+    variance_discount: torch.Tensor | float = 1.0,
+) -> tuple[PredictiveMoments, DynamicState, torch.Tensor]:
+    """Exact prequential filter over one chronological, non-overlapping sequence."""
+    if design.dim() != 2:
+        raise ValueError("design must be [time, dimension]")
+    if relative_noise_std.shape != (design.shape[0],) or target.shape != (
+        design.shape[0],
+    ):
+        raise ValueError("sequence arrays have incompatible shapes")
+    transitions = _transition_vector(design, transition_steps)
+    locations: list[torch.Tensor] = []
+    scales: list[torch.Tensor] = []
+    dfs: list[torch.Tensor] = []
+    epistemic: list[torch.Tensor] = []
+    aleatoric: list[torch.Tensor] = []
+    total: list[torch.Tensor] = []
+    leverage: list[torch.Tensor] = []
+    nll = design.new_zeros(())
+    current = state
+    for index in range(design.shape[0]):
+        predictive, current = dynamic_update(
+            design[index],
+            relative_noise_std[index],
+            target[index],
+            current,
+            process_variance,
+            covariance_jitter,
+            transitions[index],
+            variance_discount,
+        )
+        locations.append(predictive.location)
+        scales.append(predictive.scale)
+        dfs.append(predictive.degrees_of_freedom)
+        epistemic.append(predictive.epistemic_variance)
+        aleatoric.append(predictive.aleatoric_variance)
+        total.append(predictive.total_variance)
+        leverage.append(predictive.leverage)
+        nll = nll - student_t_log_prob(
+            predictive.location,
+            predictive.scale,
+            predictive.degrees_of_freedom,
+            target[index],
+        )
+    prediction = PredictiveMoments(
+        torch.stack(locations),
+        torch.stack(scales),
+        torch.stack(dfs),
+        torch.stack(epistemic),
+        torch.stack(aleatoric),
+        torch.stack(total),
+        torch.stack(leverage),
+    )
+    return prediction, current, nll
+
+
+def filter_nll(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    target: torch.Tensor,
+    state: DynamicState,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float = 0.0,
+    transition_steps: torch.Tensor | None = None,
+    variance_discount: torch.Tensor | float = 1.0,
+) -> tuple[DynamicState, torch.Tensor]:
+    """Memory-minimal exact filter used by prequential evidence training."""
+    if design.dim() != 2:
+        raise ValueError("design must be [time, dimension]")
+    if relative_noise_std.shape != (design.shape[0],) or target.shape != (
+        design.shape[0],
+    ):
+        raise ValueError("sequence arrays have incompatible shapes")
+    transitions = _transition_vector(design, transition_steps)
+    nll = design.new_zeros(())
+    current = state
+    for index in range(design.shape[0]):
+        predictive, current = dynamic_update(
+            design[index],
+            relative_noise_std[index],
+            target[index],
+            current,
+            process_variance,
+            covariance_jitter,
+            transitions[index],
+            variance_discount,
+        )
+        nll = nll - student_t_log_prob(
+            predictive.location,
+            predictive.scale,
+            predictive.degrees_of_freedom,
+            target[index],
+        )
+    return current, nll
 
 
 def _log_beta(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -269,7 +643,7 @@ def _beta_continued_fraction(
     a: torch.Tensor,
     b: torch.Tensor,
     x: torch.Tensor,
-    iterations: int = 64,
+    iterations: int = 96,
 ) -> torch.Tensor:
     tiny = torch.full_like(x, torch.finfo(x.dtype).tiny)
     qab = a + b
@@ -281,36 +655,20 @@ def _beta_continued_fraction(
     h = d
     for index in range(1, iterations + 1):
         twice = 2 * index
-        coefficient = index * (b - index) * x / (
-            (qam + twice) * (a + twice)
-        )
-        d = torch.where(
-            (1.0 + coefficient * d).abs() < tiny,
-            tiny,
-            1.0 + coefficient * d,
-        )
-        c = torch.where(
-            (1.0 + coefficient / c).abs() < tiny,
-            tiny,
-            1.0 + coefficient / c,
-        )
+        coefficient = index * (b - index) * x / ((qam + twice) * (a + twice))
+        d = 1.0 + coefficient * d
+        d = torch.where(d.abs() < tiny, tiny, d)
+        c = 1.0 + coefficient / c
+        c = torch.where(c.abs() < tiny, tiny, c)
         d = d.reciprocal()
         h = h * d * c
-
         coefficient = -(
-            (a + index) * (qab + index) * x
-            / ((a + twice) * (qap + twice))
+            (a + index) * (qab + index) * x / ((a + twice) * (qap + twice))
         )
-        d = torch.where(
-            (1.0 + coefficient * d).abs() < tiny,
-            tiny,
-            1.0 + coefficient * d,
-        )
-        c = torch.where(
-            (1.0 + coefficient / c).abs() < tiny,
-            tiny,
-            1.0 + coefficient / c,
-        )
+        d = 1.0 + coefficient * d
+        d = torch.where(d.abs() < tiny, tiny, d)
+        c = 1.0 + coefficient / c
+        c = torch.where(c.abs() < tiny, tiny, c)
         d = d.reciprocal()
         h = h * d * c
     log_front = (
@@ -326,15 +684,11 @@ def student_t_cdf(
     value: torch.Tensor,
     degrees_of_freedom: torch.Tensor | float,
 ) -> torch.Tensor:
-    """Differentiable Student-t CDF with deterministic special functions."""
     df = torch.as_tensor(
-        degrees_of_freedom,
-        dtype=value.dtype,
-        device=value.device,
+        degrees_of_freedom, dtype=value.dtype, device=value.device
     )
     if bool(torch.any(df <= 0.0)):
         raise ValueError("degrees_of_freedom must be positive")
-
     clipped = value.clamp(-12.0, 12.0)
     normal_cdf = 0.5 * (
         1.0 + torch.erf(value / torch.sqrt(value.new_tensor(2.0)))
@@ -344,33 +698,45 @@ def student_t_cdf(
     )
     correction = (clipped.pow(3) + clipped) * normal_pdf / (4.0 * df)
     correction = torch.where(
-        value.abs() < 12.0,
-        correction,
-        torch.zeros_like(correction),
+        value.abs() < 12.0, correction, torch.zeros_like(correction)
     )
     asymptotic = normal_cdf - correction
 
-    stable_value = torch.where(df > 1000.0, clipped, value)
-    denominator = df + stable_value.square()
+    # The incomplete-beta continued fraction remains substantially more
+    # accurate than the first-order Gaussian expansion in float64 well beyond
+    # df=1000.  Float32 loses useful beta-function precision much earlier.
+    # Select the branch by dtype rather than imposing the weakest dtype's
+    # threshold on all callers.
+    asymptotic_threshold = (
+        1_000.0
+        if value.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        else 1_000_000.0
+    )
+    use_asymptotic = df > asymptotic_threshold
+    stable = torch.where(use_asymptotic, clipped, value)
+    denominator = df + stable.square()
     x = df / denominator
     a = df / 2.0
     b = torch.as_tensor(0.5, dtype=value.dtype, device=value.device)
     pivot = (a + 1.0) / (a + b + 2.0)
     complement = x >= pivot
     finfo = torch.finfo(value.dtype)
-    x_direct = x.clamp(finfo.tiny, 1.0 - finfo.eps)
-    x_flip = (stable_value.square() / denominator).clamp(
+    direct = x.clamp(finfo.tiny, 1.0 - finfo.eps)
+    flipped = (stable.square() / denominator).clamp(
         finfo.tiny, 1.0 - finfo.eps
     )
-    x_argument = torch.where(complement, x_flip, x_direct)
+    x_argument = torch.where(complement, flipped, direct)
     a_argument = torch.where(complement, b, a)
     b_argument = torch.where(complement, a, b)
     fraction = _beta_continued_fraction(
-        a_argument, b_argument, x_argument
+        a_argument,
+        b_argument,
+        x_argument,
+        iterations=128 if value.dtype == torch.float64 else 64,
     )
     regularized = torch.where(complement, 1.0 - fraction, fraction)
     regular = torch.where(
-        stable_value > 0.0,
+        stable > 0.0,
         1.0 - 0.5 * regularized,
         0.5 * regularized,
     )
@@ -379,9 +745,9 @@ def student_t_cdf(
         - torch.lgamma(df / 2.0)
         - 0.5 * torch.log(df * torch.pi)
     )
-    central = 0.5 + stable_value * torch.exp(log_density_zero)
-    regular = torch.where(stable_value.abs() < 1e-4, central, regular)
-    result = torch.where(df > 1000.0, asymptotic, regular).clamp(0.0, 1.0)
+    central = 0.5 + stable * torch.exp(log_density_zero)
+    regular = torch.where(stable.abs() < 1e-4, central, regular)
+    result = torch.where(use_asymptotic, asymptotic, regular).clamp(0.0, 1.0)
     return torch.where(value == 0.0, value.new_tensor(0.5), result)
 
 
@@ -412,7 +778,7 @@ def student_t_quantile(probability: float, degrees_of_freedom: float) -> float:
 def student_t_crps_numpy(
     location: np.ndarray,
     scale: np.ndarray,
-    degrees_of_freedom: float,
+    degrees_of_freedom: np.ndarray | float,
     target: np.ndarray,
 ) -> np.ndarray:
     from scipy.special import beta
@@ -421,25 +787,21 @@ def student_t_crps_numpy(
     location = np.asarray(location, dtype=np.float64)
     scale = np.asarray(scale, dtype=np.float64)
     target = np.asarray(target, dtype=np.float64)
-    if np.any(scale <= 0.0):
-        raise ValueError("scale must be positive")
-    if degrees_of_freedom <= 1.0:
-        raise ValueError("CRPS requires degrees_of_freedom greater than one")
+    df = np.asarray(degrees_of_freedom, dtype=np.float64)
+    if np.any(scale <= 0.0) or np.any(df <= 1.0):
+        raise ValueError("scale > 0 and degrees_of_freedom > 1 required")
     z = (target - location) / scale
-    cdf = t.cdf(z, df=degrees_of_freedom)
-    density = t.pdf(z, df=degrees_of_freedom)
+    cdf = t.cdf(z, df=df)
+    density = t.pdf(z, df=df)
     constant = (
         2.0
-        * np.sqrt(degrees_of_freedom)
-        / (degrees_of_freedom - 1.0)
-        * beta(0.5, degrees_of_freedom - 0.5)
-        / beta(0.5, degrees_of_freedom / 2.0) ** 2
+        * np.sqrt(df)
+        / (df - 1.0)
+        * beta(0.5, df - 0.5)
+        / beta(0.5, df / 2.0) ** 2
     )
     return scale * (
         z * (2.0 * cdf - 1.0)
-        + 2.0
-        * density
-        * (degrees_of_freedom + z**2)
-        / (degrees_of_freedom - 1.0)
+        + 2.0 * density * (df + z**2) / (df - 1.0)
         - constant
     )

@@ -1,149 +1,170 @@
 # Architecture
 
-## Design target
-
-The system estimates a conditional distribution for a forward log return from
-one causal market window. It must satisfy four hard constraints:
-
-1. Bayesian posterior uncertainty must be represented explicitly.
-2. Training and inference must not use Monte Carlo.
-3. The probabilistic core must have a closed-form posterior and evidence.
-4. Data leakage and validation reuse must fail closed.
-
-The resulting model is a collapsed Bayesian neural-linear model: a deterministic
-neural representation followed by an exact conjugate Bayesian layer.
-
-## Components
-
-```text
-+-------------------------+
-| data.py                 |
-| market contract         |
-| causal features         |
-| gaps / windows / splits |
-| train-only normalizer   |
-+------------+------------+
-             |
-             v
-+-------------------------+
-| model.py                |
-| deterministic features  |
-| relative noise r(x)     |
-| posterior buffers       |
-+------------+------------+
-             |
-             v
-+-------------------------+
-| probability.py          |
-| exact evidence          |
-| exact NIG posterior     |
-| exact Student-t predict |
-+------------+------------+
-             |
-             v
-+-------------------------+
-| training.py             |
-| sufficient statistics   |
-| exact evidence VJP      |
-| validation NLL select   |
-+------------+------------+
-             |
-       +-----+-----+
-       |           |
-       v           v
- evaluation.py   checkpoint.py
- proper scores   strict persistence
- fixed policy    one-pass inference
-```
-
 ## Data flow
 
-No module reaches backwards across this graph. `probability.py` knows nothing
-about market data or files. `model.py` knows nothing about split boundaries.
-`training.py` owns mutation of optimizer and posterior state. `checkpoint.py`
-owns persistence. This is the functional-core / imperative-shell split in a
-small procedural form.
-
-## Training pass
-
-Each epoch is deterministic:
-
 ```text
-pass 1, no graph:
-    for each contiguous chunk
-        phi, r = network(x)
-        G += phi^T R^-1 phi
-        q += phi^T R^-1 y
-        c += y^T R^-1 y
-        d += log|R|
-
-small dense operation:
-    differentiate exact evidence with respect to G, q, c, d and alpha
-
-pass 2, graph enabled:
-    replay each chunk
-    contract local statistics with those exact derivatives
-    accumulate the exact vector-Jacobian product into network parameters
-
-update deterministic parameters
-recompute sufficient statistics
-condition exact posterior by Cholesky solve
-score validation posterior predictive
+Parquet OHLCV stream
+        |
+        v
+strict ordering / identity / OHLCV validation
+        |
+        v
+five causal bar features
+        |
+        v
+forward-return examples; remove every gap-crossing interval
+        |
+        v
+purged chronological train / validation / test
+        |
+        v
+non-overlapping targets + train-only robust scaling
+        |
+        v
+causal depthwise-dilated TCN
+        |
+        +-----------------------------+
+        |                             |
+        v                             v
+last/mean/slope representation     bounded relative-noise ratios
++ extrapolation coordinates
+        |
+        v
+exact static NIG evidence warm start
+        |
+        v
+exact dynamic beta-gamma prequential training
+        |
+        v
+freeze final encoder
+        |
+        v
+deterministic chronological + k-center Rich-BLL eNTK projection
+        |
+        v
+exact posterior reconditioning
+        |
+        v
+training-only process/discount evidence optimization
+        |
+        v
+chronological baselines, ablations, validation, one test report
 ```
 
-The second pass is algebraically equivalent to differentiating one full graph.
-It exists only to cap activation memory. The test suite checks this equivalence.
+## Modules
 
-## Posterior state
+### `data.py`
 
-The model stores:
+Owns one market-stream contract, causal features, forward targets, gap removal,
+purged splits, scale-only target normalization, and timestamp-derived state
+transitions. It has no model, optimizer, checkpoint, or filesystem cache.
+
+### `model.py`
+
+Owns the causal TCN, extrapolation coordinates, bounded relative-noise map,
+Rich feature transform, two bounded dynamic hyperparameters, and explicit
+static/dynamic posterior buffers. It does not load data or persist artifacts.
+
+### `probability.py`
+
+The trusted mathematical core:
+
+- exact static Normal–Inverse-Gamma evidence and posterior;
+- exact static Student-t prediction;
+- exact dynamic state prediction and Joseph update;
+- exact beta–gamma variance discount;
+- Student-t density, CDF, quantile, and CRPS;
+- bounded scalar transforms;
+- structural and positive-semidefinite state validation.
+
+### `rich.py`
+
+Fits the deterministic projected empirical-NTK correction. It selects a
+chronological backbone and fills the remaining bounded anchor budget by
+farthest-point coverage in ordinary BLL feature space. The correction is
+symmetrized, projected onto the PSD cone, condition-capped, and Cholesky
+factorized.
+
+### `training.py`
+
+Imperative shell:
+
+1. streamed exact static evidence and replayed VJP;
+2. checkpointed exact chronological filter training;
+3. training-only coordinate optimization of process scale and variance
+   discount;
+4. final Rich projection after encoder freeze;
+5. exact posterior reconditioning and ablation collection.
+
+Validation selects neural parameters by predictive NLL. Test data is never used
+for optimization, Rich anchors, calibration, or threshold selection.
+
+### `evaluation.py`
+
+Reports proper scores, PIT and interval calibration, event probabilities,
+uncertainty diagnostics, fixed-policy metrics, and deltas against:
+
+- static unconditional Student-t;
+- exact dynamic beta-gamma intercept-only model;
+- ordinary static BLL;
+- ordinary dynamic BLL;
+- Rich static BLL;
+- final Rich dynamic model.
+
+### `checkpoint.py`
+
+Strict tensor-only schema, safe `weights_only` loading, posterior validation,
+elapsed-time transition calculation, deterministic prediction, and exact online
+updates. Incompatible schemas fail rather than receiving wrappers.
+
+## State ownership
+
+Neural and dynamic hyperparameters are ordinary `nn.Parameter` objects. The
+conditioned Bayesian state is explicit buffer data:
 
 ```text
-posterior_mean                 [r]
-posterior_precision_cholesky   [r, r]
-posterior_variance_shape       scalar
-posterior_variance_scale       scalar
-posterior_fitted               boolean
+static_mean
+static_precision_cholesky
+static_variance_shape
+static_variance_scale
+
+dynamic_mean
+dynamic_covariance_scale
+dynamic_variance_shape
+dynamic_variance_scale
+
+rich_transform
 ```
 
-The posterior covariance is not a trainable parameter. It is derived from all
-training observations. ARD prior precisions are positive empirical-Bayes
-hyperparameters and cover every weight plus the bias.
+There are no globals, service locators, hidden inference modes, or model-owned
+filesystem side effects.
 
-## Numerical rules
+## Numerical policy
 
-- Cholesky factorization is the only matrix factorization in the posterior path.
-- Training never calls a general matrix inverse.
-- Sufficient statistics use float64 on CPU and CUDA.
-- MPS uses float32 because its float64 support is incomplete; jitter remains
-  part of the effective prior precision.
-- Features are RMS-normalized before the Bayesian prior to remove scale
-  non-identifiability.
-- The relative-noise head is regularized around geometric scale one; the
-  integrated global variance owns the overall observation scale.
-- Checkpoints fail closed on schema or feature-contract mismatch.
+- Bayesian matrices and sufficient statistics use float64.
+- Cholesky solves replace explicit inversion.
+- Static Schur complements fail closed when materially negative.
+- Dynamic covariance uses Joseph form and boundary PSD checks.
+- Rich metrics have an explicit maximum condition number.
+- Process standard deviation and variance discount live in open bounded
+  intervals.
+- Student-t CDF tests cover heavy-tail and Gaussian-limit regimes against
+  SciPy.
 
 ## Complexity
 
-Let `N` be the number of training examples and `r` the Bayesian design width.
+Let `N` be examples, `d` Bayesian-head dimension, `P` encoder parameters, and
+`K` Rich anchors.
 
 ```text
-feature evaluation: O(N * backbone_cost)
-sufficient stats:   O(N r^2)
-posterior solve:     O(r^3)
-posterior memory:    O(r^2)
-inference:           one backbone pass + O(r^2)
+static sufficient statistics:  O(N d^2), memory O(d^2)
+dynamic filtering:             O(N d^2), memory O(d^2)
+Rich Jacobian work:             O(K P), streamed memory O(d P + K d)
+Rich projection:                O(K d P + K d^2 + d^3)
+one prediction:                 O(d^2)
+one online update:              O(d^2)
 ```
 
-There is no dependence on a number of posterior draws.
+`K` is explicit and bounded. Production inference never computes Jacobians.
 
-## Intentionally absent
-
-- full-network mean-field Gaussian weights;
-- diagonal assumed-density propagation;
-- Monte-Carlo dropout;
-- posterior ensembles;
-- sampled variational objectives;
-- CMA or threshold-based checkpoint selection;
-- compatibility adapters for mathematically incompatible checkpoints;
-- filesystem writes from the optimizer core.
+- Explicit CPU thread pinning during training; caller state is restored.

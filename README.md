@@ -1,218 +1,243 @@
 # bayesianNeural
 
-An exact-evidence, sampling-free Bayesian neural-linear model for forward market returns.
+A causal, sampling-free Bayesian neural return model with:
 
-The finite neural feature extractor is deterministic. The complete final linear
-layer, including its bias, is Bayesian. Its weight vector and the global
-observation variance use a conjugate Normal-Inverse-Gamma model, so training
-integrates them analytically and inference returns an exact Student-t posterior
-predictive conditional on the learned feature and relative-noise functions.
-There is no Monte Carlo, dropout, ensemble, sampled ELBO, variational posterior,
-or repeated prediction pass.
+- a deterministic causal temporal convolutional encoder;
+- exact static and dynamic Normal–Inverse-Gamma Bayesian linear inference;
+- exact beta–gamma stochastic-volatility evolution;
+- exact Student-t posterior predictive distributions;
+- direct differentiable collapsed-evidence and prequential training;
+- a deterministic Rich-BLL projected empirical-NTK correction;
+- closed-form online coefficient and volatility updates;
+- no Monte Carlo, dropout sampling, ensembles, particles, or posterior draws.
+
+The code follows an explicit functional-core/imperative-shell split. The
+probabilistic core is linear algebra and deterministic special functions; the
+shell owns data loading, optimization, checkpoints, and reporting.
+
+## Exactness boundary
+
+Conditional on the learned deterministic feature map, these operations are
+analytical:
+
+- integration of every final-layer coefficient, including the bias;
+- integration of the global observation variance;
+- static marginal likelihood and posterior conditioning;
+- dynamic random-walk coefficient filtering;
+- beta–gamma precision/volatility evolution;
+- one-step Student-t predictive density;
+- epistemic/aleatoric variance decomposition;
+- deterministic online posterior updates.
+
+The neural encoder is a point estimate. Rich-BLL projects empirical Neural
+Tangent Kernel features into the Bayesian-head space to recover part of the
+uncertainty omitted by an ordinary last-layer model. That projection is a
+controlled deterministic approximation, not exact integration over every
+nonlinear network weight.
 
 ## Architecture
 
 ```text
-one validated Parquet market stream
+one validated Parquet OHLCV stream
                 |
                 v
-causal OHLCV features and forward-return targets
+causal features + gap rejection
                 |
                 v
-purged chronological train / validation / test split
+purged chronological train / validation / test
                 |
                 v
-training-only robust normalization
+non-overlapping targets + train-only normalization
                 |
                 v
- deterministic temporal MLP + last-bar residual path
-                |                         |
-                |                         +-> relative-noise head r(x)
-                v
-        fixed-RMS feature vector phi(x)
+causal depthwise-dilated TCN
                 |
-                v
- Normal-Inverse-Gamma Bayesian linear head
-                |
-                +-> exact collapsed log evidence
-                +-> exact full-covariance weight posterior
-                +-> exact Student-t posterior predictive
+       +--------+------------------+
+       |                           |
+       v                           v
+learned last/mean/slope       relative-noise ratios
++ extrapolation coordinates
+       |
+       v
+exact static NIG evidence warm start
+       |
+       v
+exact dynamic beta-gamma prequential training
+       |
+       v
+freeze encoder -> deterministic Rich-BLL eNTK projection
+       |
+       v
+exact posterior reconditioning and online filtering
+       |
+       v
+Student-t location, scale, probability, intervals,
+epistemic variance, aleatoric variance, leverage
 ```
 
-The implementation is deliberately small:
+The TCN receptive field must cover the complete input window. Learned summaries
+are bounded for numerical control, while `log(1+RMS(input))` and
+`log(1+max(abs(input)))` remain slowly unbounded so Bayesian leverage can grow
+under gross extrapolation.
 
-- `bayesian_neural/data.py` owns the market-data contract, causal features,
-  gap rejection, windows, purged splits, and train-fitted normalization.
-- `bayesian_neural/model.py` owns the deterministic feature/noise functions and
-  the conditioned Bayesian-head state.
-- `bayesian_neural/probability.py` contains the conjugate evidence, posterior,
-  predictive Student-t, CDF, quantiles, NLL, and CRPS.
-- `bayesian_neural/training.py` accumulates sufficient statistics, differentiates
-  exact evidence, replays its exact vector-Jacobian product in bounded memory,
-  conditions the posterior, and performs proper-score checkpoint selection.
-- `bayesian_neural/evaluation.py` reports proper scores, calibration, and a
-  fixed fee-aware policy without allowing PnL to select the checkpoint.
-- `bayesian_neural/checkpoint.py` owns the strict schema and one-pass inference.
+## Model
 
-See [`docs/architecture.md`](docs/architecture.md) and
-[`docs/mathematics.md`](docs/mathematics.md).
-
-## What is closed form
-
-For design vector `phi(x)`, relative observation scale `r(x)`, diagonal prior
-precision `alpha`, global variance `sigma^2`, and target `y`:
+The static Bayesian head is:
 
 ```text
 sigma^2 ~ InverseGamma(a0, b0)
-w | sigma^2 ~ Normal(0, sigma^2 diag(alpha)^-1)
-y | w, sigma^2, x ~ Normal(phi(x)^T w, sigma^2 r(x)^2)
+w | sigma^2 ~ Normal(0, sigma^2 Lambda0^-1)
+y_i | w, sigma^2 ~ Normal(h_i^T w, sigma^2 r_i^2)
 ```
 
-Given the deterministic feature and relative-noise functions, the repository
-computes exactly:
+Both `w` and `sigma^2` are integrated exactly. The result is an exact Student-t
+predictive law, not a Student-t likelihood approximation or moment match.
 
-- the full-covariance posterior over every final-layer weight and bias;
-- the posterior over global observation variance;
-- the collapsed log marginal likelihood used to train the backbone;
-- the posterior predictive Student-t location, scale, degrees of freedom,
-  epistemic variance, aleatoric variance, CDF, and intervals;
-- gradients of the exact marginal likelihood through all sufficient statistics.
+The dynamic coefficient state is:
 
-The training set is processed in chunks, but chunking is only an associative
-sum of sufficient statistics. It is not minibatch variational inference. A
-regression test compares the bounded-memory two-pass gradient with the full
-in-memory evidence graph parameter by parameter.
+```text
+w_t | w_(t-1), sigma_t^2
+    ~ Normal(w_(t-1), sigma_t^2 q Delta_t I)
+```
 
-## Exactness boundary
+`Delta_t` is measured from timestamps in target-horizon units. Missing elapsed
+time increases process uncertainty instead of being treated as one ordinary
+step.
 
-This is a Bayesian neural network in the neural-linear or Bayesian-last-layer
-sense. The final layer and global variance are fully Bayesian; the nonlinear
-backbone and relative-noise function are empirical-Bayes point estimates found
-by maximizing exact marginal likelihood.
+Global precision follows a conjugate beta–gamma discount evolution. With
+`0 < delta < 1`, the forecast parameters are:
 
-A generic finite nonlinear network with all weights Bayesian does not have an
-exact closed-form posterior. Calling deep moment propagation, variational
-linearization, or Laplace inference “fully exact” would be false. Exact
-whole-network alternatives require a restricted model such as an infinite-width
-NNGP/NTK Gaussian process and generally scale poorly with the number of
-observations. This repository chooses the largest tractable exact conjugate
-core that remains practical for long market histories.
+```text
+a_t^- = delta a_(t-1)
+b_t^- = delta b_(t-1)
+```
+
+This preserves exact Student-t forecasting while preventing degrees of freedom
+from growing without bound and allowing volatility shocks to affect subsequent
+predictive scales.
 
 ## Training objective
 
-Let `R = diag(r_i^2)`, `Phi` be the design matrix, and
-`Lambda0 = diag(alpha)`. Define
+Static warm start minimizes exact collapsed negative log marginal likelihood.
+Dynamic training minimizes exact chronological predictive density:
 
 ```text
-LambdaN = Lambda0 + Phi^T R^-1 Phi
-mN       = LambdaN^-1 Phi^T R^-1 y
-aN       = a0 + N/2
-bN       = b0 + 1/2 (y^T R^-1 y - mN^T LambdaN mN)
+loss(theta) = -sum_t log p(y_t | y_<t, phi_theta(x_t))
 ```
 
-The exact negative log evidence is
+The dynamic filter is differentiable and checkpointed in chronological chunks.
+Training pins PyTorch CPU algebra to the configured thread count (one by default)
+to avoid oversubscription on the small trusted matrices and restores the caller
+setting afterward.
+Tests verify that changing chunk size does not change the objective or final
+Bayesian state beyond floating-point summation tolerance. Process scale and
+variance discount are subsequently coordinate-optimized on training data only
+using the same exact prequential likelihood.
+
+“Closed form” refers to the Bayesian integrals and posterior updates. The
+nonlinear encoder parameters are still optimized numerically; there is no
+closed-form global optimizer for a finite nonlinear neural network.
+
+## Rich-BLL correction
+
+Ordinary BLLs omit uncertainty induced by the encoder. The final trained mean
+map is differentiated at deterministic chronological and k-center anchors. Its
+empirical NTK features are ridge-projected into the last-layer space:
 
 ```text
-N/2 log(2 pi)
-+ 1/2 log|R|
-- 1/2 log|Lambda0|
-+ 1/2 log|LambdaN|
-- a0 log b0 + aN log bN
-- lgamma(aN) + lgamma(a0).
+J ~= H A
+M  = I + gamma A A^T
+M  = L L^T
+h_rich = h L
 ```
 
-No posterior samples or Jensen/ELBO approximation are used. Cholesky solves are
-used throughout; covariance matrices are never explicitly inverted in the
-training path.
-
-For a new point, the exact posterior predictive is
-
-```text
-StudentT(
-    df       = 2 aN,
-    location = phi_*^T mN,
-    scale^2  = (bN/aN) [r_*^2 + phi_*^T LambdaN^-1 phi_*]
-).
-```
+`M-I` is positive semidefinite, so the corrected feature kernel is no smaller
+than the ordinary BLL kernel. The metric condition number is capped explicitly.
+The transform is fitted only after encoder training ends, so it cannot become
+stale.
 
 ## Data contract
 
-The production input is one Parquet OHLCV stream. Optional `exchange` and
-`symbol` filters must reduce it to one identity. The data layer rejects:
+Input is one Parquet OHLCV stream with strictly increasing unique timestamps,
+finite values, valid OHLC relationships, and one market identity after optional
+filters.
 
-- unordered or duplicate timestamps;
-- invalid OHLC relationships or non-positive prices;
-- non-finite values;
-- feature windows or targets that cross timestamp gaps;
-- empty train, validation, or test periods.
-
-The target is exactly
+The sole target is:
 
 ```text
-log(close[t + horizon] / close[t]).
+y_t = log(close[t + horizon] / close[t])
 ```
 
-It is normalized by a training-fitted positive scale only. Zero normalized
-return therefore remains zero economic return, so `P(return > 0)` is the event
-actually reported by inference.
+Feature/target intervals crossing gaps are removed. Training, validation, and
+test targets may not overlap. Split boundaries purge complete windows and
+horizons. All scales are fitted on training data only. Target normalization is
+scale-only, preserving the economic zero-return event exactly.
 
-## Evaluation protocol
+## Evaluation
 
-```text
-training period   -> exact-evidence parameter updates
-validation period -> predictive Student-t NLL checkpoint selection
-validation period -> diagnostic threshold sweep only
-held-out test     -> one untouched final report
-```
+Checkpoint selection uses validation predictive NLL. The chronological test
+period is evaluated once. Threshold sweeps are diagnostic only and cannot
+select neural parameters, a checkpoint, or the configured trading policy.
 
-Reports include predictive NLL, CRPS, directional log loss, Brier score,
-80%/95% coverage, interval width, epistemic/aleatoric decomposition, and one
-fixed fee-aware policy. Every report is compared with a train-fitted exact
-unconditional Student-t baseline.
+Every report includes:
 
-No result in this repository establishes a trading edge. “Best in the world” is
-an empirical benchmark claim, not an architectural label. The required benchmark
-ladder is documented in [`docs/state_of_the_art.md`](docs/state_of_the_art.md).
+- NLL, CRPS, PIT, quantile calibration, and interval coverage;
+- positive-return log loss, Brier score, and calibration error;
+- epistemic, aleatoric, total uncertainty, and leverage;
+- fixed-threshold fee-aware policy diagnostics;
+- static unconditional Student-t baseline;
+- exact dynamic beta–gamma intercept-only baseline;
+- ordinary static BLL, ordinary dynamic BLL, and Rich static BLL ablations;
+- final Rich dynamic beta–gamma BLL result.
 
-## Install and run
+## Installation and test
 
 ```bash
 python -m pip install -e '.[test]'
 pytest
-
-bayesian-neural train \
-  --asset data/BTC_USDT_1m.parquet \
-  --checkpoint checkpoints/btc.pt \
-  --config config.example.json
-
-bayesian-neural inspect checkpoints/btc.pt
-
-bayesian-neural predict \
-  --checkpoint checkpoints/btc.pt \
-  --asset data/BTC_USDT_1m.parquet
 ```
 
-Schema-1 and schema-2 checkpoints are intentionally incompatible. Their
-posterior and likelihood semantics differ, so retraining is required.
+## Training
 
-## Tests
+```bash
+bayesian-neural train \
+  --data data/BTC_USDT_1m.parquet \
+  --config config.example.json \
+  --exchange binance \
+  --symbol BTC_USDT \
+  --output results/btc
+```
 
-The focused suite verifies:
+## Prediction
 
-- collapsed evidence against SciPy's multivariate Student-t density;
-- conjugate posterior and predictive moments against direct matrix algebra;
-- Student-t CDF and CRPS against SciPy;
-- bounded-memory evidence gradients against one full autograd graph;
-- causal gap and split invariants;
-- deterministic repeated training;
-- strict checkpoint round trips;
-- absence of posterior-sampling inference paths.
+```bash
+bayesian-neural predict results/btc/checkpoint.pt \
+  --data data/latest_BTC_USDT_1m.parquet \
+  --exchange binance \
+  --symbol BTC_USDT
+```
 
-## Current research limit
+The checkpoint stores the timestamp of the conditioned dynamic state. Online
+prediction scales coefficient-process uncertainty by elapsed time; observation
+updates modify only explicit Bayesian state.
 
-A standard Bayesian last layer ignores uncertainty in the learned feature
-extractor. The most relevant next extension is a deterministic projected-NTK
-feature correction, which can enrich epistemic covariance while retaining an
-`O(N r^2 + r^3)` conjugate posterior in an `r`-dimensional feature space. It
-should be integrated only after it beats this exact baseline on untouched
-rolling periods, proper scores, calibration, and runtime.
+## Documentation
+
+- [`docs/criteria.md`](docs/criteria.md): criteria, candidate matrix, decision,
+  and acceptance gates.
+- [`docs/architecture.md`](docs/architecture.md): module boundaries, state, and
+  complexity.
+- [`docs/mathematics.md`](docs/mathematics.md): exact evidence, filter, and
+  beta–gamma equations.
+- [`docs/research.md`](docs/research.md): relation to current sampling-free
+  Bayesian research.
+
+## Status
+
+This is a frontier-oriented architecture, not an empirical claim that it is
+already the world’s best forecasting model. Such a claim requires prospective,
+multi-market comparison against official VBLL, Rich-BLL, deterministic
+linearized Laplace, Variance Backpropagation, GP-neuron models, and strong
+non-neural dynamic baselines. The repository supplies the exact model,
+ablations, invariants, and evaluation contract needed to make that comparison
+without hiding approximations or selection leakage.
