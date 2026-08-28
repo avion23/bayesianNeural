@@ -351,29 +351,25 @@ def initial_dynamic_state(
     return state
 
 
-def dynamic_predict(
+def _validate_dynamic_inputs(
     design: torch.Tensor,
     relative_noise_std: torch.Tensor,
     state: DynamicState,
-    process_variance: torch.Tensor | float,
-    covariance_jitter: float = 0.0,
-    transition_steps: torch.Tensor | float = 1.0,
-    variance_discount: torch.Tensor | float = 1.0,
-) -> tuple[PredictiveMoments, DynamicPrior]:
-    """Exact one-step forecast for a beta-gamma variance-discount DLM.
-
-    ``process_variance`` is defined per target horizon and is scaled by elapsed
-    horizon units. Before each observation, the precision posterior evolves by
-    the conjugate beta-gamma law, mapping ``Gamma(a, b)`` to
-    ``Gamma(delta*a, delta*b)``. ``delta=1`` recovers a constant global
-    variance; values below one preserve exact closed-form stochastic volatility
-    and prevent the Student-t degrees of freedom from diverging.
-    """
+) -> None:
     state.validate()
     if design.dim() != 1 or design.shape != state.mean.shape:
         raise ValueError("design has the wrong shape")
     if relative_noise_std.numel() != 1 or bool(relative_noise_std <= 0.0):
         raise ValueError("relative_noise_std must be one positive scalar")
+
+
+def _prepared_dynamic_parameters(
+    design: torch.Tensor,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float,
+    transition_steps: torch.Tensor | float,
+    variance_discount: torch.Tensor | float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     process = torch.as_tensor(
         process_variance, dtype=design.dtype, device=design.device
     )
@@ -394,6 +390,25 @@ def dynamic_predict(
             "process variance, elapsed time, variance discount, and jitter "
             "are invalid"
         )
+    return (
+        process,
+        design.new_tensor(covariance_jitter),
+        elapsed,
+        discount,
+        torch.eye(design.numel(), dtype=design.dtype, device=design.device),
+    )
+
+
+def _dynamic_predict_prepared(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    state: DynamicState,
+    process: torch.Tensor,
+    jitter: torch.Tensor,
+    elapsed: torch.Tensor,
+    discount: torch.Tensor,
+    identity: torch.Tensor,
+) -> tuple[PredictiveMoments, DynamicPrior, torch.Tensor, torch.Tensor]:
     prior_shape = discount * state.variance_shape
     prior_scale = discount * state.variance_scale
     if bool(prior_shape <= 1.0):
@@ -401,9 +416,8 @@ def dynamic_predict(
             "variance discount produced a predictive distribution without "
             "finite variance"
         )
-    identity = torch.eye(design.numel(), dtype=design.dtype, device=design.device)
     prior_covariance = state.covariance_scale + (
-        process * elapsed + design.new_tensor(covariance_jitter)
+        process * elapsed + jitter
     ) * identity
     prior_covariance = 0.5 * (prior_covariance + prior_covariance.T)
     projected = prior_covariance @ design
@@ -433,31 +447,68 @@ def dynamic_predict(
             leverage,
         ),
         DynamicPrior(prior_covariance, prior_shape, prior_scale),
+        projected,
+        relative_variance,
     )
 
 
-def dynamic_update(
+def dynamic_predict(
     design: torch.Tensor,
     relative_noise_std: torch.Tensor,
-    target: torch.Tensor,
     state: DynamicState,
     process_variance: torch.Tensor | float,
     covariance_jitter: float = 0.0,
     transition_steps: torch.Tensor | float = 1.0,
     variance_discount: torch.Tensor | float = 1.0,
-) -> tuple[PredictiveMoments, DynamicState]:
-    predictive, prior = dynamic_predict(
+) -> tuple[PredictiveMoments, DynamicPrior]:
+    """Exact one-step forecast for a beta-gamma variance-discount DLM.
+
+    ``process_variance`` is defined per target horizon and is scaled by elapsed
+    horizon units. Before each observation, the precision posterior evolves by
+    the conjugate beta-gamma law, mapping ``Gamma(a, b)`` to
+    ``Gamma(delta*a, delta*b)``. ``delta=1`` recovers a constant global
+    variance; values below one preserve exact closed-form stochastic volatility
+    and prevent the Student-t degrees of freedom from diverging.
+    """
+    _validate_dynamic_inputs(design, relative_noise_std, state)
+    parameters = _prepared_dynamic_parameters(
         design,
-        relative_noise_std,
-        state,
         process_variance,
         covariance_jitter,
         transition_steps,
         variance_discount,
     )
+    predictive, prior, _, _ = _dynamic_predict_prepared(
+        design,
+        relative_noise_std,
+        state,
+        *parameters,
+    )
+    return predictive, prior
+
+
+def _dynamic_update_prepared(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    target: torch.Tensor,
+    state: DynamicState,
+    process: torch.Tensor,
+    jitter: torch.Tensor,
+    elapsed: torch.Tensor,
+    discount: torch.Tensor,
+    identity: torch.Tensor,
+) -> tuple[PredictiveMoments, DynamicState]:
+    predictive, prior, projected, relative_variance = _dynamic_predict_prepared(
+        design,
+        relative_noise_std,
+        state,
+        process,
+        jitter,
+        elapsed,
+        discount,
+        identity,
+    )
     prior_covariance = prior.covariance_scale
-    relative_variance = relative_noise_std.square().reshape(())
-    projected = prior_covariance @ design
     forecast_factor = (relative_variance + torch.dot(design, projected)).clamp_min(
         torch.finfo(design.dtype).tiny
     )
@@ -467,7 +518,6 @@ def dynamic_update(
 
     # Joseph form is algebraically identical to the rank-one covariance update
     # but preserves symmetry and positive semidefiniteness much better.
-    identity = torch.eye(design.numel(), dtype=design.dtype, device=design.device)
     correction = identity - torch.outer(gain, design)
     covariance = (
         correction @ prior_covariance @ correction.T
@@ -482,6 +532,33 @@ def dynamic_update(
         + 0.5 * residual.square() / forecast_factor,
     )
     return predictive, next_state
+
+
+def dynamic_update(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    target: torch.Tensor,
+    state: DynamicState,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float = 0.0,
+    transition_steps: torch.Tensor | float = 1.0,
+    variance_discount: torch.Tensor | float = 1.0,
+) -> tuple[PredictiveMoments, DynamicState]:
+    _validate_dynamic_inputs(design, relative_noise_std, state)
+    parameters = _prepared_dynamic_parameters(
+        design,
+        process_variance,
+        covariance_jitter,
+        transition_steps,
+        variance_discount,
+    )
+    return _dynamic_update_prepared(
+        design,
+        relative_noise_std,
+        target,
+        state,
+        *parameters,
+    )
 
 
 def student_t_log_prob(
@@ -532,6 +609,161 @@ def _transition_vector(
     return value
 
 
+def _prepared_filter_parameters(
+    design: torch.Tensor,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float,
+    variance_discount: torch.Tensor | float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    process = torch.as_tensor(
+        process_variance, dtype=design.dtype, device=design.device
+    )
+    discount = torch.as_tensor(
+        variance_discount, dtype=design.dtype, device=design.device
+    ).reshape(())
+    if (
+        bool(process < 0.0)
+        or bool(discount <= 0.0)
+        or bool(discount > 1.0)
+        or covariance_jitter < 0.0
+    ):
+        raise ValueError(
+            "process variance, elapsed time, variance discount, and jitter "
+            "are invalid"
+        )
+    return (
+        process,
+        design.new_tensor(covariance_jitter),
+        discount,
+        torch.eye(
+            design.shape[1], dtype=design.dtype, device=design.device
+        ),
+    )
+
+
+@torch.no_grad()
+def _filter_no_grad(
+    design: torch.Tensor,
+    relative_noise_std: torch.Tensor,
+    target: torch.Tensor,
+    state: DynamicState,
+    process_variance: torch.Tensor | float,
+    covariance_jitter: float,
+    transition_steps: torch.Tensor | None,
+    variance_discount: torch.Tensor | float,
+    *,
+    collect_prediction: bool,
+    compute_nll: bool,
+) -> tuple[DynamicState, PredictiveMoments | None, torch.Tensor]:
+    """Run the sequential filter without per-observation object overhead."""
+    state.validate()
+    if design.shape[1] != state.mean.shape[0]:
+        raise ValueError("design has the wrong shape")
+    if bool(torch.any(relative_noise_std <= 0.0)):
+        raise ValueError("relative_noise_std must be positive")
+    transitions = _transition_vector(design, transition_steps)
+    process, jitter, discount, identity = _prepared_filter_parameters(
+        design,
+        process_variance,
+        covariance_jitter,
+        variance_discount,
+    )
+
+    count = design.shape[0]
+    relative_variance = relative_noise_std.square()
+    transition_variance = process * transitions + jitter
+    tiny = torch.finfo(design.dtype).tiny
+    if collect_prediction:
+        locations = design.new_empty(count)
+        scales = design.new_empty(count)
+        dfs = design.new_empty(count)
+        epistemic = design.new_empty(count)
+        aleatoric = design.new_empty(count)
+        total = design.new_empty(count)
+        leverage = design.new_empty(count)
+    else:
+        locations = scales = dfs = epistemic = aleatoric = total = leverage = None
+
+    mean = state.mean
+    covariance = state.covariance_scale
+    shape = state.variance_shape
+    scale_parameter = state.variance_scale
+    nll = design.new_zeros(())
+    for index in range(count):
+        design_i = design[index]
+        prior_shape = discount * shape
+        prior_scale = discount * scale_parameter
+        if bool(prior_shape <= 1.0):
+            raise ValueError(
+                "variance discount produced a predictive distribution without "
+                "finite variance"
+            )
+        prior_covariance = covariance + transition_variance[index] * identity
+        prior_covariance = 0.5 * (
+            prior_covariance + prior_covariance.T
+        )
+        projected = prior_covariance @ design_i
+        quadratic = torch.dot(design_i, projected)
+        relative_variance_i = relative_variance[index].reshape(())
+        location = torch.dot(design_i, mean)
+        if collect_prediction or compute_nll:
+            leverage_i = quadratic.clamp_min(0.0)
+            forecast_factor = (
+                relative_variance_i + leverage_i
+            ).clamp_min(tiny)
+            degrees_of_freedom = 2.0 * prior_shape
+            predictive_scale = torch.sqrt(
+                (prior_scale / prior_shape * forecast_factor).clamp_min(tiny)
+            )
+            expected_variance = prior_scale / (prior_shape - 1.0)
+            aleatoric_i = expected_variance * relative_variance_i
+            epistemic_i = expected_variance * leverage_i
+
+        update_factor = (relative_variance_i + quadratic).clamp_min(tiny)
+        residual = target[index].reshape(()) - location
+        gain = projected / update_factor
+        mean = mean + gain * residual
+        correction = identity - torch.outer(gain, design_i)
+        covariance = (
+            correction @ prior_covariance @ correction.T
+            + relative_variance_i * torch.outer(gain, gain)
+        )
+        covariance = 0.5 * (covariance + covariance.T)
+        shape = prior_shape + 0.5
+        scale_parameter = (
+            prior_scale + 0.5 * residual.square() / update_factor
+        )
+
+        if collect_prediction:
+            locations[index] = location
+            scales[index] = predictive_scale
+            dfs[index] = degrees_of_freedom
+            epistemic[index] = epistemic_i
+            aleatoric[index] = aleatoric_i
+            total[index] = epistemic_i + aleatoric_i
+            leverage[index] = leverage_i
+        if compute_nll:
+            nll = nll - student_t_log_prob(
+                location,
+                predictive_scale,
+                degrees_of_freedom,
+                target[index],
+            )
+
+    prediction = None
+    if collect_prediction:
+        prediction = PredictiveMoments(
+            locations,
+            scales,
+            dfs,
+            epistemic,
+            aleatoric,
+            total,
+            leverage,
+        )
+    return DynamicState(mean, covariance, shape, scale_parameter), prediction, nll
+
+
 def filter_sequence(
     design: torch.Tensor,
     relative_noise_std: torch.Tensor,
@@ -549,49 +781,102 @@ def filter_sequence(
         design.shape[0],
     ):
         raise ValueError("sequence arrays have incompatible shapes")
+    if not torch.is_grad_enabled():
+        state, prediction, nll = _filter_no_grad(
+            design,
+            relative_noise_std,
+            target,
+            state,
+            process_variance,
+            covariance_jitter,
+            transition_steps,
+            variance_discount,
+            collect_prediction=True,
+            compute_nll=True,
+        )
+        if prediction is None:
+            raise RuntimeError("filter did not produce predictions")
+        return prediction, state, nll
+    state.validate()
     transitions = _transition_vector(design, transition_steps)
-    locations: list[torch.Tensor] = []
-    scales: list[torch.Tensor] = []
-    dfs: list[torch.Tensor] = []
-    epistemic: list[torch.Tensor] = []
-    aleatoric: list[torch.Tensor] = []
-    total: list[torch.Tensor] = []
-    leverage: list[torch.Tensor] = []
+    process, jitter, discount, identity = _prepared_filter_parameters(
+        design,
+        process_variance,
+        covariance_jitter,
+        variance_discount,
+    )
+    if torch.is_grad_enabled():
+        locations: list[torch.Tensor] | torch.Tensor = []
+        scales: list[torch.Tensor] | torch.Tensor = []
+        dfs: list[torch.Tensor] | torch.Tensor = []
+        epistemic: list[torch.Tensor] | torch.Tensor = []
+        aleatoric: list[torch.Tensor] | torch.Tensor = []
+        total: list[torch.Tensor] | torch.Tensor = []
+        leverage: list[torch.Tensor] | torch.Tensor = []
+    else:
+        locations = design.new_empty(design.shape[0])
+        scales = design.new_empty(design.shape[0])
+        dfs = design.new_empty(design.shape[0])
+        epistemic = design.new_empty(design.shape[0])
+        aleatoric = design.new_empty(design.shape[0])
+        total = design.new_empty(design.shape[0])
+        leverage = design.new_empty(design.shape[0])
     nll = design.new_zeros(())
     current = state
     for index in range(design.shape[0]):
-        predictive, current = dynamic_update(
+        predictive, current = _dynamic_update_prepared(
             design[index],
             relative_noise_std[index],
             target[index],
             current,
-            process_variance,
-            covariance_jitter,
+            process,
+            jitter,
             transitions[index],
-            variance_discount,
+            discount,
+            identity,
         )
-        locations.append(predictive.location)
-        scales.append(predictive.scale)
-        dfs.append(predictive.degrees_of_freedom)
-        epistemic.append(predictive.epistemic_variance)
-        aleatoric.append(predictive.aleatoric_variance)
-        total.append(predictive.total_variance)
-        leverage.append(predictive.leverage)
+        if isinstance(locations, list):
+            locations.append(predictive.location)
+            scales.append(predictive.scale)
+            dfs.append(predictive.degrees_of_freedom)
+            epistemic.append(predictive.epistemic_variance)
+            aleatoric.append(predictive.aleatoric_variance)
+            total.append(predictive.total_variance)
+            leverage.append(predictive.leverage)
+        else:
+            locations[index] = predictive.location
+            scales[index] = predictive.scale
+            dfs[index] = predictive.degrees_of_freedom
+            epistemic[index] = predictive.epistemic_variance
+            aleatoric[index] = predictive.aleatoric_variance
+            total[index] = predictive.total_variance
+            leverage[index] = predictive.leverage
         nll = nll - student_t_log_prob(
             predictive.location,
             predictive.scale,
             predictive.degrees_of_freedom,
             target[index],
         )
-    prediction = PredictiveMoments(
-        torch.stack(locations),
-        torch.stack(scales),
-        torch.stack(dfs),
-        torch.stack(epistemic),
-        torch.stack(aleatoric),
-        torch.stack(total),
-        torch.stack(leverage),
-    )
+    if isinstance(locations, list):
+        prediction = PredictiveMoments(
+            torch.stack(locations),
+            torch.stack(scales),
+            torch.stack(dfs),
+            torch.stack(epistemic),
+            torch.stack(aleatoric),
+            torch.stack(total),
+            torch.stack(leverage),
+        )
+    else:
+        prediction = PredictiveMoments(
+            locations,
+            scales,
+            dfs,
+            epistemic,
+            aleatoric,
+            total,
+            leverage,
+        )
     return prediction, current, nll
 
 
@@ -612,19 +897,41 @@ def filter_nll(
         design.shape[0],
     ):
         raise ValueError("sequence arrays have incompatible shapes")
+    if not torch.is_grad_enabled():
+        state, _, nll = _filter_no_grad(
+            design,
+            relative_noise_std,
+            target,
+            state,
+            process_variance,
+            covariance_jitter,
+            transition_steps,
+            variance_discount,
+            collect_prediction=False,
+            compute_nll=True,
+        )
+        return state, nll
+    state.validate()
     transitions = _transition_vector(design, transition_steps)
+    process, jitter, discount, identity = _prepared_filter_parameters(
+        design,
+        process_variance,
+        covariance_jitter,
+        variance_discount,
+    )
     nll = design.new_zeros(())
     current = state
     for index in range(design.shape[0]):
-        predictive, current = dynamic_update(
+        predictive, current = _dynamic_update_prepared(
             design[index],
             relative_noise_std[index],
             target[index],
             current,
-            process_variance,
-            covariance_jitter,
+            process,
+            jitter,
             transitions[index],
-            variance_discount,
+            discount,
+            identity,
         )
         nll = nll - student_t_log_prob(
             predictive.location,
