@@ -6,8 +6,9 @@ import copy
 import math
 import random
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,13 @@ from .probability import (
     normal_inverse_gamma_negative_log_evidence,
     solve_static_posterior,
     static_predictive,
+)
+from .progress import (
+    ProgressStore,
+    capture_rng_state,
+    clone_state_dict,
+    cpu_tree,
+    restore_rng_state,
 )
 from .rich import RichDiagnostics, fit_rich_transform
 
@@ -74,6 +82,116 @@ class TrainingResult:
             "validation": self.validation.metrics,
             "test": self.test.metrics,
         }
+
+
+def _validate_progress_model(model: BayesianReturnModel) -> None:
+    """Reject a snapshot before it can become the next resume boundary."""
+    for name, value in model.state_dict().items():
+        if not torch.isfinite(value).all():
+            raise FloatingPointError(f"non-finite model state at progress boundary: {name}")
+    if bool(model.static_fitted):
+        model.static_posterior().validate()
+    if bool(model.dynamic_fitted):
+        model.dynamic_state().validate(check_psd=True)
+    if bool(model.rich_fitted):
+        transform = model.rich_transform
+        if not torch.allclose(transform, torch.tril(transform), rtol=0.0, atol=1e-12):
+            raise ValueError("invalid Rich transform at progress boundary")
+        if bool(torch.any(torch.diagonal(transform) <= 0.0)):
+            raise ValueError("invalid Rich transform diagonal at progress boundary")
+
+
+class _ProgressReporter:
+    """Turn completed training boundaries into atomic state and JSON events."""
+
+    def __init__(
+        self,
+        store: ProgressStore | None,
+        identity: Mapping[str, Any] | None,
+        callback: Callable[[dict[str, Any]], None] | None,
+        *,
+        started: float,
+        elapsed_offset: float = 0.0,
+    ) -> None:
+        self.store = store
+        self.identity = None if identity is None else dict(identity)
+        self.callback = callback
+        self.started = started
+        self.elapsed_offset = float(elapsed_offset)
+        self.last_boundary = time.perf_counter()
+        self.context: dict[str, Any] = {}
+
+    def commit(
+        self,
+        model: BayesianReturnModel,
+        history: list[dict[str, float | str]],
+        phase: str,
+        epoch: int,
+        *,
+        examples: int,
+        optimizer: torch.optim.Optimizer | None = None,
+        scheduler: Any = None,
+        best_state: Mapping[str, torch.Tensor] | None = None,
+        best_metric: float | None = None,
+        best_epoch: int = 0,
+        stale_count: int = 0,
+    ) -> None:
+        _validate_progress_model(model)
+        now = time.perf_counter()
+        step_seconds = max(0.0, now - self.last_boundary)
+        elapsed = self.elapsed_offset + max(0.0, now - self.started)
+        examples_per_second = (
+            float(examples) / step_seconds if examples > 0 and step_seconds > 0.0 else 0.0
+        )
+        if self.store is not None:
+            if self.identity is None:
+                raise ValueError("progress identity is required for state persistence")
+            state = {
+                "progress_format_version": 1,
+                "identity": dict(self.identity),
+                "phase": phase,
+                "epoch": int(epoch),
+                "last_completed_phase": phase,
+                "last_completed_epoch": int(epoch),
+                "model_state_dict": clone_state_dict(model.state_dict()),
+                "optimizer_state_dict": (
+                    None if optimizer is None else cpu_tree(copy.deepcopy(optimizer.state_dict()))
+                ),
+                "scheduler_state_dict": (
+                    None
+                    if scheduler is None
+                    else cpu_tree(copy.deepcopy(scheduler.state_dict()))
+                ),
+                "best_state": (
+                    None if best_state is None else clone_state_dict(best_state)
+                ),
+                "best_metric": best_metric,
+                "best_epoch": int(best_epoch),
+                "stale_count": int(stale_count),
+                "history": copy.deepcopy(history),
+                "rng_state": capture_rng_state(),
+                "context": copy.deepcopy(self.context),
+            }
+            self.store.save_state(
+                state,
+                elapsed_seconds=elapsed,
+                last_step_seconds=step_seconds,
+                examples_per_second=examples_per_second,
+            )
+            event = self.store.read_manifest()
+        else:
+            event = {
+                "status": "running",
+                "phase": phase,
+                "epoch": int(epoch),
+                "elapsed_seconds": elapsed,
+                "last_step_seconds": step_seconds,
+                "epoch_duration_seconds": step_seconds,
+                "examples_per_second": examples_per_second,
+            }
+        self.last_boundary = now
+        if self.callback is not None:
+            self.callback(dict(event))
 
 
 def resolve_device(name: str) -> torch.device:
@@ -259,43 +377,6 @@ def _static_objective_gradients(
     return float(objective.detach()), tuple(value.detach() for value in gradients)
 
 
-def _static_objective(
-    model: BayesianReturnModel,
-    inputs: torch.Tensor,
-    target: torch.Tensor,
-    config: RunConfig,
-    device: torch.device,
-) -> torch.Tensor:
-    target = target.to(device).double().reshape(-1)
-    design, relative_std, log_std, features = model.design_and_noise(inputs.to(device))
-    inverse_variance = relative_std.square().reciprocal()
-    gram = design.T @ (inverse_variance[:, None] * design)
-    information = design.T @ (inverse_variance * target)
-    target_square = torch.sum(inverse_variance * target.square())
-    logdet = 2.0 * torch.log(relative_std).sum()
-    prior = _fixed_prior(model, gram)
-    sample_count = int(target.numel())
-    objective = (
-        normal_inverse_gamma_negative_log_evidence(
-            gram + torch.diag(prior),
-            information,
-            target_square,
-            logdet,
-            prior,
-            config.variance_shape_prior,
-            config.variance_scale_prior,
-            sample_count,
-        )
-        / sample_count
-    )
-    return objective + (
-        config.noise_log_regularization * log_std.double().square().sum() / sample_count
-        + config.feature_energy_regularization
-        * features.double().square().sum()
-        / (sample_count * model.feature_width)
-    )
-
-
 def _replay_static_gradients(
     model: BayesianReturnModel,
     inputs: torch.Tensor,
@@ -460,12 +541,29 @@ def train_static_stage(
     config: RunConfig,
     device: torch.device,
     history: list[dict[str, float | str]],
+    *,
+    resume_state: Mapping[str, Any] | None = None,
+    progress: _ProgressReporter | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     optimizer = _optimizer(model, config)
     best_state: dict[str, torch.Tensor] | None = None
     best_nll = float("inf")
+    start_epoch = 1
+    stage_started = time.perf_counter()
+    last_epoch_boundary = stage_started
+    if resume_state is not None:
+        if resume_state.get("phase") != "static_evidence":
+            raise ValueError("static resume state belongs to another phase")
+        start_epoch = int(resume_state["epoch"]) + 1
+        if resume_state["optimizer_state_dict"] is not None:
+            optimizer.load_state_dict(resume_state["optimizer_state_dict"])
+        if resume_state["best_state"] is not None:
+            best_state = clone_state_dict(resume_state["best_state"])
+        if resume_state["best_metric"] is not None:
+            best_nll = float(resume_state["best_metric"])
     single_batch = 0 < len(train_inputs) <= config.evidence_batch_size
-    for epoch in range(1, config.static_epochs + 1):
+    for epoch in range(start_epoch, config.static_epochs + 1):
         optimizer.zero_grad(set_to_none=True)
         if single_batch:
             objective_tensor = _static_objective(
@@ -532,6 +630,34 @@ def train_static_stage(
                 name: value.detach().cpu().clone()
                 for name, value in model.state_dict().items()
             }
+        if progress is not None:
+            progress.commit(
+                model,
+                history,
+                "static_evidence",
+                epoch,
+                examples=len(train_inputs),
+                optimizer=optimizer,
+                best_state=best_state,
+                best_metric=best_nll,
+            )
+        elif progress_callback is not None:
+            now = time.perf_counter()
+            duration = max(0.0, now - last_epoch_boundary)
+            progress_callback(
+                {
+                    "status": "running",
+                    "phase": "static_evidence",
+                    "epoch": epoch,
+                    "elapsed_seconds": max(0.0, now - stage_started),
+                    "last_step_seconds": duration,
+                    "epoch_duration_seconds": duration,
+                    "examples_per_second": (
+                        len(train_inputs) / duration if duration > 0.0 else 0.0
+                    ),
+                }
+            )
+            last_epoch_boundary = now
     if best_state is None:
         raise RuntimeError("static evidence training produced no candidate")
     model.load_state_dict(best_state, strict=True)
@@ -787,6 +913,10 @@ def train_dynamic_stage(
     config: RunConfig,
     device: torch.device,
     history: list[dict[str, float | str]],
+    *,
+    resume_state: Mapping[str, Any] | None = None,
+    progress: _ProgressReporter | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     train_inputs, train_target, train_transition = train
     validation_inputs, validation_target, validation_transition = validation
@@ -801,8 +931,32 @@ def train_dynamic_stage(
     best_validation_nll = float("inf")
     best_epoch = 0
     stale = 0
+    start_epoch = 1
+    stage_started = time.perf_counter()
+    last_epoch_boundary = stage_started
+    if resume_state is not None:
+        if resume_state.get("phase") != "dynamic_prequential":
+            raise ValueError("dynamic resume state belongs to another phase")
+        start_epoch = int(resume_state["epoch"]) + 1
+        if resume_state["optimizer_state_dict"] is not None:
+            optimizer.load_state_dict(resume_state["optimizer_state_dict"])
+        if resume_state["scheduler_state_dict"] is not None:
+            scheduler.load_state_dict(resume_state["scheduler_state_dict"])
+        if resume_state["best_state"] is not None:
+            best_state = clone_state_dict(resume_state["best_state"])
+        if resume_state["best_metric"] is not None:
+            best_validation_nll = float(resume_state["best_metric"])
+        best_epoch = int(resume_state["best_epoch"])
+        stale = int(resume_state["stale_count"])
 
-    for epoch in range(1, config.dynamic_epochs + 1):
+    should_stop = (
+        start_epoch > 1
+        and start_epoch - 1 >= config.minimum_dynamic_epochs
+        and stale >= config.patience
+    )
+    for epoch in range(start_epoch, config.dynamic_epochs + 1):
+        if should_stop:
+            break
         model.train()
         optimizer.zero_grad(set_to_none=True)
         objective, _ = dynamic_objective(
@@ -842,6 +996,9 @@ def train_dynamic_stage(
         )
         validation_nll = float(validation_total_nll / len(validation_target))
         scheduler.step(validation_nll)
+        # Keep every persisted dynamic boundary a fully valid exact state. The
+        # final deployment pass below replaces this training-only state.
+        model.set_dynamic_state(train_state)
         history.append(
             {
                 "stage": "dynamic_prequential",
@@ -863,7 +1020,39 @@ def train_dynamic_stage(
             stale = 0
         else:
             stale += 1
+        if progress is not None:
+            progress.commit(
+                model,
+                history,
+                "dynamic_prequential",
+                epoch,
+                examples=len(train_target),
+                optimizer=optimizer,
+                scheduler=scheduler,
+                best_state=best_state,
+                best_metric=best_validation_nll,
+                best_epoch=best_epoch,
+                stale_count=stale,
+            )
+        elif progress_callback is not None:
+            now = time.perf_counter()
+            duration = max(0.0, now - last_epoch_boundary)
+            progress_callback(
+                {
+                    "status": "running",
+                    "phase": "dynamic_prequential",
+                    "epoch": epoch,
+                    "elapsed_seconds": max(0.0, now - stage_started),
+                    "last_step_seconds": duration,
+                    "epoch_duration_seconds": duration,
+                    "examples_per_second": (
+                        len(train_target) / duration if duration > 0.0 else 0.0
+                    ),
+                }
+            )
+            last_epoch_boundary = now
         if epoch >= config.minimum_dynamic_epochs and stale >= config.patience:
+            should_stop = True
             break
 
     if best_state is None:
@@ -1277,7 +1466,56 @@ def _three_split_dynamic_predictions(
     return validation_predictions, test_predictions, deployment_state
 
 
-def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
+def _baseline_from_dict(value: Mapping[str, Any]) -> UnconditionalStudentT:
+    expected = {"location", "scale", "degrees_of_freedom"}
+    if set(value) != expected:
+        raise ValueError("stored unconditional baseline is invalid")
+    return UnconditionalStudentT(
+        float(value["location"]),
+        float(value["scale"]),
+        float(value["degrees_of_freedom"]),
+    )
+
+
+def _rich_from_dict(value: Mapping[str, Any] | None) -> RichDiagnostics | None:
+    if value is None:
+        return None
+    fields = {
+        "anchors",
+        "chronological_anchors",
+        "candidate_pool",
+        "encoder_parameters",
+        "projection_rank",
+        "projection_residual_ratio",
+        "explained_ntk_fraction",
+        "correction_min_eigenvalue",
+        "correction_mean_eigenvalue",
+        "correction_max_eigenvalue",
+        "clipped_eigenvalues",
+        "metric_condition_number",
+    }
+    if set(value) != fields:
+        raise ValueError("stored Rich diagnostics are invalid")
+    return RichDiagnostics(**dict(value))
+
+
+def _progress_store(
+    value: ProgressStore | str | Path | None,
+) -> ProgressStore | None:
+    if value is None or isinstance(value, ProgressStore):
+        return value
+    return ProgressStore(value)
+
+
+def train_model(
+    config: RunConfig,
+    data: PreparedData,
+    *,
+    progress: ProgressStore | str | Path | None = None,
+    resume: bool = False,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    run_identity: Mapping[str, Any] | None = None,
+) -> TrainingResult:
     """Train and evaluate the exact Rich-BLL dynamic Bayesian pipeline."""
     device = resolve_device(config.device)
     random.seed(config.seed)
@@ -1291,7 +1529,10 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
     if previous_threads != config.num_threads:
         torch.set_num_threads(config.num_threads)
     started = time.perf_counter()
+    progress_store = _progress_store(progress)
     try:
+        if resume and progress_store is None:
+            raise ValueError("resume requires a progress store")
         train = _normalized_tensors(data.train, data)
         validation = _normalized_tensors(data.validation, data)
         test = _normalized_tensors(data.test, data)
@@ -1299,54 +1540,248 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
         validation_inputs, validation_target, _ = validation
         test_inputs, test_target, _ = test
 
-        baseline = fit_unconditional_student_t(
-            train_target.numpy(),
-            prior_precision=config.prior_precision,
-            variance_shape_prior=config.variance_shape_prior,
-            variance_scale_prior=config.variance_scale_prior,
+        if run_identity is None:
+            from .progress import build_run_identity
+
+            identity = build_run_identity(config, data)
+        else:
+            identity = dict(run_identity)
+        resume_state = (
+            None
+            if progress_store is None
+            else progress_store.prepare(identity, resume=resume)
         )
-        (
-            dynamic_baseline_validation,
-            dynamic_baseline_test,
-            dynamic_baseline_process,
-        ) = _fit_dynamic_unconditional_baseline(
-            train,
-            validation,
-            test,
-            config,
-            device,
-        )
+        manifest_elapsed = 0.0
+        if progress_store is not None:
+            manifest_elapsed = float(
+                progress_store.read_manifest().get("elapsed_seconds", 0.0)
+            )
+
         model = build_model(config).to(device)
-        history: list[dict[str, float | str]] = []
+        if resume_state is not None:
+            saved_model = resume_state["model_state_dict"]
+            if saved_model:
+                model.load_state_dict(saved_model, strict=True)
+            if resume_state["rng_state"]:
+                restore_rng_state(resume_state["rng_state"])
+
+        reporter = None
+        if progress_store is not None or progress_callback is not None:
+            reporter = _ProgressReporter(
+                progress_store,
+                identity,
+                progress_callback,
+                started=started,
+                elapsed_offset=manifest_elapsed if resume_state is not None else 0.0,
+            )
+            if resume_state is not None:
+                reporter.context.update(dict(resume_state["context"]))
+
+        phase = "initial" if resume_state is None else str(resume_state["phase"])
+        history: list[dict[str, float | str]] = (
+            []
+            if resume_state is None
+            else copy.deepcopy(resume_state["history"])
+        )
+        if reporter is not None and phase in {"prepare", "initial"}:
+            reporter.commit(model, history, "initial", 0, examples=0)
+            phase = "initial"
+
+        # A baseline boundary contains no trainable Bayesian state, but saving it
+        # lets a resumed run avoid repeating a potentially long scalar search.
+        baseline_done = phase not in {"prepare", "initial"}
+        stored_context = reporter.context if reporter is not None else {}
+        if baseline_done and "baseline" in stored_context:
+            baseline = _baseline_from_dict(reporter.context["baseline"])
+            dynamic_baseline_process = dict(
+                reporter.context["dynamic_baseline_process"]
+            )
+        else:
+            baseline = fit_unconditional_student_t(
+                train_target.numpy(),
+                prior_precision=config.prior_precision,
+                variance_shape_prior=config.variance_shape_prior,
+                variance_scale_prior=config.variance_scale_prior,
+            )
+            (
+                dynamic_baseline_validation,
+                dynamic_baseline_test,
+                dynamic_baseline_process,
+            ) = _fit_dynamic_unconditional_baseline(
+                train,
+                validation,
+                test,
+                config,
+                device,
+            )
+            if reporter is not None:
+                reporter.context.update(
+                    {
+                        "baseline": baseline.to_dict(),
+                        "dynamic_baseline_process": dynamic_baseline_process,
+                    }
+                )
+                reporter.commit(
+                    model,
+                    history,
+                    "baselines",
+                    0,
+                    examples=len(train_target) + len(validation_target) + len(test_target),
+                )
+            phase = "baselines"
+
+        if baseline_done and "baseline" in (reporter.context if reporter else {}):
+            baseline = _baseline_from_dict(reporter.context["baseline"])
+            dynamic_baseline_process = dict(
+                reporter.context["dynamic_baseline_process"]
+            )
+
+        if baseline_done:
+            process_std = float(dynamic_baseline_process["optimized_process_std"])
+            variance_discount = float(
+                dynamic_baseline_process["optimized_variance_discount"]
+            )
+            initial_baseline_state = initial_dynamic_state(
+                1,
+                config.prior_precision,
+                config.variance_shape_prior,
+                config.variance_scale_prior,
+                dtype=torch.float64,
+                device=device,
+            )
+            _, baseline_train_state = _unconditional_dynamic_predictions(
+                train_target,
+                train[2],
+                initial_baseline_state,
+                process_std,
+                variance_discount,
+                config,
+                device,
+            )
+            dynamic_baseline_validation, validation_baseline_state = (
+                _unconditional_dynamic_predictions(
+                    validation_target,
+                    validation[2],
+                    baseline_train_state,
+                    process_std,
+                    variance_discount,
+                    config,
+                    device,
+                )
+            )
+            dynamic_baseline_test, _ = _unconditional_dynamic_predictions(
+                test_target,
+                test[2],
+                validation_baseline_state,
+                process_std,
+                variance_discount,
+                config,
+                device,
+            )
 
         # 1. Exact collapsed static evidence gives a stable feature warm start.
-        train_static_stage(
-            model,
-            train_inputs,
-            train_target,
-            validation_inputs,
-            validation_target,
-            config,
-            device,
-            history,
-        )
+        static_done = phase not in {
+            "prepare",
+            "initial",
+            "baselines",
+            "static_evidence",
+        }
+        if not static_done:
+            train_static_stage(
+                model,
+                train_inputs,
+                train_target,
+                validation_inputs,
+                validation_target,
+                config,
+                device,
+                history,
+                resume_state=(
+                    resume_state if phase == "static_evidence" else None
+                ),
+                progress=reporter,
+            )
+            if reporter is not None:
+                reporter.commit(
+                    model,
+                    history,
+                    "static_complete",
+                    config.static_epochs,
+                    examples=len(train_inputs),
+                )
+            phase = "static_complete"
 
         # 2. Train the temporal representation on exact one-step predictive
         #    evidence while the feature metric is still the ordinary BLL metric.
-        best_epoch = train_dynamic_stage(
-            model,
-            train,
-            validation,
-            config,
-            device,
-            history,
-        )
+        dynamic_done = phase not in {
+            "prepare",
+            "initial",
+            "baselines",
+            "static_evidence",
+            "static_complete",
+            "dynamic_prequential",
+        }
+        if not dynamic_done:
+            best_epoch = train_dynamic_stage(
+                model,
+                train,
+                validation,
+                config,
+                device,
+                history,
+                resume_state=(
+                    resume_state if phase == "dynamic_prequential" else None
+                ),
+                progress=reporter,
+            )
+            if reporter is not None:
+                reporter.context["best_epoch"] = best_epoch
+                reporter.commit(
+                    model,
+                    history,
+                    "dynamic_complete",
+                    config.dynamic_epochs,
+                    examples=len(train_target),
+                    best_epoch=best_epoch,
+                )
+            phase = "dynamic_complete"
+        else:
+            best_epoch = int(
+                (reporter.context if reporter else {}).get(
+                    "best_epoch",
+                    0 if resume_state is None else resume_state["best_epoch"],
+                )
+            )
 
         # 3. Optimize the standard dynamic BLL process scale on training only,
         #    then preserve all ordinary-BLL ablations before enriching features.
-        standard_process = optimize_dynamic_hyperparameters(
-            model, train, config, device
-        )
+        standard_done = phase in {"standard_bll", "rich_bll", "final_evaluation"}
+        if not standard_done:
+            standard_process = optimize_dynamic_hyperparameters(
+                model, train, config, device
+            )
+            condition_static_posterior(
+                model,
+                train_inputs,
+                train_target,
+                config,
+                device,
+            )
+            model.clear_dynamic_state()
+            if reporter is not None:
+                reporter.context["standard_process"] = standard_process
+                reporter.commit(
+                    model,
+                    history,
+                    "standard_bll",
+                    0,
+                    examples=len(train_target),
+                )
+            phase = "standard_bll"
+        else:
+            standard_process = dict(
+                (reporter.context if reporter else {})["standard_process"]
+            )
         condition_static_posterior(
             model,
             train_inputs,
@@ -1384,7 +1819,8 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
             "dynamic_unconditional": dynamic_baseline_process,
             "standard_bll": standard_process,
         }
-        if config.rich_enabled and config.rich_strength > 0.0:
+        rich_done = phase in {"rich_bll", "final_evaluation"}
+        if config.rich_enabled and config.rich_strength > 0.0 and not rich_done:
             # Rich-BLL must be estimated after the encoder is final. No encoder
             # update occurs after this point, so the eNTK projection cannot go stale.
             model.clear_rich_transform()
@@ -1426,6 +1862,35 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
                 config,
                 device,
             )
+            if reporter is not None:
+                reporter.context["rich_diagnostics"] = rich_diagnostics.to_dict()
+                reporter.context["rich_process"] = rich_process
+                reporter.commit(
+                    model,
+                    history,
+                    "rich_bll",
+                    0,
+                    examples=len(train_target),
+                )
+            phase = "rich_bll"
+        elif rich_done:
+            rich_diagnostics = _rich_from_dict(
+                (reporter.context if reporter else {}).get("rich_diagnostics")
+            )
+            if rich_diagnostics is not None:
+                process_optimization["rich_bll"] = dict(
+                    (reporter.context if reporter else {})["rich_process"]
+                )
+        elif reporter is not None:
+            reporter.context["rich_diagnostics"] = None
+            reporter.commit(
+                model,
+                history,
+                "rich_bll",
+                0,
+                examples=len(train_target),
+            )
+            phase = "rich_bll"
 
         rich_static_validation = static_predictions(
             model,
@@ -1475,6 +1940,14 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
             include_threshold_sweep=False,
         )
         model.set_dynamic_state(deployment_state)
+        if reporter is not None and phase != "final_evaluation":
+            reporter.commit(
+                model,
+                history,
+                "final_evaluation",
+                0,
+                examples=len(train_target) + len(validation_target) + len(test_target),
+            )
         model.to("cpu")
         return TrainingResult(
             model=model,

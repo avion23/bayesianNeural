@@ -208,6 +208,24 @@ bayesian-neural train \
   --output results/btc
 ```
 
+Training writes atomic `progress.json`, `progress_state.pt`, and partial
+`history.json` files in the output directory. Resume an interrupted run with
+the same data and configuration:
+
+```bash
+bayesian-neural train --resume \
+  --data data/BTC_USDT_1m.parquet --config config.example.json \
+  --exchange binance --symbol BTC_USDT --output results/btc
+```
+
+Exact process/variance tuning is a validation-only diagnostic and leaves the
+public checkpoint untouched:
+
+```bash
+bayesian-neural tune-dynamic results/btc/checkpoint.pt \
+  --data data/BTC_USDT_1m.parquet --output results/btc/dynamic_tuning.json
+```
+
 ## Prediction
 
 ```bash

@@ -8,7 +8,16 @@ from pathlib import Path
 from .checkpoint import BayesianPredictor, load_checkpoint_payload, save_checkpoint
 from .config import RunConfig
 from .data import prepare_data, read_parquet
+from .progress import (
+    ProgressError,
+    ProgressStore,
+    build_run_identity,
+    canonical_config_identity,
+    identity_digest,
+    sha256_file,
+)
 from .training import train_model
+from .tuning import tune_dynamic_hyperparameters
 
 
 def _load_config(path: str | None) -> RunConfig:
@@ -19,6 +28,7 @@ def _load_config(path: str | None) -> RunConfig:
 
 
 def _write_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2, sort_keys=True)
@@ -26,17 +36,89 @@ def _write_json(path: Path, value) -> None:
     temporary.replace(path)
 
 
+def _print_progress(event: dict) -> None:
+    print(
+        json.dumps(
+            {
+                key: event[key]
+                for key in (
+                    "status",
+                    "phase",
+                    "epoch",
+                    "elapsed_seconds",
+                    "last_step_seconds",
+                    "epoch_duration_seconds",
+                    "examples_per_second",
+                )
+                if key in event
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     config = _load_config(args.config)
-    market = read_parquet(args.data, exchange=args.exchange, symbol=args.symbol)
-    prepared = prepare_data(market, config)
-    result = train_model(config, prepared)
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
+    progress = ProgressStore(output)
+    raw_sha256 = sha256_file(args.data)
+    partial_config = canonical_config_identity(config)
+    partial_identity = {
+        "config_identity": partial_config,
+        "config_sha256": identity_digest(partial_config),
+        "data_identity": {
+            "raw_data_sha256": raw_sha256,
+            "exchange": args.exchange,
+            "symbol": args.symbol,
+        },
+    }
+    if args.resume:
+        if not progress.manifest_path.exists():
+            raise ProgressError("--resume requires progress.json in the output directory")
+    else:
+        if (output / "checkpoint.pt").exists():
+            raise ProgressError("output already contains checkpoint.pt; choose a new output or --resume")
+        progress.initialize_pending(partial_identity)
+        print(
+            json.dumps(
+                {
+                    "status": "pending",
+                    "phase": "prepare",
+                    "epoch": 0,
+                    "elapsed_seconds": 0.0,
+                    "last_step_seconds": 0.0,
+                    "epoch_duration_seconds": 0.0,
+                    "examples_per_second": 0.0,
+                    "state_path": progress.state_path.name,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+    market = read_parquet(args.data, exchange=args.exchange, symbol=args.symbol)
+    prepared = prepare_data(market, config)
+    identity = build_run_identity(
+        config,
+        prepared,
+        exchange=args.exchange,
+        symbol=args.symbol,
+        raw_data_sha256=raw_sha256,
+    )
+    result = train_model(
+        config,
+        prepared,
+        progress=progress,
+        resume=args.resume,
+        run_identity=identity,
+        progress_callback=_print_progress,
+    )
     save_checkpoint(output / "checkpoint.pt", result)
     _write_json(output / "summary.json", result.summary())
     _write_json(output / "config.json", config.to_dict())
     _write_json(output / "history.json", list(result.history))
+    progress.mark_complete()
     print(json.dumps(result.summary(), indent=2, sort_keys=True))
     return 0
 
@@ -54,6 +136,36 @@ def cmd_predict(args: argparse.Namespace) -> int:
     return 0
 
 
+def _float_list(value: str | None) -> list[float] | None:
+    if value is None:
+        return None
+    try:
+        result = [float(item) for item in value.split(",") if item.strip()]
+    except ValueError as error:
+        raise ValueError("candidate values must be comma-separated numbers") from error
+    if not result:
+        raise ValueError("candidate values must not be empty")
+    return result
+
+
+def cmd_tune_dynamic(args: argparse.Namespace) -> int:
+    predictor = BayesianPredictor.load(args.checkpoint, "cpu")
+    market = read_parquet(args.data, exchange=args.exchange, symbol=args.symbol)
+    prepared = prepare_data(market, predictor.config)
+    report = tune_dynamic_hyperparameters(
+        predictor.model,
+        prepared,
+        predictor.config,
+        process_std_values=_float_list(args.process_std),
+        variance_discount_values=_float_list(args.variance_discount),
+        target_scale=prepared.normalizer.target_scale,
+    )
+    destination = Path(args.output)
+    _write_json(destination, report)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Exact sampling-free Bayesian neural return forecasting"
@@ -66,6 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--exchange")
     train.add_argument("--symbol")
     train.add_argument("--output", default="results/latest")
+    train.add_argument("--resume", action="store_true")
     train.set_defaults(function=cmd_train)
 
     inspect = subparsers.add_parser("inspect")
@@ -79,6 +192,19 @@ def build_parser() -> argparse.ArgumentParser:
     predict.add_argument("--symbol")
     predict.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     predict.set_defaults(function=cmd_predict)
+
+    tuning = subparsers.add_parser(
+        "tune-dynamic",
+        help="diagnostic exact Bayesian process/variance tuning on calibration data",
+    )
+    tuning.add_argument("checkpoint")
+    tuning.add_argument("--data", required=True)
+    tuning.add_argument("--exchange")
+    tuning.add_argument("--symbol")
+    tuning.add_argument("--process-std", help="comma-separated candidates")
+    tuning.add_argument("--variance-discount", help="comma-separated candidates")
+    tuning.add_argument("--output", default="dynamic_tuning.json")
+    tuning.set_defaults(function=cmd_tune_dynamic)
     return parser
 
 

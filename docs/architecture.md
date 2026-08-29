@@ -117,6 +117,14 @@ Strict tensor-only schema, safe `weights_only` loading, posterior validation,
 elapsed-time transition calculation, deterministic prediction, and exact online
 updates. Incompatible schemas fail rather than receiving wrappers.
 
+### `progress.py` and `tuning.py`
+
+`progress.py` owns the separate tensor-only atomic resume state and identity
+manifest; it never changes the public schema-6 checkpoint. `tuning.py` runs a
+deterministic process-scale/variance-discount grid on calibration followed by
+validation, using the existing exact Bayesian/Rich state and reporting a
+diagnostic rather than a final test claim.
+
 ## State ownership
 
 Neural and dynamic hyperparameters are ordinary `nn.Parameter` objects. The

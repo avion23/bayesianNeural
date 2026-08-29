@@ -469,6 +469,22 @@ class BayesianReturnModel(nn.Module):
             self.dynamic_variance_scale,
         )
 
+    def clear_dynamic_state(self) -> None:
+        """Reset the optional deployment state after changing filter scalars."""
+        with torch.no_grad():
+            self.dynamic_mean.zero_()
+            self.dynamic_covariance_scale.copy_(
+                torch.eye(
+                    self.posterior_dimension,
+                    dtype=self.dynamic_covariance_scale.dtype,
+                    device=self.dynamic_covariance_scale.device,
+                )
+                / self.prior_precision()
+            )
+            self.dynamic_variance_shape.copy_(self.variance_shape_prior)
+            self.dynamic_variance_scale.copy_(self.variance_scale_prior)
+            self.dynamic_fitted.fill_(False)
+
     def map_output_for_rich(self, inputs: torch.Tensor) -> torch.Tensor:
         if not bool(self.static_fitted):
             raise RuntimeError("static posterior is required before Rich-BLL fitting")
