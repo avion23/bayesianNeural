@@ -1782,6 +1782,13 @@ def train_model(
             standard_process = dict(
                 (reporter.context if reporter else {})["standard_process"]
             )
+        # Standard ablations always use the identity feature transform. A
+        # resumed Rich boundary already has the fitted transform active, so
+        # temporarily clear it and restore the exact transform afterward.
+        rich_transform = None
+        if bool(model.rich_fitted):
+            rich_transform = model.rich_transform.detach().cpu().clone()
+            model.clear_rich_transform()
         condition_static_posterior(
             model,
             train_inputs,
@@ -1813,6 +1820,15 @@ def train_model(
                 device,
             )
         )
+        if rich_transform is not None:
+            model.set_rich_transform(rich_transform)
+            condition_static_posterior(
+                model,
+                train_inputs,
+                train_target,
+                config,
+                device,
+            )
 
         rich_diagnostics = None
         process_optimization: dict[str, Any] = {
