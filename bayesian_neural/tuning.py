@@ -6,7 +6,8 @@ split when selecting a candidate.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import numpy as np
@@ -74,22 +75,6 @@ def _candidates(
     return tuple(result)
 
 
-def _prediction_arrays(
-    moments: Any,
-    target: torch.Tensor,
-) -> PredictionArrays:
-    return PredictionArrays(
-        moments.location.detach().cpu().numpy(),
-        moments.scale.detach().cpu().numpy(),
-        moments.degrees_of_freedom.detach().cpu().numpy(),
-        moments.epistemic_variance.detach().cpu().numpy(),
-        moments.aleatoric_variance.detach().cpu().numpy(),
-        moments.total_variance.detach().cpu().numpy(),
-        moments.leverage.detach().cpu().numpy(),
-        target.detach().cpu().numpy(),
-    )
-
-
 def _metrics(predictions: PredictionArrays, target_scale: float) -> dict[str, float]:
     location = predictions.location * target_scale
     target = predictions.target * target_scale
@@ -138,6 +123,42 @@ def _validity(model: BayesianReturnModel, config: RunConfig) -> dict[str, bool]:
     }
 
 
+def _ranges(count: int, size: int) -> Iterable[tuple[int, int]]:
+    for start in range(0, count, size):
+        yield start, min(count, start + size)
+
+
+class _MetricBuffer:
+    """Bounded-memory metric accumulator for one candidate.
+
+    Only chunk-sized device tensors are alive at any moment.  The buffers keep
+    the small per-row prediction columns needed to reproduce whole-split
+    metrics exactly; design/noise rows are never retained across chunks.
+    """
+
+    def __init__(self) -> None:
+        self._chunks: list[tuple[np.ndarray, ...]] = []
+
+    def add(self, moments: Any, target: torch.Tensor) -> None:
+        self._chunks.append(
+            (
+                moments.location.detach().cpu().numpy(),
+                moments.scale.detach().cpu().numpy(),
+                moments.degrees_of_freedom.detach().cpu().numpy(),
+                moments.epistemic_variance.detach().cpu().numpy(),
+                moments.aleatoric_variance.detach().cpu().numpy(),
+                moments.total_variance.detach().cpu().numpy(),
+                moments.leverage.detach().cpu().numpy(),
+                target.detach().cpu().numpy(),
+            )
+        )
+
+    def arrays(self) -> PredictionArrays:
+        return PredictionArrays(
+            *(np.concatenate(columns) for columns in zip(*self._chunks))
+        )
+
+
 def tune_dynamic_hyperparameters(
     model: BayesianReturnModel,
     calibration: PreparedData | ExampleSplit | tuple[Any, Any, Any],
@@ -149,11 +170,16 @@ def tune_dynamic_hyperparameters(
     device: torch.device | str | None = None,
     target_scale: float | None = None,
     apply: bool = False,
+    filter_chunk_size: int | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Select dynamic variance parameters on calibration/validation only.
 
     ``calibration`` is filtered first for each candidate; validation is then
-    scored from that exact posterior state.  The returned report is diagnostic
+    scored from that exact posterior state.  Both splits are processed in
+    ``filter_chunk_size``-sized chronological chunks: encoder features are
+    recomputed per candidate and chunk, and only the exact ``DynamicState``
+    carries across chunk boundaries.  The returned report is diagnostic
     and leaves the model untouched unless ``apply=True`` is explicitly used.
     """
     # Accept both ``(model, data, config)`` and the explicit
@@ -192,17 +218,44 @@ def tune_dynamic_hyperparameters(
     if device is not None and torch.device(device) != model_device:
         raise ValueError("tuning device must match the model device")
     tuning_device = model_device
-    with torch.no_grad():
-        calibration_design, calibration_noise, _, _ = model.design_and_noise(
-            calibration_tensors[0].to(tuning_device)
-        )
-        validation_design, validation_noise, _, _ = model.design_and_noise(
-            validation_tensors[0].to(tuning_device)
-        )
-    calibration_target = calibration_tensors[1].to(tuning_device)
-    calibration_transition = calibration_tensors[2].to(tuning_device)
-    validation_target = validation_tensors[1].to(tuning_device)
-    validation_transition = validation_tensors[2].to(tuning_device)
+    chunk_size = (
+        config.filter_chunk_size
+        if filter_chunk_size is None
+        else int(filter_chunk_size)
+    )
+    if chunk_size <= 0:
+        raise ValueError("filter chunk size must be positive")
+
+    def filter_chunks(
+        inputs: torch.Tensor,
+        target: torch.Tensor,
+        transition: torch.Tensor,
+        state: Any,
+        process_variance: float,
+        discount: float,
+        buffer: _MetricBuffer | None,
+    ) -> tuple[Any, torch.Tensor]:
+        """Filter one split chunk by chunk, carrying DynamicState exactly."""
+        total_nll = torch.zeros((), dtype=torch.float64, device=tuning_device)
+        for start, end in _ranges(len(target), chunk_size):
+            design, noise, _, _ = model.design_and_noise(
+                inputs[start:end].to(tuning_device)
+            )
+            chunk_target = target[start:end].to(tuning_device)
+            moments, state, nll = filter_sequence(
+                design,
+                noise,
+                chunk_target,
+                state,
+                process_variance,
+                config.covariance_jitter,
+                transition[start:end].to(tuning_device),
+                discount,
+            )
+            total_nll = total_nll + nll
+            if buffer is not None:
+                buffer.add(moments, chunk_target)
+        return state, total_nll
 
     process_values = _candidates(
         process_std_values,
@@ -218,8 +271,12 @@ def tune_dynamic_hyperparameters(
     )
 
     candidates: list[dict[str, Any]] = []
+    total_candidates = len(process_values) * len(discount_values)
+    tuning_start = time.perf_counter()
+    candidate_index = 0
     for process_std in process_values:
         for variance_discount in discount_values:
+            candidate_start = time.perf_counter()
             initial_state = initial_dynamic_state(
                 model.posterior_dimension,
                 model.prior_precision(),
@@ -228,35 +285,35 @@ def tune_dynamic_hyperparameters(
                 dtype=torch.float64,
                 device=tuning_device,
             )
+            calibration_buffer = _MetricBuffer()
+            validation_buffer = _MetricBuffer()
             with torch.no_grad():
-                calibration_moments, calibration_state, calibration_nll = filter_sequence(
-                    calibration_design,
-                    calibration_noise,
-                    calibration_target,
+                # Calibration selection state always precedes validation
+                # scoring; only the exact DynamicState crosses the boundary.
+                calibration_state, calibration_nll = filter_chunks(
+                    calibration_tensors[0],
+                    calibration_tensors[1],
+                    calibration_tensors[2],
                     initial_state,
                     process_std**2,
-                    config.covariance_jitter,
-                    calibration_transition,
                     variance_discount,
+                    calibration_buffer,
                 )
-                validation_moments, _, validation_nll = filter_sequence(
-                    validation_design,
-                    validation_noise,
-                    validation_target,
+                validation_state, validation_nll = filter_chunks(
+                    validation_tensors[0],
+                    validation_tensors[1],
+                    validation_tensors[2],
                     calibration_state,
                     process_std**2,
-                    config.covariance_jitter,
-                    validation_transition,
                     variance_discount,
+                    validation_buffer,
                 )
-            calibration_prediction = _prediction_arrays(
-                calibration_moments, calibration_target
+            calibration_metrics = _metrics(
+                calibration_buffer.arrays(), float(target_scale)
             )
-            validation_prediction = _prediction_arrays(
-                validation_moments, validation_target
+            validation_metrics = _metrics(
+                validation_buffer.arrays(), float(target_scale)
             )
-            calibration_metrics = _metrics(calibration_prediction, float(target_scale))
-            validation_metrics = _metrics(validation_prediction, float(target_scale))
             candidates.append(
                 {
                     "process_std": process_std,
@@ -266,11 +323,26 @@ def tune_dynamic_hyperparameters(
                     "calibration": calibration_metrics,
                     "validation": validation_metrics,
                     "calibration_nll": float(calibration_nll)
-                    / len(calibration_target),
+                    / len(calibration_tensors[1]),
                     "validation_nll": float(validation_nll)
-                    / len(validation_target),
+                    / len(validation_tensors[1]),
                 }
             )
+            candidate_index += 1
+            if progress_callback is not None:
+                now = time.perf_counter()
+                progress_callback(
+                    {
+                        "status": "tuning",
+                        "phase": "candidate",
+                        "candidate_index": candidate_index,
+                        "candidate_count": total_candidates,
+                        "process_std": process_std,
+                        "variance_discount": variance_discount,
+                        "elapsed_seconds": now - tuning_start,
+                        "candidate_duration_seconds": now - candidate_start,
+                    }
+                )
 
     selected_candidate = min(
         candidates,
@@ -298,25 +370,23 @@ def tune_dynamic_hyperparameters(
                 dtype=torch.float64,
                 device=tuning_device,
             )
-            _, selected_calibration_state, _ = filter_sequence(
-                calibration_design,
-                calibration_noise,
-                calibration_target,
+            selected_calibration_state, _ = filter_chunks(
+                calibration_tensors[0],
+                calibration_tensors[1],
+                calibration_tensors[2],
                 selected_initial,
                 selected["process_std"] ** 2,
-                config.covariance_jitter,
-                calibration_transition,
                 selected["variance_discount"],
+                None,
             )
-            _, selected_validation_state, _ = filter_sequence(
-                validation_design,
-                validation_noise,
-                validation_target,
+            selected_validation_state, _ = filter_chunks(
+                validation_tensors[0],
+                validation_tensors[1],
+                validation_tensors[2],
                 selected_calibration_state,
                 selected["process_std"] ** 2,
-                config.covariance_jitter,
-                validation_transition,
                 selected["variance_discount"],
+                None,
             )
         model.set_dynamic_state(selected_validation_state)
         _validity(model, config)
@@ -331,8 +401,9 @@ def tune_dynamic_hyperparameters(
         "bayesian_validity": validity,
         "validity": validity,
         "rich_validity": validity["rich_fitted"] or not validity["rich_required"],
-        "calibration_examples": len(calibration_target),
-        "validation_examples": len(validation_target),
+        "calibration_examples": len(calibration_tensors[1]),
+        "validation_examples": len(validation_tensors[1]),
+        "filter_chunk_size": chunk_size,
         "candidate_order": [
             {"process_std": item["process_std"], "variance_discount": item["variance_discount"]}
             for item in candidates
