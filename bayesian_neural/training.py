@@ -1,4 +1,5 @@
 """Exact-evidence warm start and exact prequential dynamic training."""
+
 from __future__ import annotations
 
 import copy
@@ -151,9 +152,7 @@ def collect_static_statistics(
             inverse_variance = relative_std.square().reciprocal()
             gram.add_(design.T @ (inverse_variance[:, None] * design))
             information.add_(design.T @ (inverse_variance * batch_target))
-            target_square.add_(
-                torch.sum(inverse_variance * batch_target.square())
-            )
+            target_square.add_(torch.sum(inverse_variance * batch_target.square()))
             logdet.add_(2.0 * torch.log(relative_std).sum())
             noise_penalty.add_(log_std.double().square().sum())
             feature_energy.add_(features.double().square().sum())
@@ -185,9 +184,7 @@ def _static_objective(
     device: torch.device,
 ) -> torch.Tensor:
     target = target.to(device).double().reshape(-1)
-    design, relative_std, log_std, features = model.design_and_noise(
-        inputs.to(device)
-    )
+    design, relative_std, log_std, features = model.design_and_noise(inputs.to(device))
     inverse_variance = relative_std.square().reciprocal()
     gram = design.T @ (inverse_variance[:, None] * design)
     information = design.T @ (inverse_variance * target)
@@ -195,20 +192,21 @@ def _static_objective(
     logdet = 2.0 * torch.log(relative_std).sum()
     prior = _fixed_prior(model, gram)
     sample_count = int(target.numel())
-    objective = normal_inverse_gamma_negative_log_evidence(
-        gram + torch.diag(prior),
-        information,
-        target_square,
-        logdet,
-        prior,
-        config.variance_shape_prior,
-        config.variance_scale_prior,
-        sample_count,
-    ) / sample_count
-    return objective + (
-        config.noise_log_regularization
-        * log_std.double().square().sum()
+    objective = (
+        normal_inverse_gamma_negative_log_evidence(
+            gram + torch.diag(prior),
+            information,
+            target_square,
+            logdet,
+            prior,
+            config.variance_shape_prior,
+            config.variance_scale_prior,
+            sample_count,
+        )
         / sample_count
+    )
+    return objective + (
+        config.noise_log_regularization * log_std.double().square().sum() / sample_count
         + config.feature_energy_regularization
         * features.double().square().sum()
         / (sample_count * model.feature_width)
@@ -223,26 +221,25 @@ def _static_objective_gradients(
     gram = statistics.gram.detach().requires_grad_(True)
     information = statistics.information.detach().requires_grad_(True)
     target_square = statistics.weighted_target_square.detach().requires_grad_(True)
-    logdet = statistics.log_relative_variance_determinant.detach().requires_grad_(
-        True
-    )
+    logdet = statistics.log_relative_variance_determinant.detach().requires_grad_(True)
     noise_penalty = statistics.noise_log_square.detach().requires_grad_(True)
     feature_energy = statistics.feature_energy.detach().requires_grad_(True)
     prior = _fixed_prior(model, gram)
-    objective = normal_inverse_gamma_negative_log_evidence(
-        gram + torch.diag(prior),
-        information,
-        target_square,
-        logdet,
-        prior,
-        config.variance_shape_prior,
-        config.variance_scale_prior,
-        statistics.sample_count,
-    ) / statistics.sample_count
-    objective = objective + (
-        config.noise_log_regularization
-        * noise_penalty
+    objective = (
+        normal_inverse_gamma_negative_log_evidence(
+            gram + torch.diag(prior),
+            information,
+            target_square,
+            logdet,
+            prior,
+            config.variance_shape_prior,
+            config.variance_scale_prior,
+            statistics.sample_count,
+        )
         / statistics.sample_count
+    )
+    objective = objective + (
+        config.noise_log_regularization * noise_penalty / statistics.sample_count
         + config.feature_energy_regularization
         * feature_energy
         / (statistics.sample_count * model.feature_width)
@@ -270,9 +267,7 @@ def _static_objective(
     device: torch.device,
 ) -> torch.Tensor:
     target = target.to(device).double().reshape(-1)
-    design, relative_std, log_std, features = model.design_and_noise(
-        inputs.to(device)
-    )
+    design, relative_std, log_std, features = model.design_and_noise(inputs.to(device))
     inverse_variance = relative_std.square().reciprocal()
     gram = design.T @ (inverse_variance[:, None] * design)
     information = design.T @ (inverse_variance * target)
@@ -280,20 +275,21 @@ def _static_objective(
     logdet = 2.0 * torch.log(relative_std).sum()
     prior = _fixed_prior(model, gram)
     sample_count = int(target.numel())
-    objective = normal_inverse_gamma_negative_log_evidence(
-        gram + torch.diag(prior),
-        information,
-        target_square,
-        logdet,
-        prior,
-        config.variance_shape_prior,
-        config.variance_scale_prior,
-        sample_count,
-    ) / sample_count
-    return objective + (
-        config.noise_log_regularization
-        * log_std.double().square().sum()
+    objective = (
+        normal_inverse_gamma_negative_log_evidence(
+            gram + torch.diag(prior),
+            information,
+            target_square,
+            logdet,
+            prior,
+            config.variance_shape_prior,
+            config.variance_scale_prior,
+            sample_count,
+        )
         / sample_count
+    )
+    return objective + (
+        config.noise_log_regularization * log_std.double().square().sum() / sample_count
         + config.feature_energy_regularization
         * features.double().square().sum()
         / (sample_count * model.feature_width)
@@ -319,15 +315,11 @@ def _replay_static_gradients(
     for start, end in _ranges(len(inputs), batch_size):
         batch_inputs = inputs[start:end].to(device)
         batch_target = target[start:end].to(device).double().reshape(-1)
-        design, relative_std, log_std, features = model.design_and_noise(
-            batch_inputs
-        )
+        design, relative_std, log_std, features = model.design_and_noise(batch_inputs)
         inverse_variance = relative_std.square().reciprocal()
         local_gram = design.T @ (inverse_variance[:, None] * design)
         local_information = design.T @ (inverse_variance * batch_target)
-        local_target_square = torch.sum(
-            inverse_variance * batch_target.square()
-        )
+        local_target_square = torch.sum(inverse_variance * batch_target.square())
         local_logdet = 2.0 * torch.log(relative_std).sum()
         local_noise = log_std.double().square().sum()
         local_feature = features.double().square().sum()
@@ -400,9 +392,7 @@ def static_predictions(
         prediction = static_predictive(design, relative_std, posterior)
         values["location"].append(prediction.location.cpu())
         values["scale"].append(prediction.scale.cpu())
-        values["df"].append(
-            prediction.degrees_of_freedom.expand(end - start).cpu()
-        )
+        values["df"].append(prediction.degrees_of_freedom.expand(end - start).cpu())
         values["epistemic"].append(prediction.epistemic_variance.cpu())
         values["aleatoric"].append(prediction.aleatoric_variance.cpu())
         values["total"].append(prediction.total_variance.cpu())
@@ -455,8 +445,7 @@ def _clip_gradients(model: BayesianReturnModel, clip: float) -> None:
     invalid = [
         name
         for name, parameter in model.named_parameters()
-        if parameter.grad is not None
-        and not torch.isfinite(parameter.grad).all()
+        if parameter.grad is not None and not torch.isfinite(parameter.grad).all()
     ]
     if invalid:
         raise FloatingPointError("non-finite gradients in: " + ", ".join(invalid))
@@ -571,7 +560,6 @@ def _initial_state(
     )
 
 
-
 def dynamic_objective(
     model: BayesianReturnModel,
     inputs: torch.Tensor,
@@ -602,7 +590,6 @@ def dynamic_objective(
             scale: torch.Tensor,
             local_design: torch.Tensor,
             local_relative_std: torch.Tensor,
-
             local_target: torch.Tensor,
             local_transition: torch.Tensor,
             local_process_variance: torch.Tensor,
@@ -611,7 +598,6 @@ def dynamic_objective(
             updated, nll = filter_nll(
                 local_design,
                 local_relative_std,
-
                 local_target,
                 DynamicState(mean, covariance, shape, scale),
                 local_process_variance,
@@ -635,7 +621,6 @@ def dynamic_objective(
             state.variance_scale,
             design,
             relative_std,
-
             target[start:end],
             transition_steps[start:end],
             process_variance,
@@ -655,15 +640,23 @@ def dynamic_objective(
         / (count * model.feature_width)
     )
     if config.process_log_regularization > 0.0:
-        objective = objective + config.process_log_regularization * (
-            torch.log(model.process_std().double())
-            - math.log(config.process_std_init)
-        ).square()
+        objective = (
+            objective
+            + config.process_log_regularization
+            * (
+                torch.log(model.process_std().double())
+                - math.log(config.process_std_init)
+            ).square()
+        )
     if config.variance_discount_log_regularization > 0.0:
-        objective = objective + config.variance_discount_log_regularization * (
-            torch.log1p(-model.variance_discount().double())
-            - math.log1p(-config.variance_discount_init)
-        ).square()
+        objective = (
+            objective
+            + config.variance_discount_log_regularization
+            * (
+                torch.log1p(-model.variance_discount().double())
+                - math.log1p(-config.variance_discount_init)
+            ).square()
+        )
     return objective, state
 
 
@@ -945,15 +938,14 @@ def optimize_dynamic_hyperparameters(
 
     process_lower = math.log(config.minimum_process_std * 1.001)
     process_upper = math.log(config.maximum_process_std * 0.999)
-    discount_span = (
-        config.maximum_variance_discount - config.minimum_variance_discount
-    )
+    discount_span = config.maximum_variance_discount - config.minimum_variance_discount
     discount_lower = config.minimum_variance_discount + 1e-6 * discount_span
     discount_upper = config.maximum_variance_discount - 1e-6 * discount_span
 
     # Two deterministic coordinate rounds are enough for two smooth scalars and
     # avoid pretending this small empirical-Bayes problem needs a meta-optimizer.
     for _ in range(2):
+
         def process_objective(log_std: float) -> float:
             model.set_process_std(math.exp(float(log_std)))
             model.set_variance_discount(best_discount)
@@ -1103,9 +1095,7 @@ def _unconditional_dynamic_nll(
         gain = prior_covariance / update_factor
         mean = mean + gain * residual
         correction = 1.0 - gain
-        covariance = (
-            correction * prior_covariance * correction + gain * gain
-        )
+        covariance = correction * prior_covariance * correction + gain * gain
         covariance = 0.5 * (covariance + covariance)
         shape = prior_shape + 0.5
         scale_parameter = prior_scale + 0.5 * residual * residual / update_factor
@@ -1175,9 +1165,7 @@ def _fit_dynamic_unconditional_baseline(
 
     for _ in range(2):
         process_result = minimize_scalar(
-            lambda log_std: train_nll(
-                math.exp(float(log_std)), variance_discount
-            ),
+            lambda log_std: train_nll(math.exp(float(log_std)), variance_discount),
             bounds=(lower_process, upper_process),
             method="bounded",
             options={
@@ -1355,7 +1343,9 @@ def train_model(config: RunConfig, data: PreparedData) -> TrainingResult:
 
         # 3. Optimize the standard dynamic BLL process scale on training only,
         #    then preserve all ordinary-BLL ablations before enriching features.
-        standard_process = optimize_dynamic_hyperparameters(model, train, config, device)
+        standard_process = optimize_dynamic_hyperparameters(
+            model, train, config, device
+        )
         condition_static_posterior(
             model,
             train_inputs,

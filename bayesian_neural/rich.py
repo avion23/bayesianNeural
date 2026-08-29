@@ -1,4 +1,5 @@
 """Deterministic Rich-BLL projection of empirical NTK features."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -86,14 +87,12 @@ def _diverse_anchor_indices(
         requested,
         1 if requested == 1 else max(2, requested // 3),
     )
-    chronological = deterministic_anchor_indices(
-        pool_size, chronological_count
-    )
+    chronological = deterministic_anchor_indices(pool_size, chronological_count)
     chosen = chronological.tolist()
     selected_points = points[chronological]
-    minimum_distance = torch.cdist(
-        points, selected_points, p=2.0
-    ).square().min(dim=1).values
+    minimum_distance = (
+        torch.cdist(points, selected_points, p=2.0).square().min(dim=1).values
+    )
     minimum_distance[chronological] = -1.0
     while len(chosen) < requested:
         next_index = int(torch.argmax(minimum_distance))
@@ -129,12 +128,7 @@ def fit_rich_transform(
     """
     if normalized_inputs.dim() != 3 or len(normalized_inputs) == 0:
         raise ValueError("normalized_inputs must be a non-empty 3D tensor")
-    if (
-        ridge <= 0.0
-        or jitter <= 0.0
-        or strength < 0.0
-        or max_condition_number <= 1.0
-    ):
+    if ridge <= 0.0 or jitter <= 0.0 or strength < 0.0 or max_condition_number <= 1.0:
         raise ValueError("ridge/jitter must be positive and strength non-negative")
     if not bool(model.static_fitted):
         raise RuntimeError("condition the static posterior before Rich-BLL fitting")
@@ -164,9 +158,7 @@ def fit_rich_transform(
     model.eval()
     designs: list[torch.Tensor] = []
     static_mean = model.static_mean.detach().to(device)
-    cross = torch.zeros(
-        (dimension, parameter_count), dtype=torch.float64
-    )
+    cross = torch.zeros((dimension, parameter_count), dtype=torch.float64)
     jacobian_square = 0.0
     try:
         for index in indices.tolist():
@@ -220,16 +212,10 @@ def fit_rich_transform(
 
     # ||J - H A||_F^2 from additive cross-statistics; no K-by-P matrix.
     cross_term = float((projected_jacobian * cross).sum())
-    fitted_square = float(
-        (projected_jacobian * (gram @ projected_jacobian)).sum()
-    )
-    residual_square = max(
-        0.0, jacobian_square - 2.0 * cross_term + fitted_square
-    )
+    fitted_square = float((projected_jacobian * (gram @ projected_jacobian)).sum())
+    residual_square = max(0.0, jacobian_square - 2.0 * cross_term + fitted_square)
     residual_ratio = (
-        (residual_square / jacobian_square) ** 0.5
-        if jacobian_square > 0.0
-        else 0.0
+        (residual_square / jacobian_square) ** 0.5 if jacobian_square > 0.0 else 0.0
     )
     explained = (
         max(0.0, min(1.0, 1.0 - residual_square / jacobian_square))
@@ -237,9 +223,11 @@ def fit_rich_transform(
         else 1.0
     )
     singular_values = torch.linalg.svdvals(feature_matrix)
-    threshold = singular_values.max() * max(feature_matrix.shape) * torch.finfo(
-        singular_values.dtype
-    ).eps
+    threshold = (
+        singular_values.max()
+        * max(feature_matrix.shape)
+        * torch.finfo(singular_values.dtype).eps
+    )
     rank = int(torch.sum(singular_values > threshold))
     metric_eigenvalues = torch.linalg.eigvalsh(metric)
 

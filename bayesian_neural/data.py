@@ -152,7 +152,7 @@ class ExampleSplit:
             else previous_end_time_ns
         )
         previous[1:] = self.end_time_ns[:-1]
-# pi-lens-ignore: unchecked-throwing-call-python
+        # pi-lens-ignore: unchecked-throwing-call-python
         transition = (self.end_time_ns.astype(np.float64) - previous) / float(
             horizon_ns
         )
@@ -188,7 +188,7 @@ class Normalizer:
             raise ValueError("target_scale must be positive and finite")
         object.__setattr__(self, "feature_center", np.ascontiguousarray(center))
         object.__setattr__(self, "feature_scale", np.ascontiguousarray(scale))
-# pi-lens-ignore: unchecked-throwing-call-python
+        # pi-lens-ignore: unchecked-throwing-call-python
         object.__setattr__(self, "target_scale", float(self.target_scale))
 
     @classmethod
@@ -204,12 +204,12 @@ class Normalizer:
         scale = np.maximum(np.where(iqr > 1e-8, iqr, standard), 1e-6)
 
         target = np.asarray(targets, dtype=np.float64)
-# pi-lens-ignore: unchecked-throwing-call-python
+        # pi-lens-ignore: unchecked-throwing-call-python
         target_iqr = float(np.percentile(target, 75.0) - np.percentile(target, 25.0))
         robust_sigma = target_iqr / 1.3489795003921634
         # pi-lens-ignore: unchecked-throwing-call-python
         zero_centered_sigma = float(np.median(np.abs(target))) / 0.6744897501960817
-# pi-lens-ignore: unchecked-throwing-call-python
+        # pi-lens-ignore: unchecked-throwing-call-python
         standard_sigma = float(np.std(target))
         target_scale = max(robust_sigma, zero_centered_sigma, standard_sigma, 1e-8)
         return cls(center, scale, target_scale)
@@ -242,7 +242,7 @@ class Normalizer:
         return cls(
             np.asarray(value["feature_center"], dtype=np.float32),
             np.asarray(value["feature_scale"], dtype=np.float32),
-# pi-lens-ignore: unchecked-throwing-call-python
+            # pi-lens-ignore: unchecked-throwing-call-python
             float(value["target_scale"]),
         )
 
@@ -262,7 +262,7 @@ def _coerce_timestamp_ns(values: Any) -> np.ndarray:
         return array.astype("datetime64[ns]").astype(np.int64)
     if np.issubdtype(array.dtype, np.integer):
         integer = array.astype(np.int64)
-# pi-lens-ignore: unchecked-throwing-call-python
+        # pi-lens-ignore: unchecked-throwing-call-python
         magnitude = float(np.median(np.abs(integer)))
         multiplier = (
             1_000_000_000
@@ -330,7 +330,7 @@ def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
     differences = np.diff(np.asarray(timestamp_ns, dtype=np.int64))
     if len(differences) == 0 or np.any(differences <= 0):
         raise ValueError("cannot infer interval from invalid timestamps")
-# pi-lens-ignore: unchecked-throwing-call-python
+    # pi-lens-ignore: unchecked-throwing-call-python
     interval = int(np.median(differences))
     if interval <= 0:
         raise ValueError("inferred interval is not positive")
@@ -363,7 +363,7 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
     differences = np.diff(market.timestamp_ns)
     contiguous = (
-# pi-lens-ignore: unchecked-throwing-call-python
+        # pi-lens-ignore: unchecked-throwing-call-python
         np.abs(differences - interval) / float(interval) <= config.gap_tolerance
     )
     bad_prefix = np.concatenate(
@@ -388,9 +388,9 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     if not np.any(valid):
         raise ValueError("no gap-free examples remain")
 
-# pi-lens-ignore: unchecked-throwing-call-python
+    # pi-lens-ignore: unchecked-throwing-call-python
     train_boundary = int(market.bars * config.train_fraction)
-# pi-lens-ignore: unchecked-throwing-call-python
+    # pi-lens-ignore: unchecked-throwing-call-python
     validation_boundary = int(
         market.bars * (config.train_fraction + config.validation_fraction)
     )

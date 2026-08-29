@@ -1,4 +1,5 @@
 """Closed-form static and dynamic Normal-Inverse-Gamma primitives."""
+
 from __future__ import annotations
 
 import math
@@ -144,18 +145,13 @@ class DynamicState:
         if bool(torch.any(torch.diagonal(self.covariance_scale) < -tolerance)):
             raise ValueError("dynamic covariance has a negative diagonal")
         if check_psd:
-            symmetric = 0.5 * (
-                self.covariance_scale + self.covariance_scale.T
-            )
+            symmetric = 0.5 * (self.covariance_scale + self.covariance_scale.T)
             scale = max(
                 1.0,
                 float(torch.diagonal(symmetric).abs().max()),
             )
             psd_tolerance = (
-                256.0
-                * torch.finfo(symmetric.dtype).eps
-                * max(1, dimension)
-                * scale
+                256.0 * torch.finfo(symmetric.dtype).eps * max(1, dimension) * scale
             )
             if float(torch.linalg.eigvalsh(symmetric).min()) < -psd_tolerance:
                 raise ValueError("dynamic covariance is not positive semidefinite")
@@ -219,9 +215,7 @@ def normal_inverse_gamma_negative_log_evidence(
 
     cholesky = torch.linalg.cholesky(posterior_precision)
     mean = torch.cholesky_solve(information[:, None], cholesky).squeeze(1)
-    residual = _stable_nonnegative_quadratic(
-        weighted_target_square, information, mean
-    )
+    residual = _stable_nonnegative_quadratic(weighted_target_square, information, mean)
     shape = a0 + 0.5 * sample_count
     scale = b0 + 0.5 * residual
     logdet_posterior = 2.0 * torch.log(torch.diagonal(cholesky)).sum()
@@ -270,9 +264,7 @@ def solve_static_posterior(
         dtype=posterior_precision.dtype,
         device=posterior_precision.device,
     )
-    residual = _stable_nonnegative_quadratic(
-        weighted_target_square, information, mean
-    )
+    residual = _stable_nonnegative_quadratic(weighted_target_square, information, mean)
     return StaticPosterior(
         mean=mean,
         precision_cholesky=cholesky,
@@ -305,9 +297,7 @@ def static_predictive(
             torch.finfo(design.dtype).tiny
         )
     )
-    expected_variance = posterior.variance_scale / (
-        posterior.variance_shape - 1.0
-    )
+    expected_variance = posterior.variance_scale / (posterior.variance_shape - 1.0)
     aleatoric = expected_variance * relative_variance
     epistemic = expected_variance * leverage
     return PredictiveMoments(
@@ -387,8 +377,7 @@ def _prepared_dynamic_parameters(
         or covariance_jitter < 0.0
     ):
         raise ValueError(
-            "process variance, elapsed time, variance discount, and jitter "
-            "are invalid"
+            "process variance, elapsed time, variance discount, and jitter are invalid"
         )
     return (
         process,
@@ -416,9 +405,7 @@ def _dynamic_predict_prepared(
             "variance discount produced a predictive distribution without "
             "finite variance"
         )
-    prior_covariance = state.covariance_scale + (
-        process * elapsed + jitter
-    ) * identity
+    prior_covariance = state.covariance_scale + (process * elapsed + jitter) * identity
     prior_covariance = 0.5 * (prior_covariance + prior_covariance.T)
     projected = prior_covariance @ design
     leverage = torch.dot(design, projected).clamp_min(0.0)
@@ -528,8 +515,7 @@ def _dynamic_update_prepared(
         mean=mean,
         covariance_scale=covariance,
         variance_shape=prior.variance_shape + 0.5,
-        variance_scale=prior.variance_scale
-        + 0.5 * residual.square() / forecast_factor,
+        variance_scale=prior.variance_scale + 0.5 * residual.square() / forecast_factor,
     )
     return predictive, next_state
 
@@ -598,9 +584,7 @@ def _transition_vector(
     transition_steps: torch.Tensor | None,
 ) -> torch.Tensor:
     if transition_steps is None:
-        return torch.ones(
-            design.shape[0], dtype=design.dtype, device=design.device
-        )
+        return torch.ones(design.shape[0], dtype=design.dtype, device=design.device)
     value = torch.as_tensor(
         transition_steps, dtype=design.dtype, device=design.device
     ).reshape(-1)
@@ -628,16 +612,13 @@ def _prepared_filter_parameters(
         or covariance_jitter < 0.0
     ):
         raise ValueError(
-            "process variance, elapsed time, variance discount, and jitter "
-            "are invalid"
+            "process variance, elapsed time, variance discount, and jitter are invalid"
         )
     return (
         process,
         design.new_tensor(covariance_jitter),
         discount,
-        torch.eye(
-            design.shape[1], dtype=design.dtype, device=design.device
-        ),
+        torch.eye(design.shape[1], dtype=design.dtype, device=design.device),
     )
 
 
@@ -699,18 +680,14 @@ def _filter_no_grad(
                 "finite variance"
             )
         prior_covariance = covariance + transition_variance[index] * identity
-        prior_covariance = 0.5 * (
-            prior_covariance + prior_covariance.T
-        )
+        prior_covariance = 0.5 * (prior_covariance + prior_covariance.T)
         projected = prior_covariance @ design_i
         quadratic = torch.dot(design_i, projected)
         relative_variance_i = relative_variance[index].reshape(())
         location = torch.dot(design_i, mean)
         if collect_prediction or compute_nll:
             leverage_i = quadratic.clamp_min(0.0)
-            forecast_factor = (
-                relative_variance_i + leverage_i
-            ).clamp_min(tiny)
+            forecast_factor = (relative_variance_i + leverage_i).clamp_min(tiny)
             degrees_of_freedom = 2.0 * prior_shape
             predictive_scale = torch.sqrt(
                 (prior_scale / prior_shape * forecast_factor).clamp_min(tiny)
@@ -730,9 +707,7 @@ def _filter_no_grad(
         )
         covariance = 0.5 * (covariance + covariance.T)
         shape = prior_shape + 0.5
-        scale_parameter = (
-            prior_scale + 0.5 * residual.square() / update_factor
-        )
+        scale_parameter = prior_scale + 0.5 * residual.square() / update_factor
 
         if collect_prediction:
             locations[index] = location
@@ -969,21 +944,14 @@ def _beta_continued_fraction(
         c = torch.where(c.abs() < tiny, tiny, c)
         d = d.reciprocal()
         h = h * d * c
-        coefficient = -(
-            (a + index) * (qab + index) * x / ((a + twice) * (qap + twice))
-        )
+        coefficient = -((a + index) * (qab + index) * x / ((a + twice) * (qap + twice)))
         d = 1.0 + coefficient * d
         d = torch.where(d.abs() < tiny, tiny, d)
         c = 1.0 + coefficient / c
         c = torch.where(c.abs() < tiny, tiny, c)
         d = d.reciprocal()
         h = h * d * c
-    log_front = (
-        a * torch.log(x)
-        + b * torch.log1p(-x)
-        - torch.log(a)
-        - _log_beta(a, b)
-    )
+    log_front = a * torch.log(x) + b * torch.log1p(-x) - torch.log(a) - _log_beta(a, b)
     return torch.exp(log_front) * h
 
 
@@ -991,15 +959,11 @@ def student_t_cdf(
     value: torch.Tensor,
     degrees_of_freedom: torch.Tensor | float,
 ) -> torch.Tensor:
-    df = torch.as_tensor(
-        degrees_of_freedom, dtype=value.dtype, device=value.device
-    )
+    df = torch.as_tensor(degrees_of_freedom, dtype=value.dtype, device=value.device)
     if bool(torch.any(df <= 0.0)):
         raise ValueError("degrees_of_freedom must be positive")
     clipped = value.clamp(-12.0, 12.0)
-    normal_cdf = 0.5 * (
-        1.0 + torch.erf(value / torch.sqrt(value.new_tensor(2.0)))
-    )
+    normal_cdf = 0.5 * (1.0 + torch.erf(value / torch.sqrt(value.new_tensor(2.0))))
     normal_pdf = torch.exp(-0.5 * clipped.square()) / torch.sqrt(
         value.new_tensor(2.0 * torch.pi)
     )
@@ -1029,9 +993,7 @@ def student_t_cdf(
     complement = x >= pivot
     finfo = torch.finfo(value.dtype)
     direct = x.clamp(finfo.tiny, 1.0 - finfo.eps)
-    flipped = (stable.square() / denominator).clamp(
-        finfo.tiny, 1.0 - finfo.eps
-    )
+    flipped = (stable.square() / denominator).clamp(finfo.tiny, 1.0 - finfo.eps)
     x_argument = torch.where(complement, flipped, direct)
     a_argument = torch.where(complement, b, a)
     b_argument = torch.where(complement, a, b)
@@ -1067,9 +1029,7 @@ def probability_positive(
         torch.finfo(predictive_scale.dtype).tiny
     )
     probability = student_t_cdf(standardized, degrees_of_freedom)
-    return _EPS_PROBABILITY + (
-        1.0 - 2.0 * _EPS_PROBABILITY
-    ) * probability
+    return _EPS_PROBABILITY + (1.0 - 2.0 * _EPS_PROBABILITY) * probability
 
 
 def student_t_quantile(probability: float, degrees_of_freedom: float) -> float:
@@ -1101,14 +1061,8 @@ def student_t_crps_numpy(
     cdf = t.cdf(z, df=df)
     density = t.pdf(z, df=df)
     constant = (
-        2.0
-        * np.sqrt(df)
-        / (df - 1.0)
-        * beta(0.5, df - 0.5)
-        / beta(0.5, df / 2.0) ** 2
+        2.0 * np.sqrt(df) / (df - 1.0) * beta(0.5, df - 0.5) / beta(0.5, df / 2.0) ** 2
     )
     return scale * (
-        z * (2.0 * cdf - 1.0)
-        + 2.0 * density * (df + z**2) / (df - 1.0)
-        - constant
+        z * (2.0 * cdf - 1.0) + 2.0 * density * (df + z**2) / (df - 1.0) - constant
     )
