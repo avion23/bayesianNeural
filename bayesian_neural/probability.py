@@ -789,6 +789,11 @@ def _filter_nll_prepared(
         design_i = design[index]
         prior_shape = discount * shape
         prior_scale = discount * scale_parameter
+        if bool(prior_shape <= 1.0):
+            raise ValueError(
+                "variance discount produced a predictive distribution without "
+                "finite variance"
+            )
         prior_covariance = covariance + transition_variance[index] * identity
         prior_covariance = 0.5 * (prior_covariance + prior_covariance.T)
         projected = prior_covariance @ design_i
