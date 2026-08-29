@@ -411,9 +411,7 @@ def _dynamic_predict_prepared(
     forecast_factor = (relative_variance + leverage).clamp_min(tiny)
     location = torch.dot(design, state.mean)
     df = 2.0 * prior_shape
-    scale = torch.sqrt(
-        (prior_scale / prior_shape * forecast_factor).clamp_min(tiny)
-    )
+    scale = torch.sqrt((prior_scale / prior_shape * forecast_factor).clamp_min(tiny))
     expected_variance = prior_scale / (prior_shape - 1.0)
     aleatoric = expected_variance * relative_variance
     epistemic = expected_variance * leverage
@@ -806,9 +804,7 @@ def _filter_nll_prepared(
         predictive_scale = torch.sqrt(
             (prior_scale / prior_shape * forecast_factor).clamp_min(tiny)
         )
-        update_factor = (relative_variance_i + quadratic).clamp_min(
-            tiny
-        )
+        update_factor = (relative_variance_i + quadratic).clamp_min(tiny)
         residual = target[index].reshape(()) - location
         gain = projected / update_factor
         mean = mean + gain * residual

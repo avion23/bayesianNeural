@@ -1,4 +1,5 @@
 """Causal temporal encoder with exact Bayesian static and dynamic heads."""
+
 from __future__ import annotations
 
 import math
