@@ -588,6 +588,19 @@ def student_t_nll(
     return -student_t_log_prob(location, scale, degrees_of_freedom, target).mean()
 
 
+def _student_t_sequence_nll(
+    location: torch.Tensor,
+    scale: torch.Tensor,
+    degrees_of_freedom: torch.Tensor,
+    target: torch.Tensor,
+) -> torch.Tensor:
+    log_prob = student_t_log_prob(location, scale, degrees_of_freedom, target)
+    nll = location.new_zeros(())
+    for index in range(log_prob.shape[0]):
+        nll = nll - log_prob[index]
+    return nll
+
+
 def _transition_vector(
     design: torch.Tensor,
     transition_steps: torch.Tensor | None,
@@ -663,7 +676,7 @@ def _filter_no_grad(
 
     count = design.shape[0]
     tiny = torch.finfo(design.dtype).tiny
-    if collect_prediction:
+    if collect_prediction or compute_nll:
         locations = design.new_empty(count)
         scales = design.new_empty(count)
         dfs = design.new_empty(count)
@@ -719,24 +732,17 @@ def _filter_no_grad(
         shape = prior_shape + 0.5
         scale_parameter = prior_scale + 0.5 * residual.square() / update_factor
 
-        if collect_prediction:
+        if collect_prediction or compute_nll:
             locations[index] = location
             scales[index] = predictive_scale
             dfs[index] = degrees_of_freedom
+        if collect_prediction:
             epistemic[index] = epistemic_i
             aleatoric[index] = aleatoric_i
             total[index] = epistemic_i + aleatoric_i
             leverage[index] = leverage_i
-        if compute_nll:
-            nll.add_(
-                student_t_log_prob(
-                    location,
-                    predictive_scale,
-                    degrees_of_freedom,
-                    target[index],
-                ),
-                alpha=-1,
-            )
+    if compute_nll:
+        nll = _student_t_sequence_nll(locations, scales, dfs, target)
 
     prediction = None
     if collect_prediction:
@@ -882,7 +888,6 @@ def filter_sequence(
         aleatoric = design.new_empty(design.shape[0])
         total = design.new_empty(design.shape[0])
         leverage = design.new_empty(design.shape[0])
-    nll = design.new_zeros(())
     current = state
     for index in range(design.shape[0]):
         predictive, current = _dynamic_update_prepared(
@@ -910,12 +915,6 @@ def filter_sequence(
             aleatoric[index] = predictive.aleatoric_variance
             total[index] = predictive.total_variance
             leverage[index] = predictive.leverage
-        nll = nll - student_t_log_prob(
-            predictive.location,
-            predictive.scale,
-            predictive.degrees_of_freedom,
-            target[index],
-        )
     if isinstance(locations, list):
         prediction = PredictiveMoments(
             torch.stack(locations),
@@ -936,6 +935,12 @@ def filter_sequence(
             total,
             leverage,
         )
+    nll = _student_t_sequence_nll(
+        prediction.location,
+        prediction.scale,
+        prediction.degrees_of_freedom,
+        target,
+    )
     return prediction, current, nll
 
 
@@ -1022,6 +1027,7 @@ def _beta_continued_fraction(
     b: torch.Tensor,
     x: torch.Tensor,
     iterations: int = 96,
+    log_beta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     tiny = torch.full_like(x, torch.finfo(x.dtype).tiny)
     qab = a + b
@@ -1047,7 +1053,9 @@ def _beta_continued_fraction(
         c = torch.where(c.abs() < tiny, tiny, c)
         d = d.reciprocal()
         h = h * d * c
-    log_front = a * torch.log(x) + b * torch.log1p(-x) - torch.log(a) - _log_beta(a, b)
+    if log_beta is None:
+        log_beta = _log_beta(a, b)
+    log_front = a * torch.log(x) + b * torch.log1p(-x) - torch.log(a) - log_beta
     return torch.exp(log_front) * h
 
 
@@ -1085,6 +1093,13 @@ def student_t_cdf(
     x = df / denominator
     a = df / 2.0
     b = torch.as_tensor(0.5, dtype=value.dtype, device=value.device)
+    if df.numel() > 1 and not df.requires_grad:
+        distinct_df, inverse = torch.unique(
+            df.reshape(-1), sorted=False, return_inverse=True
+        )
+        log_beta = _log_beta(distinct_df / 2.0, b)[inverse].reshape(df.shape)
+    else:
+        log_beta = _log_beta(a, b)
     pivot = (a + 1.0) / (a + b + 2.0)
     complement = x >= pivot
     finfo = torch.finfo(value.dtype)
@@ -1098,6 +1113,7 @@ def student_t_cdf(
         b_argument,
         x_argument,
         iterations=128 if value.dtype == torch.float64 else 64,
+        log_beta=log_beta,
     )
     regularized = torch.where(complement, 1.0 - fraction, fraction)
     regular = torch.where(
@@ -1105,11 +1121,7 @@ def student_t_cdf(
         1.0 - 0.5 * regularized,
         0.5 * regularized,
     )
-    log_density_zero = (
-        torch.lgamma((df + 1.0) / 2.0)
-        - torch.lgamma(df / 2.0)
-        - 0.5 * torch.log(df * torch.pi)
-    )
+    log_density_zero = -log_beta - 0.5 * torch.log(df)
     central = 0.5 + stable * torch.exp(log_density_zero)
     regular = torch.where(stable.abs() < 1e-4, central, regular)
     result = torch.where(use_asymptotic, asymptotic, regular).clamp(0.0, 1.0)
