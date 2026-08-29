@@ -646,6 +646,8 @@ def dynamic_predictions(
             "leverage",
         )
     }
+    process_variance = model.process_variance().double()
+    variance_discount = model.variance_discount().double()
     for start, end in _ranges(len(inputs), config.filter_chunk_size):
         design, relative_std, _, _ = model.design_and_noise(
             inputs[start:end].to(device)
@@ -655,10 +657,10 @@ def dynamic_predictions(
             relative_std,
             target[start:end].to(device).double(),
             state,
-            model.process_variance().double(),
+            process_variance,
             config.covariance_jitter,
             transition_steps[start:end].to(device).double(),
-            model.variance_discount().double(),
+            variance_discount,
         )
         values["location"].append(prediction.location.cpu())
         values["scale"].append(prediction.scale.cpu())
