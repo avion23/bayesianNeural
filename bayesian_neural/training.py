@@ -577,7 +577,6 @@ def dynamic_objective(
     total_nll = torch.zeros((), dtype=torch.float64, device=device)
     noise_penalty = torch.zeros_like(total_nll)
     feature_penalty = torch.zeros_like(total_nll)
-    design, relative_std, log_std, features = model.design_and_noise(inputs.to(device))
     for start, end in _ranges(len(inputs), config.filter_chunk_size):
         design, relative_std, log_std, features = model.design_and_noise(
             inputs[start:end]
@@ -625,7 +624,7 @@ def dynamic_objective(
             transition_steps[start:end],
             process_variance,
             variance_discount,
-            use_reentrant=False,
+            use_reentrant=True,
         )
         state = DynamicState(outputs[0], outputs[1], outputs[2], outputs[3])
         total_nll = total_nll + outputs[4]
