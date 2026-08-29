@@ -503,15 +503,17 @@ class BayesianReturnModel(nn.Module):
         ).reshape(-1)
         if transition_steps.shape != (design.shape[0],):
             raise ValueError("transition_steps must contain one value per input")
+        process_variance = self.process_variance().double()
+        variance_discount = self.variance_discount().double()
         rows: list[PredictiveMoments] = []
         for index in range(design.shape[0]):
             prediction, _ = dynamic_predict(
                 design[index],
                 relative_std[index],
                 state,
-                self.process_variance().double(),
+                process_variance,
                 transition_steps=transition_steps[index],
-                variance_discount=self.variance_discount().double(),
+                variance_discount=variance_discount,
             )
             rows.append(prediction)
         moments = PredictiveMoments(

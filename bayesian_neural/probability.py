@@ -359,7 +359,7 @@ def _prepared_dynamic_parameters(
     covariance_jitter: float,
     transition_steps: torch.Tensor | float,
     variance_discount: torch.Tensor | float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     process = torch.as_tensor(
         process_variance, dtype=design.dtype, device=design.device
     )
@@ -379,24 +379,19 @@ def _prepared_dynamic_parameters(
         raise ValueError(
             "process variance, elapsed time, variance discount, and jitter are invalid"
         )
+    transition_variance = process * elapsed + design.new_tensor(covariance_jitter)
     return (
-        process,
-        design.new_tensor(covariance_jitter),
-        elapsed,
+        transition_variance,
         discount,
-        torch.eye(design.numel(), dtype=design.dtype, device=design.device),
     )
 
 
 def _dynamic_predict_prepared(
     design: torch.Tensor,
-    relative_noise_std: torch.Tensor,
+    relative_variance: torch.Tensor,
     state: DynamicState,
-    process: torch.Tensor,
-    jitter: torch.Tensor,
-    elapsed: torch.Tensor,
+    transition_variance: torch.Tensor,
     discount: torch.Tensor,
-    identity: torch.Tensor,
 ) -> tuple[PredictiveMoments, DynamicPrior, torch.Tensor, torch.Tensor]:
     prior_shape = discount * state.variance_shape
     prior_scale = discount * state.variance_scale
@@ -405,20 +400,19 @@ def _dynamic_predict_prepared(
             "variance discount produced a predictive distribution without "
             "finite variance"
         )
-    prior_covariance = state.covariance_scale + (process * elapsed + jitter) * identity
-    prior_covariance = 0.5 * (prior_covariance + prior_covariance.T)
+    prior_covariance = state.covariance_scale.clone()
+    prior_covariance.diagonal().add_(transition_variance)
+    prior_covariance = prior_covariance + prior_covariance.T
+    prior_covariance.mul_(0.5)
     projected = prior_covariance @ design
-    leverage = torch.dot(design, projected).clamp_min(0.0)
-    relative_variance = relative_noise_std.square().reshape(())
-    forecast_factor = (relative_variance + leverage).clamp_min(
-        torch.finfo(design.dtype).tiny
-    )
+    quadratic = torch.dot(design, projected)
+    leverage = quadratic.clamp_min(0.0)
+    tiny = torch.finfo(design.dtype).tiny
+    forecast_factor = (relative_variance + leverage).clamp_min(tiny)
     location = torch.dot(design, state.mean)
     df = 2.0 * prior_shape
     scale = torch.sqrt(
-        (prior_scale / prior_shape * forecast_factor).clamp_min(
-            torch.finfo(design.dtype).tiny
-        )
+        (prior_scale / prior_shape * forecast_factor).clamp_min(tiny)
     )
     expected_variance = prior_scale / (prior_shape - 1.0)
     aleatoric = expected_variance * relative_variance
@@ -435,7 +429,7 @@ def _dynamic_predict_prepared(
         ),
         DynamicPrior(prior_covariance, prior_shape, prior_scale),
         projected,
-        relative_variance,
+        quadratic,
     )
 
 
@@ -465,9 +459,10 @@ def dynamic_predict(
         transition_steps,
         variance_discount,
     )
+    relative_variance = relative_noise_std.square().reshape(())
     predictive, prior, _, _ = _dynamic_predict_prepared(
         design,
-        relative_noise_std,
+        relative_variance,
         state,
         *parameters,
     )
@@ -476,29 +471,23 @@ def dynamic_predict(
 
 def _dynamic_update_prepared(
     design: torch.Tensor,
-    relative_noise_std: torch.Tensor,
+    relative_variance: torch.Tensor,
     target: torch.Tensor,
     state: DynamicState,
-    process: torch.Tensor,
-    jitter: torch.Tensor,
-    elapsed: torch.Tensor,
+    transition_variance: torch.Tensor,
     discount: torch.Tensor,
     identity: torch.Tensor,
 ) -> tuple[PredictiveMoments, DynamicState]:
-    predictive, prior, projected, relative_variance = _dynamic_predict_prepared(
+    predictive, prior, projected, quadratic = _dynamic_predict_prepared(
         design,
-        relative_noise_std,
+        relative_variance,
         state,
-        process,
-        jitter,
-        elapsed,
+        transition_variance,
         discount,
-        identity,
     )
     prior_covariance = prior.covariance_scale
-    forecast_factor = (relative_variance + torch.dot(design, projected)).clamp_min(
-        torch.finfo(design.dtype).tiny
-    )
+    tiny = torch.finfo(design.dtype).tiny
+    forecast_factor = (relative_variance + quadratic).clamp_min(tiny)
     residual = target.reshape(()) - predictive.location
     gain = projected / forecast_factor
     mean = state.mean + gain * residual
@@ -506,11 +495,10 @@ def _dynamic_update_prepared(
     # Joseph form is algebraically identical to the rank-one covariance update
     # but preserves symmetry and positive semidefiniteness much better.
     correction = identity - torch.outer(gain, design)
-    covariance = (
-        correction @ prior_covariance @ correction.T
-        + relative_variance * torch.outer(gain, gain)
-    )
-    covariance = 0.5 * (covariance + covariance.T)
+    covariance = correction @ prior_covariance @ correction.T
+    covariance.add_(relative_variance * torch.outer(gain, gain))
+    covariance = covariance + covariance.T
+    covariance.mul_(0.5)
     next_state = DynamicState(
         mean=mean,
         covariance_scale=covariance,
@@ -538,12 +526,15 @@ def dynamic_update(
         transition_steps,
         variance_discount,
     )
+    relative_variance = relative_noise_std.square().reshape(())
+    identity = torch.eye(design.numel(), dtype=design.dtype, device=design.device)
     return _dynamic_update_prepared(
         design,
-        relative_noise_std,
+        relative_variance,
         target,
         state,
         *parameters,
+        identity,
     )
 
 
@@ -553,20 +544,38 @@ def student_t_log_prob(
     degrees_of_freedom: torch.Tensor | float,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    location, scale, target = torch.broadcast_tensors(location, scale, target)
-    scale = scale.clamp_min(torch.finfo(scale.dtype).tiny)
-    df = torch.as_tensor(
-        degrees_of_freedom,
-        dtype=location.dtype,
-        device=location.device,
+    scalar_inputs = (
+        location.dim() == 0
+        and scale.dim() == 0
+        and target.dim() == 0
+        and (
+            not isinstance(degrees_of_freedom, torch.Tensor)
+            or degrees_of_freedom.dim() == 0
+        )
     )
+    if not scalar_inputs:
+        location, scale, target = torch.broadcast_tensors(location, scale, target)
+    scale = scale.clamp_min(torch.finfo(scale.dtype).tiny)
+    if (
+        isinstance(degrees_of_freedom, torch.Tensor)
+        and degrees_of_freedom.dtype == location.dtype
+        and degrees_of_freedom.device == location.device
+    ):
+        df = degrees_of_freedom
+    else:
+        df = torch.as_tensor(
+            degrees_of_freedom,
+            dtype=location.dtype,
+            device=location.device,
+        )
     squared = ((target - location) / scale).square()
+    df_plus_one = df + 1.0
     return (
-        torch.lgamma((df + 1.0) / 2.0)
+        torch.lgamma(df_plus_one / 2.0)
         - torch.lgamma(df / 2.0)
         - 0.5 * torch.log(df * torch.pi)
         - torch.log(scale)
-        - 0.5 * (df + 1.0) * torch.log1p(squared / df)
+        - 0.5 * df_plus_one * torch.log1p(squared / df)
     )
 
 
@@ -649,10 +658,10 @@ def _filter_no_grad(
         covariance_jitter,
         variance_discount,
     )
+    transition_variance = process * transitions + jitter
+    relative_variance = relative_noise_std.square()
 
     count = design.shape[0]
-    relative_variance = relative_noise_std.square()
-    transition_variance = process * transitions + jitter
     tiny = torch.finfo(design.dtype).tiny
     if collect_prediction:
         locations = design.new_empty(count)
@@ -665,7 +674,7 @@ def _filter_no_grad(
     else:
         locations = scales = dfs = epistemic = aleatoric = total = leverage = None
 
-    mean = state.mean
+    mean = state.mean.clone()
     covariance = state.covariance_scale
     shape = state.variance_shape
     scale_parameter = state.variance_scale
@@ -679,8 +688,10 @@ def _filter_no_grad(
                 "variance discount produced a predictive distribution without "
                 "finite variance"
             )
-        prior_covariance = covariance + transition_variance[index] * identity
-        prior_covariance = 0.5 * (prior_covariance + prior_covariance.T)
+        prior_covariance = covariance.clone()
+        prior_covariance.diagonal().add_(transition_variance[index])
+        prior_covariance = prior_covariance + prior_covariance.T
+        prior_covariance.mul_(0.5)
         projected = prior_covariance @ design_i
         quadratic = torch.dot(design_i, projected)
         relative_variance_i = relative_variance[index].reshape(())
@@ -699,13 +710,12 @@ def _filter_no_grad(
         update_factor = (relative_variance_i + quadratic).clamp_min(tiny)
         residual = target[index].reshape(()) - location
         gain = projected / update_factor
-        mean = mean + gain * residual
+        mean.add_(gain * residual)
         correction = identity - torch.outer(gain, design_i)
-        covariance = (
-            correction @ prior_covariance @ correction.T
-            + relative_variance_i * torch.outer(gain, gain)
-        )
-        covariance = 0.5 * (covariance + covariance.T)
+        covariance = correction @ prior_covariance @ correction.T
+        covariance.add_(relative_variance_i * torch.outer(gain, gain))
+        covariance = covariance + covariance.T
+        covariance.mul_(0.5)
         shape = prior_shape + 0.5
         scale_parameter = prior_scale + 0.5 * residual.square() / update_factor
 
@@ -718,11 +728,14 @@ def _filter_no_grad(
             total[index] = epistemic_i + aleatoric_i
             leverage[index] = leverage_i
         if compute_nll:
-            nll = nll - student_t_log_prob(
-                location,
-                predictive_scale,
-                degrees_of_freedom,
-                target[index],
+            nll.add_(
+                student_t_log_prob(
+                    location,
+                    predictive_scale,
+                    degrees_of_freedom,
+                    target[index],
+                ),
+                alpha=-1,
             )
 
     prediction = None
@@ -780,6 +793,8 @@ def filter_sequence(
         covariance_jitter,
         variance_discount,
     )
+    transition_variance = process * transitions + jitter
+    relative_variance = relative_noise_std.square()
     if torch.is_grad_enabled():
         locations: list[torch.Tensor] | torch.Tensor = []
         scales: list[torch.Tensor] | torch.Tensor = []
@@ -801,12 +816,10 @@ def filter_sequence(
     for index in range(design.shape[0]):
         predictive, current = _dynamic_update_prepared(
             design[index],
-            relative_noise_std[index],
+            relative_variance[index],
             target[index],
             current,
-            process,
-            jitter,
-            transitions[index],
+            transition_variance[index],
             discount,
             identity,
         )
@@ -894,27 +907,63 @@ def filter_nll(
         covariance_jitter,
         variance_discount,
     )
+    transition_variance = process * transitions + jitter
+    relative_variance = relative_noise_std.square()
+    tiny = torch.finfo(design.dtype).tiny
+    mean = state.mean
+    covariance = state.covariance_scale
+    shape = state.variance_shape
+    scale_parameter = state.variance_scale
     nll = design.new_zeros(())
-    current = state
     for index in range(design.shape[0]):
-        predictive, current = _dynamic_update_prepared(
-            design[index],
-            relative_noise_std[index],
-            target[index],
-            current,
-            process,
-            jitter,
-            transitions[index],
-            discount,
-            identity,
+        design_i = design[index]
+        prior_shape = discount * shape
+        prior_scale = discount * scale_parameter
+        if bool(prior_shape <= 1.0):
+            raise ValueError(
+                "variance discount produced a predictive distribution without "
+                "finite variance"
+            )
+        prior_covariance = covariance.clone()
+        prior_covariance.diagonal().add_(transition_variance[index])
+        prior_covariance = prior_covariance + prior_covariance.T
+        prior_covariance.mul_(0.5)
+        projected = prior_covariance @ design_i
+        quadratic = torch.dot(design_i, projected)
+        leverage = quadratic.clamp_min(0.0)
+        relative_variance_i = relative_variance[index]
+        forecast_factor = (relative_variance_i + leverage).clamp_min(tiny)
+        location = torch.dot(design_i, mean)
+        degrees_of_freedom = 2.0 * prior_shape
+        predictive_scale = torch.sqrt(
+            (prior_scale / prior_shape * forecast_factor).clamp_min(tiny)
         )
-        nll = nll - student_t_log_prob(
-            predictive.location,
-            predictive.scale,
-            predictive.degrees_of_freedom,
-            target[index],
+
+        update_factor = (relative_variance_i + quadratic).clamp_min(tiny)
+        residual = target[index].reshape(()) - location
+        gain = projected / update_factor
+        mean = mean + gain * residual
+        correction = identity - torch.outer(gain, design_i)
+        covariance = correction @ prior_covariance @ correction.T
+        covariance.add_(relative_variance_i * torch.outer(gain, gain))
+        covariance = covariance + covariance.T
+        covariance.mul_(0.5)
+        shape = prior_shape + 0.5
+        scale_parameter = prior_scale + 0.5 * residual.square() / update_factor
+
+        squared = (residual / predictive_scale).square()
+        df_plus_one = degrees_of_freedom + 1.0
+        log_prob = (
+            torch.lgamma(df_plus_one / 2.0)
+            - torch.lgamma(degrees_of_freedom / 2.0)
+            - 0.5 * torch.log(degrees_of_freedom * torch.pi)
+            - torch.log(predictive_scale)
+            - 0.5
+            * df_plus_one
+            * torch.log1p(squared / degrees_of_freedom)
         )
-    return current, nll
+        nll.add_(log_prob, alpha=-1)
+    return DynamicState(mean, covariance, shape, scale_parameter), nll
 
 
 def _log_beta(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
