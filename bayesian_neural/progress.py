@@ -26,6 +26,7 @@ PROGRESS_FORMAT_VERSION = 1
 STATE_FILENAME = "progress_state.pt"
 MANIFEST_FILENAME = "progress.json"
 HISTORY_FILENAME = "history.json"
+_STATE_FILENAMES = (STATE_FILENAME, "progress_state.1.pt")
 
 _STATE_KEYS = {
     "progress_format_version",
@@ -334,10 +335,13 @@ class ProgressStore:
             raise ProgressError("progress manifest is unreadable") from error
         if not isinstance(manifest, dict):
             raise ProgressError("progress manifest must be an object")
+        self._manifest_state_path(manifest)
         return manifest
 
     def initialize_pending(self, identity: Mapping[str, Any]) -> None:
-        if self.manifest_path.exists() or self.state_path.exists():
+        if self.manifest_path.exists() or any(
+            path.exists() or path.is_symlink() for path in self._state_paths()
+        ):
             raise ProgressError(
                 f"output already has progress; use --resume: {self.manifest_path}"
             )
@@ -401,9 +405,7 @@ class ProgressStore:
             raise ProgressError("progress manifest identity is invalid")
         if manifest.get("identity_sha256") != identity_digest(manifest_identity):
             raise ProgressError("progress manifest identity digest is invalid")
-        state_path = self.root / str(manifest.get("state_path", STATE_FILENAME))
-        if state_path.resolve() != self.state_path.resolve():
-            raise ProgressError("progress state path is outside the output directory")
+        state_path = self._manifest_state_path(manifest)
         try:
             payload = torch.load(state_path, map_location="cpu", weights_only=True)
         except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError) as error:
@@ -442,7 +444,8 @@ class ProgressStore:
         if status not in {"pending", "running"}:
             raise ProgressError("state status must be pending or running")
         identity = payload["identity"]
-        _atomic_torch(self.state_path, payload)
+        state_path = self._next_state_path()
+        _atomic_torch(state_path, payload)
         _atomic_json(
             self.history_path,
             payload["history"],
@@ -456,12 +459,13 @@ class ProgressStore:
             "last_step_seconds": float(last_step_seconds),
             "epoch_duration_seconds": float(last_step_seconds),
             "examples_per_second": float(examples_per_second),
-            "state_path": self.state_path.name,
+            "state_path": state_path.name,
             "history_path": self.history_path.name,
             "identity": identity,
             "identity_sha256": identity_digest(identity),
         }
         _atomic_json(self.manifest_path, manifest)
+        self.state_path = state_path
 
     # The shorter name is useful to callers that treat each boundary as a commit.
     commit = save_state
@@ -492,6 +496,37 @@ class ProgressStore:
             _validate_tree(dict(summary), "summary")
             manifest["summary"] = dict(summary)
         _atomic_json(self.manifest_path, manifest)
+
+    def _state_paths(self) -> tuple[Path, ...]:
+        return tuple(self.root / name for name in _STATE_FILENAMES)
+
+    def _manifest_state_path(self, manifest: Mapping[str, Any]) -> Path:
+        state_name = manifest.get("state_path", STATE_FILENAME)
+        if not isinstance(state_name, str) or state_name not in _STATE_FILENAMES:
+            raise ProgressError(
+                "progress state path is not an allowed generation or is outside the output directory"
+            )
+        state_path = self.root / state_name
+        try:
+            resolved_root = self.root.resolve()
+            resolved_state = state_path.resolve()
+        except (OSError, RuntimeError) as error:
+            raise ProgressError("progress state path is invalid") from error
+        if resolved_state.parent != resolved_root or resolved_state.name != state_name:
+            raise ProgressError("progress state path is outside the output directory")
+        self.state_path = state_path
+        return state_path
+
+    def _next_state_path(self) -> Path:
+        if not self.manifest_path.exists():
+            return self.root / _STATE_FILENAMES[0]
+        current = self._manifest_state_path(self.read_manifest())
+        next_name = (
+            _STATE_FILENAMES[1]
+            if current.name == _STATE_FILENAMES[0]
+            else _STATE_FILENAMES[0]
+        )
+        return self.root / next_name
 
     @staticmethod
     def _empty_state(identity: Mapping[str, Any], *, phase: str) -> dict[str, Any]:

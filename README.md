@@ -208,8 +208,9 @@ bayesian-neural train \
   --output results/btc
 ```
 
-Training writes atomic `progress.json`, `progress_state.pt`, and partial
-`history.json` files in the output directory. Resume an interrupted run with
+Training writes atomic `progress.json`, rotating `progress_state.pt` and
+`progress_state.1.pt`, and partial `history.json` files in the output directory.
+Resume an interrupted run with
 the same data and configuration:
 
 ```bash

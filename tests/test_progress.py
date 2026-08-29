@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
+import bayesian_neural.progress as progress_module
 from bayesian_neural.config import RunConfig
 from bayesian_neural.data import MarketSeries, prepare_data
 from bayesian_neural.progress import (
@@ -53,6 +55,7 @@ def test_atomic_progress_roundtrip_and_identity_mismatch(tmp_path: Path):
     identity = build_run_identity(config, data)
     store = ProgressStore(tmp_path)
     store.initialize(identity)
+    pending_manifest = store.read_manifest()
     state = store.load_state()
     state["model_state_dict"] = {"value": torch.tensor([1.0, 2.0])}
     state["phase"] = "initial"
@@ -60,7 +63,10 @@ def test_atomic_progress_roundtrip_and_identity_mismatch(tmp_path: Path):
     store.save_state(state)
 
     manifest = store.read_manifest()
-    assert manifest["state_path"] == "progress_state.pt"
+    assert pending_manifest["state_path"] == "progress_state.pt"
+    assert manifest["state_path"] == "progress_state.1.pt"
+    assert (tmp_path / "progress_state.pt").exists()
+    assert (tmp_path / "progress_state.1.pt").exists()
     assert manifest["phase"] == "initial"
     assert manifest["elapsed_seconds"] >= 0.0
     assert manifest["last_step_seconds"] >= 0.0
@@ -71,6 +77,73 @@ def test_atomic_progress_roundtrip_and_identity_mismatch(tmp_path: Path):
 
     with pytest.raises(ProgressError, match="identity"):
         store.load_state({"different": True})
+
+
+def test_progress_keeps_previous_generation_on_interrupted_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = ProgressStore(tmp_path)
+    store.initialize({"run": "crash-test"})
+
+    first = store.load_state()
+    first["phase"] = "first"
+    first["epoch"] = 1
+    first["last_completed_phase"] = "first"
+    first["last_completed_epoch"] = 1
+    store.save_state(first)
+
+    second = dict(first)
+    second["phase"] = "second"
+    second["epoch"] = 2
+    second["last_completed_phase"] = "second"
+    second["last_completed_epoch"] = 2
+    store.save_state(second)
+    committed_manifest = store.read_manifest()
+    committed_path = tmp_path / committed_manifest["state_path"]
+    previous_path = next(
+        path
+        for path in (
+            tmp_path / "progress_state.pt",
+            tmp_path / "progress_state.1.pt",
+        )
+        if path != committed_path
+    )
+    assert committed_path.exists()
+    assert previous_path.exists()
+
+    previous_path.write_bytes(b"incomplete generation")
+    assert ProgressStore(tmp_path).load_state()["phase"] == "second"
+
+    third = dict(second)
+    third["phase"] = "third"
+    third["epoch"] = 3
+    third["last_completed_phase"] = "third"
+    third["last_completed_epoch"] = 3
+    atomic_json = progress_module._atomic_json
+
+    def interrupt_manifest(path, value):
+        if path == store.manifest_path:
+            raise RuntimeError("manifest update interrupted")
+        atomic_json(path, value)
+
+    monkeypatch.setattr(progress_module, "_atomic_json", interrupt_manifest)
+    with pytest.raises(RuntimeError, match="manifest update interrupted"):
+        store.save_state(third)
+
+    assert store.read_manifest()["state_path"] == committed_manifest["state_path"]
+    store.history_path.write_text("stale history", encoding="utf-8")
+    assert ProgressStore(tmp_path).load_state()["phase"] == "second"
+
+
+def test_progress_rejects_state_path_outside_allowed_generations(tmp_path: Path):
+    store = ProgressStore(tmp_path)
+    store.initialize({"run": "path-test"})
+    manifest = store.read_manifest()
+    manifest["state_path"] = "../progress_state.pt"
+    store.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(ProgressError, match="state path"):
+        store.load_state()
 
 
 def test_interrupted_static_and_dynamic_resume_are_deterministic(tmp_path: Path):
