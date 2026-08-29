@@ -12,7 +12,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.checkpoint import checkpoint
 
 from .baseline import UnconditionalStudentT, fit_unconditional_student_t
 from .config import RunConfig
@@ -583,52 +582,17 @@ def dynamic_objective(
             inputs[start:end]
         )
 
-        def function(
-            mean: torch.Tensor,
-            covariance: torch.Tensor,
-            shape: torch.Tensor,
-            scale: torch.Tensor,
-            local_design: torch.Tensor,
-            local_relative_std: torch.Tensor,
-            local_target: torch.Tensor,
-            local_transition: torch.Tensor,
-            local_process_variance: torch.Tensor,
-            local_variance_discount: torch.Tensor,
-        ) -> tuple[torch.Tensor, ...]:
-            updated, nll = filter_nll(
-                local_design,
-                local_relative_std,
-                local_target,
-                DynamicState(mean, covariance, shape, scale),
-                local_process_variance,
-                config.covariance_jitter,
-                local_transition,
-                local_variance_discount,
-            )
-            return (
-                updated.mean,
-                updated.covariance_scale,
-                updated.variance_shape,
-                updated.variance_scale,
-                nll,
-            )
-
-        outputs = checkpoint(
-            function,
-            state.mean,
-            state.covariance_scale,
-            state.variance_shape,
-            state.variance_scale,
+        state, nll = filter_nll(
             design,
             relative_std,
             target[start:end],
-            transition_steps[start:end],
+            state,
             process_variance,
+            config.covariance_jitter,
+            transition_steps[start:end],
             variance_discount,
-            use_reentrant=False,
         )
-        state = DynamicState(outputs[0], outputs[1], outputs[2], outputs[3])
-        total_nll = total_nll + outputs[4]
+        total_nll = total_nll + nll
         noise_penalty = noise_penalty + log_std.double().square().sum()
         feature_penalty = feature_penalty + features.double().square().sum()
     count = len(target)
