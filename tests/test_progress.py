@@ -185,3 +185,42 @@ def test_interrupted_static_and_dynamic_resume_are_deterministic(tmp_path: Path)
             assert torch.equal(value, resumed.model.state_dict()[name]), name
         assert resumed.validation.metrics == uninterrupted.validation.metrics
         assert resumed.test.metrics == uninterrupted.test.metrics
+
+
+def test_interrupted_rich_resume_preserves_ablation_metrics(tmp_path: Path):
+    config = _config()
+    data = prepare_data(_market(), config)
+    identity = build_run_identity(config, data)
+    uninterrupted = train_model(config, data)
+
+    for stop_phase in ("rich_bll", "final_evaluation"):
+        root = tmp_path / stop_phase
+        store = ProgressStore(root)
+
+        def interrupt(event):
+            if event["phase"] == stop_phase:
+                raise RuntimeError("intentional interruption")
+
+        with pytest.raises(RuntimeError, match="intentional"):
+            train_model(
+                config,
+                data,
+                progress=store,
+                progress_callback=interrupt,
+                run_identity=identity,
+            )
+        assert store.read_manifest()["phase"] == stop_phase
+        resumed = train_model(
+            config,
+            data,
+            progress=ProgressStore(root),
+            resume=True,
+            run_identity=identity,
+        )
+        assert resumed.history == uninterrupted.history
+        assert resumed.best_epoch == uninterrupted.best_epoch
+        assert resumed.rich == uninterrupted.rich
+        for name, value in uninterrupted.model.state_dict().items():
+            assert torch.equal(value, resumed.model.state_dict()[name]), name
+        assert resumed.validation.metrics == uninterrupted.validation.metrics
+        assert resumed.test.metrics == uninterrupted.test.metrics
