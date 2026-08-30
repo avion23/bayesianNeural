@@ -22,7 +22,7 @@
   "kl_warmup_epochs": 10,
   "seed": 0,
   "num_threads": 1,
-  "device": "auto",
+  "device": "cpu",
   "fee_bps": 0.0,
   "trade_threshold": 0.0,
   "threshold_sweep": []

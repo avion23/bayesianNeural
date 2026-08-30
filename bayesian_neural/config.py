@@ -37,7 +37,7 @@ class RunConfig:
     batch_size: int = 256
     epochs: int = 100
     patience: int = 20
-    min_epochs: int = 1
+    min_epochs: int = 5
     learning_rate: float = 3e-3
     weight_decay: float = 0.0
     gradient_clip: float = 1.0
@@ -46,7 +46,7 @@ class RunConfig:
 
     seed: int = 0
     num_threads: int = 1
-    device: str = "auto"
+    device: str = "cpu"
 
     fee_bps: float = 0.0
     trade_threshold: float = 0.0

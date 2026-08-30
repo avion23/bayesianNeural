@@ -375,7 +375,9 @@ def train_model(
             )
 
         baseline = fit_unconditional_gaussian(train_target.numpy())
-        if phase != "final" and stale < config.patience:
+        if phase != "final" and (
+            stale < config.patience or start_epoch - 1 < config.min_epochs
+        ):
             for epoch in range(start_epoch, config.epochs + 1):
                 train_nll, kl_value, objective = train_epoch(
                     model,

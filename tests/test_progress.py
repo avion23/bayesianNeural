@@ -86,12 +86,14 @@ def test_resume_from_prepare_pending_state_restarts_training(tmp_path: Path):
 
 
 def test_resume_honors_restored_patience_before_training(tmp_path: Path, monkeypatch):
-    config = RunConfig(**{**_config().to_dict(), "epochs": 2, "patience": 1})
+    config = RunConfig(
+        **{**_config().to_dict(), "epochs": 5, "patience": 2, "min_epochs": 5}
+    )
     data = prepare_data(_market(), config)
     store = ProgressStore(tmp_path)
 
     def interrupt(event):
-        if event["phase"] == "training" and event["epoch"] == 1:
+        if event["phase"] == "training" and event["epoch"] == 3:
             raise RuntimeError("interrupt after epoch boundary")
 
     with pytest.raises(RuntimeError, match="interrupt"):
@@ -101,13 +103,17 @@ def test_resume_honors_restored_patience_before_training(tmp_path: Path, monkeyp
     state["stale_count"] = config.patience
     store.save_state(state)
 
-    def unexpected_epoch(*args, **kwargs):
-        raise AssertionError("restored patience did not stop training")
+    resumed_epochs = []
 
-    monkeypatch.setattr(training_module, "train_epoch", unexpected_epoch)
+    def resumed_epoch(*args, **kwargs):
+        resumed_epochs.append(args[5])
+        return 1.0, 1.0, 1.0
+
+    monkeypatch.setattr(training_module, "train_epoch", resumed_epoch)
     result = train_model(config, data, progress=store, resume=True)
 
-    assert len(result.history) == 1
+    assert resumed_epochs == [4, 5]
+    assert len(result.history) == 5
 
 
 def test_rejected_resume_leaves_torch_settings_unchanged():
