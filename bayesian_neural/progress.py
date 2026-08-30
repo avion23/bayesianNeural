@@ -222,15 +222,15 @@ def _identity_compatible(actual: Any, expected: Any) -> bool:
 
 
 def capture_rng_state() -> dict[str, Any]:
-    numpy_state = np.random.get_state()
+    bit_generator, state, pos, has_gauss, cached_gaussian = np.random.get_state()
     return {
         "python": random.getstate(),
         "numpy": {
-            "bit_generator": str(numpy_state[0]),
-            "state": [int(value) for value in numpy_state[1]],
-            "pos": int(numpy_state[2]),
-            "has_gauss": int(numpy_state[3]),
-            "cached_gaussian": float(numpy_state[4]),
+            "bit_generator": str(bit_generator),
+            "state": [int(value) for value in state],
+            "pos": int(pos),
+            "has_gauss": int(has_gauss),
+            "cached_gaussian": float(cached_gaussian),
         },
         "torch": torch.get_rng_state().clone(),
         "cuda": [value.clone() for value in torch.cuda.get_rng_state_all()]

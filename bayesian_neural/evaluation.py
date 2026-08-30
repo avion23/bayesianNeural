@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -175,9 +175,8 @@ def evaluate_predictions(
     correlation = 0.0
     if np.std(location) > 1e-12 and np.std(target) > 1e-12:
         correlation = float(np.nan_to_num(np.corrcoef(location, target)[0, 1]))
-    uncertainty_rank = float(
-        np.nan_to_num(spearmanr(total_std, absolute_error).statistic)
-    )
+    spearman_result = spearmanr(total_std, absolute_error)
+    uncertainty_rank = float(np.nan_to_num(cast(float, spearman_result[0])))
     final_nll = predictive_nll(predictions)
     final_crps = predictive_crps(predictions, target_scale)
     metrics: dict[str, Any] = {

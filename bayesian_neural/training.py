@@ -216,10 +216,10 @@ def predict_split(
     finally:
         model.train(was_training)
     return PredictionArrays(
-        *(
-            torch.cat(values[name]).numpy()
-            for name in ("location", "aleatoric", "epistemic", "total")
-        ),
+        torch.cat(values["location"]).numpy(),
+        torch.cat(values["aleatoric"]).numpy(),
+        torch.cat(values["epistemic"]).numpy(),
+        torch.cat(values["total"]).numpy(),
         target.detach().cpu().numpy(),
     )
 

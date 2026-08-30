@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.nn as nn
@@ -13,6 +14,8 @@ from .probability import npn_moments
 
 class BayesianLinear(nn.Module):
     """Factorized Gaussian linear layer with analytical output moments."""
+
+    prior_std: torch.Tensor
 
     def __init__(
         self,
@@ -162,6 +165,8 @@ class BayesianReturnModel(nn.Module):
     """
 
     hidden_sizes = (128, 64)
+    bnn_layers: nn.ModuleList
+    architecture_version: torch.Tensor
 
     def __init__(
         self,
@@ -203,12 +208,14 @@ class BayesianReturnModel(nn.Module):
                 f"expected [batch, {self.window_size}, {self.num_features}], "
                 f"got {tuple(inputs.shape)}"
             )
+        first_layer = cast(BayesianLinear, self.bnn_layers[0])
         value = inputs.to(
-            device=self.bnn_layers[0].weight_mu.device,
-            dtype=self.bnn_layers[0].weight_mu.dtype,
+            device=first_layer.weight_mu.device,
+            dtype=first_layer.weight_mu.dtype,
         ).flatten(1)
         variance = torch.zeros_like(value)
-        for index, layer in enumerate(self.bnn_layers):
+        for index, module in enumerate(self.bnn_layers):
+            layer = cast(BayesianLinear, module)
             value, variance = layer.forward_moments(value, variance)
             if index < len(self.bnn_layers) - 1:
                 value, variance = self.activation.forward_moments(value, variance)
@@ -237,7 +244,9 @@ class BayesianReturnModel(nn.Module):
             self.train(was_training)
 
     def kl_divergence(self) -> torch.Tensor:
-        return torch.stack([layer.kl_divergence() for layer in self.bnn_layers]).sum()
+        return torch.stack(
+            [cast(BayesianLinear, layer).kl_divergence() for layer in self.bnn_layers]
+        ).sum()
 
     def count_parameters(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())
@@ -245,8 +254,14 @@ class BayesianReturnModel(nn.Module):
     def diagnostics(self) -> dict[str, float | int | str]:
         with torch.no_grad():
             posterior_scales = torch.cat(
-                [layer.posterior_std()[0].reshape(-1) for layer in self.bnn_layers]
-                + [layer.posterior_std()[1].reshape(-1) for layer in self.bnn_layers]
+                [
+                    cast(BayesianLinear, layer).posterior_std()[0].reshape(-1)
+                    for layer in self.bnn_layers
+                ]
+                + [
+                    cast(BayesianLinear, layer).posterior_std()[1].reshape(-1)
+                    for layer in self.bnn_layers
+                ]
             )
             return {
                 "architecture": "diagonal_pfp_gaussian",
@@ -266,13 +281,13 @@ class BayesianReturnModel(nn.Module):
             raise ValueError("model must contain exactly three Bayesian linear layers")
         expected = (self.window_size * self.num_features, 128, 64, 2)
         actual = tuple(
-            [self.bnn_layers[0].in_features]
-            + [layer.out_features for layer in self.bnn_layers]
+            [cast(BayesianLinear, self.bnn_layers[0]).in_features]
+            + [cast(BayesianLinear, layer).out_features for layer in self.bnn_layers]
         )
         if actual != expected:
             raise ValueError(f"model architecture is {actual}, expected {expected}")
-        for layer in self.bnn_layers:
-            layer.validate()
+        for module in self.bnn_layers:
+            cast(BayesianLinear, module).validate()
 
 
 __all__ = [
