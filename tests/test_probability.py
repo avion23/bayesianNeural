@@ -46,7 +46,13 @@ def test_npn_moments_and_model_uncertainty_decomposition():
     assert expected.shape == actual[0].shape
 
     model = BayesianReturnModel(window_size=3, num_features=6)
-    output = model(torch.randn(4, 3, 6))
+    inputs = torch.randn(4, 3, 6)
+    output = model(inputs)
+    output_mean, output_variance = model._moments(inputs)
+    expected_aleatoric = model.variance_floor + torch.exp(
+        (output_mean[:, 1] + 0.5 * output_variance[:, 1]).clamp(max=30.0)
+    )
+    torch.testing.assert_close(output.aleatoric_variance, expected_aleatoric)
     torch.testing.assert_close(
         output.total_variance,
         output.aleatoric_variance + output.epistemic_variance,
@@ -71,6 +77,17 @@ def test_analytical_nll_crps_and_kl_reach_all_posterior_scales():
         torch.isfinite(value).all() and value.abs().sum() > 0 for value in rho_gradients
     )
     assert torch.isfinite(gaussian_crps(output.mean, output.total_std, target)).all()
+
+
+def test_likelihood_reaches_log_variance_head_scales():
+    torch.manual_seed(13)
+    model = BayesianReturnModel(window_size=3, num_features=6)
+    inputs = torch.randn(8, 3, 6)
+    output = model(inputs)
+    gaussian_nll(output.mean, output.total_variance, torch.full((8,), 2.0)).backward()
+    variance_head = model.bnn_layers[-1]
+    assert variance_head.weight_rho.grad[1].abs().sum() > 0.0
+    assert variance_head.bias_rho.grad[1].abs() > 0.0
 
 
 def test_gaussian_nll_matches_scalar_formula():

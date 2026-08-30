@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .probability import npn_moments, positive_variance
+from .probability import npn_moments
 
 
 class BayesianLinear(nn.Module):
@@ -216,8 +216,13 @@ class BayesianReturnModel(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> ModelOutput:
         output_mean, output_variance = self._moments(inputs)
-        mean, raw_variance = output_mean.unbind(dim=-1)
-        aleatoric = positive_variance(raw_variance, self.variance_floor)
+        mean, log_variance_mean = output_mean.unbind(dim=-1)
+        log_variance_variance = output_variance[:, 1].clamp_min(0.0)
+        # E[exp(A)] for the Gaussian log-variance latent A.
+        expected_log_variance = log_variance_mean + 0.5 * log_variance_variance
+        aleatoric = self.variance_floor + torch.exp(
+            expected_log_variance.clamp(max=30.0)
+        )
         epistemic = output_variance[:, 0].clamp_min(0.0)
         total = (aleatoric + epistemic).clamp_min(self.variance_floor)
         return ModelOutput(mean, aleatoric, epistemic, total)

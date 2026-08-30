@@ -46,16 +46,25 @@ between coordinates are discarded.
 
 ## 3. Predictive Gaussian
 
-The final layer emits two moment means.  For input `x`, let `m_mu` be the first
-output mean, `v_mu` its propagated weight uncertainty, and `a_raw` the second
-output mean:
+The final layer emits two diagonal Gaussian latent moments.  For input `x`,
+let `m_mu` be the first output mean, `v_mu` its propagated uncertainty, and let
+`m_a` and `v_a` be the mean and variance of the second output, which is a
+latent log conditional variance:
 
 ```text
-mean                 = m_mu
-epistemic_variance    = max(v_mu, 0)
-aleatoric_variance   = variance_floor + softplus(a_raw)
-total_variance       = aleatoric_variance + epistemic_variance.
+mean                  = m_mu
+epistemic_variance     = max(v_mu, 0)
+aleatoric_variance     = variance_floor + exp(m_a + v_a / 2)
+total_variance         = aleatoric_variance + epistemic_variance.
 ```
+
+The exponential parameterizes conditional noise as `exp(a)`.  Since `a` is
+Gaussian under the propagated moments, `exp(m_a + v_a / 2)` is its exact
+expected conditional variance; the implementation upper-clamps this log
+moment before exponentiation to avoid floating-point overflow.  The
+uncertainty of the mean remains the epistemic component, while expected
+conditional noise (including uncertainty in its log-variance head) remains
+aleatoric.
 
 The predictive density used for training is
 

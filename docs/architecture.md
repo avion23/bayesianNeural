@@ -67,15 +67,19 @@ approximation and is the only nonlinear uncertainty approximation in the
 canonical path.
 
 The first final-layer moment variance is epistemic uncertainty for the mean.
-The positive second output is aleatoric variance.  Their sum is the Gaussian
-predictive variance used by both training and reporting.
+The second final-layer output is a Gaussian latent log variance.  Its moments
+are converted to expected conditional noise variance with
+`variance_floor + exp(log_variance_mean + log_variance_variance / 2)` (with a
+finite upper clamp for numerical stability).  Both final rows therefore
+participate in the likelihood, and their aleatoric/epistemic sum is the
+Gaussian predictive variance used by training and reporting.
 
 ## Training and evaluation
 
-Each epoch processes examples in chronological order with AdamW.  Its loss is
-Gaussian NLL plus a linearly warmed analytical KL divided by the training
-example count.  Validation Gaussian predictive NLL alone selects the best
-state; patience is an optional stopping rule based on that same metric.  After
+Each chronological mini-batch step uses mean Gaussian NLL plus a linearly
+warmed analytical KL divided by the training example count.  AdamW performs
+the updates.  Validation Gaussian predictive NLL alone selects the best state;
+patience is an optional stopping rule based on that same metric.  After
 restoring the best state, validation is reported and the test split is run once.
 
 `progress.py` stores only tensor/primitive state with rotating atomic files.

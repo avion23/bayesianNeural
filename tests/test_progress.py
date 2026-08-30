@@ -1,10 +1,18 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
+import torch
 
+import bayesian_neural.training as training_module
 from bayesian_neural.config import RunConfig
 from bayesian_neural.data import MarketSeries, prepare_data
-from bayesian_neural.progress import ProgressStore
+from bayesian_neural.progress import (
+    ProgressStore,
+    build_run_identity,
+    canonical_config_identity,
+    identity_digest,
+)
 from bayesian_neural.training import train_model
 
 
@@ -47,3 +55,69 @@ def test_progress_reports_normal_epoch_boundaries(tmp_path: Path):
     assert manifest["phase"] == "final"
     assert manifest["status"] == "running"
     assert store.history_path.exists()
+
+
+def test_resume_from_prepare_pending_state_restarts_training(tmp_path: Path):
+    config = _config()
+    data = prepare_data(_market(), config)
+    identity = build_run_identity(config, data, raw_data_sha256="raw")
+    partial_identity = {
+        "config_identity": canonical_config_identity(config),
+        "config_sha256": identity_digest(canonical_config_identity(config)),
+        "data_identity": {
+            "raw_data_sha256": "raw",
+            "exchange": None,
+            "symbol": None,
+        },
+    }
+    store = ProgressStore(tmp_path)
+    store.initialize_pending(partial_identity)
+
+    result = train_model(
+        config,
+        data,
+        progress=store,
+        resume=True,
+        run_identity=identity,
+    )
+
+    assert result.history
+    assert store.read_manifest()["phase"] == "final"
+
+
+def test_resume_honors_restored_patience_before_training(tmp_path: Path, monkeypatch):
+    config = RunConfig(**{**_config().to_dict(), "epochs": 2, "patience": 1})
+    data = prepare_data(_market(), config)
+    store = ProgressStore(tmp_path)
+
+    def interrupt(event):
+        if event["phase"] == "training" and event["epoch"] == 1:
+            raise RuntimeError("interrupt after epoch boundary")
+
+    with pytest.raises(RuntimeError, match="interrupt"):
+        train_model(config, data, progress=store, progress_callback=interrupt)
+
+    state = store.load_state()
+    state["stale_count"] = config.patience
+    store.save_state(state)
+
+    def unexpected_epoch(*args, **kwargs):
+        raise AssertionError("restored patience did not stop training")
+
+    monkeypatch.setattr(training_module, "train_epoch", unexpected_epoch)
+    result = train_model(config, data, progress=store, resume=True)
+
+    assert len(result.history) == 1
+
+
+def test_rejected_resume_leaves_torch_settings_unchanged():
+    config = _config()
+    data = prepare_data(_market(), config)
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    threads = torch.get_num_threads()
+
+    with pytest.raises(ValueError, match="progress store"):
+        train_model(config, data, resume=True)
+
+    assert torch.are_deterministic_algorithms_enabled() == deterministic
+    assert torch.get_num_threads() == threads

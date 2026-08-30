@@ -63,11 +63,15 @@ epistemic_variance >= 0
 total_variance = aleatoric_variance + epistemic_variance
 ```
 
-Aleatoric variance is the positive second output of the final Bayesian layer.
-Epistemic variance is the analytically propagated variance of the first output
-from uncertain weights.  Training minimizes Gaussian NLL on total variance
-plus a scheduled, dataset-scaled analytical diagonal-Gaussian KL.  AdamW is
-the numerical optimizer; there is no separate filter or hyperparameter search.
+The second final-layer output is a Gaussian latent log variance.  Its
+analytically propagated mean and variance give the expected conditional noise
+variance as `variance_floor + exp(log_variance_mean + log_variance_variance / 2)`
+(with a finite upper clamp for numerical stability).  Epistemic variance is
+the propagated variance of the first output, the predictive mean.  Thus both
+final rows are used by the likelihood without posterior samples.  Training
+minimizes Gaussian NLL on total variance plus a scheduled, dataset-scaled
+analytical diagonal-Gaussian KL.  AdamW is the numerical optimizer; there is
+no separate filter or hyperparameter search.
 
 The best epoch is selected only by validation Gaussian predictive NLL.  The
 frozen best model is evaluated on the test split once.  Reports include
@@ -94,8 +98,8 @@ bayesian-neural train \
 ```
 
 Training writes an atomic progress manifest, rotating tensor state, and
-history.  Resume an interrupted epoch-based run with the same input and
-configuration:
+history.  Resume an interrupted preparation or epoch-based run with the same
+input and configuration:
 
 ```bash
 bayesian-neural train --resume \

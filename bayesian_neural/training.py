@@ -261,28 +261,26 @@ def train_epoch(
     total_examples = len(target)
     beta = kl_weight_for_epoch(config, epoch)
     total_nll = 0.0
+    total_kl = 0.0
     total_objective = 0.0
-    kl_value = 0.0
     ranges = tuple(_ranges(total_examples, config.batch_size))
-    for batch_index, (start, end) in enumerate(ranges):
+    for start, end in ranges:
         optimizer.zero_grad(set_to_none=True)
         output = model(inputs[start:end].to(device))
         batch_target = target[start:end].to(device)
         batch_nll = gaussian_nll(output.mean, output.total_variance, batch_target)
         likelihood_weight = (end - start) / total_examples
-        loss = likelihood_weight * batch_nll
-        if batch_index == 0:
-            kl = model.kl_divergence()
-            kl_value = float(kl.detach())
-            loss = loss + beta * kl / total_examples
+        kl = model.kl_divergence()
+        loss = batch_nll + beta * kl / total_examples
         if not torch.isfinite(loss):
             raise FloatingPointError(f"non-finite objective at epoch {epoch}")
         loss.backward()
         _clip_gradients(model, config.gradient_clip)
         optimizer.step()
         total_nll += likelihood_weight * float(batch_nll.detach())
-        total_objective += float(loss.detach())
-    return total_nll, kl_value, total_objective
+        total_kl += likelihood_weight * float(kl.detach())
+        total_objective += likelihood_weight * float(loss.detach())
+    return total_nll, total_kl, total_objective
 
 
 def _progress_store(value: ProgressStore | str | Path | None) -> ProgressStore | None:
@@ -301,6 +299,9 @@ def train_model(
     run_identity: Mapping[str, Any] | None = None,
 ) -> TrainingResult:
     """Train one model, select by validation Gaussian NLL, then test once."""
+    store = _progress_store(progress)
+    if resume and store is None:
+        raise ValueError("resume requires a progress store")
     device = resolve_device(config.device)
     random.seed(config.seed)
     np.random.seed(config.seed)
@@ -314,9 +315,6 @@ def train_model(
         torch.set_num_threads(config.num_threads)
 
     started = time.perf_counter()
-    store = _progress_store(progress)
-    if resume and store is None:
-        raise ValueError("resume requires a progress store")
     try:
         train_inputs, train_target = _normalized_tensors(data.train, data)
         validation_inputs, validation_target = _normalized_tensors(
@@ -342,6 +340,8 @@ def train_model(
         stale = 0
         phase = "training"
         start_epoch = 1
+        if resume_state is not None and resume_state["phase"] == "prepare":
+            resume_state = None
         if resume_state is not None:
             phase = str(resume_state["phase"])
             if phase not in {"training", "final"}:
@@ -375,7 +375,7 @@ def train_model(
             )
 
         baseline = fit_unconditional_gaussian(train_target.numpy())
-        if phase != "final":
+        if phase != "final" and stale < config.patience:
             for epoch in range(start_epoch, config.epochs + 1):
                 train_nll, kl_value, objective = train_epoch(
                     model,
