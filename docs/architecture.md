@@ -1,178 +1,90 @@
 # Architecture
 
-## Data flow
+## One supported path
 
 ```text
-Parquet OHLCV stream
-        |
-        v
-strict ordering / identity / OHLCV validation
-        |
-        v
-five causal bar features
-        |
-        v
-forward-return examples; remove every gap-crossing interval
-        |
-        v
-purged chronological train / validation / test
-        |
-        v
-non-overlapping targets + train-only robust scaling
-        |
-        v
-causal depthwise-dilated TCN
-        |
-        +-----------------------------+
-        |                             |
-        v                             v
-last/mean/slope representation     bounded relative-noise ratios
-+ extrapolation coordinates
-        |
-        v
-exact static NIG evidence warm start
-        |
-        v
-exact dynamic beta-gamma prequential training
-        |
-        v
-freeze final encoder
-        |
-        v
-deterministic chronological + k-center Rich-BLL eNTK projection
-        |
-        v
-exact posterior reconditioning
-        |
-        v
-training-only process/discount evidence optimization
-        |
-        v
-chronological baselines, ablations, validation, one test report
+Parquet OHLCV
+    -> MarketSeries validation and gap mask
+    -> raw causal OHLCV returns + lag-1 close return
+    -> discounted close-return target
+    -> purged chronological train/validation/test
+    -> train-only robust scaling
+    -> flatten(window, 6)
+    -> BayesianLinear(128) -> NPN
+    -> BayesianLinear(64) -> NPN
+    -> BayesianLinear(2)
+    -> Gaussian predictive moments
 ```
 
-## Modules
+There is no alternate model mode.  The default shape is `61 x 6 -> 128 -> 64
+-> 2`; the two hidden widths are constants in `model.py`.
 
-### `data.py`
+## Data contract
 
-Owns one market-stream contract, causal features, forward targets, gap removal,
-purged splits, scale-only target normalization, and timestamp-derived state
-transitions. It has no model, optimizer, checkpoint, or filesystem cache.
+`MarketSeries` requires strictly increasing unique timestamps, finite values,
+positive OHLC prices, non-negative volume, and valid high/low relationships.
+Parquet input is filtered to one exchange/symbol/timeframe stream and is sorted
+chronologically.  Rows whose complete input and future target interval crosses
+a timestamp gap are removed.
 
-### `model.py`
-
-Owns the causal TCN, extrapolation coordinates, bounded relative-noise map,
-Rich feature transform, two bounded dynamic hyperparameters, and explicit
-static/dynamic posterior buffers. It does not load data or persist artifacts.
-
-### `probability.py`
-
-The trusted mathematical core:
-
-- exact static Normal–Inverse-Gamma evidence and posterior;
-- exact static Student-t prediction;
-- exact dynamic state prediction and Joseph update;
-- exact beta–gamma variance discount;
-- Student-t density, CDF, quantile, and CRPS;
-- bounded scalar transforms;
-- structural and positive-semidefinite state validation.
-
-### `rich.py`
-
-Fits the deterministic projected empirical-NTK correction. It selects a
-chronological backbone and fills the remaining bounded anchor budget by
-farthest-point coverage in ordinary BLL feature space. The correction is
-symmetrized, projected onto the PSD cone, condition-capped, and Cholesky
-factorized.
-
-### `training.py`
-
-Imperative shell:
-
-1. streamed exact static evidence and replayed VJP;
-2. checkpointed exact chronological filter training;
-3. training-only coordinate optimization of process scale and variance
-   discount;
-4. final Rich projection after encoder freeze;
-5. exact posterior reconditioning and ablation collection.
-
-Validation selects neural parameters by predictive NLL. Test data is never used
-for optimization, Rich anchors, calibration, or threshold selection.
-
-### `evaluation.py`
-
-Reports proper scores, PIT and interval calibration, event probabilities,
-uncertainty diagnostics, fixed-policy metrics, and deltas against:
-
-- static unconditional Student-t;
-- exact dynamic beta-gamma intercept-only model;
-- ordinary static BLL;
-- ordinary dynamic BLL;
-- Rich static BLL;
-- final Rich dynamic model.
-
-### `checkpoint.py`
-
-Strict tensor-only schema, safe `weights_only` loading, posterior validation,
-elapsed-time transition calculation, deterministic prediction, and exact online
-updates. Incompatible schemas fail rather than receiving wrappers.
-
-### `progress.py` and `tuning.py`
-
-`progress.py` owns the separate tensor-only atomic resume state and identity
-manifest; it never changes the public schema-6 checkpoint. `tuning.py` runs a
-deterministic process-scale/variance-discount grid on calibration followed by
-validation, using the existing exact Bayesian/Rich state and reporting a
-diagnostic rather than a final test claim.
-
-## State ownership
-
-Neural and dynamic hyperparameters are ordinary `nn.Parameter` objects. The
-conditioned Bayesian state is explicit buffer data:
+The six feature names are:
 
 ```text
-static_mean
-static_precision_cholesky
-static_variance_shape
-static_variance_scale
-
-dynamic_mean
-dynamic_covariance_scale
-dynamic_variance_shape
-dynamic_variance_scale
-
-rich_transform
+open_log_return
+high_log_return
+low_log_return
+close_log_return
+volume_log_return
+lag1_close_log_return
 ```
 
-There are no globals, service locators, hidden inference modes, or model-owned
-filesystem side effects.
+Volume is floored before taking its logarithm.  Targets use raw, unclipped
+close prices and never inspect a reward column:
 
-## Numerical policy
+```text
+sum(gamma**i * log(close[t+i+1] / close[t+i]) for i in range(horizon))
+```
 
-- Bayesian matrices and sufficient statistics use float64.
-- Cholesky solves replace explicit inversion.
-- Static Schur complements fail closed when materially negative.
-- Dynamic covariance uses Joseph form and boundary PSD checks.
-- Rich metrics have an explicit maximum condition number.
-- Process standard deviation and variance discount live in open bounded
-  intervals.
-- Student-t CDF tests cover heavy-tail and Gaussian-limit regimes against
-  SciPy.
+Split boundaries purge complete windows and horizons.  Target intervals are
+strided by at least the horizon.  Feature centers/scales and target scale are
+fit from training examples and reused unchanged for validation, test, and
+inference.
+
+## Model and state
+
+`BayesianLinear` stores independent Gaussian means and unconstrained scale
+parameters for every weight and bias.  For diagonal Gaussian input moments
+`(m, v)`, output moments are:
+
+```text
+E[z]       = W_mu m + b_mu
+Var[z]_j   = sum_k (m_k^2 Var[W_jk] + v_k E[W_jk^2]) + Var[b_j]
+```
+
+The NPN activation has analytical scalar Gaussian moments.  Replacing the
+hidden joint distribution by diagonal moments after each layer is the ADF
+approximation and is the only nonlinear uncertainty approximation in the
+canonical path.
+
+The first final-layer moment variance is epistemic uncertainty for the mean.
+The positive second output is aleatoric variance.  Their sum is the Gaussian
+predictive variance used by both training and reporting.
+
+## Training and evaluation
+
+Each epoch processes examples in chronological order with AdamW.  Its loss is
+Gaussian NLL plus a linearly warmed analytical KL divided by the training
+example count.  Validation Gaussian predictive NLL alone selects the best
+state; patience is an optional stopping rule based on that same metric.  After
+restoring the best state, validation is reported and the test split is run once.
+
+`progress.py` stores only tensor/primitive state with rotating atomic files.
+It preserves optimizer, best-state, history, and RNG state at completed epoch
+boundaries.  The public checkpoint is separate and uses strict schema 7.
 
 ## Complexity
 
-Let `N` be examples, `d` Bayesian-head dimension, `P` encoder parameters, and
-`K` Rich anchors.
-
-```text
-static sufficient statistics:  O(N d^2), memory O(d^2)
-dynamic filtering:             O(N d^2), memory O(d^2)
-Rich Jacobian work:             O(K P), streamed memory O(d P + K d)
-Rich projection:                O(K d P + K d^2 + d^3)
-one prediction:                 O(d^2)
-one online update:              O(d^2)
-```
-
-`K` is explicit and bounded. Production inference never computes Jacobians.
-
-- Explicit CPU thread pinning during training; caller state is restored.
+For batch size `B`, input width `D`, and hidden widths 128 and 64, moment
+propagation is the cost of three dense linear layers and stores one mean and
+one diagonal variance per hidden coordinate.  Inference is a single forward
+pass with no sampling loop, Jacobian construction, or data-dependent state.

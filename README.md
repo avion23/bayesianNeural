@@ -1,200 +1,85 @@
 # bayesianNeural
 
-A causal, sampling-free Bayesian neural return model with:
-
-- a deterministic causal temporal convolutional encoder;
-- exact static and dynamic Normal–Inverse-Gamma Bayesian linear inference;
-- exact beta–gamma stochastic-volatility evolution;
-- exact Student-t posterior predictive distributions;
-- direct differentiable collapsed-evidence and prequential training;
-- a deterministic Rich-BLL projected empirical-NTK correction;
-- closed-form online coefficient and volatility updates;
-- no Monte Carlo, dropout sampling, ensembles, particles, or posterior draws.
-
-The code follows an explicit functional-core/imperative-shell split. The
-probabilistic core is linear algebra and deterministic special functions; the
-shell owns data loading, optimization, checkpoints, and reporting.
-
-## Exactness boundary
-
-Conditional on the learned deterministic feature map, these operations are
-analytical:
-
-- integration of every final-layer coefficient, including the bias;
-- integration of the global observation variance;
-- static marginal likelihood and posterior conditioning;
-- dynamic random-walk coefficient filtering;
-- beta–gamma precision/volatility evolution;
-- one-step Student-t predictive density;
-- epistemic/aleatoric variance decomposition;
-- deterministic online posterior updates.
-
-The neural encoder is a point estimate. Rich-BLL projects empirical Neural
-Tangent Kernel features into the Bayesian-head space to recover part of the
-uncertainty omitted by an ordinary last-layer model. That projection is a
-controlled deterministic approximation, not exact integration over every
-nonlinear network weight.
-
-## Architecture
+A causal, sampling-free analytical Bayesian neural network for the historical
+delayed-reward objective.  The supported model has one path:
 
 ```text
-one validated Parquet OHLCV stream
-                |
-                v
-causal features + gap rejection
-                |
-                v
-purged chronological train / validation / test
-                |
-                v
-non-overlapping targets + train-only normalization
-                |
-                v
-causal depthwise-dilated TCN
-                |
-       +--------+------------------+
-       |                           |
-       v                           v
-learned last/mean/slope       relative-noise ratios
-+ extrapolation coordinates
-       |
-       v
-exact static NIG evidence warm start
-       |
-       v
-exact dynamic beta-gamma prequential training
-       |
-       v
-freeze encoder -> deterministic Rich-BLL eNTK projection
-       |
-       v
-exact posterior reconditioning and online filtering
-       |
-       v
-Student-t location, scale, probability, intervals,
-epistemic variance, aleatoric variance, leverage
+validated OHLCV Parquet
+        -> six causal log-return features
+        -> purged chronological windows and delayed targets
+        -> train-only normalization
+        -> flattened 61 x 6
+        -> Bayesian linear 128 -> NPN -> Bayesian linear 64 -> NPN
+        -> Bayesian linear 2
+        -> Gaussian mean and variance
 ```
 
-The TCN receptive field must cover the complete input window. Learned summaries
-are bounded for numerical control, while `log(1+RMS(input))` and
-`log(1+max(abs(input)))` remain slowly unbounded so Bayesian leverage can grow
-under gross extrapolation.
+The three linear layers use factorized Gaussian weight and bias posteriors.
+Means and diagonal variances are propagated analytically through the network
+using assumed-density filtering (ADF).  ADF treats hidden coordinates as
+independent after each layer, so it is an approximation rather than an exact
+joint posterior calculation.  Prediction uses moments only: there are no
+posterior samples, dropout passes, ensembles, or Student-t wrappers.
 
-## Model
+## Target and features
 
-The static Bayesian head is:
+For an input window ending at bar `t`, the target is derived only from raw
+close prices:
 
 ```text
-sigma^2 ~ InverseGamma(a0, b0)
-w | sigma^2 ~ Normal(0, sigma^2 Lambda0^-1)
-y_i | w, sigma^2 ~ Normal(h_i^T w, sigma^2 r_i^2)
+r_future[i] = log(close[t + i + 1] / close[t + i])
+y_t = sum(gamma**i * r_future[i] for i in range(horizon))
 ```
 
-Both `w` and `sigma^2` are integrated exactly. The result is an exact Student-t
-predictive law, not a Student-t likelihood approximation or moment match.
+The defaults are `gamma=0.9998`, `horizon=549`, and `window_size=61`.  No
+reward column is read.  The six feature columns, in model order, are:
 
-The dynamic coefficient state is:
+1. `open_log_return`
+2. `high_log_return`
+3. `low_log_return`
+4. `close_log_return`
+5. `volume_log_return`
+6. `lag1_close_log_return`
+
+Feature rows are raw consecutive log returns.  Zero volume is floored at
+`1e-12` before its logarithm so volume features remain finite; OHLC prices must
+be strictly positive.  The lag column at return row `t` is the close return at
+row `t-1`, with a zero first value.
+
+The data layer validates finite OHLCV values, OHLC relationships, timestamp
+ordering, identity filters, and timestamp gaps.  Complete feature-to-target
+spans crossing a gap are rejected.  Train, validation, and test are
+chronological; complete target intervals do not overlap, and all normalization
+statistics are fitted on training examples only.
+
+## Analytical predictive contract
+
+The final output is:
 
 ```text
-w_t | w_(t-1), sigma_t^2
-    ~ Normal(w_(t-1), sigma_t^2 q Delta_t I)
+mean = E[y | x]
+aleatoric_variance > 0
+epistemic_variance >= 0
+total_variance = aleatoric_variance + epistemic_variance
 ```
 
-`Delta_t` is measured from timestamps in target-horizon units. Missing elapsed
-time increases process uncertainty instead of being treated as one ordinary
-step.
+Aleatoric variance is the positive second output of the final Bayesian layer.
+Epistemic variance is the analytically propagated variance of the first output
+from uncertain weights.  Training minimizes Gaussian NLL on total variance
+plus a scheduled, dataset-scaled analytical diagonal-Gaussian KL.  AdamW is
+the numerical optimizer; there is no separate filter or hyperparameter search.
 
-Global precision follows a conjugate beta–gamma discount evolution. With
-`0 < delta < 1`, the forecast parameters are:
+The best epoch is selected only by validation Gaussian predictive NLL.  The
+frozen best model is evaluated on the test split once.  Reports include
+Gaussian NLL and CRPS, PIT and interval calibration, correlation and direction
+metrics, plus fee/turnover diagnostics.  Trading diagnostics never select
+weights.
 
-```text
-a_t^- = delta a_(t-1)
-b_t^- = delta b_(t-1)
-```
-
-This preserves exact Student-t forecasting while preventing degrees of freedom
-from growing without bound and allowing volatility shocks to affect subsequent
-predictive scales.
-
-## Training objective
-
-Static warm start minimizes exact collapsed negative log marginal likelihood.
-Dynamic training minimizes exact chronological predictive density:
-
-```text
-loss(theta) = -sum_t log p(y_t | y_<t, phi_theta(x_t))
-```
-
-The dynamic filter is differentiable and checkpointed in chronological chunks.
-Training pins PyTorch CPU algebra to the configured thread count (one by default)
-to avoid oversubscription on the small trusted matrices and restores the caller
-setting afterward.
-Tests verify that changing chunk size does not change the objective or final
-Bayesian state beyond floating-point summation tolerance. Process scale and
-variance discount are subsequently coordinate-optimized on training data only
-using the same exact prequential likelihood.
-
-“Closed form” refers to the Bayesian integrals and posterior updates. The
-nonlinear encoder parameters are still optimized numerically; there is no
-closed-form global optimizer for a finite nonlinear neural network.
-
-## Rich-BLL correction
-
-Ordinary BLLs omit uncertainty induced by the encoder. The final trained mean
-map is differentiated at deterministic chronological and k-center anchors. Its
-empirical NTK features are ridge-projected into the last-layer space:
-
-```text
-J ~= H A
-M  = I + gamma A A^T
-M  = L L^T
-h_rich = h L
-```
-
-`M-I` is positive semidefinite, so the corrected feature kernel is no smaller
-than the ordinary BLL kernel. The metric condition number is capped explicitly.
-The transform is fitted only after encoder training ends, so it cannot become
-stale.
-
-## Data contract
-
-Input is one Parquet OHLCV stream with strictly increasing unique timestamps,
-finite values, valid OHLC relationships, and one market identity after optional
-filters.
-
-The sole target is:
-
-```text
-y_t = log(close[t + horizon] / close[t])
-```
-
-Feature/target intervals crossing gaps are removed. Training, validation, and
-test targets may not overlap. Split boundaries purge complete windows and
-horizons. All scales are fitted on training data only. Target normalization is
-scale-only, preserving the economic zero-return event exactly.
-
-## Evaluation
-
-Checkpoint selection uses validation predictive NLL. The chronological test
-period is evaluated once. Threshold sweeps are diagnostic only and cannot
-select neural parameters, a checkpoint, or the configured trading policy.
-
-Every report includes:
-
-- NLL, CRPS, PIT, quantile calibration, and interval coverage;
-- positive-return log loss, Brier score, and calibration error;
-- epistemic, aleatoric, total uncertainty, and leverage;
-- fixed-threshold fee-aware policy diagnostics;
-- static unconditional Student-t baseline;
-- exact dynamic beta–gamma intercept-only baseline;
-- ordinary static BLL, ordinary dynamic BLL, and Rich static BLL ablations;
-- final Rich dynamic beta–gamma BLL result.
-
-## Installation and test
+## Installation and tests
 
 ```bash
 python -m pip install -e '.[test]'
-pytest
+python3 -m pytest -q
 ```
 
 ## Training
@@ -208,26 +93,20 @@ bayesian-neural train \
   --output results/btc
 ```
 
-Training writes atomic `progress.json`, rotating `progress_state.pt` and
-`progress_state.1.pt`, and partial `history.json` files in the output directory.
-Resume an interrupted run with
-the same data and configuration:
+Training writes an atomic progress manifest, rotating tensor state, and
+history.  Resume an interrupted epoch-based run with the same input and
+configuration:
 
 ```bash
 bayesian-neural train --resume \
-  --data data/BTC_USDT_1m.parquet --config config.example.json \
-  --exchange binance --symbol BTC_USDT --output results/btc
+  --data data/BTC_USDT_1m.parquet \
+  --config config.example.json \
+  --exchange binance \
+  --symbol BTC_USDT \
+  --output results/btc
 ```
 
-Exact process/variance tuning is a validation-only diagnostic and leaves the
-public checkpoint untouched:
-
-```bash
-bayesian-neural tune-dynamic results/btc/checkpoint.pt \
-  --data data/BTC_USDT_1m.parquet --output results/btc/dynamic_tuning.json
-```
-
-## Prediction
+## Prediction and checkpoints
 
 ```bash
 bayesian-neural predict results/btc/checkpoint.pt \
@@ -236,27 +115,23 @@ bayesian-neural predict results/btc/checkpoint.pt \
   --symbol BTC_USDT
 ```
 
-The checkpoint stores the timestamp of the conditioned dynamic state. Online
-prediction scales coefficient-process uncertainty by elapsed time; observation
-updates modify only explicit Bayesian state.
+Public checkpoints use strict schema 7 and model type
+`diagonal_pfp_gaussian_bnn`.  Schema-6 artifacts and any other incompatible
+artifact fail closed; there is no compatibility fallback.
 
-## Documentation
+## Modules
 
-- [`docs/criteria.md`](docs/criteria.md): criteria, candidate matrix, decision,
-  and acceptance gates.
-- [`docs/architecture.md`](docs/architecture.md): module boundaries, state, and
-  complexity.
-- [`docs/mathematics.md`](docs/mathematics.md): exact evidence, filter, and
-  beta–gamma equations.
-- [`docs/research.md`](docs/research.md): relation to current sampling-free
-  Bayesian research.
+- `data.py` — OHLCV validation, causal features, target formula, splits, and
+  normalization.
+- `model.py` — the fixed factorized-Gaussian Bayesian linear/NPN network and
+  analytical moment/uncertainty decomposition.
+- `probability.py` — Gaussian NLL/CRPS, positive variance, and NPN moment
+  formulas.
+- `training.py` — one epoch-based AdamW path, validation selection, and one
+  frozen test evaluation.
+- `evaluation.py` — proper scores, calibration, direction, and fee metrics.
+- `checkpoint.py` — strict schema-7 save/load and inference.
+- `progress.py` — atomic resumable progress state.
 
-## Status
-
-This is a frontier-oriented architecture, not an empirical claim that it is
-already the world’s best forecasting model. Such a claim requires prospective,
-multi-market comparison against official VBLL, Rich-BLL, deterministic
-linearized Laplace, Variance Backpropagation, GP-neuron models, and strong
-non-neural dynamic baselines. The repository supplies the exact model,
-ablations, invariants, and evaluation contract needed to make that comparison
-without hiding approximations or selection leakage.
+The code describes an approximate diagonal Gaussian/ADF Bayesian neural model;
+it makes no claim of exact uncertainty for the nonlinear network.

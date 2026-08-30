@@ -2,64 +2,127 @@ import numpy as np
 import pytest
 
 from bayesian_neural.config import RunConfig
-from bayesian_neural.data import MarketSeries, prepare_data
+from bayesian_neural.data import (
+    FEATURE_NAMES,
+    MarketSeries,
+    compute_features,
+    prepare_data,
+)
 
 
-def _market(count=240):
+def _market(count=180):
     timestamp = np.arange(count, dtype=np.int64) * 60_000_000_000
-    trend = np.linspace(0.0, 0.05, count)
-    close = 100.0 * np.exp(trend + 0.002 * np.sin(np.arange(count) / 7.0))
+    x = np.arange(count, dtype=np.float64)
+    close = 100.0 * np.exp(np.cumsum(0.002 * np.sin(x / 7.0)))
     open_ = np.concatenate(([close[0]], close[:-1]))
     high = np.maximum(open_, close) * 1.001
     low = np.minimum(open_, close) * 0.999
-    volume = 1000.0 + 50.0 * np.cos(np.arange(count) / 11.0)
+    volume = 1000.0 + 50.0 * np.cos(x / 11.0)
+    volume[20] = 0.0
     return MarketSeries(timestamp, open_, high, low, close, volume)
 
 
-def test_prepared_targets_are_non_overlapping_and_causal():
-    config = RunConfig(window_size=8, horizon=3, train_stride=0, evaluation_stride=0)
+def _config(**changes):
+    values = dict(
+        window_size=5,
+        horizon=4,
+        gamma=0.5,
+        train_fraction=0.50,
+        validation_fraction=0.25,
+    )
+    values.update(changes)
+    return RunConfig(**values)
+
+
+def test_features_have_documented_causal_contract_and_safe_volume():
+    market = _market()
+    features = compute_features(market)
+    assert FEATURE_NAMES == (
+        "open_log_return",
+        "high_log_return",
+        "low_log_return",
+        "close_log_return",
+        "volume_log_return",
+        "lag1_close_log_return",
+    )
+    assert features.shape == (market.bars - 1, 6)
+    assert np.isfinite(features).all()
+    np.testing.assert_allclose(features[1:, 5], features[:-1, 3])
+
+
+def test_target_uses_only_future_raw_close_returns_and_discount_formula():
+    market = _market()
+    config = _config()
+    data = prepare_data(market, config)
+    anchor = int(data.train.end_bar[0])
+    future = np.diff(np.log(market.close[anchor : anchor + config.horizon + 1]))
+    expected = np.sum(config.gamma ** np.arange(config.horizon) * future)
+    assert data.train.targets[0] == pytest.approx(expected)
+
+    changed = market.close.copy()
+    changed[anchor + config.horizon + 1 :] *= 3.0
+    changed_open = np.concatenate(([changed[0]], changed[:-1]))
+    changed_market = MarketSeries(
+        market.timestamp_ns,
+        changed_open,
+        np.maximum(changed_open, changed) * 1.001,
+        np.minimum(changed_open, changed) * 0.999,
+        changed,
+        market.volume,
+    )
+    changed_data = prepare_data(changed_market, config)
+    assert changed_data.train.targets[0] == pytest.approx(data.train.targets[0])
+
+
+def test_splits_are_chronological_purged_and_non_overlapping():
+    config = _config()
     data = prepare_data(_market(), config)
+    boundary = int(180 * config.train_fraction)
+    validation_boundary = int(
+        180 * (config.train_fraction + config.validation_fraction)
+    )
+    assert np.all(data.train.target_end_bar < boundary)
+    assert np.all(data.validation.start_bar >= boundary)
+    assert np.all(data.validation.target_end_bar < validation_boundary)
+    assert np.all(data.test.start_bar >= validation_boundary)
     for split in (data.train, data.validation, data.test):
         assert np.all(split.end_bar[1:] >= split.target_end_bar[:-1])
         assert np.all(split.start_bar <= split.end_bar)
         assert np.all(split.end_bar < split.target_end_bar)
+
+
+def test_normalizer_is_fitted_from_training_examples_only():
+    data = prepare_data(_market(), _config())
+    flattened = data.train.inputs.reshape(-1, len(FEATURE_NAMES))
+    np.testing.assert_allclose(
+        data.normalizer.feature_center,
+        np.median(flattened, axis=0),
+    )
     assert data.normalizer.target_scale > 0.0
+    assert np.sign(
+        data.normalizer.normalize_targets(np.array([-1.0, 0.0, 1.0]))
+    ).tolist() == [
+        -1.0,
+        0.0,
+        1.0,
+    ]
 
 
-def test_overlapping_target_configuration_is_rejected():
+def test_gap_crossing_examples_are_rejected():
+    market = _market()
+    timestamp = market.timestamp_ns.copy()
+    timestamp[75:] += 10 * 60_000_000_000
+    gapped = MarketSeries(
+        timestamp, market.open, market.high, market.low, market.close, market.volume
+    )
+    data = prepare_data(gapped, _config())
+    assert len(data.train) + len(data.validation) + len(data.test) < len(
+        prepare_data(market, _config()).train
+    ) + len(prepare_data(market, _config()).validation) + len(
+        prepare_data(market, _config()).test
+    )
+
+
+def test_overlapping_target_stride_is_rejected():
     with pytest.raises(ValueError, match="overlapping targets"):
         RunConfig(horizon=5, train_stride=1)
-
-
-def test_transition_steps_use_elapsed_wall_clock_across_source_gap():
-    market = _market(300)
-    timestamp = market.timestamp_ns.copy()
-    # Insert a ten-bar wall-clock gap. Examples crossing it are removed, and
-    # the first valid example after it must still evolve the state across the
-    # missing interval rather than pretending one ordinary transition elapsed.
-    timestamp[180:] += 10 * 60_000_000_000
-    gapped = MarketSeries(
-        timestamp,
-        market.open,
-        market.high,
-        market.low,
-        market.close,
-        market.volume,
-    )
-    config = RunConfig(
-        window_size=8,
-        horizon=3,
-        train_fraction=0.5,
-        validation_fraction=0.25,
-    )
-    data = prepare_data(gapped, config)
-    transitions = np.concatenate(
-        (
-            data.train.transition_steps,
-            data.validation.transition_steps,
-            data.test.transition_steps,
-        )
-    )
-    assert transitions.max() > 1.0
-    for split in (data.train, data.validation, data.test):
-        assert np.all(np.diff(split.end_time_ns) > 0)

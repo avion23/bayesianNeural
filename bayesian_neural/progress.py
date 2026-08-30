@@ -1,9 +1,5 @@
-"""Atomic, tensor-only training progress state.
+"""Atomic tensor-only progress state for the single training path."""
 
-Progress files are deliberately separate from the public checkpoint.  The
-public checkpoint remains a strict schema while this file is allowed to carry
-optimizer state and an unfinished training boundary.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -20,7 +16,7 @@ import numpy as np
 import torch
 
 from .config import RunConfig
-from .data import FEATURE_NAMES, PreparedData, ExampleSplit
+from .data import FEATURE_NAMES, ExampleSplit, PreparedData
 
 PROGRESS_FORMAT_VERSION = 1
 STATE_FILENAME = "progress_state.pt"
@@ -37,7 +33,6 @@ _STATE_KEYS = {
     "last_completed_epoch",
     "model_state_dict",
     "optimizer_state_dict",
-    "scheduler_state_dict",
     "best_state",
     "best_metric",
     "best_epoch",
@@ -53,7 +48,6 @@ class ProgressError(ValueError):
 
 
 def _primitive(value: Any) -> Any:
-    """Convert numpy scalar containers to values accepted by weights_only load."""
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, np.ndarray):
@@ -71,9 +65,10 @@ def _validate_tree(value: Any, path: str = "state") -> None:
     if isinstance(value, torch.Tensor):
         if value.layout != torch.strided:
             raise ProgressError(f"{path} contains a non-strided tensor")
-        if value.is_floating_point() or value.is_complex():
-            if not bool(torch.isfinite(value).all()):
-                raise ProgressError(f"{path} contains non-finite tensor values")
+        if (value.is_floating_point() or value.is_complex()) and not bool(
+            torch.isfinite(value).all()
+        ):
+            raise ProgressError(f"{path} contains non-finite tensor values")
         return
     if value is None or isinstance(value, (str, bool, int, float)):
         return
@@ -102,7 +97,6 @@ def identity_digest(identity: Mapping[str, Any]) -> str:
 
 
 def canonical_config_identity(config: RunConfig) -> dict[str, Any]:
-    """Return the exact validated config representation used for identity."""
     return json.loads(_canonical(config.to_dict()))
 
 
@@ -122,8 +116,6 @@ def _hash_array(digest: Any, value: np.ndarray) -> None:
 
 
 def _split_identity(split: ExampleSplit) -> dict[str, Any]:
-    if len(split) == 0:
-        raise ValueError("prepared split cannot be empty")
     return {
         "count": len(split),
         "first_start_bar": int(split.start_bar[0]),
@@ -153,7 +145,6 @@ def prepared_data_fingerprint(data: PreparedData) -> str:
             "end_bar",
             "target_end_bar",
             "end_time_ns",
-            "transition_steps",
         ):
             _hash_array(digest, getattr(split, field))
     _hash_array(digest, data.normalizer.feature_center)
@@ -179,7 +170,6 @@ def _source_identity(cwd: str | Path | None = None) -> dict[str, str] | None:
 
 
 def source_identity(cwd: str | Path | None = None) -> dict[str, str] | None:
-    """Return stable source identity; deliberately omit dirty-file hashes."""
     return _source_identity(cwd)
 
 
@@ -192,11 +182,8 @@ def build_run_identity(
     raw_data_sha256: str | None = None,
     source_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a fail-closed identity without embedding prepared arrays."""
     source = (
-        dict(source_identity)
-        if source_identity is not None
-        else _source_identity()
+        dict(source_identity) if source_identity is not None else _source_identity()
     )
     data_identity: dict[str, Any] = {
         "raw_data_sha256": raw_data_sha256,
@@ -226,7 +213,6 @@ def build_run_identity(
 
 
 def _identity_compatible(actual: Any, expected: Any) -> bool:
-    """Allow a pending manifest to contain only the known raw-input fields."""
     if isinstance(actual, Mapping) and isinstance(expected, Mapping):
         return all(
             key in expected and _identity_compatible(value, expected[key])
@@ -316,7 +302,7 @@ def _fsync_directory(path: Path) -> None:
 
 
 class ProgressStore:
-    """Own one output directory's atomic intermediate state."""
+    """Own one output directory's rotating atomic intermediate state."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -346,9 +332,8 @@ class ProgressStore:
                 f"output already has progress; use --resume: {self.manifest_path}"
             )
         self.root.mkdir(parents=True, exist_ok=True)
-        state = self._empty_state(identity, phase="prepare")
         self.save_state(
-            state,
+            self._empty_state(identity, phase="prepare"),
             status="pending",
             elapsed_seconds=0.0,
             last_step_seconds=0.0,
@@ -364,7 +349,6 @@ class ProgressStore:
         *,
         resume: bool,
     ) -> dict[str, Any] | None:
-        """Validate/open a run; return its last state when resuming."""
         if not self.manifest_path.exists():
             self.initialize_pending(identity)
             return None
@@ -408,21 +392,26 @@ class ProgressStore:
         state_path = self._manifest_state_path(manifest)
         try:
             payload = torch.load(state_path, map_location="cpu", weights_only=True)
-        except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError) as error:
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            EOFError,
+            pickle.UnpicklingError,
+        ) as error:
             raise ProgressError("progress binary state is unreadable") from error
         self._validate_state(payload)
         state_identity = payload["identity"]
         if allow_partial:
-            compatible = _identity_compatible(manifest_identity, state_identity) and _identity_compatible(
-                state_identity, expected_identity
-            )
+            compatible = _identity_compatible(
+                manifest_identity, state_identity
+            ) and _identity_compatible(state_identity, expected_identity)
         else:
-            compatible = (
-                _canonical(manifest_identity) == _canonical(state_identity)
-                and (
-                    expected_identity is None
-                    or _canonical(state_identity) == _canonical(expected_identity)
-                )
+            compatible = _canonical(manifest_identity) == _canonical(
+                state_identity
+            ) and (
+                expected_identity is None
+                or _canonical(state_identity) == _canonical(expected_identity)
             )
         if not compatible:
             raise ProgressError("progress identity does not match this run")
@@ -446,39 +435,30 @@ class ProgressStore:
         identity = payload["identity"]
         state_path = self._next_state_path()
         _atomic_torch(state_path, payload)
+        _atomic_json(self.history_path, payload["history"])
         _atomic_json(
-            self.history_path,
-            payload["history"],
+            self.manifest_path,
+            {
+                "progress_format_version": PROGRESS_FORMAT_VERSION,
+                "status": status,
+                "phase": payload["phase"],
+                "epoch": int(payload["epoch"]),
+                "elapsed_seconds": float(elapsed_seconds),
+                "last_step_seconds": float(last_step_seconds),
+                "epoch_duration_seconds": float(last_step_seconds),
+                "examples_per_second": float(examples_per_second),
+                "state_path": state_path.name,
+                "history_path": self.history_path.name,
+                "identity": identity,
+                "identity_sha256": identity_digest(identity),
+            },
         )
-        manifest = {
-            "progress_format_version": PROGRESS_FORMAT_VERSION,
-            "status": status,
-            "phase": payload["phase"],
-            "epoch": int(payload["epoch"]),
-            "elapsed_seconds": float(elapsed_seconds),
-            "last_step_seconds": float(last_step_seconds),
-            "epoch_duration_seconds": float(last_step_seconds),
-            "examples_per_second": float(examples_per_second),
-            "state_path": state_path.name,
-            "history_path": self.history_path.name,
-            "identity": identity,
-            "identity_sha256": identity_digest(identity),
-        }
-        _atomic_json(self.manifest_path, manifest)
         self.state_path = state_path
 
-    # The shorter name is useful to callers that treat each boundary as a commit.
     commit = save_state
     save = save_state
 
-    def mark_complete(
-        self,
-        *,
-        summary: Mapping[str, Any] | None = None,
-        elapsed_seconds: float | None = None,
-        last_step_seconds: float | None = None,
-        examples_per_second: float | None = None,
-    ) -> None:
+    def mark_complete(self, *, summary: Mapping[str, Any] | None = None) -> None:
         manifest = self.read_manifest()
         if manifest.get("status") == "complete":
             return
@@ -486,12 +466,6 @@ class ProgressStore:
         manifest["status"] = "complete"
         manifest["phase"] = state["phase"]
         manifest["epoch"] = int(state["epoch"])
-        if elapsed_seconds is not None:
-            manifest["elapsed_seconds"] = float(elapsed_seconds)
-        if last_step_seconds is not None:
-            manifest["last_step_seconds"] = float(last_step_seconds)
-        if examples_per_second is not None:
-            manifest["examples_per_second"] = float(examples_per_second)
         if summary is not None:
             _validate_tree(dict(summary), "summary")
             manifest["summary"] = dict(summary)
@@ -503,17 +477,15 @@ class ProgressStore:
     def _manifest_state_path(self, manifest: Mapping[str, Any]) -> Path:
         state_name = manifest.get("state_path", STATE_FILENAME)
         if not isinstance(state_name, str) or state_name not in _STATE_FILENAMES:
-            raise ProgressError(
-                "progress state path is not an allowed generation or is outside the output directory"
-            )
+            raise ProgressError("progress state path is not an allowed generation")
         state_path = self.root / state_name
         try:
-            resolved_root = self.root.resolve()
-            resolved_state = state_path.resolve()
+            if state_path.resolve().parent != self.root.resolve():
+                raise ProgressError(
+                    "progress state path is outside the output directory"
+                )
         except (OSError, RuntimeError) as error:
             raise ProgressError("progress state path is invalid") from error
-        if resolved_state.parent != resolved_root or resolved_state.name != state_name:
-            raise ProgressError("progress state path is outside the output directory")
         self.state_path = state_path
         return state_path
 
@@ -539,7 +511,6 @@ class ProgressStore:
             "last_completed_epoch": 0,
             "model_state_dict": {},
             "optimizer_state_dict": None,
-            "scheduler_state_dict": None,
             "best_state": None,
             "best_metric": None,
             "best_epoch": 0,
@@ -579,7 +550,6 @@ class ProgressStore:
 
 
 def clone_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Clone model tensors to CPU so progress is portable across devices."""
     result: dict[str, torch.Tensor] = {}
     for name, value in state.items():
         if not isinstance(name, str) or not isinstance(value, torch.Tensor):
@@ -589,7 +559,6 @@ def clone_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tenso
 
 
 def cpu_tree(value: Any) -> Any:
-    """Move optimizer tensors to CPU while retaining primitive containers."""
     if isinstance(value, torch.Tensor):
         return value.detach().cpu().clone()
     if isinstance(value, dict):

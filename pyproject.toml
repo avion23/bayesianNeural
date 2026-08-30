@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bayesian-neural-return"
-version = "4.0.0"
-description = "Exact Rich dynamic beta-gamma Bayesian neural return forecasting"
+version = "5.0.0"
+description = "Sampling-free analytical diagonal Gaussian delayed-return BNN"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

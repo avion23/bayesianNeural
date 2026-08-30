@@ -1,4 +1,4 @@
-"""Causal market-data preparation with non-overlapping return targets."""
+"""Strict OHLCV validation and causal delayed-return preparation."""
 
 from __future__ import annotations
 
@@ -11,17 +11,23 @@ import numpy as np
 
 from .config import RunConfig
 
+# Each row is the log change from bar t to bar t+1.  The final column is the
+# previous close-return, so every feature row is available before its target.
 FEATURE_NAMES = (
-    "close_return",
-    "open_gap",
-    "intrabar_return",
-    "log_range",
-    "volume_change",
+    "open_log_return",
+    "high_log_return",
+    "low_log_return",
+    "close_log_return",
+    "volume_log_return",
+    "lag1_close_log_return",
 )
+_VOLUME_FLOOR = 1e-12
 
 
 @dataclass(frozen=True, slots=True)
 class MarketSeries:
+    """One validated, chronologically ordered market stream."""
+
     timestamp_ns: np.ndarray
     open: np.ndarray
     high: np.ndarray
@@ -48,8 +54,7 @@ class MarketSeries:
         if not np.all(np.diff(self.timestamp_ns) > 0):
             raise ValueError("timestamps must be strictly increasing and unique")
         for name in ("open", "high", "low", "close", "volume"):
-            value = getattr(self, name)
-            if not np.isfinite(value).all():
+            if not np.isfinite(getattr(self, name)).all():
                 raise ValueError(f"{name} contains non-finite values")
         for name in ("open", "high", "low", "close"):
             if np.any(getattr(self, name) <= 0.0):
@@ -66,8 +71,8 @@ class MarketSeries:
         return len(self.close)
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> MarketSeries:
-        key = next(
+    def from_mapping(cls, value: Mapping[str, Any]) -> "MarketSeries":
+        timestamp_name = next(
             (
                 name
                 for name in ("timestamp_ns", "timestamp", "time", "open_time")
@@ -75,27 +80,28 @@ class MarketSeries:
             ),
             None,
         )
-        if key is None:
+        if timestamp_name is None:
             raise ValueError("market data requires a timestamp column")
+        required = ("open", "high", "low", "close", "volume")
+        missing = [name for name in required if name not in value]
+        if missing:
+            raise ValueError("missing OHLCV columns: " + ", ".join(missing))
         return cls(
-            _coerce_timestamp_ns(value[key]),
-            value["open"],
-            value["high"],
-            value["low"],
-            value["close"],
-            value["volume"],
+            _coerce_timestamp_ns(value[timestamp_name]),
+            *(value[name] for name in required),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class ExampleSplit:
+    """Materialized examples for one chronological partition."""
+
     inputs: np.ndarray
     targets: np.ndarray
     start_bar: np.ndarray
     end_bar: np.ndarray
     target_end_bar: np.ndarray
     end_time_ns: np.ndarray
-    transition_steps: np.ndarray
 
     def __post_init__(self) -> None:
         inputs = np.asarray(self.inputs, dtype=np.float32)
@@ -104,19 +110,21 @@ class ExampleSplit:
         end = np.asarray(self.end_bar, dtype=np.int64).reshape(-1)
         target_end = np.asarray(self.target_end_bar, dtype=np.int64).reshape(-1)
         end_time = np.asarray(self.end_time_ns, dtype=np.int64).reshape(-1)
-        transition = np.asarray(self.transition_steps, dtype=np.float64).reshape(-1)
         if inputs.ndim != 3:
             raise ValueError("inputs must have shape [examples, window, features]")
         count = len(targets)
         if any(
-            len(value) != count
-            for value in (inputs, start, end, target_end, end_time, transition)
+            len(value) != count for value in (inputs, start, end, target_end, end_time)
         ):
             raise ValueError("example arrays must have equal length")
+        if count == 0:
+            raise ValueError("example splits must not be empty")
+        if not np.isfinite(inputs).all() or not np.isfinite(targets).all():
+            raise ValueError("example inputs and targets must be finite")
+        if np.any(start > end) or np.any(end >= target_end):
+            raise ValueError("example bar intervals are invalid")
         if count > 1 and not np.all(np.diff(end_time) > 0):
             raise ValueError("example end timestamps must be strictly increasing")
-        if not np.isfinite(transition).all() or np.any(transition <= 0.0):
-            raise ValueError("transition_steps must be finite and positive")
         for name, value in (
             ("inputs", inputs),
             ("targets", targets),
@@ -124,53 +132,17 @@ class ExampleSplit:
             ("end_bar", end),
             ("target_end_bar", target_end),
             ("end_time_ns", end_time),
-            ("transition_steps", transition),
         ):
             object.__setattr__(self, name, np.ascontiguousarray(value))
 
     def __len__(self) -> int:
         return len(self.targets)
 
-    def with_transition_steps(
-        self,
-        *,
-        previous_end_time_ns: int | None,
-        horizon_ns: int,
-    ) -> ExampleSplit:
-        """Attach elapsed real-time horizon units for the dynamic state.
-
-        Using bar indices underestimates state evolution across missing source
-        bars.  Wall-clock timestamps preserve the intended process variance
-        even when a gap lies between two otherwise valid examples.
-        """
-        if horizon_ns <= 0 or len(self) == 0:
-            raise ValueError("horizon_ns and split length must be positive")
-        previous = np.empty(len(self), dtype=np.float64)
-        previous[0] = (
-            self.end_time_ns[0] - horizon_ns
-            if previous_end_time_ns is None
-            else previous_end_time_ns
-        )
-        previous[1:] = self.end_time_ns[:-1]
-        # pi-lens-ignore: unchecked-throwing-call-python
-        transition = (self.end_time_ns.astype(np.float64) - previous) / float(
-            horizon_ns
-        )
-        if np.any(transition < 1.0 - 1e-12):
-            raise ValueError("dynamic observations overlap in time")
-        return ExampleSplit(
-            self.inputs,
-            self.targets,
-            self.start_bar,
-            self.end_bar,
-            self.target_end_bar,
-            self.end_time_ns,
-            transition,
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class Normalizer:
+    """Train-only robust feature scaling and target scale."""
+
     feature_center: np.ndarray
     feature_scale: np.ndarray
     target_scale: float
@@ -188,13 +160,12 @@ class Normalizer:
             raise ValueError("target_scale must be positive and finite")
         object.__setattr__(self, "feature_center", np.ascontiguousarray(center))
         object.__setattr__(self, "feature_scale", np.ascontiguousarray(scale))
-        # pi-lens-ignore: unchecked-throwing-call-python
         object.__setattr__(self, "target_scale", float(self.target_scale))
 
     @classmethod
-    def fit(cls, inputs: np.ndarray, targets: np.ndarray) -> Normalizer:
-        if len(inputs) == 0:
-            raise ValueError("cannot fit normalization on empty inputs")
+    def fit(cls, inputs: np.ndarray, targets: np.ndarray) -> "Normalizer":
+        if len(inputs) == 0 or len(targets) == 0:
+            raise ValueError("cannot fit normalization on empty data")
         flattened = np.asarray(inputs, dtype=np.float64).reshape(-1, inputs.shape[-1])
         center = np.median(flattened, axis=0)
         iqr = np.percentile(flattened, 75.0, axis=0) - np.percentile(
@@ -203,15 +174,10 @@ class Normalizer:
         standard = np.std(flattened, axis=0)
         scale = np.maximum(np.where(iqr > 1e-8, iqr, standard), 1e-6)
 
-        target = np.asarray(targets, dtype=np.float64)
-        # pi-lens-ignore: unchecked-throwing-call-python
+        target = np.asarray(targets, dtype=np.float64).reshape(-1)
         target_iqr = float(np.percentile(target, 75.0) - np.percentile(target, 25.0))
-        robust_sigma = target_iqr / 1.3489795003921634
-        # pi-lens-ignore: unchecked-throwing-call-python
-        zero_centered_sigma = float(np.median(np.abs(target))) / 0.6744897501960817
-        # pi-lens-ignore: unchecked-throwing-call-python
-        standard_sigma = float(np.std(target))
-        target_scale = max(robust_sigma, zero_centered_sigma, standard_sigma, 1e-8)
+        target_sigma = float(np.std(target))
+        target_scale = max(target_iqr / 1.3489795003921634, target_sigma, 1e-8)
         return cls(center, scale, target_scale)
 
     def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
@@ -236,13 +202,14 @@ class Normalizer:
         }
 
     @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> Normalizer:
+    def from_dict(cls, value: Mapping[str, Any]) -> "Normalizer":
+        if not isinstance(value, Mapping):
+            raise ValueError("invalid normalizer object")
         if set(value) != {"feature_center", "feature_scale", "target_scale"}:
             raise ValueError("invalid normalizer keys")
         return cls(
             np.asarray(value["feature_center"], dtype=np.float32),
             np.asarray(value["feature_scale"], dtype=np.float32),
-            # pi-lens-ignore: unchecked-throwing-call-python
             float(value["target_scale"]),
         )
 
@@ -255,6 +222,12 @@ class PreparedData:
     normalizer: Normalizer
     expected_interval_ns: int
 
+    def __post_init__(self) -> None:
+        if self.expected_interval_ns <= 0:
+            raise ValueError("expected_interval_ns must be positive")
+        if self.normalizer.feature_center.shape != (len(FEATURE_NAMES),):
+            raise ValueError("normalizer does not match the feature contract")
+
 
 def _coerce_timestamp_ns(values: Any) -> np.ndarray:
     array = np.asarray(values)
@@ -262,7 +235,6 @@ def _coerce_timestamp_ns(values: Any) -> np.ndarray:
         return array.astype("datetime64[ns]").astype(np.int64)
     if np.issubdtype(array.dtype, np.integer):
         integer = array.astype(np.int64)
-        # pi-lens-ignore: unchecked-throwing-call-python
         magnitude = float(np.median(np.abs(integer)))
         multiplier = (
             1_000_000_000
@@ -288,6 +260,7 @@ def read_parquet(
     exchange: str | None = None,
     symbol: str | None = None,
 ) -> MarketSeries:
+    """Read one filtered OHLCV stream from Parquet."""
     try:
         import polars as pl
     except ImportError as error:
@@ -308,7 +281,11 @@ def read_parquet(
         if identity in frame.columns and frame[identity].n_unique() != 1:
             raise ValueError(f"Parquet contains multiple {identity} values")
     timestamp = next(
-        (name for name in ("timestamp", "time", "open_time") if name in frame.columns),
+        (
+            name
+            for name in ("timestamp_ns", "timestamp", "time", "open_time")
+            if name in frame.columns
+        ),
         None,
     )
     if timestamp is None:
@@ -320,7 +297,7 @@ def read_parquet(
     frame = frame.sort(timestamp)
     return MarketSeries.from_mapping(
         {
-            "timestamp": frame[timestamp].to_numpy(),
+            timestamp: frame[timestamp].to_numpy(),
             **{name: frame[name].to_numpy() for name in required},
         }
     )
@@ -330,7 +307,6 @@ def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
     differences = np.diff(np.asarray(timestamp_ns, dtype=np.int64))
     if len(differences) == 0 or np.any(differences <= 0):
         raise ValueError("cannot infer interval from invalid timestamps")
-    # pi-lens-ignore: unchecked-throwing-call-python
     interval = int(np.median(differences))
     if interval <= 0:
         raise ValueError("inferred interval is not positive")
@@ -338,35 +314,59 @@ def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
 
 
 def compute_features(market: MarketSeries) -> np.ndarray:
-    previous_close = market.close[:-1]
-    current_open = market.open[1:]
-    current_high = market.high[1:]
-    current_low = market.low[1:]
-    current_close = market.close[1:]
-    features = np.column_stack(
-        (
-            np.log(current_close / previous_close),
-            np.log(current_open / previous_close),
-            np.log(current_close / current_open),
-            np.log(current_high / current_low),
-            np.diff(np.log1p(market.volume)),
-        )
-    )
+    """Compute the six causal OHLCV-return features.
+
+    Volume is non-negative in the input contract; flooring it before taking a
+    logarithm keeps zero-volume bars finite.  The other five columns are
+    ordinary log returns of the raw OHLCV columns.
+    """
+    ohlc = np.column_stack((market.open, market.high, market.low, market.close))
+    log_values = np.column_stack((ohlc, np.maximum(market.volume, _VOLUME_FLOOR)))
+    with np.errstate(divide="raise", invalid="raise", over="raise"):
+        returns = np.diff(np.log(log_values), axis=0).astype(np.float32)
+    close_return = returns[:, 3]
+    lag1 = np.zeros_like(close_return)
+    lag1[1:] = close_return[:-1]
+    features = np.column_stack((returns, lag1))
     if not np.isfinite(features).all():
         raise ValueError("feature construction produced non-finite values")
-    return features.astype(np.float32)
+    return np.ascontiguousarray(features.astype(np.float32, copy=False))
+
+
+def discounted_close_targets(
+    close: np.ndarray,
+    *,
+    horizon: int,
+    gamma: float,
+) -> np.ndarray:
+    """Return every discounted sum of future raw close log returns.
+
+    Row ``anchor`` uses returns from ``close[anchor]`` through
+    ``close[anchor + horizon]``.  It therefore never includes a feature that
+    occurs after the input window ending at ``anchor``.
+    """
+    if horizon <= 0 or not 0.0 < gamma <= 1.0:
+        raise ValueError("horizon must be positive and gamma must be in (0, 1]")
+    prices = np.asarray(close, dtype=np.float64).reshape(-1)
+    if len(prices) <= horizon or np.any(prices <= 0.0) or not np.isfinite(prices).all():
+        raise ValueError("close prices must be finite, positive, and span the horizon")
+    with np.errstate(divide="raise", invalid="raise"):
+        returns = np.diff(np.log(prices))
+    windows = np.lib.stride_tricks.sliding_window_view(returns, horizon)
+    weights = np.power(float(gamma), np.arange(horizon, dtype=np.float64))
+    return np.asarray(windows @ weights, dtype=np.float32)
 
 
 def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
+    """Build causal windows, delayed targets, purged splits, and train scaling."""
     if market.bars <= config.window_size + config.horizon:
         raise ValueError("not enough bars for one complete example")
     interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
     differences = np.diff(market.timestamp_ns)
     contiguous = (
-        # pi-lens-ignore: unchecked-throwing-call-python
         np.abs(differences - interval) / float(interval) <= config.gap_tolerance
     )
-    bad_prefix = np.concatenate(
+    gap_prefix = np.concatenate(
         (np.zeros(1, dtype=np.int64), np.cumsum(~contiguous, dtype=np.int64))
     )
 
@@ -375,22 +375,24 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     windows = np.lib.stride_tricks.sliding_window_view(
         features, config.window_size, axis=0
     ).transpose(0, 2, 1)[:count]
-    end_bar = np.arange(
+    anchors = np.arange(
         config.window_size, market.bars - config.horizon, dtype=np.int64
     )
-    start_bar = end_bar - config.window_size + 1
-    target_end_bar = end_bar + config.horizon
-    target = np.log(market.close[target_end_bar] / market.close[end_bar]).astype(
-        np.float32
-    )
-    end_time_ns = market.timestamp_ns[end_bar]
-    valid = (bad_prefix[target_end_bar] - bad_prefix[start_bar - 1]) == 0
+    start_bar = anchors - config.window_size
+    target_end_bar = anchors + config.horizon
+    targets = discounted_close_targets(
+        market.close, horizon=config.horizon, gamma=config.gamma
+    )[anchors]
+    end_time_ns = market.timestamp_ns[anchors]
+
+    # A window beginning at start_bar contains transitions through end_bar;
+    # target returns occupy [end_bar, target_end_bar).  The prefix counts every
+    # timestamp gap in that complete causal-to-future span.
+    valid = (gap_prefix[target_end_bar] - gap_prefix[start_bar]) == 0
     if not np.any(valid):
         raise ValueError("no gap-free examples remain")
 
-    # pi-lens-ignore: unchecked-throwing-call-python
     train_boundary = int(market.bars * config.train_fraction)
-    # pi-lens-ignore: unchecked-throwing-call-python
     validation_boundary = int(
         market.bars * (config.train_fraction + config.validation_fraction)
     )
@@ -400,12 +402,11 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     def gather(rows: np.ndarray) -> ExampleSplit:
         return ExampleSplit(
             windows[rows],
-            target[rows],
+            targets[rows],
             start_bar[rows],
-            end_bar[rows],
+            anchors[rows],
             target_end_bar[rows],
             end_time_ns[rows],
-            np.ones(len(rows), dtype=np.float64),
         )
 
     train_rows = np.flatnonzero(valid & (target_end_bar < train_boundary))[
@@ -425,31 +426,12 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         if len(rows) == 0:
             raise ValueError(f"{name} split has no examples")
 
-    train = gather(train_rows)
-    validation = gather(validation_rows)
-    test = gather(test_rows)
-
-    horizon_ns = interval * config.horizon
-    train = train.with_transition_steps(
-        previous_end_time_ns=None,
-        horizon_ns=horizon_ns,
-    )
-    validation = validation.with_transition_steps(
-        # pi-lens-ignore: unchecked-throwing-call-python
-        previous_end_time_ns=int(train.end_time_ns[-1]),
-        horizon_ns=horizon_ns,
-    )
-    test = test.with_transition_steps(
-        # pi-lens-ignore: unchecked-throwing-call-python
-        previous_end_time_ns=int(validation.end_time_ns[-1]),
-        horizon_ns=horizon_ns,
-    )
-
-    for split in (train, validation, test):
+    splits = (gather(train_rows), gather(validation_rows), gather(test_rows))
+    for split in splits:
         if len(split) > 1 and np.any(split.end_bar[1:] < split.target_end_bar[:-1]):
             raise ValueError("target intervals overlap after striding")
-    normalizer = Normalizer.fit(train.inputs, train.targets)
-    return PreparedData(train, validation, test, normalizer, interval)
+    normalizer = Normalizer.fit(splits[0].inputs, splits[0].targets)
+    return PreparedData(*splits, normalizer, int(interval))
 
 
 def latest_window(
@@ -457,10 +439,12 @@ def latest_window(
     config: RunConfig,
     expected_interval_ns: int,
 ) -> np.ndarray:
+    """Return the latest unnormalized feature window after gap validation."""
+    if expected_interval_ns <= 0:
+        raise ValueError("expected_interval_ns must be positive")
     if market.bars < config.window_size + 1:
         raise ValueError("not enough bars for one inference window")
     differences = np.diff(market.timestamp_ns[-(config.window_size + 1) :])
-    # pi-lens-ignore: unchecked-throwing-call-python
     invalid = (
         np.abs(differences - expected_interval_ns) / float(expected_interval_ns)
         > config.gap_tolerance
