@@ -6,10 +6,10 @@
 Parquet OHLCV
     -> MarketSeries validation and gap mask
     -> raw causal OHLCV returns + lag-1 close return
-    -> discounted close-return target
+    -> mode-selected target (discounted close return or log realized variance)
     -> purged chronological train/validation/test
     -> train-only robust scaling
-    -> flatten(window, 6)
+    -> flatten(window, features)
     -> BayesianLinear(128) -> NPN
     -> BayesianLinear(64) -> NPN
     -> BayesianLinear(2)
@@ -17,7 +17,11 @@ Parquet OHLCV
 ```
 
 There is no alternate model mode.  The default shape is `61 x 6 -> 128 -> 64
--> 2`; the two hidden widths are constants in `model.py`.
+-> 2`.  The two hidden widths are configurable through `RunConfig.hidden_sizes`
+(default `(128, 64)`, bit-identical to the historical hardcoded shape) and the
+input width through `RunConfig.input_features` (default 0, which resolves to
+the six base features); `target_mode` selects between the two target formulas
+below.  The data layer, splits, and normalization are shared by both modes.
 
 ## Data contract
 
@@ -42,10 +46,14 @@ Volume is floored before taking its logarithm.  Targets use raw, unclipped
 close prices and never inspect a reward column:
 
 ```text
-sum(gamma**i * log(close[t+i+1] / close[t+i]) for i in range(horizon))
+delayed_return:
+  sum(gamma**i * log(close[t+i+1] / close[t+i]) for i in range(horizon))
+log_realized_volatility:
+  log(mean(log(close[t+i+1] / close[t+i])**2 for i in range(horizon)))
 ```
 
-Split boundaries purge complete windows and horizons.  Target intervals are
+with the mean squared return floored before its logarithm.  Split boundaries
+purge complete windows and horizons.  Target intervals are
 strided by at least the horizon.  Feature centers/scales and target scale are
 fit from training examples and reused unchanged for validation, test, and
 inference.
@@ -53,7 +61,13 @@ inference.
 ## Model and state
 
 `BayesianLinear` stores independent Gaussian means and unconstrained scale
-parameters for every weight and bias.  For diagonal Gaussian input moments
+parameters for every weight and bias.  The weight prior defaults to
+zero-mean `N(0, prior_std^2)` elementwise; an optional elementwise
+`prior_mean` and per-weight prior-std map can be supplied, exposed at the
+model level as `concept_priors` (used by the phase 4/7 study scripts).
+Forward clamp counts (variance floor, log-variance upper clamp) are tracked
+as plain counters and reported in run summaries.  For diagonal Gaussian input
+moments
 `(m, v)`, output moments are:
 
 ```text
@@ -88,7 +102,8 @@ boundaries.  The public checkpoint is separate and uses strict schema 7.
 
 ## Complexity
 
-For batch size `B`, input width `D`, and hidden widths 128 and 64, moment
+For batch size `B`, input width `D`, and the default hidden widths 128 and
+64, moment
 propagation is the cost of three dense linear layers and stores one mean and
 one diagonal variance per hidden coordinate.  Inference is a single forward
 pass with no sampling loop, Jacobian construction, or data-dependent state.

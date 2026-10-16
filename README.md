@@ -1,14 +1,15 @@
 # bayesianNeural
 
-A causal, sampling-free analytical Bayesian neural network for the historical
-delayed-reward objective.  The supported model has one path:
+A causal, sampling-free analytical Bayesian neural network for financial
+time-series targets, used as a showcase of the method: one model path, exact
+moment propagation, no posterior sampling.  The canonical pipeline is:
 
 ```text
 validated OHLCV Parquet
-        -> six causal log-return features
-        -> purged chronological windows and delayed targets
+        -> six causal log-return features (optionally more, see input_features)
+        -> purged chronological windows and mode-selected targets
         -> train-only normalization
-        -> flattened 61 x 6
+        -> flattened window x features
         -> Bayesian linear 128 -> NPN -> Bayesian linear 64 -> NPN
         -> Bayesian linear 2
         -> Gaussian mean and variance
@@ -21,18 +22,34 @@ independent after each layer, so it is an approximation rather than an exact
 joint posterior calculation.  Prediction uses moments only: there are no
 posterior samples, dropout passes, ensembles, or Student-t wrappers.
 
-## Target and features
+`RunConfig` selects the target with `target_mode`
+(`delayed_return`, the default, or `log_realized_volatility`) and the hidden
+widths with `hidden_sizes` (default `(128, 64)`, bit-identical to the
+historical hardcoded shape).  `input_features` defaults to 0, which resolves
+to the six base features; a nonzero value enables wider input windows such as
+the 9-feature HAR-residual recipe used by the research scripts.  Layer weight
+priors default to zero-mean `N(0, prior_std^2)`; `BayesianLinear` also accepts
+elementwise `prior_mean` and per-weight prior-std maps, exposed as
+`concept_priors` in the model constructor (see the phase 4/7 scripts).
 
-For an input window ending at bar `t`, the target is derived only from raw
+## Target modes
+
+For an input window ending at bar `t`, both targets are derived only from raw
 close prices:
 
 ```text
-r_future[i] = log(close[t + i + 1] / close[t + i])
-y_t = sum(gamma**i * r_future[i] for i in range(horizon))
+delayed_return:
+  r_future[i] = log(close[t + i + 1] / close[t + i])
+  y_t = sum(gamma**i * r_future[i] for i in range(horizon))
+
+log_realized_volatility:
+  y_t = log(mean(r_future[i]**2 for i in range(horizon)))   # floored mean
 ```
 
-The defaults are `gamma=0.9998`, `horizon=549`, and `window_size=61`.  No
-reward column is read.  The six feature columns, in model order, are:
+`delayed_return` defaults are `gamma=0.9998`, `horizon=549`, and
+`window_size=61`; `log_realized_volatility` uses the same `horizon` and
+ignores `gamma` for target construction.  No reward column is read.  The six
+feature columns, in model order, are:
 
 1. `open_log_return`
 2. `high_log_return`
@@ -50,7 +67,9 @@ The data layer validates finite OHLCV values, OHLC relationships, timestamp
 ordering, identity filters, and timestamp gaps.  Complete feature-to-target
 spans crossing a gap are rejected.  Train, validation, and test are
 chronological; complete target intervals do not overlap, and all normalization
-statistics are fitted on training examples only.
+statistics are fitted on training examples only.  The gap filter, purged
+splits, stride discipline, and train-only normalization are shared by both
+target modes.
 
 ## Analytical predictive contract
 
@@ -77,14 +96,27 @@ The best epoch is selected only by validation Gaussian predictive NLL.  The
 frozen best model is evaluated on the test split once.  Reports include
 Gaussian NLL and CRPS, PIT and interval calibration, correlation and direction
 metrics, plus fee/turnover diagnostics.  Trading diagnostics never select
-weights.
+weights.  When a target has a single sign on a split (true for
+`log_realized_volatility`), directional accuracy and strategy metrics are
+reported as `null` with an explanatory note instead of misleading values.
+
+`baseline.py` provides two reference models evaluated on identical splits and
+targets: an unconditional Gaussian fitted on the training target, and a
+HAR-RV OLS baseline (trailing log realized-variance columns at 1x, 5x, and
+22x the horizon, Corsi 2009) with a train-residual Gaussian density.
 
 ## Installation and tests
 
+The development environment uses `python3.13`; the machine's default
+`python3` (3.15) has no torch build installed.
+
 ```bash
-python -m pip install -e '.[test]'
-python3 -m pytest -q
+KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m pip install -e '.[test]'
+KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m pytest -q
 ```
+
+`KMP_DUPLICATE_LIB_OK=TRUE` avoids an OpenMP duplicate-library abort between
+torch and numpy on macOS.  The suite is 56 tests.
 
 ## Training
 
@@ -110,6 +142,54 @@ bayesian-neural train --resume \
   --output results/btc
 ```
 
+The configuration JSON accepts every `RunConfig` field; add
+`"target_mode": "log_realized_volatility"` to train the volatility target
+(`config.example.json` omits it and therefore uses the `delayed_return`
+default).  Unknown keys are rejected.
+
+## Current results
+
+All numbers below come from artifacts under `results/` (the directory is
+gitignored; every artifact is regenerated by a committed script in
+`scripts/`).  The research narrative behind them, including the negative
+results, is in `docs/research_log.md`.
+
+BTC 1-minute data, `target_mode="log_realized_volatility"`, canonical
+config (window 61, horizon 549, strides = horizon, 70/15/15 chronological
+splits, train-only robust scaling), test split (1080 examples,
+`results/vol_bnn_seed0/summary.json` and `results/phase2/har_seed_comparison.json`;
+BNN rows are means over seeds 0/1/2, std in parentheses):
+
+| model | corr | Gaussian NLL | CRPS |
+|---|---|---|---|
+| Unconditional Gaussian | — | 1.520 | 0.700 |
+| HAR-RV OLS | 0.615 | 1.073 | 0.443 |
+| BNN, raw 6-feature window | 0.436 (0.024) | 1.195 (0.020) | 0.532 (0.008) |
+| BNN, HAR-residual recipe (9 features) | 0.632 (0.002) | 1.047 (0.012) | 0.432 (0.001) |
+
+The HAR-residual recipe trains the BNN on the residual of a train-only
+HAR-RV OLS fit (the 3 trailing log-RV columns replace nothing; the 6 base
+features are kept, giving 9 inputs) and adds the HAR prediction back at
+evaluation.
+
+Cross-asset replication of the residual recipe
+(`results/phase5/cross_asset.json`, test-split deltas, residual BNN minus
+HAR-RV OLS):
+
+| asset | delta corr | delta NLL | outcome |
+|---|---|---|---|
+| BTC (reference) | +0.016 | −0.026 | BNN ahead on all scores |
+| ETH | −0.004 | +0.050 | tie on corr; NLL calibration lags |
+| BNB | +0.002 | −0.002 | small win |
+| DOGE | +0.007 | +0.053 | corr win; NLL calibration lags |
+
+The BTC-sized correlation win does not replicate (the deltas on the three
+new assets are within roughly 3 seed standard deviations and the sign is not
+consistent), but closing the raw-BNN-vs-HAR gap does replicate on all four
+assets.  On the delayed-return target the honest result is a null: a matched
+ridge control gets test correlation −0.008 with a bootstrap CI spanning zero
+(`results/phase0/linear_control.json`).
+
 ## Prediction and checkpoints
 
 ```bash
@@ -125,17 +205,25 @@ artifact fail closed; there is no compatibility fallback.
 
 ## Modules
 
-- `data.py` — OHLCV validation, causal features, target formula, splits, and
-  normalization.
-- `model.py` — the fixed factorized-Gaussian Bayesian linear/NPN network and
-  analytical moment/uncertainty decomposition.
+- `data.py` — OHLCV validation, causal features, both target formulas, splits,
+  and normalization.
+- `model.py` — the factorized-Gaussian Bayesian linear/NPN network, analytical
+  moment/uncertainty decomposition, optional informative priors, and clamp
+  counters.
 - `probability.py` — Gaussian NLL/CRPS, positive variance, and NPN moment
   formulas.
+- `baseline.py` — unconditional Gaussian and HAR-RV OLS reference models.
+- `config.py` — validated `RunConfig` (target modes, hidden sizes, strides).
 - `training.py` — one epoch-based AdamW path, validation selection, and one
   frozen test evaluation.
-- `evaluation.py` — proper scores, calibration, direction, and fee metrics.
+- `evaluation.py` — proper scores, calibration, guarded direction/strategy
+  metrics, and fee metrics.
 - `checkpoint.py` — strict schema-7 save/load and inference.
 - `progress.py` — atomic resumable progress state.
+
+The research scripts in `scripts/phase0_*` through `scripts/phase7_*`
+reproduce every artifact discussed in `docs/research_log.md`; they import the
+package read-only and never modify it.
 
 The code describes an approximate diagonal Gaussian/ADF Bayesian neural model;
 it makes no claim of exact uncertainty for the nonlinear network.

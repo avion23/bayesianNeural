@@ -1,6 +1,6 @@
 # Mathematics
 
-## 1. Delayed-reward target
+## 1. Targets
 
 Let `p_t` be the raw close price at bar `t`.  Define the future close log
 returns after an input window ending at `t` as
@@ -9,15 +9,19 @@ returns after an input window ending at `t` as
 r_i = log(p_(t+i+1) / p_(t+i)),  i = 0, ..., H-1.
 ```
 
-The sole target is
+`RunConfig.target_mode` selects one of two targets, both computed from raw
+close prices before any feature normalization or clipping.  No source reward
+field participates in either target.
 
 ```text
-y_t = sum(i=0..H-1) gamma^i r_i.
+delayed_return:            y_t = sum(i=0..H-1) gamma^i r_i
+log_realized_volatility:   y_t = log(max(mean(r_i^2), floor))
 ```
 
-The implementation defaults to `H=549` and `gamma=0.9998`.  It computes this
-from raw close prices before any feature normalization or clipping.  No source
-reward field participates in the target.
+The `delayed_return` defaults are `H=549` and `gamma=0.9998`.
+`log_realized_volatility` uses the same `H` and ignores `gamma` for target
+construction; the mean squared return is floored (`1e-24`) before the
+logarithm.
 
 ## 2. Causal feature moments
 
@@ -83,12 +87,15 @@ CRPS = std [ z(2 Phi(z)-1) + 2 phi(z) - 1/sqrt(pi) ].
 
 ## 4. Factorized posterior regularization
 
-Each layer uses a factorized Gaussian posterior `q` and isotropic Gaussian
-prior `p = Normal(0, prior_std^2)`.  Its analytical KL is
+Each layer uses a factorized Gaussian posterior `q` and elementwise Gaussian
+prior `p = Normal(prior_mean, prior_std^2)` per weight, with `prior_mean`
+defaulting to zero and an optional per-weight map available (exposed as
+`concept_priors`; biases always use the zero-mean scalar prior).  Its
+analytical KL is
 
 ```text
 KL(q || p) = 1/2 sum [log(prior_var / post_var)
-                      + (post_var + post_mean^2)/prior_var - 1].
+                      + (post_var + (post_mean - prior_mean)^2)/prior_var - 1].
 ```
 
 For epoch `e`, the optimization loss is

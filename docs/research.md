@@ -15,10 +15,20 @@ The useful modeling distinction is straightforward:
 - Gaussian NLL and CRPS remain honest scores for the declared predictive
   contract.
 
-The target is not a source reward column.  It is the discounted sum of future
-close log returns with defaults `gamma=0.9998`, `horizon=549`, and input window
-61.  Feature normalization is train-only and target intervals are purged and
-non-overlapping.
+The target is not a source reward column.  `target_mode` selects between the
+discounted sum of future close log returns (defaults `gamma=0.9998`,
+`horizon=549`, input window 61) and the log mean squared future close return
+over the same horizon.  Feature normalization is train-only and target
+intervals are purged and non-overlapping.
+
+The phase 0-7 experimental record — including the negative results that bound
+what this repo can claim — is in `docs/research_log.md`.  In short: the
+delayed-return target is a martingale null at the canonical horizon (a matched
+ridge control gets test correlation -0.008 with a bootstrap CI spanning
+zero), and the current evidence base is the `log_realized_volatility` target,
+where the HAR-residual BNN recipe matches or narrowly beats a HAR-RV OLS
+baseline on BTC and closes the gap on three further assets without
+replicating the BTC-sized win.
 
 Results should be compared prospectively across untouched chronological
 periods and markets.  Report Gaussian NLL, Gaussian CRPS, interval coverage,
