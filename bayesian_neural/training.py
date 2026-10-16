@@ -174,13 +174,27 @@ def resolve_device(name: str) -> torch.device:
     return device
 
 
-def build_model(config: RunConfig) -> BayesianReturnModel:
+def build_model(
+    config: RunConfig,
+    *,
+    concept_priors: Mapping[int, torch.Tensor] | None = None,
+    concept_prior_stds: Mapping[int, torch.Tensor] | None = None,
+) -> BayesianReturnModel:
+    """Build the fixed model; optional concept priors pass through unchanged.
+
+    The default (``None``) path is untouched: zero-mean scalar-std priors on
+    every layer.
+    """
     return BayesianReturnModel(
         window_size=config.window_size,
         num_features=config.resolved_input_features,
         prior_std=config.prior_std,
         rho_init=config.rho_init,
         variance_floor=config.variance_floor,
+        concept_priors=None if concept_priors is None else dict(concept_priors),
+        concept_prior_stds=(
+            None if concept_prior_stds is None else dict(concept_prior_stds)
+        ),
     )
 
 
@@ -310,6 +324,8 @@ def train_model(
     resume: bool = False,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     run_identity: Mapping[str, Any] | None = None,
+    concept_priors: Mapping[int, torch.Tensor] | None = None,
+    concept_prior_stds: Mapping[int, torch.Tensor] | None = None,
 ) -> TrainingResult:
     """Train one model, select by validation Gaussian NLL, then test once.
 
@@ -317,6 +333,12 @@ def train_model(
     required for the ``log_realized_volatility`` target mode so the HAR-RV
     baseline can be fitted on the same train anchors and evaluated on the
     same test anchors as the model.
+
+    ``concept_priors`` / ``concept_prior_stds`` optionally attach informative
+    weight-prior means and elementwise prior scales to hidden layers (see
+    ``BayesianReturnModel``); both default to ``None`` for the unchanged
+    zero-mean path. They are not part of ``RunConfig`` and are not covered by
+    progress-store resume identities, so callers using them must not resume.
     """
     store = _progress_store(progress)
     if resume and store is None:
@@ -350,7 +372,11 @@ def train_model(
         if store is not None and resume_state is not None:
             manifest_elapsed = float(store.read_manifest().get("elapsed_seconds", 0.0))
 
-        model = build_model(config).to(device)
+        model = build_model(
+            config,
+            concept_priors=concept_priors,
+            concept_prior_stds=concept_prior_stds,
+        ).to(device)
         optimizer = _optimizer(model, config)
         history: list[dict[str, float | str]] = []
         best_state: dict[str, torch.Tensor] | None = None

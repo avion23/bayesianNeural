@@ -42,7 +42,19 @@ class ClampStats:
 
 
 class BayesianLinear(nn.Module):
-    """Factorized Gaussian linear layer with analytical output moments."""
+    """Factorized Gaussian linear layer with analytical output moments.
+
+    The weight prior is ``N(prior_mean, prior_std^2)`` elementwise: a scalar
+    ``prior_std`` and a zero mean unless ``prior_mean`` / ``prior_std_map``
+    are supplied.  ``prior_mean`` (same shape as the weight matrix) gives
+    selected weights an informative prior mean so the KL term holds them near
+    a chosen direction ("concept prior") while the likelihood refines it.
+    ``prior_std_map`` (same shape) is an elementwise prior scale, used to
+    tighten the prior on exactly the concept weights.  The bias prior always
+    stays zero-mean with the scalar ``prior_std``.  When both optional maps
+    are ``None`` the layer is bit-identical to the historical zero-mean path,
+    including its ``state_dict`` schema.
+    """
 
     prior_std: torch.Tensor
 
@@ -54,6 +66,8 @@ class BayesianLinear(nn.Module):
         prior_std: float,
         rho_init: float,
         std_floor: float,
+        prior_mean: torch.Tensor | None = None,
+        prior_std_map: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         if in_features <= 0 or out_features <= 0:
@@ -68,6 +82,29 @@ class BayesianLinear(nn.Module):
         self.bias_mu = nn.Parameter(torch.empty(out_features))
         self.bias_rho = nn.Parameter(torch.empty(out_features))
         self.register_buffer("prior_std", torch.tensor(float(prior_std)))
+        weight_shape = (out_features, in_features)
+        if prior_mean is None:
+            self.weight_prior_mean = None
+        else:
+            mean = torch.as_tensor(prior_mean, dtype=self.weight_mu.dtype)
+            if tuple(mean.shape) != weight_shape:
+                raise ValueError(
+                    f"prior_mean must have shape {weight_shape}, "
+                    f"got {tuple(mean.shape)}"
+                )
+            self.register_buffer("weight_prior_mean", mean.clone())
+        if prior_std_map is None:
+            self.weight_prior_std_map = None
+        else:
+            std_map = torch.as_tensor(prior_std_map, dtype=self.weight_mu.dtype)
+            if tuple(std_map.shape) != weight_shape:
+                raise ValueError(
+                    f"prior_std_map must have shape {weight_shape}, "
+                    f"got {tuple(std_map.shape)}"
+                )
+            if not torch.isfinite(std_map).all() or bool(torch.any(std_map <= 0.0)):
+                raise ValueError("prior_std_map entries must be positive and finite")
+            self.register_buffer("weight_prior_std_map", std_map.clone())
         self.reset_parameters(float(rho_init))
 
     def reset_parameters(self, rho_init: float = -3.0) -> None:
@@ -105,20 +142,38 @@ class BayesianLinear(nn.Module):
         return output_mean, output_variance.clamp_min(0.0)
 
     def kl_divergence(self) -> torch.Tensor:
-        """Analytical KL from the factorized posterior to the isotropic prior."""
+        """Analytical KL from the factorized posterior to the weight prior.
+
+        Weights: ``KL(N(mu, sigma^2) || N(prior_mean, prior_std^2))``
+        elementwise, where ``prior_mean``/``prior_std`` fall back to zero and
+        the scalar ``prior_std`` buffer when the optional maps are absent.
+        The bias prior is always zero-mean with the scalar ``prior_std``.
+        Without the optional maps the expression is the historical formula,
+        term for term.
+        """
         weight_std, bias_std = self.posterior_std()
         prior_variance = self.prior_std.square()
+        weight_prior_variance = (
+            self.weight_prior_std_map.square()
+            if self.weight_prior_std_map is not None
+            else prior_variance
+        )
+        weight_mean = (
+            self.weight_mu - self.weight_prior_mean
+            if self.weight_prior_mean is not None
+            else self.weight_mu
+        )
         terms = []
-        for mean, std in (
-            (self.weight_mu, weight_std),
-            (self.bias_mu, bias_std),
+        for mean, std, mean_prior_variance in (
+            (weight_mean, weight_std, weight_prior_variance),
+            (self.bias_mu, bias_std, prior_variance),
         ):
             variance = std.square()
             terms.append(
                 0.5
                 * (
-                    torch.log(prior_variance / variance)
-                    + (variance + mean.square()) / prior_variance
+                    torch.log(mean_prior_variance / variance)
+                    + (variance + mean.square()) / mean_prior_variance
                     - 1.0
                 ).sum()
             )
@@ -129,6 +184,10 @@ class BayesianLinear(nn.Module):
             torch.any(self.prior_std <= 0.0)
         ):
             raise ValueError("Bayesian layer prior scale must be positive")
+        for name in ("weight_prior_mean", "weight_prior_std_map"):
+            value = getattr(self, name)
+            if value is not None and not torch.isfinite(value).all():
+                raise ValueError(f"non-finite Bayesian layer prior map: {name}")
         for name, value in self.named_parameters():
             if not torch.isfinite(value).all():
                 raise ValueError(f"non-finite Bayesian layer parameter: {name}")
@@ -205,6 +264,8 @@ class BayesianReturnModel(nn.Module):
         prior_std: float = 0.05,
         rho_init: float = -3.0,
         variance_floor: float = 1e-6,
+        concept_priors: dict[int, torch.Tensor] | None = None,
+        concept_prior_stds: dict[int, torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         if window_size <= 0 or num_features <= 0:
@@ -215,16 +276,52 @@ class BayesianReturnModel(nn.Module):
         self.num_features = int(num_features)
         self.variance_floor = float(variance_floor)
         widths = (self.window_size * self.num_features, *self.hidden_sizes, 2)
-        self.bnn_layers = nn.ModuleList(
-            BayesianLinear(
-                widths[index],
-                widths[index + 1],
-                prior_std=prior_std,
-                rho_init=rho_init,
-                std_floor=variance_floor,
+        # Concept priors attach informative weight-prior means (and optional
+        # elementwise prior scales) to hidden layers by index: 0 is the input
+        # layer, 1 the single hidden layer. The output head (index 2) is
+        # excluded: concepts shape representations, not prediction heads.
+        for name, spec in (
+            ("concept_priors", concept_priors),
+            ("concept_prior_stds", concept_prior_stds),
+        ):
+            if spec is None:
+                continue
+            for index, value in spec.items():
+                layer_index = int(index)
+                if layer_index not in (0, 1) or layer_index != index:
+                    raise ValueError(
+                        f"{name} layer index must be 0 (input) or 1 (hidden); "
+                        f"got {index!r} (the output head never carries concepts)"
+                    )
+                expected = (widths[layer_index + 1], widths[layer_index])
+                tensor = torch.as_tensor(value)
+                if tuple(tensor.shape) != expected:
+                    raise ValueError(
+                        f"{name}[{layer_index}] must have shape {expected}, "
+                        f"got {tuple(tensor.shape)}"
+                    )
+        layers = []
+        for index in range(len(widths) - 1):
+            layers.append(
+                BayesianLinear(
+                    widths[index],
+                    widths[index + 1],
+                    prior_std=prior_std,
+                    rho_init=rho_init,
+                    std_floor=variance_floor,
+                    prior_mean=(
+                        None
+                        if concept_priors is None
+                        else concept_priors.get(int(index))
+                    ),
+                    prior_std_map=(
+                        None
+                        if concept_prior_stds is None
+                        else concept_prior_stds.get(int(index))
+                    ),
+                )
             )
-            for index in range(len(widths) - 1)
-        )
+        self.bnn_layers = nn.ModuleList(layers)
         self.activation = NPNActivation()
         self.register_buffer("architecture_version", torch.tensor(1, dtype=torch.int64))
         # Plain ints, deliberately not buffers: clamp telemetry must not enter
