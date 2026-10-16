@@ -138,7 +138,15 @@ def evaluate_predictions(
     baseline: UnconditionalGaussian | None = None,
     include_threshold_sweep: bool = False,
 ) -> EvaluationResult:
-    """Evaluate a frozen split without using trading metrics for selection."""
+    """Evaluate a frozen split without using trading metrics for selection.
+
+    Directional metrics assume the target takes both signs.  When every
+    target value is positive (or negative), ``(prediction * target) > 0``
+    is trivially satisfied and the directional accuracy is meaningless, so
+    it is reported as ``None`` and flagged through ``directional_metrics_valid``
+    plus a ``directional_accuracy_note``.  Strategy metrics are gated out for
+    the same reason and replaced by ``strategy_metrics_note``.
+    """
     from scipy.stats import kstest, norm, spearmanr
 
     target_scale = normalizer.target_scale
@@ -149,6 +157,8 @@ def evaluate_predictions(
     absolute_error = np.abs(error)
     probability_up = norm.cdf(location / total_std)
     event = (target > 0.0).astype(np.float64)
+    target_positive_rate = float(np.mean(target > 0.0))
+    target_sign_degenerate = bool(np.all(target > 0.0) or np.all(target < 0.0))
     clipped = np.clip(probability_up, 1e-7, 1.0 - 1e-7)
     directional_log_loss = float(
         -np.mean(event * np.log(clipped) + (1.0 - event) * np.log1p(-clipped))
@@ -189,7 +199,14 @@ def evaluate_predictions(
         "rmse_raw_return": float(np.sqrt(np.mean(error**2))),
         "mae_raw_return": float(np.mean(absolute_error)),
         "correlation": correlation,
-        "directional_accuracy": float(np.mean(location * target > 0.0)),
+        "target_positive_rate": target_positive_rate,
+        "target_sign_degenerate": target_sign_degenerate,
+        "directional_metrics_valid": not target_sign_degenerate,
+        # None (JSON null) instead of NaN: progress persistence serializes
+        # with allow_nan=False and plain json.dump would emit invalid JSON.
+        "directional_accuracy": (
+            None if target_sign_degenerate else float(np.mean(location * target > 0.0))
+        ),
         "directional_log_loss": directional_log_loss,
         "brier_score": brier,
         "direction_calibration_ece": _direction_calibration_error(
@@ -221,13 +238,19 @@ def evaluate_predictions(
             f"mean_interval_width_{level}": width
             for level, (_coverage, width) in interval_data.items()
         },
-        **_strategy_metrics(
-            location,
-            target,
-            config.trade_threshold,
-            config.fee_bps,
-        ),
     }
+    if target_sign_degenerate:
+        metrics["directional_accuracy_note"] = "undefined: target has a single sign"
+        metrics["strategy_metrics_note"] = "undefined: target has a single sign"
+    else:
+        metrics.update(
+            _strategy_metrics(
+                location,
+                target,
+                config.trade_threshold,
+                config.fee_bps,
+            )
+        )
     if baseline is not None:
         baseline_nll = baseline.nll(predictions.target)
         baseline_crps = baseline.crps(predictions.target) * target_scale
@@ -239,7 +262,11 @@ def evaluate_predictions(
                 "crps_improvement_vs_unconditional": baseline_crps - final_crps,
             }
         )
-    if include_threshold_sweep and config.threshold_sweep:
+    if (
+        include_threshold_sweep
+        and config.threshold_sweep
+        and not target_sign_degenerate
+    ):
         metrics["diagnostic_threshold_sweep"] = [
             _strategy_metrics(location, target, threshold, config.fee_bps)
             for threshold in config.threshold_sweep

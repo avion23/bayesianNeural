@@ -13,9 +13,14 @@ from typing import Any
 import numpy as np
 import torch
 
-from .baseline import UnconditionalGaussian, fit_unconditional_gaussian
+from .baseline import (
+    HarRvOls,
+    UnconditionalGaussian,
+    fit_har_rv,
+    fit_unconditional_gaussian,
+)
 from .config import RunConfig
-from .data import FEATURE_NAMES, ExampleSplit, PreparedData
+from .data import ExampleSplit, PreparedData
 from .evaluation import (
     EvaluationResult,
     PredictionArrays,
@@ -45,12 +50,19 @@ class TrainingResult:
     history: tuple[dict[str, float | str], ...]
     best_epoch: int
     duration_seconds: float
+    # Test-split HAR-RV baseline metrics; populated only for the
+    # log_realized_volatility target mode.
+    har_baseline: EvaluationResult | None = None
 
     def summary(self) -> dict[str, Any]:
         return {
+            "target_mode": self.config.target_mode,
             "best_epoch": self.best_epoch,
             "duration_seconds": self.duration_seconds,
             "unconditional_baseline": self.baseline.to_dict(),
+            "har_baseline": (
+                None if self.har_baseline is None else self.har_baseline.metrics
+            ),
             "model_parameters": self.model.count_parameters(),
             "model": self.model.diagnostics(),
             "validation": self.validation.metrics,
@@ -165,7 +177,7 @@ def resolve_device(name: str) -> torch.device:
 def build_model(config: RunConfig) -> BayesianReturnModel:
     return BayesianReturnModel(
         window_size=config.window_size,
-        num_features=len(FEATURE_NAMES),
+        num_features=config.resolved_input_features,
         prior_std=config.prior_std,
         rho_init=config.rho_init,
         variance_floor=config.variance_floor,
@@ -293,12 +305,19 @@ def train_model(
     config: RunConfig,
     data: PreparedData,
     *,
+    close: np.ndarray | None = None,
     progress: ProgressStore | str | Path | None = None,
     resume: bool = False,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     run_identity: Mapping[str, Any] | None = None,
 ) -> TrainingResult:
-    """Train one model, select by validation Gaussian NLL, then test once."""
+    """Train one model, select by validation Gaussian NLL, then test once.
+
+    ``close`` is the raw close series the prepared data was built from; it is
+    required for the ``log_realized_volatility`` target mode so the HAR-RV
+    baseline can be fitted on the same train anchors and evaluated on the
+    same test anchors as the model.
+    """
     store = _progress_store(progress)
     if resume and store is None:
         raise ValueError("resume requires a progress store")
@@ -375,6 +394,19 @@ def train_model(
             )
 
         baseline = fit_unconditional_gaussian(train_target.numpy())
+        har_baseline: HarRvOls | None = None
+        if config.target_mode == "log_realized_volatility":
+            if close is None:
+                raise ValueError(
+                    "log_realized_volatility requires the raw close series "
+                    "for the HAR-RV baseline"
+                )
+            har_baseline = fit_har_rv(
+                close,
+                horizon=config.horizon,
+                anchors=data.train.end_bar,
+                targets=train_target.numpy(),
+            )
         if phase != "final" and (
             stale < config.patience or start_epoch - 1 < config.min_epochs
         ):
@@ -388,6 +420,7 @@ def train_model(
                     epoch,
                     device,
                 )
+                model.reset_clamp_stats()
                 validation_predictions = predict_split(
                     model,
                     validation_inputs,
@@ -395,6 +428,7 @@ def train_model(
                     config.batch_size,
                     device,
                 )
+                clamp = model.clamp_stats
                 validation_nll = predictive_nll(validation_predictions)
                 beta = kl_weight_for_epoch(config, epoch)
                 history.append(
@@ -407,6 +441,10 @@ def train_model(
                         "kl_weight": beta,
                         "validation_nll": validation_nll,
                         "learning_rate": float(optimizer.param_groups[0]["lr"]),
+                        "log_variance_clamp_fraction": (
+                            clamp.log_variance_max_clamp_fraction
+                        ),
+                        "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
                     }
                 )
                 if validation_nll < best_metric:
@@ -458,6 +496,20 @@ def train_model(
             baseline=baseline,
             include_threshold_sweep=False,
         )
+        har_result: EvaluationResult | None = None
+        if har_baseline is not None:
+            count = len(data.test)
+            har_predictions = PredictionArrays(
+                location=har_baseline.predict(close, data.test.end_bar),
+                aleatoric_variance=np.full(count, har_baseline.residual_variance),
+                epistemic_variance=np.zeros(count),
+                total_variance=np.full(count, har_baseline.residual_variance),
+                # Normalized targets: HAR was fitted on normalized train
+                # targets, so its scores are comparable in normalized units
+                # with the model's and the unconditional baseline's.
+                target=test_target.detach().cpu().numpy(),
+            )
+            har_result = evaluate_predictions(har_predictions, data.normalizer, config)
         if reporter is not None:
             reporter.commit(
                 model,
@@ -482,6 +534,7 @@ def train_model(
             history=tuple(copy.deepcopy(history)),
             best_epoch=best_epoch,
             duration_seconds=time.perf_counter() - started,
+            har_baseline=har_result,
         )
     finally:
         if torch.get_num_threads() != previous_threads:

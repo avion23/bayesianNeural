@@ -108,6 +108,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     result = train_model(
         config,
         prepared,
+        close=market.close,
         progress=progress,
         resume=args.resume,
         run_identity=identity,

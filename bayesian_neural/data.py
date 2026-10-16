@@ -22,6 +22,10 @@ FEATURE_NAMES = (
     "lag1_close_log_return",
 )
 _VOLUME_FLOOR = 1e-12
+# Mean squared returns are floored here before taking a logarithm so that
+# degenerate flat-price windows produce a finite (very negative) log-RV
+# target/feature instead of -inf.  Shared by targets and HAR-RV features.
+RV_VARIANCE_FLOOR = 1e-24
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,8 +229,8 @@ class PreparedData:
     def __post_init__(self) -> None:
         if self.expected_interval_ns <= 0:
             raise ValueError("expected_interval_ns must be positive")
-        if self.normalizer.feature_center.shape != (len(FEATURE_NAMES),):
-            raise ValueError("normalizer does not match the feature contract")
+        if self.normalizer.feature_center.shape != (self.train.inputs.shape[-1],):
+            raise ValueError("normalizer does not match the input feature width")
 
 
 def _coerce_timestamp_ns(values: Any) -> np.ndarray:
@@ -357,8 +361,35 @@ def discounted_close_targets(
     return np.asarray(windows @ weights, dtype=np.float32)
 
 
+def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
+    """Return log realized variance over the next ``horizon`` close returns.
+
+    Row ``anchor`` is ``log(mean(r_k ** 2))`` for the raw close log returns
+    from ``close[anchor]`` through ``close[anchor + horizon]``, mirroring the
+    causality of :func:`discounted_close_targets`: it never includes a return
+    after the input window ending at ``anchor``.  The mean variance is
+    floored at :data:`RV_VARIANCE_FLOOR` before the logarithm.
+    """
+    if horizon <= 0:
+        raise ValueError("horizon must be positive")
+    prices = np.asarray(close, dtype=np.float64).reshape(-1)
+    if len(prices) <= horizon or np.any(prices <= 0.0) or not np.isfinite(prices).all():
+        raise ValueError("close prices must be finite, positive, and span the horizon")
+    with np.errstate(divide="raise", invalid="raise"):
+        returns = np.diff(np.log(prices))
+    squared = np.lib.stride_tricks.sliding_window_view(returns * returns, horizon)
+    mean_variance = np.maximum(np.mean(squared, axis=1), RV_VARIANCE_FLOOR)
+    return np.asarray(np.log(mean_variance), dtype=np.float32)
+
+
 def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
-    """Build causal windows, delayed targets, purged splits, and train scaling."""
+    """Build causal windows, mode-selected targets, purged splits, and scaling.
+
+    ``config.target_mode`` selects the target construction (delayed
+    discounted return or log realized volatility); the gap filter, purged
+    chronological splits, stride discipline, and train-only normalization
+    are shared by both modes.
+    """
     if market.bars <= config.window_size + config.horizon:
         raise ValueError("not enough bars for one complete example")
     interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
@@ -380,9 +411,12 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     )
     start_bar = anchors - config.window_size
     target_end_bar = anchors + config.horizon
-    targets = discounted_close_targets(
-        market.close, horizon=config.horizon, gamma=config.gamma
-    )[anchors]
+    if config.target_mode == "log_realized_volatility":
+        targets = realized_vol_targets(market.close, horizon=config.horizon)[anchors]
+    else:
+        targets = discounted_close_targets(
+            market.close, horizon=config.horizon, gamma=config.gamma
+        )[anchors]
     end_time_ns = market.timestamp_ns[anchors]
 
     # A window beginning at start_bar contains transitions through end_bar;

@@ -11,6 +11,35 @@ import torch.nn.functional as F
 
 from .probability import npn_moments
 
+_LOG_VARIANCE_CLAMP_MAX = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class ClampStats:
+    """Counts of numerical clamps that bound during no-grad forward passes.
+
+    ``variance_floor_count`` covers variance outputs driven below their zero
+    floor by moment propagation; the total-variance floor cannot bind because
+    the aleatoric term is strictly positive.
+    """
+
+    forward_calls: int
+    elements_observed: int
+    log_variance_max_clamp_count: int
+    variance_floor_count: int
+
+    @property
+    def log_variance_max_clamp_fraction(self) -> float:
+        if self.elements_observed == 0:
+            return 0.0
+        return self.log_variance_max_clamp_count / self.elements_observed
+
+    @property
+    def variance_floor_fraction(self) -> float:
+        if self.elements_observed == 0:
+            return 0.0
+        return self.variance_floor_count / self.elements_observed
+
 
 class BayesianLinear(nn.Module):
     """Factorized Gaussian linear layer with analytical output moments."""
@@ -198,6 +227,12 @@ class BayesianReturnModel(nn.Module):
         )
         self.activation = NPNActivation()
         self.register_buffer("architecture_version", torch.tensor(1, dtype=torch.int64))
+        # Plain ints, deliberately not buffers: clamp telemetry must not enter
+        # state_dict or checkpoint schemas.
+        self._clamp_forward_calls = 0
+        self._clamp_elements_observed = 0
+        self._clamp_log_variance_max_hits = 0
+        self._clamp_variance_floor_hits = 0
 
     def _moments(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if inputs.ndim != 3 or tuple(inputs.shape[1:]) != (
@@ -224,15 +259,57 @@ class BayesianReturnModel(nn.Module):
     def forward(self, inputs: torch.Tensor) -> ModelOutput:
         output_mean, output_variance = self._moments(inputs)
         mean, log_variance_mean = output_mean.unbind(dim=-1)
-        log_variance_variance = output_variance[:, 1].clamp_min(0.0)
+        raw_epistemic = output_variance[:, 0]
+        raw_log_variance_variance = output_variance[:, 1]
+        log_variance_variance = raw_log_variance_variance.clamp_min(0.0)
         # E[exp(A)] for the Gaussian log-variance latent A.
         expected_log_variance = log_variance_mean + 0.5 * log_variance_variance
         aleatoric = self.variance_floor + torch.exp(
-            expected_log_variance.clamp(max=30.0)
+            expected_log_variance.clamp(max=_LOG_VARIANCE_CLAMP_MAX)
         )
-        epistemic = output_variance[:, 0].clamp_min(0.0)
+        epistemic = raw_epistemic.clamp_min(0.0)
         total = (aleatoric + epistemic).clamp_min(self.variance_floor)
+        if not torch.is_grad_enabled():
+            self._record_clamp_stats(
+                expected_log_variance,
+                raw_log_variance_variance,
+                raw_epistemic,
+            )
         return ModelOutput(mean, aleatoric, epistemic, total)
+
+    @torch.no_grad()
+    def _record_clamp_stats(
+        self,
+        expected_log_variance: torch.Tensor,
+        raw_log_variance_variance: torch.Tensor,
+        raw_epistemic: torch.Tensor,
+    ) -> None:
+        """Accumulate clamp-binding counts without holding autograd graph."""
+        self._clamp_forward_calls += 1
+        self._clamp_elements_observed += int(expected_log_variance.numel())
+        self._clamp_log_variance_max_hits += int(
+            (expected_log_variance > _LOG_VARIANCE_CLAMP_MAX).sum()
+        )
+        self._clamp_variance_floor_hits += int(
+            (raw_log_variance_variance < 0.0).sum() + (raw_epistemic < 0.0).sum()
+        )
+
+    @property
+    def clamp_stats(self) -> ClampStats:
+        """Clamp-binding counts and fractions since the last reset."""
+        return ClampStats(
+            forward_calls=self._clamp_forward_calls,
+            elements_observed=self._clamp_elements_observed,
+            log_variance_max_clamp_count=self._clamp_log_variance_max_hits,
+            variance_floor_count=self._clamp_variance_floor_hits,
+        )
+
+    def reset_clamp_stats(self) -> None:
+        """Zero the accumulated clamp counters."""
+        self._clamp_forward_calls = 0
+        self._clamp_elements_observed = 0
+        self._clamp_log_variance_max_hits = 0
+        self._clamp_variance_floor_hits = 0
 
     @torch.no_grad()
     def predict(self, inputs: torch.Tensor) -> ModelOutput:
@@ -263,6 +340,7 @@ class BayesianReturnModel(nn.Module):
                     for layer in self.bnn_layers
                 ]
             )
+            clamp = self.clamp_stats
             return {
                 "architecture": "diagonal_pfp_gaussian",
                 "input_width": self.window_size * self.num_features,
@@ -272,6 +350,13 @@ class BayesianReturnModel(nn.Module):
                 "parameter_count": self.count_parameters(),
                 "kl_divergence": float(self.kl_divergence()),
                 "mean_posterior_std": float(posterior_scales.mean()),
+                "clamp_forward_calls": clamp.forward_calls,
+                "clamp_log_variance_max_count": clamp.log_variance_max_clamp_count,
+                "clamp_log_variance_max_fraction": (
+                    clamp.log_variance_max_clamp_fraction
+                ),
+                "clamp_variance_floor_count": clamp.variance_floor_count,
+                "clamp_variance_floor_fraction": clamp.variance_floor_fraction,
             }
 
     def validate(self) -> None:
@@ -293,6 +378,7 @@ class BayesianReturnModel(nn.Module):
 __all__ = [
     "BayesianLinear",
     "BayesianReturnModel",
+    "ClampStats",
     "ModelOutput",
     "NPNActivation",
 ]

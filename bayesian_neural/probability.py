@@ -64,6 +64,51 @@ def npn_moments(
     return output_mean, output_variance.clamp_min(0.0)
 
 
+def npn_moments_diagnostic(
+    mean: torch.Tensor,
+    variance: torch.Tensor,
+    *,
+    r: float = 1.0,
+    q: float = 2.0,
+    tau: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+    """Recompute :func:`npn_moments` and count how often its guards bound.
+
+    Audit-only helper for offline analysis; the training hot path stays in
+    :func:`npn_moments`, which keeps no counters.  The guard expressions are
+    duplicated here on purpose so the returned moments can be compared
+    element-for-element against a plain :func:`npn_moments` call.  Note the
+    ``log_ratio`` floor is float-rounding protection: analytically the
+    pre-clamp value is non-negative, so a zero count is expected for
+    well-scaled inputs.
+
+    Returns the output moments plus counts of ``mean`` elements outside the
+    ``±1e10`` guard, variance elements clamped up from below zero, and
+    ``log_ratio`` elements that were clamped up to zero.
+    """
+    if q <= 0.0 or tau <= 0.0:
+        raise ValueError("q and tau must be positive")
+    output_mean, output_variance = npn_moments(mean, variance, r=r, q=q, tau=tau)
+    with torch.no_grad():
+        clamped_variance = variance.clamp_min(0.0)
+        tau_variance = tau * clamped_variance
+        denominator_one = 1.0 + tau_variance
+        denominator_two = 2.0 * denominator_one - 1.0
+        stable_mean = mean.clamp(-1.0e10, 1.0e10)
+        tau_mean_square = tau * stable_mean.square()
+        unclamped_log_ratio = (
+            torch.log(denominator_one)
+            - 0.5 * torch.log(denominator_two)
+            + (tau_mean_square / denominator_one) * (tau_variance / denominator_two)
+        )
+        stats = {
+            "mean_outside_guard": int((mean.abs() > 1.0e10).sum()),
+            "variance_clamped_from_below": int((variance < 0.0).sum()),
+            "log_ratio_clamped": int((unclamped_log_ratio < 0.0).sum()),
+        }
+    return output_mean, output_variance, stats
+
+
 def gaussian_log_prob(
     mean: torch.Tensor,
     variance: torch.Tensor,
@@ -144,5 +189,6 @@ __all__ = [
     "inverse_softplus",
     "normal_quantile",
     "npn_moments",
+    "npn_moments_diagnostic",
     "positive_variance",
 ]

@@ -7,20 +7,32 @@ from dataclasses import asdict, dataclass, fields
 from typing import Any
 
 _DEVICES = ("auto", "cpu", "cuda")
+_TARGET_MODES = ("delayed_return", "log_realized_volatility")
+# Must equal len(FEATURE_NAMES) in bayesian_neural.data; a test guards the
+# equality because importing data.py here would create a circular import.
+_DEFAULT_INPUT_FEATURES = 6
 
 
 @dataclass(frozen=True, slots=True)
 class RunConfig:
-    """Configuration for the one supported delayed-return training path.
+    """Configuration for the one supported training path.
 
     The network shape is intentionally fixed: ``61 x 6 -> 128 -> 64 -> 2``
-    by default.  ``gamma`` and ``horizon`` define the target, while the
-    analytical KL weight is warmed up over epochs.
+    by default.  ``target_mode`` selects the target: ``delayed_return``
+    builds the discounted future-close sum from ``gamma`` and ``horizon``,
+    while ``log_realized_volatility`` builds the log mean squared future raw
+    close return over ``horizon`` bars and ignores ``gamma`` for target
+    construction (``gamma`` stays validated either way).  The analytical KL
+    weight is warmed up over epochs.
     """
 
     window_size: int = 61
     horizon: int = 549
     gamma: float = 0.9998
+    target_mode: str = "delayed_return"
+    # Zero resolves to len(FEATURE_NAMES); nonzero enables extended input
+    # windows (e.g. HAR-RV seeded features) without changing the default path.
+    input_features: int = 0
 
     prior_std: float = 0.05
     rho_init: float = -3.0
@@ -55,6 +67,10 @@ class RunConfig:
     def __post_init__(self) -> None:
         if self.window_size <= 0 or self.horizon <= 0:
             raise ValueError("window_size and horizon must be positive")
+        if self.input_features < 0:
+            raise ValueError("input_features must be non-negative")
+        if self.target_mode not in _TARGET_MODES:
+            raise ValueError("target_mode must be one of: " + ", ".join(_TARGET_MODES))
         if not math.isfinite(self.gamma) or not 0.0 < self.gamma <= 1.0:
             raise ValueError("gamma must be in (0, 1]")
         for name, value in (
@@ -143,6 +159,10 @@ class RunConfig:
     @property
     def hidden_sizes(self) -> tuple[int, int]:
         return (128, 64)
+
+    @property
+    def resolved_input_features(self) -> int:
+        return self.input_features or _DEFAULT_INPUT_FEATURES
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
