@@ -191,6 +191,7 @@ def build_model(
         prior_std=config.prior_std,
         rho_init=config.rho_init,
         variance_floor=config.variance_floor,
+        hidden_sizes=tuple(config.hidden_sizes),
         concept_priors=None if concept_priors is None else dict(concept_priors),
         concept_prior_stds=(
             None if concept_prior_stds is None else dict(concept_prior_stds)

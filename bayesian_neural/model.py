@@ -264,6 +264,7 @@ class BayesianReturnModel(nn.Module):
         prior_std: float = 0.05,
         rho_init: float = -3.0,
         variance_floor: float = 1e-6,
+        hidden_sizes: tuple[int, int] = (128, 64),
         concept_priors: dict[int, torch.Tensor] | None = None,
         concept_prior_stds: dict[int, torch.Tensor] | None = None,
     ) -> None:
@@ -272,8 +273,13 @@ class BayesianReturnModel(nn.Module):
             raise ValueError("window_size and num_features must be positive")
         if variance_floor <= 0.0:
             raise ValueError("variance_floor must be positive")
+        if len(hidden_sizes) != 2 or any(int(value) <= 0 for value in hidden_sizes):
+            raise ValueError("hidden_sizes must contain two positive widths")
         self.window_size = int(window_size)
         self.num_features = int(num_features)
+        # Instance attribute shadowing the class-level default; the default
+        # value keeps the historical (128, 64) architecture bit-identical.
+        self.hidden_sizes = (int(hidden_sizes[0]), int(hidden_sizes[1]))
         self.variance_floor = float(variance_floor)
         widths = (self.window_size * self.num_features, *self.hidden_sizes, 2)
         # Concept priors attach informative weight-prior means (and optional
@@ -441,8 +447,8 @@ class BayesianReturnModel(nn.Module):
             return {
                 "architecture": "diagonal_pfp_gaussian",
                 "input_width": self.window_size * self.num_features,
-                "hidden_width_1": 128,
-                "hidden_width_2": 64,
+                "hidden_width_1": self.hidden_sizes[0],
+                "hidden_width_2": self.hidden_sizes[1],
                 "output_width": 2,
                 "parameter_count": self.count_parameters(),
                 "kl_divergence": float(self.kl_divergence()),
@@ -461,7 +467,7 @@ class BayesianReturnModel(nn.Module):
             raise ValueError("unsupported model architecture version")
         if len(self.bnn_layers) != 3:
             raise ValueError("model must contain exactly three Bayesian linear layers")
-        expected = (self.window_size * self.num_features, 128, 64, 2)
+        expected = (self.window_size * self.num_features, *self.hidden_sizes, 2)
         actual = tuple(
             [cast(BayesianLinear, self.bnn_layers[0]).in_features]
             + [cast(BayesianLinear, layer).out_features for layer in self.bnn_layers]

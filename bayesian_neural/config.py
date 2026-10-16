@@ -33,6 +33,9 @@ class RunConfig:
     # Zero resolves to len(FEATURE_NAMES); nonzero enables extended input
     # windows (e.g. HAR-RV seeded features) without changing the default path.
     input_features: int = 0
+    # Two hidden-layer widths. The historical hardcoded architecture is
+    # (128, 64); the default is unchanged and bit-identical to it.
+    hidden_sizes: tuple[int, int] = (128, 64)
 
     prior_std: float = 0.05
     rho_init: float = -3.0
@@ -69,6 +72,16 @@ class RunConfig:
             raise ValueError("window_size and horizon must be positive")
         if self.input_features < 0:
             raise ValueError("input_features must be non-negative")
+        if (
+            len(self.hidden_sizes) != 2
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value <= 0
+                for value in self.hidden_sizes
+            )
+        ):
+            raise ValueError("hidden_sizes must be two positive integers")
         if self.target_mode not in _TARGET_MODES:
             raise ValueError("target_mode must be one of: " + ", ".join(_TARGET_MODES))
         if not math.isfinite(self.gamma) or not 0.0 < self.gamma <= 1.0:
@@ -157,10 +170,6 @@ class RunConfig:
         return self.evaluation_stride or self.horizon
 
     @property
-    def hidden_sizes(self) -> tuple[int, int]:
-        return (128, 64)
-
-    @property
     def resolved_input_features(self) -> int:
         return self.input_features or _DEFAULT_INPUT_FEATURES
 
@@ -180,6 +189,8 @@ class RunConfig:
         data = dict(value)
         if "threshold_sweep" in data:
             data["threshold_sweep"] = tuple(float(x) for x in data["threshold_sweep"])
+        if "hidden_sizes" in data:
+            data["hidden_sizes"] = tuple(int(x) for x in data["hidden_sizes"])
         return cls(**data)
 
 
