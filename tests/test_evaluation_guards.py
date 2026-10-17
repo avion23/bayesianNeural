@@ -54,11 +54,13 @@ def test_single_sign_target_invalidates_directional_metrics():
         "diagnostic_threshold_sweep",
     ):
         assert key not in metrics
-    # Quality scores stay computed for comparison; only the trivially
-    # satisfied sign metric is suppressed.
-    assert math.isfinite(metrics["directional_log_loss"])
-    assert math.isfinite(metrics["brier_score"])
-    assert math.isfinite(metrics["direction_calibration_ece"])
+    # The sign metric and the probabilistic directional scores conditioned
+    # on the same degenerate sign event are all suppressed as JSON null and
+    # covered by the shared note.
+    assert metrics["directional_log_loss"] is None
+    assert metrics["brier_score"] is None
+    assert metrics["direction_calibration_ece"] is None
+    assert metrics["directional_accuracy_note"] == "undefined: target has a single sign"
     # The metrics must serialize as strict JSON (no NaN tokens).
     json.dumps(metrics, allow_nan=False)
 
@@ -73,6 +75,9 @@ def test_negative_single_sign_target_is_also_degenerate():
     assert metrics["target_sign_degenerate"] is True
     assert metrics["directional_accuracy"] is None
     assert metrics["directional_metrics_valid"] is False
+    assert metrics["directional_log_loss"] is None
+    assert metrics["brier_score"] is None
+    assert metrics["direction_calibration_ece"] is None
     json.dumps(metrics, allow_nan=False)
 
 
@@ -105,6 +110,11 @@ def test_sign_symmetric_target_keeps_directional_and_strategy_metrics():
     assert "strategy_gross_return" in metrics
     assert math.isfinite(metrics["strategy_gross_return"])
     assert math.isfinite(metrics["active_directional_accuracy"])
+    # With both signs present, the probabilistic directional scores stay
+    # reported as finite floats.
+    for key in ("directional_log_loss", "brier_score", "direction_calibration_ece"):
+        value = metrics[key]
+        assert isinstance(value, float) and math.isfinite(value)
     json.dumps(metrics, allow_nan=False)
 
 

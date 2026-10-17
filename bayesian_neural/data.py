@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -225,12 +225,27 @@ class PreparedData:
     test: ExampleSplit
     normalizer: Normalizer
     expected_interval_ns: int
+    # Examples lost to the gap filter per split ("train", "validation",
+    # "test"), counted before striding.  ``prepare_data`` always reports the
+    # measured counts; hand-constructed instances default to zeros.
+    gap_dropped_examples: Mapping[str, int] = field(
+        default_factory=lambda: {"train": 0, "validation": 0, "test": 0}
+    )
 
     def __post_init__(self) -> None:
         if self.expected_interval_ns <= 0:
             raise ValueError("expected_interval_ns must be positive")
         if self.normalizer.feature_center.shape != (self.train.inputs.shape[-1],):
             raise ValueError("normalizer does not match the input feature width")
+        if not isinstance(self.gap_dropped_examples, Mapping):
+            raise ValueError("gap_dropped_examples must map split names to counts")
+        counts = {
+            name: int(self.gap_dropped_examples.get(name, 0))
+            for name in ("train", "validation", "test")
+        }
+        if any(value < 0 for value in counts.values()):
+            raise ValueError("gap_dropped_examples counts must be non-negative")
+        object.__setattr__(self, "gap_dropped_examples", counts)
 
 
 def _coerce_timestamp_ns(values: Any) -> np.ndarray:
@@ -433,6 +448,22 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     if not 0 < train_boundary < validation_boundary < market.bars:
         raise ValueError("split boundaries are invalid")
 
+    # Observability: count the candidate examples each split loses to the
+    # gap filter (before striding).  Candidates are the same masks used for
+    # the splits below without the ``valid`` term; examples in the purge
+    # zones between boundaries belong to no split and are never counted.
+    gap_dropped_examples = {
+        "train": int(np.sum(~valid & (target_end_bar < train_boundary))),
+        "validation": int(
+            np.sum(
+                ~valid
+                & (start_bar >= train_boundary)
+                & (target_end_bar < validation_boundary)
+            )
+        ),
+        "test": int(np.sum(~valid & (start_bar >= validation_boundary))),
+    }
+
     def gather(rows: np.ndarray) -> ExampleSplit:
         return ExampleSplit(
             windows[rows],
@@ -465,7 +496,7 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         if len(split) > 1 and np.any(split.end_bar[1:] < split.target_end_bar[:-1]):
             raise ValueError("target intervals overlap after striding")
     normalizer = Normalizer.fit(splits[0].inputs, splits[0].targets)
-    return PreparedData(*splits, normalizer, int(interval))
+    return PreparedData(*splits, normalizer, int(interval), gap_dropped_examples)
 
 
 def latest_window(

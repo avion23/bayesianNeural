@@ -144,8 +144,12 @@ def evaluate_predictions(
     target value is positive (or negative), ``(prediction * target) > 0``
     is trivially satisfied and the directional accuracy is meaningless, so
     it is reported as ``None`` and flagged through ``directional_metrics_valid``
-    plus a ``directional_accuracy_note``.  Strategy metrics are gated out for
-    the same reason and replaced by ``strategy_metrics_note``.
+    plus a ``directional_accuracy_note``.  The probabilistic directional
+    scores (``directional_log_loss``, ``brier_score``, and
+    ``direction_calibration_ece``) are conditioned on the same degenerate
+    sign event and are reported as ``None`` under the same note.  Strategy
+    metrics are gated out for the same reason and replaced by
+    ``strategy_metrics_note``.
     """
     from scipy.stats import kstest, norm, spearmanr
 
@@ -156,14 +160,23 @@ def evaluate_predictions(
     error = target - location
     absolute_error = np.abs(error)
     probability_up = norm.cdf(location / total_std)
-    event = (target > 0.0).astype(np.float64)
     target_positive_rate = float(np.mean(target > 0.0))
     target_sign_degenerate = bool(np.all(target > 0.0) or np.all(target < 0.0))
-    clipped = np.clip(probability_up, 1e-7, 1.0 - 1e-7)
-    directional_log_loss = float(
-        -np.mean(event * np.log(clipped) + (1.0 - event) * np.log1p(-clipped))
-    )
-    brier = float(np.mean((probability_up - event) ** 2))
+    if target_sign_degenerate:
+        # Conditioned on the degenerate sign event, these scores are
+        # meaningless; report JSON nulls (allow_nan=False-safe) like
+        # directional_accuracy instead of numbers over a constant event.
+        directional_log_loss: float | None = None
+        brier: float | None = None
+        calibration_ece: float | None = None
+    else:
+        event = (target > 0.0).astype(np.float64)
+        clipped = np.clip(probability_up, 1e-7, 1.0 - 1e-7)
+        directional_log_loss = float(
+            -np.mean(event * np.log(clipped) + (1.0 - event) * np.log1p(-clipped))
+        )
+        brier = float(np.mean((probability_up - event) ** 2))
+        calibration_ece = _direction_calibration_error(probability_up, event)
 
     standardized = error / total_std
     pit = norm.cdf(standardized)
@@ -209,9 +222,7 @@ def evaluate_predictions(
         ),
         "directional_log_loss": directional_log_loss,
         "brier_score": brier,
-        "direction_calibration_ece": _direction_calibration_error(
-            probability_up, event
-        ),
+        "direction_calibration_ece": calibration_ece,
         "pit_mean": float(np.mean(pit)),
         "pit_variance": float(np.var(pit)),
         "pit_uniform_ks": pit_ks,

@@ -5,6 +5,7 @@ from bayesian_neural.config import RunConfig
 from bayesian_neural.data import (
     FEATURE_NAMES,
     MarketSeries,
+    PreparedData,
     compute_features,
     prepare_data,
 )
@@ -121,6 +122,56 @@ def test_gap_crossing_examples_are_rejected():
     ) + len(prepare_data(market, _config()).validation) + len(
         prepare_data(market, _config()).test
     )
+
+
+def test_gap_dropped_examples_counts_per_split():
+    market = _market()
+    clean = prepare_data(market, _config())
+    assert clean.gap_dropped_examples == {"train": 0, "validation": 0, "test": 0}
+
+    # One timestamp gap at bar transition 74 (window 5, horizon 4): it
+    # invalidates every example whose span [anchor - 5, anchor + 4) contains
+    # transition 74, i.e. anchors 71..79.  All of those anchors are train
+    # candidates (target_end_bar < 90), so validation and test lose none.
+    timestamp = market.timestamp_ns.copy()
+    timestamp[75:] += 10 * 60_000_000_000
+    gapped = MarketSeries(
+        timestamp, market.open, market.high, market.low, market.close, market.volume
+    )
+    data = prepare_data(gapped, _config())
+    assert data.gap_dropped_examples == {"train": 9, "validation": 0, "test": 0}
+
+
+def test_prepared_data_defaults_and_validates_gap_drop_counts():
+    data = prepare_data(_market(), _config())
+    rebuilt = PreparedData(
+        data.train,
+        data.validation,
+        data.test,
+        data.normalizer,
+        data.expected_interval_ns,
+    )
+    # The historical positional construction still works and defaults to
+    # zero drops for hand-assembled splits.
+    assert rebuilt.gap_dropped_examples == {"train": 0, "validation": 0, "test": 0}
+    measured = PreparedData(
+        data.train,
+        data.validation,
+        data.test,
+        data.normalizer,
+        data.expected_interval_ns,
+        {"train": 2},
+    )
+    assert measured.gap_dropped_examples == {"train": 2, "validation": 0, "test": 0}
+    with pytest.raises(ValueError, match="non-negative"):
+        PreparedData(
+            data.train,
+            data.validation,
+            data.test,
+            data.normalizer,
+            data.expected_interval_ns,
+            {"train": -1},
+        )
 
 
 def test_overlapping_target_stride_is_rejected():
