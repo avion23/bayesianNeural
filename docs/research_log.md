@@ -458,33 +458,181 @@ Result (narrative in `results/phase11/phase11_report.md`):
 
 Artifacts: `results/phase11/`.
 
+## Phase 12 — selection semantics: the val-tail fix shifts epochs, not the outcome
+
+Question: phases 9-11 showed the best-epoch selection statistic (full-validation
+NLL) lives in a different volatility regime than test, and val-tail windows fix
+the same-cause recalibration failures. Does selecting best epochs on the
+validation tail (`selection_val_tail_fraction=0.5`, pre-registered as THE
+candidate; 0.25 robustness-only) wake the residual recipe's variance head?
+
+Method: package flag `selection_val_tail_fraction` (default 1.0, bitwise
+identical; selection only - reported split metrics always cover the full
+splits; `tests/test_selection_tail.py`), `scripts/phase12_selection_study.py`;
+residual-RV6 and raw f10 winner-regime, 4 assets x 3 seeds; the phase-8 BTC
+residual reference reproduced bitwise. Pre-registered adopt rule (a-d) applied
+verbatim.
+
+Result (honest negative, `results/phase12/verdict.json`): the mechanism works -
+best epochs shift off the near-init lock-in (BTC residual [1,14,1] ->
+[3,33,4]; ETH [2,2,3] -> [11,16,27]) - but the criteria fail: ETH corr drops
+0.018 (> its 2-sigma band 0.008); climatology wins stay 1/4 (BTC improves to
+-0.013 but ETH worsens to +0.068); sigma_cv reaches only 0.10-0.21 (target
+0.3+, zero assets); test NLL worse beyond noise on ETH (+0.054) and BNB
+(+0.013). Verdict: keep f=1.0. Lesson: the epoch-1 lock-in is a symptom, not
+the cause - later checkpoints do not carry usable conditional-variance
+information either.
+
+Artifacts: `results/phase12/`.
+
+## Phase 13 — checkpoint-ensemble posterior: real trajectory epistemic, worse forecasts
+
+Question: `BayesianLinear.forward_moments` propagates arbitrary (mu, sigma)
+weights exactly, so a moment-matched ensemble of the last-k checkpoints
+(k=10 primary, k=3 robustness) is a sampling-free deep-ensemble posterior with
+zero new math - and removes best-epoch selection entirely. Does its
+trajectory-based epistemic beat the single-best checkpoint's prior-driven one?
+
+Method: `scripts/phase13_ensemble_posterior.py` (production kernel, script-side
+checkpoint collection); residual-RV6 and raw f10, 4 assets x 3 seeds;
+pre-registered rule: recommend iff residual climatology wins >= 3/4 and
+sigma_cv >= 0.3 on >= 2 assets without violating the corr guard on any asset.
+
+Result (honest negative, `results/phase13/verdict.json`): the trajectory
+epistemic is REAL - posterior std drops to 0.27x prior (single-best: 1.01x)
+and sigma_cv clears 0.3 on 4/4 (k=3) / 3/4 (k=10) assets - but the corr guard
+fails (BTC 0.678 -> 0.630 k=3 / 0.595 k=10: ADF propagation through averaged
+weights is not the average of the propagated functions, and the mean path
+degrades) and climatology wins regress to 0/4. The ensemble's analytical KL is
+deliberately not reported (it is not the per-checkpoint KL); epistemic claims
+rest on coverage/discrimination/climatology only. Lesson: checkpoint
+disagreement on the residual arm is dominated by mean-path noise, not by
+usable volatility information.
+
+Artifacts: `results/phase13/`.
+
+## Phase 14 — kl_weight sensitivity: the prior-anchoring, quantified
+
+Question: the loss is NLL + 0.1*KL, so the weight "posterior" is
+q ∝ p(D|w) p(w)^0.1 - a 10x-widened prior. How much of the epistemic variance
+is prior anchoring, and does kl_weight=1.0 (the actual variational posterior)
+change the uncertainty claims?
+
+Method: `scripts/phase14_kl_sensitivity.py`; kl_weight {0.1, 1.0} x arms
+{raw f10 winner-regime, residual-RV6} x 4 assets x 3 seeds; the kl=0.1 column
+bitwise-reproduces the phase-8 residual BTC per-seed rows and the phase-10 raw
+3-seed mean (wiring guard). Descriptive phase - no adopt decision
+pre-registered.
+
+Result (`results/phase14/`): not prior-anchored in the way hypothesized, at
+this granularity. Residual arm: epistemic share 0.251 -> 0.188, corr +0.012
+(guard 4/4), coverage not improved - not a recommendation candidate. Raw f10:
+striking descriptive side-finding - at kl=0.1 the raw posterior barely trains
+(best epochs 5-23); at kl=1.0 it trains, epistemic share 0.174 -> 0.603 and
+seed-mean corr +0.252 (DOGE raw 0.12-0.23 -> 0.65-0.67) - but coverage does
+not improve and climatology was already 4/4, so still not a candidate.
+Notable: BTC residual at kl=1.0 reaches corr 0.6899 / NLL 0.9660 - matching
+the RV6 OLS reference (0.690/0.973) on both; a pre-registered leaderboard
+challenge would be needed before any replacement claim.
+
+Artifacts: `results/phase14/`.
+
+## Phase 15 — the decision rule lands: bootstrap CIs and the frozen leaderboard
+
+Question: every headline delta so far carried only seed-noise error bars over
+3 seeds, and the same test block had been read by ~6 phases. What survives a
+pre-registered paired block-bootstrap?
+
+Method: `scripts/phase15_decision_rule.py`; rule frozen in
+`docs/leaderboard.md` BEFORE the intervals were computed: adopt iff the pooled
+10-anchor-block bootstrap (B=2000) 95% CI on delta-NLL excludes zero in the
+candidate's favor AND the delta-corr CI lower bound is above -0.01 on every
+asset. Arms: residual-RV6, raw f10, raw f6, RV6 OLS, HAR3 OLS, climatology;
+4 assets x 3 seeds; per-example test predictions saved
+(`results/phase15/predictions/`).
+
+Result (`results/phase15/bootstrap.json`, rows in `docs/leaderboard.md`):
+
+- The "BNN ties the linear model on points" claim DIES: residual-RV6 vs RV6
+  OLS pooled delta-NLL CI [+0.0358, +0.0593] (OLS better), and the corr gate
+  fails on all 4 assets (lower bounds -0.010..-0.026). RV6 OLS remains the
+  point incumbent; residual-RV6 remains incumbent only over HAR3 (delta-NLL CI
+  [-0.0369, -0.0086], beats it).
+- The raw-arm uncertainty claim SURVIVES: raw f10 vs climatology pooled
+  delta-NLL CI [-0.2631, -0.1409] with positive per-asset corr lower bounds.
+- Raw f6 vs RV6 OLS: [+0.3052, +0.3799] - the raw framing's point deficit,
+  now with a CI.
+
+Artifacts: `results/phase15/`, `docs/leaderboard.md`.
+
+## Phase 16 — DOGE conditional variance: causal walk-forward, sub-noise
+
+Question: phase 9 found DOGE's test dispersion time-varying (bucket z^2
+0.70 -> 1.53 -> 0.71 on the old f9-residual arm) and no non-test scalar could
+price it. Can a causal walk-forward EWMA of realized z^2 (halflife 200 anchors
+pre-registered; initialized at the train+validation terminal state; each z^2
+enters only after its target realizes) do better, without hurting the BTC
+control?
+
+Method: `scripts/phase16_doge_conditional_variance.py`; raw f10 and
+residual-RV6 on DOGE + BTC control, 3 seeds; array-NLL vs pipeline metric
+agreement 4.4e-16; causality guard: strictly positive realization lag (min 93
+bars), boundary state asserted equal to `ewma_terminal(train+val z^2)` at
+1e-9.
+
+Result (honest negative, `results/phase16/verdict.json`): DOGE residual
+delta-NLL -0.0015/+0.0080/-0.0005 per seed against a 2-sigma noise floor of
+0.077 - and the canonical residual-RV6 arm's DOGE dispersion is already nearly
+flat (bucket z^2 ~0.93/0.99/0.95; phase 9's swings belonged to the old f9
+arm). Raw f10 is directionally consistent (spread shrinks 3/3) but its gains
+(+0.003..+0.008) are 20-50x below its noise floor (0.136). BTC control never
+hurt. DOGE's time-varying dispersion remains unpriced by every non-test
+calibration tried (static scalars: 0.003; walk-forward EWMA: sub-noise).
+
+Artifacts: `results/phase16/`.
+
 ## Where this leaves the project
 
-- The showcase result is phase 2/5/8: a sampling-free analytical BNN matching
-  linear volatility forecasting once the input representation stops starving
-  it (HAR-residual recipe), with honest Gaussian NLL/CRPS and null
-  directional metrics where the target has one sign.  Phase 8 upgraded both
-  sides: the 6-column RV6 OLS becomes the strongest linear reference
-  (0.690 BTC, beats HAR 4/4), and the residual-RV6 recipe is the strongest
-  BNN (0.678 +/- 0.010, beats HAR 4/4).  Phase 11 adds the uncertainty
-  showcase piece: validation-z split conformalization gives finite-sample
-  marginal interval guarantees (coverage 0.495/0.804/0.953 at nominal
-  0.50/0.80/0.95) at 1.07x Gaussian width, zero retraining, still
-  sampling-free.
+- The showcase result is phase 2/5/8: a sampling-free analytical BNN that,
+  once the input representation stops starving it (residual recipe), gets
+  close to linear volatility forecasting with honest Gaussian NLL/CRPS and
+  null directional metrics where the target has one sign.  Phase 8 upgraded
+  both sides: the 6-column RV6 OLS is the strongest model outright (0.690
+  BTC), and the residual-RV6 recipe is the strongest BNN (0.678 +/- 0.010,
+  beats HAR 4/4).  Phase 11 adds the uncertainty showcase piece:
+  validation-z split conformalization gives finite-sample marginal interval
+  guarantees (coverage 0.495/0.804/0.953 at nominal 0.50/0.80/0.95) at
+  1.07x Gaussian width, zero retraining, still sampling-free; it now lives
+  in the package (`bayesian_neural/calibration.py`).
 - The negative results bound the claims: the delayed-return target is
   unpredictable at this horizon (phase 0), informative prior means do not help
   here (phases 4 and 7), the raw framing is unfixable by clip lifting or
-  feature append alone (phases 6 and 8), and the BNN matches but does not
-  beat the correctly specified linear model on correlation or test NLL on
-  any asset (phase 8).
-- Open levers, in the order the evidence points: selection semantics (the
-  high-volatility validation slice locks in near-init checkpoints on the
-  residual recipe — phases 9-10), conditional variance (DOGE's time-varying
-  dispersion that no scalar can fix; the raw arm's live head vs the
-  residual arm's inert one — phases 9-11), and tails in-training (post-hoc
-  t is worthless — phase 11).  Closed levers: informative prior means
-  (phases 4, 7), input receptive field (window 129 and multi-scale raw
-  inputs made everything worse, phase 8), static post-hoc recalibration
-  (superseded by val-tail c, phase 11), the variance-head skip (mechanism
-  correct, defect unfixed — phase 10), and the post-hoc tail layer
-  (phase 11).
+  feature append alone (phases 6 and 8), and — once a pre-registered paired
+  block-bootstrap existed (phase 15) — the residual-RV6 BNN is significantly
+  WORSE than the RV6 OLS on points (pooled delta-NLL CI [+0.036, +0.059]);
+  it remains the strongest BNN and beats HAR3 with CI.  The raw-arm
+  uncertainty claim survives the same bootstrap (raw f10 vs climatology CI
+  [-0.263, -0.141]).
+- Closed levers: informative prior means (phases 4, 7), input receptive
+  field (phase 8), static post-hoc recalibration (superseded by val-tail c,
+  phase 11), the variance-head skip (phase 10), the post-hoc tail layer
+  (phase 11), selection-semantics fixes (val-tail selection shifts the
+  epochs but fails all four pre-registered criteria — phase 12), the
+  checkpoint-ensemble posterior (real trajectory epistemic, posterior std
+  0.27x prior, but the averaged-weight mean degrades corr 0.678 -> 0.595-0.630
+  and climatology wins regress — phase 13), kl_weight=1.0 as an uncertainty
+  fix (coverage does not improve — phase 14), and causal walk-forward
+  dispersion calibration for DOGE (sub-noise — phase 16).
+- Open levers, in the order the evidence points: the variance-head
+  INFORMATION problem on the residual arm (now convergent across five
+  attacks — phases 9, 10, 12, 13, 16 — the conditional-variance signal the
+  raw arm's head exploits does not reach the residual recipe's head; any
+  further attempt should target what information the head sees, not
+  selection, ensembling, or the KL weight); a pre-registered leaderboard
+  challenge for the residual arm at kl_weight=1.0 (BTC corr 0.6899 / NLL
+  0.9660 vs the OLS incumbent 0.690/0.973 — the only untested candidate
+  that reached the incumbent's numbers, phase 14); and tails in-training
+  (post-hoc t is worthless — phase 11).  Process infrastructure now exists:
+  the frozen leaderboard rule (`docs/leaderboard.md`, phase 15), the
+  requirements table (`docs/requirements.md`), and the calibration layer in
+  the package (`bayesian_neural/calibration.py`, phase-11 findings).

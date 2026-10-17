@@ -164,13 +164,23 @@ BNN rows are means over seeds 0/1/2, std in parentheses):
 |---|---|---|---|
 | Unconditional Gaussian | — | 1.520 | 0.700 |
 | HAR-RV OLS | 0.615 | 1.073 | 0.443 |
+| RV6 OLS (6 trailing log-RV columns) | 0.690 | 0.973 | 0.405 |
 | BNN, raw 6-feature window | 0.436 (0.024) | 1.195 (0.020) | 0.532 (0.008) |
 | BNN, HAR-residual recipe (9 features) | 0.632 (0.002) | 1.047 (0.012) | 0.432 (0.001) |
+| BNN, residual-RV6 recipe (10 features) | 0.678 (0.011) | 1.000 (0.020) | 0.411 (0.008) |
 
-The HAR-residual recipe trains the BNN on the residual of a train-only
-HAR-RV OLS fit (the 3 trailing log-RV columns replace nothing; the 6 base
-features are kept, giving 9 inputs) and adds the HAR prediction back at
-evaluation.
+The residual recipes train the BNN on the residual of a train-only OLS fit
+(HAR's 3 trailing log-RV columns, or the 6-column RV6 ladder at
+61/183/549/1647/2745/12078 bars) computed on normalized train targets, and
+add the OLS prediction back at evaluation.  A frozen pre-registered paired
+block-bootstrap (`docs/leaderboard.md`, phase 15) settled the headline
+comparisons: the RV6 OLS is significantly better than the residual-RV6 BNN
+on points (pooled delta-NLL CI [+0.036, +0.059]), the residual-RV6 BNN
+beats HAR3 with CI ([-0.037, -0.009]), and the raw f10 arm's uncertainty
+beats climatology with CI ([-0.263, -0.141]).  The distributional additions
+that survived measurement: validation-z split-conformal intervals
+(`bayesian_neural/calibration.py`; coverage 0.495/0.804/0.953 at nominal
+0.50/0.80/0.95, 1.07x Gaussian width) and val-tail variance recalibration.
 
 Cross-asset replication of the residual recipe
 (`results/phase5/cross_asset.json`, test-split deltas, residual BNN minus
