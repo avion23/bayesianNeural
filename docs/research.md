@@ -21,7 +21,7 @@ discounted sum of future close log returns (defaults `gamma=0.9998`,
 over the same horizon.  Feature normalization is train-only and target
 intervals are purged and non-overlapping.
 
-The phase 0-7 experimental record — including the negative results that bound
+The experimental record — including the negative results that bound
 what this repo can claim — is in `docs/research_log.md`.  In short: the
 delayed-return target is a martingale null at the canonical horizon (a matched
 ridge control gets test correlation -0.008 with a bootstrap CI spanning
@@ -29,6 +29,8 @@ zero), and the current evidence base is the `log_realized_volatility` target,
 where the HAR-residual BNN recipe matches or narrowly beats a HAR-RV OLS
 baseline on BTC and closes the gap on three further assets without
 replicating the BTC-sized win.
+
+Current points and uncertainty incumbents, with their caveats, are tracked in `docs/leaderboard.md`; the HAR comparison above is historical context.
 
 Results should be compared prospectively across untouched chronological
 periods and markets.  Report Gaussian NLL, Gaussian CRPS, interval coverage,

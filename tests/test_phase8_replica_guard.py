@@ -57,6 +57,7 @@ if str(REPO_ROOT) not in sys.path:
 
 phase8 = importlib.import_module("scripts.phase8_multiscale")
 
+# Imports follow repository-path setup above (E402).
 from bayesian_neural.config import RunConfig  # noqa: E402
 from bayesian_neural.data import MarketSeries, prepare_data  # noqa: E402
 from bayesian_neural.probability import gaussian_nll as package_gaussian_nll  # noqa: E402

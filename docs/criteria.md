@@ -33,4 +33,4 @@ explicitly; no exact-integral claim is made for the network.
 Focused tests cover the target formula and causality, gap rejection and split
 purging, train-only scaling, analytical moments and variance decomposition,
 KL gradients, CPU training/checkpoint smoke behavior, schema rejection, and
-normal progress events.  They do not attempt byte-level state equivalence.
+normal progress events, including bitwise phase-8 replica state equivalence; separate certificate scripts verify published references.

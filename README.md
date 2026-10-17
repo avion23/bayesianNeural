@@ -1,8 +1,8 @@
 # bayesianNeural
 
 A causal, sampling-free analytical Bayesian neural network for financial
-time-series targets, used as a showcase of the method: one model path, exact
-moment propagation, no posterior sampling.  The canonical pipeline is:
+time-series targets, used as a showcase of the method: one model path,
+analytical moment propagation, no posterior sampling.  The canonical pipeline is:
 
 ```text
 validated OHLCV Parquet
@@ -279,8 +279,10 @@ artifact fail closed; there is no compatibility fallback.
   metrics, and fee metrics.
 - `checkpoint.py` — strict schema-7 save/load and inference.
 - `progress.py` — atomic resumable progress state.
+- `recipe.py` — train-only RV6 residualization, BNN training, and prediction.
+- `calibration.py` — validation-fitted dispersion scaling and conformal intervals.
 
-The research scripts in `scripts/phase0_*` through `scripts/phase7_*`
+The research scripts in `scripts/phase0_*` through `scripts/phase19_*`
 reproduce every artifact discussed in `docs/research_log.md`; they import the
 package read-only and never modify it.
 

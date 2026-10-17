@@ -27,6 +27,3 @@ include = ["bayesian_neural*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-
-[tool.ruff]
-extend-exclude = ["scripts/archive"]

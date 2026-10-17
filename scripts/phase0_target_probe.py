@@ -2,7 +2,7 @@
 """Phase-0 target probe: is the BNN training target predictable at all?
 
 Adapted from the deleted ``scripts/diagnose_forward_signal.py`` (recovered at
-commit 10024a7 and archived in ``scripts/archive/``).  The original established
+commit 10024a7; preserved in git history).  The original established
 the repo's "martingale" conclusion -- forward returns on 1-min BTC/USDT are
 unpredictable -- for an H=10 undiscounted log-return target.  The current
 ``bayesian_neural`` pipeline trains on a *different* estimand

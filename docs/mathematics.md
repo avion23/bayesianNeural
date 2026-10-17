@@ -105,6 +105,8 @@ mean_batch_NLL + beta_e * sum_layers KL / N_train,
 beta_e = kl_weight * min(1, e / kl_warmup_epochs).
 ```
 
+When `kl_warmup_epochs` is zero, `beta_e = kl_weight` from the first epoch.
+
 The likelihood and KL are analytical; AdamW performs the numerical parameter
 optimization.  No posterior draw is needed for either training or inference.
 
