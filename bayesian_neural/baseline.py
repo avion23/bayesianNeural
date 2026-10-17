@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -89,6 +90,51 @@ def har_rv_features(
     columns = []
     for multiplier in _HAR_WINDOW_MULTIPLIERS:
         start = np.maximum(rows - horizon * multiplier, 0)
+        counts = np.maximum(rows - start, 1)
+        mean_variance = (prefix[rows] - prefix[start]) / counts
+        columns.append(np.log(np.maximum(mean_variance, RV_VARIANCE_FLOOR)))
+    return np.column_stack(columns)
+
+
+def multi_scale_log_rv_features(
+    close: np.ndarray,
+    *,
+    horizons_bars: Sequence[int],
+    anchors: np.ndarray,
+) -> np.ndarray:
+    """Trailing log realized-variance columns at arbitrary bar horizons.
+
+    Generalizes :func:`har_rv_features`: for anchor ``a`` and horizon ``h``
+    the column is the log mean squared raw close log return over the trailing
+    ``h`` returns ending at bar ``a`` (transitions ``a - h`` through
+    ``a - 1``), so no return at or after the anchor's close enters a feature.
+    Anchors with less than a full trailing window average over the available
+    prefix; the mean variance is floored at :data:`RV_VARIANCE_FLOOR` before
+    the logarithm, exactly like :func:`har_rv_features` and the realized-vol
+    target.  Calling this with ``horizons_bars=(h, 5*h, 22*h)`` reproduces
+    :func:`har_rv_features(close, horizon=h, anchors=...)` bitwise (guarded by
+    ``tests/test_multiscale_features.py``); the default code path of the
+    package never uses this function.
+    """
+    horizons = tuple(int(horizon) for horizon in horizons_bars)
+    if not horizons or any(horizon <= 0 for horizon in horizons):
+        raise ValueError("horizons_bars must be non-empty and positive")
+    prices = np.asarray(close, dtype=np.float64).reshape(-1)
+    if len(prices) < 2 or np.any(prices <= 0.0) or not np.isfinite(prices).all():
+        raise ValueError("close prices must be finite, positive, and span the features")
+    rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
+    if len(rows) == 0 or np.any(rows < 0) or np.any(rows >= len(prices)):
+        raise ValueError(
+            "anchors must be non-empty bar indices inside the close series"
+        )
+    with np.errstate(divide="raise", invalid="raise"):
+        returns = np.diff(np.log(prices))
+    prefix = np.concatenate(
+        (np.zeros(1, dtype=np.float64), np.cumsum(returns * returns))
+    )
+    columns = []
+    for horizon in horizons:
+        start = np.maximum(rows - horizon, 0)
         counts = np.maximum(rows - start, 1)
         mean_variance = (prefix[rows] - prefix[start]) / counts
         columns.append(np.log(np.maximum(mean_variance, RV_VARIANCE_FLOOR)))
