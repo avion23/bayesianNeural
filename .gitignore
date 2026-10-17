@@ -11,3 +11,19 @@ results/
 *.pth
 *.parquet
 .DS_Store
+
+# External, regenerable, or private-by-policy (mirrors results/):
+# training parquet/csv lives here; nothing under data/ is tracked.
+data/
+# tool caches
+.pi/
+.preprocessing_cache/
+# run logs and root-level plot outputs
+*.log
+*.jsonl
+/*.png
+# unreferenced diagram render artifacts
+/docs/architecture_diagram.png
+/docs/architecture_diagram.pdf
+# handoff notes are untracked by policy (durable narrative: docs/research_log.md)
+/HANDOFF.md
