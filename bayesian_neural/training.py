@@ -192,6 +192,7 @@ def build_model(
         rho_init=config.rho_init,
         variance_floor=config.variance_floor,
         hidden_sizes=tuple(config.hidden_sizes),
+        variance_skip=tuple(config.variance_skip_channels),
         concept_priors=None if concept_priors is None else dict(concept_priors),
         concept_prior_stds=(
             None if concept_prior_stds is None else dict(concept_prior_stds)

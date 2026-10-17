@@ -250,11 +250,40 @@ class BayesianReturnModel(nn.Module):
     The fixed network is ``window * features -> 128 -> 64 -> 2``.  Hidden
     diagonal Gaussian moments are propagated through NPN activations; no
     stochastic forward operation is needed for prediction.
+
+    Variance skip (phase 10, off by default)
+    ---------------------------------------
+    ``variance_skip`` lists input-channel indices whose bar-0 values ``s``
+    feed a *deterministic*, zero-initialized linear term ``w @ s`` added to
+    the network's log-variance output coordinate only (the mean path, the
+    epistemic propagation, and the ``state_dict`` schema are untouched when
+    the skip is empty).  Moment math under the exact ADF propagation, with
+    ``A`` the log-variance latent (a random variable through the weight
+    posterior) and ``s`` a fixed function of the conditioned-on inputs:
+
+      * deterministic skip (implemented): ``A' = A + w @ s`` with ``w`` a
+        plain parameter, so ``w @ s`` is deterministic;
+        ``E[A'] = E[A] + w @ s`` and ``Var[A'] = Var[A]`` -- exact, no new
+        variance and no covariance term.  The aleatoric moment keeps the
+        model's existing formula ``E[exp(A')] = exp(E[A'] + Var[A']/2)`` with
+        the shifted mean, so a zero-initialized ``w`` reproduces the
+        no-skip model bitwise and the NLL gradient alone opens the skip.
+      * a Bayesian skip (``w`` itself Gaussian, independent of the network
+        weights under the factorized posterior, ``s`` fixed) would instead
+        add ``E[w] @ s`` to the mean and ``s @ diag(Var[w]) @ s`` to the
+        variance -- a linear term ``a @ x`` contributes ``x @ S @ x`` when
+        ``a`` is Bayesian.  That is also exact under the factorization, but
+        at the near-init posterior selected by the residual recipes
+        (phase 9: posterior std ~0.99x prior) the ``s @ S @ s`` term is
+        prior-driven (~|s|^2 * prior_std^2 ~ 0.1-0.4 in log-space for
+        z-scored RV columns), inflating the aleatoric floor e^0.1..e^0.4
+        before any training; it is therefore deliberately not enabled.
     """
 
     hidden_sizes = (128, 64)
     bnn_layers: nn.ModuleList
     architecture_version: torch.Tensor
+    variance_skip_weight: nn.Parameter
 
     def __init__(
         self,
@@ -265,6 +294,7 @@ class BayesianReturnModel(nn.Module):
         rho_init: float = -3.0,
         variance_floor: float = 1e-6,
         hidden_sizes: tuple[int, int] = (128, 64),
+        variance_skip: tuple[int, ...] = (),
         concept_priors: dict[int, torch.Tensor] | None = None,
         concept_prior_stds: dict[int, torch.Tensor] | None = None,
     ) -> None:
@@ -281,6 +311,18 @@ class BayesianReturnModel(nn.Module):
         # value keeps the historical (128, 64) architecture bit-identical.
         self.hidden_sizes = (int(hidden_sizes[0]), int(hidden_sizes[1]))
         self.variance_floor = float(variance_floor)
+        skip_channels = tuple(int(channel) for channel in variance_skip)
+        if len(set(skip_channels)) != len(skip_channels):
+            raise ValueError("variance_skip channels must be unique")
+        if any(channel < 0 or channel >= self.num_features for channel in skip_channels):
+            raise ValueError(
+                f"variance_skip channels must be in [0, {self.num_features})"
+            )
+        self.variance_skip_channels = skip_channels
+        if skip_channels:
+            # Deterministic (no posterior uncertainty): zero-initialized so
+            # the skip-enabled model starts bitwise at the no-skip behavior.
+            self.variance_skip_weight = nn.Parameter(torch.zeros(len(skip_channels)))
         widths = (self.window_size * self.num_features, *self.hidden_sizes, 2)
         # Concept priors attach informative weight-prior means (and optional
         # elementwise prior scales) to hidden layers by index: 0 is the input
@@ -347,16 +389,33 @@ class BayesianReturnModel(nn.Module):
                 f"got {tuple(inputs.shape)}"
             )
         first_layer = cast(BayesianLinear, self.bnn_layers[0])
-        value = inputs.to(
+        flat_inputs = inputs.to(
             device=first_layer.weight_mu.device,
             dtype=first_layer.weight_mu.dtype,
         ).flatten(1)
+        value = flat_inputs
         variance = torch.zeros_like(value)
         for index, module in enumerate(self.bnn_layers):
             layer = cast(BayesianLinear, module)
             value, variance = layer.forward_moments(value, variance)
             if index < len(self.bnn_layers) - 1:
                 value, variance = self.activation.forward_moments(value, variance)
+        if self.variance_skip_channels:
+            # Bar-0 values of the configured channels: the per-anchor RV
+            # columns are constant across the window's bars, and bar 0 is the
+            # representative per-example slice (phase-8 drift-table
+            # convention).  Deterministic skip: shifts E[log var] by
+            # ``w @ s`` and leaves Var[log var] untouched (exact -- see the
+            # class docstring); the mean coordinate is not modified, so the
+            # epistemic moments are unchanged element-for-element.
+            skip_values = flat_inputs[:, list(self.variance_skip_channels)]
+            value = torch.stack(
+                (
+                    value[..., 0],
+                    value[..., 1] + skip_values @ self.variance_skip_weight,
+                ),
+                dim=-1,
+            )
         return value, variance
 
     def forward(self, inputs: torch.Tensor) -> ModelOutput:
@@ -450,6 +509,10 @@ class BayesianReturnModel(nn.Module):
                 "hidden_width_1": self.hidden_sizes[0],
                 "hidden_width_2": self.hidden_sizes[1],
                 "output_width": 2,
+                "variance_skip": (
+                    ",".join(str(channel) for channel in self.variance_skip_channels)
+                    or "off"
+                ),
                 "parameter_count": self.count_parameters(),
                 "kl_divergence": float(self.kl_divergence()),
                 "mean_posterior_std": float(posterior_scales.mean()),

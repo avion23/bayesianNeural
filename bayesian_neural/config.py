@@ -36,6 +36,15 @@ class RunConfig:
     # Two hidden-layer widths. The historical hardcoded architecture is
     # (128, 64); the default is unchanged and bit-identical to it.
     hidden_sizes: tuple[int, int] = (128, 64)
+    # Input-channel indices (zero-based, within one bar's feature row) whose
+    # bar-0 values feed a deterministic zero-init linear skip into the
+    # log-variance output (phase 10).  Empty tuple (default) disables the
+    # skip: the path, the state_dict schema, and the config identity are all
+    # bit-identical to the historical model.  Typical use: the per-anchor
+    # trailing log-RV columns appended by the multi-scale recipes (channels
+    # 6..9 for the f10 feature set), giving the variance head a direct read
+    # of the volatility scale that does not pass through the hidden stack.
+    variance_skip_channels: tuple[int, ...] = ()
 
     prior_std: float = 0.05
     rho_init: float = -3.0
@@ -82,6 +91,20 @@ class RunConfig:
             )
         ):
             raise ValueError("hidden_sizes must be two positive integers")
+        skip_channels = self.variance_skip_channels
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) for value in skip_channels
+        ):
+            raise ValueError("variance_skip_channels must contain integers")
+        if len(set(skip_channels)) != len(skip_channels):
+            raise ValueError("variance_skip_channels must be unique")
+        if any(
+            value < 0 or value >= self.resolved_input_features for value in skip_channels
+        ):
+            raise ValueError(
+                "variance_skip_channels entries must index the input features "
+                f"(0..{self.resolved_input_features - 1})"
+            )
         if self.target_mode not in _TARGET_MODES:
             raise ValueError("target_mode must be one of: " + ", ".join(_TARGET_MODES))
         if not math.isfinite(self.gamma) or not 0.0 < self.gamma <= 1.0:
@@ -191,6 +214,10 @@ class RunConfig:
             data["threshold_sweep"] = tuple(float(x) for x in data["threshold_sweep"])
         if "hidden_sizes" in data:
             data["hidden_sizes"] = tuple(int(x) for x in data["hidden_sizes"])
+        if "variance_skip_channels" in data:
+            data["variance_skip_channels"] = tuple(
+                int(x) for x in data["variance_skip_channels"]
+            )
         return cls(**data)
 
 
