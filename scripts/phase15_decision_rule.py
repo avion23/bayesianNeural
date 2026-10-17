@@ -64,20 +64,27 @@ the RNG is a fixed NumPy Generator seeded per (comparison, asset) from a
 master seed, so every interval is reproducible independently of run order.
 
 Deltas are candidate - reference for Pearson correlation, Gaussian NLL
-(normalized target units) and CRPS (raw-return units), recomputed from the
-per-example arrays with the same formulas as the package metrics (a
-per-run guard compares the array-derived metrics against the exact
-phase-2/8 package metric path; agreement to <= 1e-9 is required).
+(normalized target units) and CRPS -- per-asset CRPS deltas in raw-return
+units, the POOLED CRPS delta in NORMALIZED target units (raw-unit CRPS
+deltas are unit-incoherent across assets: averaging them weights the
+widest-scale asset most; CRPS is positively homogeneous, so a raw-unit
+CRPS value is the normalized-unit value times the asset's target_scale),
+recomputed from the per-example arrays with the same formulas as the
+package metrics (a per-run guard compares the array-derived metrics
+against the exact phase-2/8 package metric path; agreement to <= 1e-9 is
+required).
 
 Pooling across assets: for each pooled draw, every asset INDEPENDENTLY
 draws its own block starts from its own block grid; the per-asset
 resampled index vectors are CONCATENATED into one pooled anchor multiset
 (the concatenation happens on indices, before any metric is computed), and
 the pooled delta is computed on that multiset: losses as the pooled mean
-difference, correlation as ONE Pearson correlation over the pooled
-(per-asset-normalized) (mu, target) pairs.  Pooling therefore weights each
-asset by its resampled anchor count (equal counts per draw) and evaluates
-a cross-asset standardized-units correlation.
+difference -- NLL and pooled CRPS both in normalized target units,
+so the pooled loss deltas are unit-coherent across assets -- correlation
+as ONE Pearson correlation over the pooled (per-asset-normalized) (mu,
+target) pairs.  Pooling therefore weights each asset by its resampled
+anchor count (equal counts per draw) and evaluates a cross-asset
+standardized-units correlation.
 
 Comparisons (candidate vs reference), per asset + pooled:
   residual_rv6 vs rv6_ols     the "tie on points" claim, quantified;
@@ -829,7 +836,7 @@ def bootstrap_comparison(
 
 
 def bootstrap_pooled(
-    per_asset: list[tuple[dict[str, Any], float]],
+    per_asset: list[dict[str, Any]],
     block_size: int,
     n_draws: int,
     rng: np.random.Generator,
@@ -841,12 +848,21 @@ def bootstrap_pooled(
     one pooled multiset; the pooled delta is candidate - reference on that
     multiset (losses: pooled mean difference; correlation: one Pearson over
     the concatenated pairs).  The per-draw delta is again the seed-mean.
+
+    Units: pooled NLL and pooled CRPS are computed in NORMALIZED target
+    units so the pooled loss deltas are unit-coherent across assets
+    (per-asset deltas from :func:`bootstrap_comparison` keep raw-return
+    CRPS units).  The per-example arrays are already normalized, and CRPS
+    is positively homogeneous, so the normalized-unit CRPS is exactly
+    ``crps_per_example(..., target_scale=1.0)``.  Pooled delta-CRPS values
+    are therefore NOT comparable with the per-asset raw-unit ones (they
+    differ by each asset's target_scale weighting).
     """
     n_seeds = len(SEEDS)
     assets: list[dict[str, Any]] = []
     total_usable = 0
     excluded = 0
-    for bootstrap, scale in per_asset:
+    for bootstrap in per_asset:
         usable = bootstrap["n_usable"]
         total_usable += usable
         excluded += bootstrap["excluded_trailing_anchors"]
@@ -860,9 +876,12 @@ def bootstrap_pooled(
                     reference["mu"], reference["variance"],
                     reference["target"],
                 )[:usable],
+                # Normalized target units for the pooled delta (scale 1.0
+                # on the already-normalized arrays); the per-asset pass
+                # keeps raw-return units by multiplying by target_scale.
                 "ref_crps": crps_per_example(
                     reference["mu"], reference["variance"],
-                    reference["target"], scale,
+                    reference["target"], 1.0,
                 )[:usable],
                 "cand_mu": [c["mu"][:usable] for c in candidate_seeds],
                 "cand_target": [c["target"][:usable] for c in candidate_seeds],
@@ -877,7 +896,7 @@ def bootstrap_pooled(
                 "cand_crps": np.stack(
                     [
                         crps_per_example(
-                            c["mu"], c["variance"], c["target"], scale
+                            c["mu"], c["variance"], c["target"], 1.0
                         )[:usable]
                         for c in candidate_seeds
                     ]
@@ -1055,7 +1074,7 @@ def run_bootstrap(
                 "candidate_seeds": candidate_seeds,
                 "reference": arrays[reference],
             }
-            pooled_inputs.append((bootstrap, scale))
+            pooled_inputs.append(bootstrap)
             per_asset_results[asset] = {
                 "delta_corr": summarize_delta(
                     bootstrap["draws"]["delta_corr"],
@@ -1413,7 +1432,7 @@ def write_leaderboard_doc(
             f"dcorr seed-mean "
             f"{pooled['delta_corr']['point_delta_seed_mean']:+.4f} "
             f"(95% CI {fmt_ci(pooled['delta_corr']['seed_mean_ci95'])}); "
-            f"dCRPS seed-mean "
+            f"dCRPS (normalized units) seed-mean "
             f"{pooled['delta_crps']['point_delta_seed_mean']:+.4f} "
             f"(95% CI {fmt_ci(pooled['delta_crps']['seed_mean_ci95'])})"
         )
@@ -1721,8 +1740,11 @@ def main() -> int:
                 "per draw, each asset independently draws its own blocks; "
                 "the per-asset resampled index vectors are concatenated "
                 "into one pooled anchor multiset; pooled losses are the "
-                "pooled mean difference and pooled correlation is one "
-                "Pearson over the concatenated per-asset-normalized pairs"
+                "pooled mean difference (NLL and CRPS both in normalized "
+                "target units -- per-asset CRPS deltas stay in raw-return "
+                "units, so pooled and per-asset delta-CRPS differ by the "
+                "assets' target_scale weighting) and pooled correlation is "
+                "one Pearson over the concatenated per-asset-normalized pairs"
             ),
             "seed_handling": (
                 "per-seed point deltas and CIs are reported; the headline "
