@@ -513,12 +513,16 @@ Artifacts: `results/phase13/`.
 
 ## Phase 14 — kl_weight sensitivity: the prior-anchoring, quantified
 
-Question: the loss is NLL + 0.1*KL, so the weight "posterior" is
-q ∝ p(w) p(D|w)^10 - a 10x-sharpened likelihood, not a 0.1-power prior
-(equivalently the same posterior at global temperature 0.1; phase-14's
-comparison is temperature-invariant). How much of the epistemic variance
-is prior anchoring, and does kl_weight=1.0 (the actual variational posterior)
-change the uncertainty claims?
+Question: the implemented objective is predictive-score, KL-regularized
+moment propagation: Gaussian NLL of the moment-matched predictive
+(aleatoric + epistemic variance) plus beta*KL/N, not expected conditional
+NLL. It is not a variational posterior objective for a likelihood; no
+likelihood-posterior identity follows, even at beta=1. Its optimum need not
+match the exact posterior (one-weight Gaussian example: v=0.618 versus 0.5).
+Epistemic/aleatoric shares are decomposition conventions of this scheme,
+not Bayesian quantities. Phase-14's beta=0.1-vs-1.0 comparison remains a
+relative claim within the same scheme: how much does KL regularization
+change the decomposition and the uncertainty claims?
 
 Method: `scripts/phase14_kl_sensitivity.py`; kl_weight {0.1, 1.0} x arms
 {raw f10 winner-regime, residual-RV6} x 4 assets x 3 seeds; the kl=0.1 column
@@ -606,11 +610,11 @@ all correct), traced the requirements checks, and found ten items. Fixed:
   final_comparison raw_f6_winner BTC rows bitwise, seeds 0/1/2 (corr
   0.4220/0.4215/0.4633, 0.0 tolerance).
 - Doc drift: numeric test counts removed from README/requirements (they had
-  drifted to two different wrong values); the KL-tempering identity
-  corrected — the implemented objective's optimum is
-  q proportional to p(w) p(D|w)^(1/beta), a sharpened likelihood, same
-  posterior at global temperature beta; phase-14's relative claim is
-  temperature-invariant, no number changes.
+  drifted to two different wrong values); the attempted KL-tempering
+  correction was itself retracted: the implemented predictive Gaussian
+  score plus beta*KL/N is not expected conditional NLL and implies no
+  likelihood-posterior identity. Phase-14's comparison remains relative
+  within the same moment-propagation scheme; no recorded result changes.
 - Production-math asymmetries: the RV6 OLS incumbent is now IN the package
   (`baseline.RvOls`, shared base with `HarRvOls`, bitwise-equal at HAR's
   horizons; HarRvOls schema unchanged); phase-8's script-side training-loop
@@ -646,15 +650,21 @@ read once: V1 multiplicative OLS (log c = a + b·RV6 on train z^2, clamped),
 V2 direct log-variance OLS (log((y-mu)^2) = a + b·RV6 on train), V3 constant
 val-tail-50 scalar (phase-11 convention), V0 no-cal.
 
-Result: the RV6-conditional forms DIED IN VALIDATION on every asset (V1
-2.28-2.54, V2 2.26-2.80 vs V0 0.87-1.14). Mechanism, measured: the near-init
-net's in-sample train residuals are unrepresentative (median train z^2 ~0.22
-with a heavy well-fit tail, min log z^2 ~ -16), so log-space OLS learns
-"variance much less than sigma^2" from in-sample overfit and extrapolates it
-into a higher-vol out-of-sample regime. Winners: V0 on BTC (hair-thin over
-V3), V3 elsewhere. The information problem is not routing — it is that the
-residual recipe's train residuals carry almost no learnable variance signal
-at all.
+Result: the original RV6-conditional forms DIED IN VALIDATION on every asset
+(V1 2.28-2.54, V2 2.26-2.80 vs V0 0.87-1.14). The asserted mechanism,
+"train residuals carry almost no learnable variance signal", is RETRACTED.
+Even perfect Gaussian errors satisfy E[log(error^2)|x] = log v(x) - 1.2704,
+where 1.2704 = log(2) + Euler's gamma; direct exponentiation estimates only
+about 0.2807 times the variance. This retransformation bias dominated the
+measured loss, so the residual-signal mechanism remains unknown. A
+validation-only BTC seed-0 check adds the analytical correction before the
+original clamps (`scripts/phase18b_retransformation_check.py`,
+`results/phase18/retransformation_check.json`): V1 improves from 2.4349 to
+1.1576 and V2 from 2.7516 to 1.1835, but both still lose to V0 at 1.1081.
+The honest negative stands for these OLS-on-log-error^2 conditional forms,
+even bias-corrected; the corrected check does not establish an all-asset
+mechanism. Original winners remain V0 on BTC (hair-thin over V3), V3 elsewhere;
+the original selection and test artifacts are unchanged.
 
 Rule applications (frozen rule verbatim, phase-15 bootstrap): (i) vs RV6 OLS
 for points — FAILS both gates, bitwise the phase-15 values (mean untouched).
@@ -737,14 +747,14 @@ Artifacts: `results/phase19/`.
   on both fronts: post-hoc t (phase 11, <=0.03 nats) and in-training
   Student-t at nu 4/8 (sub-noise NLL on 48 runs; the only consistent effect
   is a mild coverage taming — phase 19).
-- Open levers, in the order the evidence points: the variance-head
-  INFORMATION problem on the residual arm (now convergent across SEVEN
-  attacks — phases 9, 10, 12, 13, 16, 17, 18 — with the mechanism finally
-  measured: the residual recipe's train residuals carry almost no learnable
-  variance signal, median train z^2 ~0.22, so nothing fit on them — by
-  gradient, ensemble, or closed form — can beat a constant; any future
-  attempt would have to change the TARGET or the recipe itself, not the
-  head).  Process infrastructure now exists: the frozen leaderboard rule
+- Open levers, in the order the evidence points: the residual arm's
+  variance-quality problem (SEVEN attacks converged — phases 9, 10, 12,
+  13, 16, 17, 18 — but the variance-signal mechanism remains UNKNOWN).
+  Phase-18's large log-OLS losses were dominated by retransformation bias;
+  the corrected BTC validation check still loses to the constant, not proof
+  that no learnable variance signal exists. Any further attempt must change
+  the TARGET or the recipe itself, not merely the head. Process infrastructure
+  now exists: the frozen leaderboard rule
   (`docs/leaderboard.md`, phase 15; challenges applied, phases 17-18; note
   the rule's NLL+corr gates cannot see variance quality — the uncertainty
   seat changed hands on the mean, recorded with the row), the requirements

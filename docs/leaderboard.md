@@ -8,6 +8,10 @@ This file is the project's pre-registered decision record. The rule below was fr
 
 Mechanics: 10-anchor blocks of consecutive test anchors (10 x 549 one-minute bars ~ 3.8 days), B = 2000 paired resamples, deltas = candidate - reference; the CI is the percentile interval of the per-draw seed-mean delta (per-seed CIs are in results/phase15/bootstrap.json). Pooling concatenates per-asset resampled block indices into one anchor multiset per draw. 'In the candidate's favor' for NLL/CRPS = CI below zero; the correlation gate uses per-asset delta-corr CI lower bounds.
 
+Pooling assumption: the recorded intervals resample assets independently, although cross-asset loss dependence exists (BTC-ETH r ~0.39, synchronized/independent variance ratio ~1.42). Independent pooling can understate true variance by up to that measured ratio. Recorded decisions were re-checked under synchronized calendar-block pooling where it matters (the phase-15 negative survives); future uncertainty statements must pre-register synchronized pooling.
+
+Promotion references must match the recorded seat (phase-19's raw_f10->climatology branch predates the phase-18 seat change and is retained as a diagnostic; it was never applied).
+
 ## Leaderboard
 
 Seed-mean +- seed-std over seeds 0/1/2 (deterministic references: single value). NLL in normalized target units, CRPS in raw-return units. Pooled delta-CRPS in the phase-15 artifact is in raw units (unit-incoherent across assets, descriptive only; the frozen gates use normalized delta-NLL and unit-free delta-corr); the pooling is normalized going forward (phase-15 script updated).

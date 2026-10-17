@@ -27,14 +27,17 @@ the predictive distribution against climatology and conformalized intervals.
 
 ## Known conflicts (which side wins)
 
-- kl_weight=0.1 serves point accuracy; its mean-field optimum is
-  q ∝ p(w)·p(D|w)^(1/0.1) — a 10x-sharpened likelihood, not a 0.1-power
-  prior.  Equivalently the same posterior at global temperature 0.1;
-  phase-14's comparison is temperature-invariant.  Either way the weight
-  distribution is a KL-regularized ensemble, not a Bayesian posterior.
-  Point accuracy wins for the incumbent configs; epistemic claims must be
-  stated as KL-regularized, not Bayesian (phase 14 quantified the
-  sensitivity; coverage/discrimination, not the KL, carry the claims).
+- kl_weight=0.1 serves point accuracy in predictive-score, KL-regularized
+  moment propagation: the objective minimizes Gaussian NLL of the
+  moment-matched predictive (aleatoric + epistemic variance) plus beta*KL/N,
+  not expected conditional NLL. It is not a variational posterior objective
+  for a likelihood; no likelihood-posterior identity follows, even at beta=1.
+  Its optimum need not match the exact posterior (one-weight Gaussian
+  example: v=0.618 versus 0.5). Epistemic/aleatoric shares are decomposition
+  conventions of this scheme, not Bayesian quantities. Phase-14's
+  beta=0.1-vs-1.0 comparison remains a relative claim within the same scheme.
+  Point accuracy wins for the incumbent configs; coverage/discrimination,
+  not the KL, carry the uncertainty claims.
 - The validation slice sits in a different volatility regime than test.
   Recalibration uses val-tail windows for this reason (phase 11); selection
   stays full-validation because val-tail selection failed its
