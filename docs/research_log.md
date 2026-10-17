@@ -633,6 +633,72 @@ f10 the uncertainty incumbent.
 
 Artifacts: `results/phase17/`, `docs/leaderboard.md`.
 
+## Phase 18 — conditional variance in closed form, and a rule quirk that changes a title
+
+Question: six gradient-path attacks failed; can the RV information reach the
+variance without any gradient at all — fit the conditional variance in closed
+form on the trained model's own residuals, as a function of the RV6 columns?
+
+Method: `scripts/phase18_conditional_variance.py`; residual-RV6, 4 assets x 3
+seeds; reproduction gate exceeded (all 12 cells bitwise vs the phase-15 saved
+predictions). Pre-registered candidates, selected on validation NLL, test
+read once: V1 multiplicative OLS (log c = a + b·RV6 on train z^2, clamped),
+V2 direct log-variance OLS (log((y-mu)^2) = a + b·RV6 on train), V3 constant
+val-tail-50 scalar (phase-11 convention), V0 no-cal.
+
+Result: the RV6-conditional forms DIED IN VALIDATION on every asset (V1
+2.28-2.54, V2 2.26-2.80 vs V0 0.87-1.14). Mechanism, measured: the near-init
+net's in-sample train residuals are unrepresentative (median train z^2 ~0.22
+with a heavy well-fit tail, min log z^2 ~ -16), so log-space OLS learns
+"variance much less than sigma^2" from in-sample overfit and extrapolates it
+into a higher-vol out-of-sample regime. Winners: V0 on BTC (hair-thin over
+V3), V3 elsewhere. The information problem is not routing — it is that the
+residual recipe's train residuals carry almost no learnable variance signal
+at all.
+
+Rule applications (frozen rule verbatim, phase-15 bootstrap): (i) vs RV6 OLS
+for points — FAILS both gates, bitwise the phase-15 values (mean untouched).
+(ii) vs raw f10 for the uncertainty seat — PASSES both gates (pooled deltaNLL
+CI [-0.4615, -0.3704]; dcorr lower bounds +0.31..+0.47): per the rule as
+frozen, residual-RV6(+val-tail c) REPLACES raw f10 as the uncertainty
+incumbent, and the row is appended to `docs/leaderboard.md`.
+
+Honesty caveat, recorded with the row: the pass is driven by the residual
+MEAN (phase-15 already showed residual NLL < raw f10 NLL everywhere); the
+frozen rule's NLL+corr gates cannot see whether the deployed VARIANCE is any
+good — and it mostly is not (a validation-tail scalar on 3/4 assets, the
+untouched near-init head on BTC; climatology wins still 4/12 cells,
+sigma_cv 0.09-0.23). The uncertainty seat changed hands on the merits of the
+rule as written; any future amendment (e.g. a variance-quality gate for the
+uncertainty seat) must be pre-registered prospectively and cannot
+retroactively un-apply this row.
+
+Artifacts: `results/phase18/`, `docs/leaderboard.md`.
+
+## Phase 19 — in-training Student-t: the tail question closes in-training too
+
+Question: post-hoc t was worthless (phase 11, <=0.03 nats); does TRAINING
+with a t likelihood — which reweights tails in the gradient — move test
+Gaussian NLL on the canonical arms?
+
+Method: `scripts/phase19_t_likelihood.py`; package `gaussian_nll`
+monkeypatched with the pre-registered t_nu(mu, s), s^2 = sigma^2 (nu-2)/nu
+(t variance = model sigma^2); selection on validation GAUSSIAN NLL; all
+reported metrics Gaussian-formula for comparability. Reproduction gate
+bitwise at nu=inf (residual npz array-equal; raw f10 5.6e-17). Grid: arms
+{residual-RV6, raw f10} x nu {4, 8} x 4 assets x 3 seeds (48 runs).
+
+Result (honest negative): test Gaussian NLL moves beyond seed-noise on 1/4
+assets at best (residual nu=4 on BNB, sign flips elsewhere); corr deltas
+<= +0.006; z^2 and climatology shifts within noise. The one consistent
+effect is cosmetic: in-training t tames the residual arm's over-coverage
+(4/4 assets, e.g. BTC 52.7/85.0/96.4 -> 49.2/83.3/95.6) without NLL harm —
+a calibration knob, not a forecast improvement. The frozen rule was not
+applied (nothing cleared the materiality bar). Both tail levers — post-hoc
+and in-training — are now closed; the Gaussian NLL stays.
+
+Artifacts: `results/phase19/`.
+
 ## Where this leaves the project
 
 - The showcase result is phase 2/5/8: a sampling-free analytical BNN that,
@@ -667,17 +733,22 @@ Artifacts: `results/phase17/`, `docs/leaderboard.md`.
   challenge (pooled delta-NLL CI [+0.0010, +0.0174] in the incumbent's
   favor; it buys OLS-level correlation by collapsing sigma_cv to ~0.01 —
   phase 17), and causal walk-forward
-  dispersion calibration for DOGE (sub-noise — phase 16).
+  dispersion calibration for DOGE (sub-noise — phase 16).  Tails are closed
+  on both fronts: post-hoc t (phase 11, <=0.03 nats) and in-training
+  Student-t at nu 4/8 (sub-noise NLL on 48 runs; the only consistent effect
+  is a mild coverage taming — phase 19).
 - Open levers, in the order the evidence points: the variance-head
-  INFORMATION problem on the residual arm (now convergent across six
-  attacks — phases 9, 10, 12, 13, 16, 17 — the conditional-variance signal
-  the raw arm's head exploits does not reach the residual recipe's head;
-  any further attempt should target what information the head sees, not
-  selection, ensembling, the KL weight, or calibration); and tails
-  in-training (post-hoc t is worthless — phase 11).  Process infrastructure
-  now exists: the frozen leaderboard rule (`docs/leaderboard.md`, phase 15;
-  first challenge applied, phase 17), the requirements table
-  (`docs/requirements.md`), the certified canonical config
+  INFORMATION problem on the residual arm (now convergent across SEVEN
+  attacks — phases 9, 10, 12, 13, 16, 17, 18 — with the mechanism finally
+  measured: the residual recipe's train residuals carry almost no learnable
+  variance signal, median train z^2 ~0.22, so nothing fit on them — by
+  gradient, ensemble, or closed form — can beat a constant; any future
+  attempt would have to change the TARGET or the recipe itself, not the
+  head).  Process infrastructure now exists: the frozen leaderboard rule
+  (`docs/leaderboard.md`, phase 15; challenges applied, phases 17-18; note
+  the rule's NLL+corr gates cannot see variance quality — the uncertainty
+  seat changed hands on the mean, recorded with the row), the requirements
+  table (`docs/requirements.md`), the certified canonical config
   (`config.canonical_vol.json`), and the calibration layer and RV6 OLS
   incumbent in the package (`bayesian_neural/calibration.py`,
   `baseline.RvOls`).
