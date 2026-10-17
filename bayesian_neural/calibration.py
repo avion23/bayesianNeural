@@ -42,10 +42,11 @@ This module is pure NumPy on plain 1-D arrays.  It deliberately imports
 nothing from ``bayesian_neural`` (no config/training/model) so it stays
 immune to changes in the training stack.
 
-Semantics are ported EXACTLY from ``scripts/phase11_calibration.py``
+Primitive semantics are ported from ``scripts/phase11_calibration.py``
 (``tail_window``, ``fit_calibration_constants``, ``conformal_quantile``);
 ``tests/test_calibration.py`` asserts bit-level equality against that
-script on shared inputs.
+script on shared supported inputs. Unlike the script, unsupported conformal
+levels raise rather than silently clamping the rank.
 """
 
 from __future__ import annotations
@@ -161,17 +162,22 @@ def conformal_multipliers(
 
     The nonconformity score is the sigma-standardized absolute validation
     residual ``|z|``.  For each level ``p`` the multiplier is the
-    ``ceil((n+1) * p)``-th smallest score (clamped to ``[1, n]``), ported
-    exactly from ``scripts/phase11_calibration.py::conformal_quantile``.
+    ``ceil((n+1) * p)``-th smallest score. Unlike the phase-11 reference,
+    ranks above ``n`` raise rather than silently losing the guarantee.
     The central interval on a new point is ``mu +/- q * sigma``.
 
     Finite-sample guarantee: for a new EXCHANGEABLE point, split conformal
     covers with probability at least ``p`` marginally, because the new
-    score falls within the top ``n+1-k`` of ``n+1`` exchangeable scores
-    with probability ``(n+1-k)/(n+1)`` when ``k = ceil((n+1)p) <= n``; the
+    score is at most the calibration set's k-th smallest score with
+    probability ``k/(n+1)`` for continuous scores, where
+    ``k = ceil((n+1)p) <= n``; the
     ``+1`` in the rank (instead of the plug-in ``n*p``) is exactly what
     buys the guarantee at finite ``n``.  In expectation the coverage is at
-    most ``p + 1/(n+1)`` (the script reports this upper bound per level).
+    less than ``p + 1/(n+1)`` for continuous scores; ties can increase coverage.
+    The largest supported level is ``n/(n+1)``. Validity also assumes the
+    predictor was fit independently of calibration labels. This repo selects
+    checkpoints on the same validation labels (``training.py``), so its
+    measured validation-calibrated coverage is empirical, not guaranteed.
 
     Limits (phase 11's honesty notes, confirmed on test): the guarantee is
     MARGINAL only -- it assumes calibration and application data are
@@ -191,11 +197,9 @@ def conformal_multipliers(
     Args:
         z: 1-D finite array of validation z-scores (chronological order is
             irrelevant here -- the scores are sorted internally).
-        levels: coverage levels, each in ``(0, 1]``.  ``p = 1.0`` is
-            allowed and returns the largest score (the rank clamps to n;
-            phase 11 documents this as coverage 1.0 with an uninformative
-            interval -- and with the clamp the true coverage of the max
-            score is only ``n/(n+1)``).
+        levels: coverage levels, each in ``(0, n/(n+1)]``. A finite
+            calibration set cannot support ``p = 1.0`` with a finite
+            order-statistic multiplier.
 
     Returns:
         Dict mapping each level (as float) to its multiplier (Python
@@ -203,7 +207,7 @@ def conformal_multipliers(
 
     Raises:
         ValueError: if ``z`` is empty / non-finite / not 1-D, or any level
-            is not finite and in ``(0, 1]``.
+            is not finite and in ``(0, 1]``, or its required rank exceeds n.
     """
     array = _validated_vector(z, "z")
     scores = np.sort(np.abs(array))
@@ -214,7 +218,12 @@ def conformal_multipliers(
         if not np.isfinite(probability) or not 0.0 < probability <= 1.0:
             raise ValueError(f"levels must be in (0, 1], got {level!r}")
         rank = int(np.ceil((n + 1) * probability))
-        rank = min(max(rank, 1), n)
+        if rank > n:
+            raise ValueError(
+                f"level {probability!r} requires rank {rank} > n={n}; "
+                f"largest achievable level with a finite-sample guarantee is "
+                f"n/(n+1) = {n / (n + 1)!r}"
+            )
         result[probability] = float(scores[rank - 1])
     return result
 
@@ -253,10 +262,20 @@ def calibrate_intervals(
 
     Convenience wrapper: ``c = fit_dispersion_scale(z, tail_fraction)``,
     ``sigma' = apply_dispersion_scale(sigma, c)``, ``q =
-    conformal_multipliers(z, levels)``.  ``z`` is the calibration split
+    conformal_multipliers(z / sqrt(c), levels)``. Multipliers apply to the
+    returned calibrated sigma, so dispersion is not counted twice: interval
+    widths equal the unscaled conformal widths and are invariant to splitting
+    scale between ``z`` and ``sigma``. ``z`` is the calibration split
     (validation); ``mu``/``sigma`` are the application split (test) and may
     have a different length than ``z`` -- phase 11 fits on validation and
     applies to a disjoint test split.
+
+    Split-conformal validity requires exchangeable calibration/application
+    scores and a predictor fit independently of calibration labels. Here,
+    checkpoint selection uses the same validation labels (``training.py``),
+    so measured coverage is empirical, not guaranteed, even without regime
+    shift. Unsupported finite-sample levels raise as in
+    :func:`conformal_multipliers`.
 
     Args:
         mu: 1-D finite predictive means on the application split.
@@ -283,7 +302,9 @@ def calibrate_intervals(
             f"{center.shape} vs {spread.shape}"
         )
     scale = fit_dispersion_scale(z, tail_fraction=tail_fraction)
-    multipliers = conformal_multipliers(z, levels=levels)
+    multipliers = conformal_multipliers(
+        _validated_vector(z, "z") / np.sqrt(scale), levels=levels
+    )
     return CalibratedIntervals(
         mu=np.array(center, dtype=np.float64, copy=True),
         sigma=apply_dispersion_scale(spread, scale),

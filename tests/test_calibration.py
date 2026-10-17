@@ -8,10 +8,8 @@ Three layers, mirroring how the phase-11 layer itself was validated:
   script is loaded with importlib (it has a ``__main__`` guard, so nothing
   executes) and both primitives are asserted EXACTLY equal on shared
   synthetic inputs.  The script imports ``bayesian_neural.training`` /
-  ``config`` at module level; if concurrent edits to those files transiently
-  break that import, the reference values fall back to a verbatim replica of
-  the script's formulas (flagged with a warning) so the equality check
-  remains meaningful.
+   ``config`` at module level; import failures fail the reproduction checks
+   closed rather than substituting copied formulas.
 * Statistical checks on synthetic iid N(0,1) z-scores: empirical conformal
   coverage against the finite-sample expectation, and convergence of the
   multipliers to the Gaussian quantiles for large calibration sets.
@@ -21,7 +19,6 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +41,7 @@ Z10 = np.array([0.3, -1.2, 0.7, 2.0, -0.05, 1.1, -0.9, 0.4, 1.6, -2.2])
 
 
 # --------------------------------------------------------------------------- #
-# Reference: scripts/phase11_calibration.py (imported, with verbatim fallback)
+# Reference: scripts/phase11_calibration.py (imported, fail closed)
 # --------------------------------------------------------------------------- #
 def _load_phase11_module():
     path = REPO_ROOT / "scripts" / "phase11_calibration.py"
@@ -57,54 +54,30 @@ def _load_phase11_module():
     return module
 
 
-try:
-    _PHASE11 = _load_phase11_module()
-    _PHASE11_IMPORT_ERROR: str | None = None
-except Exception as exc:  # pragma: no cover - depends on concurrent edits
-    _PHASE11 = None
-    _PHASE11_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
-    warnings.warn(
-        "scripts/phase11_calibration.py could not be imported "
-        f"({_PHASE11_IMPORT_ERROR}); reference values in the reproduction "
-        "tests fall back to a verbatim replica of its formulas",
-        stacklevel=1,
-    )
-
-_TINY = float(np.finfo(np.float64).tiny)
+def _require_phase11_module():
+    try:
+        return _load_phase11_module()
+    except Exception as exc:
+        pytest.fail(
+            "Cannot import committed phase-11 reproduction reference "
+            f"scripts/phase11_calibration.py: {type(exc).__name__}: {exc}"
+        )
 
 
 def _reference_static_c(z: np.ndarray) -> float:
     """Script's static_val variant: mean(z^2), clamped at float64 tiny."""
-    if _PHASE11 is not None:
-        return _PHASE11.fit_calibration_constants(z, z)["static_val"]["c"]
-    # Verbatim replica of scripts/phase11_calibration.py
-    # (fit_calibration_constants, static_val branch) -- used only when the
-    # script itself cannot be imported (see module docstring).
-    return float(max(np.mean(np.asarray(z) ** 2), _TINY))
+    return _require_phase11_module().fit_calibration_constants(z, z)["static_val"]["c"]
 
 
 def _reference_tail_c(z: np.ndarray, fraction: float) -> float:
     """Script's val_tail25/50 variant: mean of the last window of z^2."""
-    if _PHASE11 is not None:
-        label = f"val_tail{int(round(fraction * 100))}"
-        return _PHASE11.fit_calibration_constants(z, z)[label]["c"]
-    # Verbatim replica of tail_window + fit_calibration_constants:
-    # count = max(1, int(n * fraction)); c = max(mean(window**2), tiny).
-    array = np.asarray(z)
-    count = max(1, int(len(array) * fraction))
-    return float(max(np.mean(array[-count:] ** 2), _TINY))
+    label = f"val_tail{int(round(fraction * 100))}"
+    return _require_phase11_module().fit_calibration_constants(z, z)[label]["c"]
 
 
 def _reference_conformal_quantile(z: np.ndarray, level: float) -> float:
     """Script's conformal_quantile on |z| with the (n+1) rank correction."""
-    if _PHASE11 is not None:
-        return _PHASE11.conformal_quantile(np.abs(z), level * 100.0)
-    # Verbatim replica of conformal_quantile: the script takes the level in
-    # percent and uses rank = ceil((n+1) * level/100) clamped to [1, n].
-    ordered = np.sort(np.abs(np.asarray(z)))
-    rank = int(np.ceil((len(ordered) + 1) * (level * 100.0) / 100.0))
-    rank = min(max(rank, 1), len(ordered))
-    return float(ordered[rank - 1])
+    return _require_phase11_module().conformal_quantile(np.abs(z), level * 100.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -146,7 +119,6 @@ def test_degenerate_zero_z_clamped_like_phase11():
     # window therefore yields tiny, not 0.0.
     z = np.zeros(5)
     assert fit_dispersion_scale(z) == np.finfo(np.float64).tiny
-    assert fit_dispersion_scale(z) == _reference_static_c(z)
 
 
 # --------------------------------------------------------------------------- #
@@ -164,19 +136,59 @@ def test_reproduction_conformal_multipliers_match_phase11_script():
     for seed, size in ((11, 1080), (3, 1101), (4, 9), (5, 1)):
         z = np.random.default_rng(seed).standard_normal(size)
         for level in (0.3, 0.5, 0.8, 0.95, 0.99, 1.0):
+            if np.ceil((size + 1) * level) > size:
+                continue  # Deliberate fail-closed divergence from reference.
             multiplier = conformal_multipliers(z, levels=(level,))[level]
             assert multiplier == _reference_conformal_quantile(z, level)
 
 
+@pytest.mark.parametrize(
+    "reproduction",
+    [test_reproduction_dispersion_c_matches_phase11_script,
+     test_reproduction_conformal_multipliers_match_phase11_script],
+)
+def test_reproduction_fails_closed_on_reference_import_error(monkeypatch, reproduction):
+    def broken_import():
+        raise ImportError("injected reference failure")
+
+    monkeypatch.setitem(globals(), "_load_phase11_module", broken_import)
+    with pytest.raises(pytest.fail.Exception, match="injected reference failure"):
+        reproduction()
+
+
+@pytest.mark.parametrize("n", range(1, 31))
+@pytest.mark.parametrize("level", (0.5, 0.8, 0.9, 0.95, 0.99, 1.0))
+def test_conformal_small_n_exact_ranks_and_exchangeable_coverage(n, level):
+    rng = np.random.default_rng(n)
+    draws = rng.normal(size=n + 1)
+    rank = int(np.ceil((n + 1) * level))
+    if rank > n:
+        with pytest.raises(ValueError, match="largest achievable level"):
+            conformal_multipliers(draws[:-1], levels=(level,))
+        return
+
+    covered = 0
+    # Exhaust every possible held-out point of this continuous iid sample.
+    # Exchangeability makes their average EXACTLY rank/(n+1), without MC noise.
+    for held_out in range(n + 1):
+        calibration = np.delete(draws, held_out)
+        q = conformal_multipliers(calibration, levels=(level,))[level]
+        assert q == np.sort(np.abs(calibration))[rank - 1]
+        covered += abs(draws[held_out]) <= q
+    assert covered / (n + 1) == rank / (n + 1)
+    assert rank / (n + 1) >= level
+
+
 def test_conformal_rank_semantics_hand_computed():
     # n=10: rank = ceil((n+1)*p); |z| sorted ascending.
-    multipliers = conformal_multipliers(Z10, levels=(0.5, 0.8, 0.95))
+    multipliers = conformal_multipliers(Z10, levels=(0.5, 0.8))
     # p=0.50 -> ceil(5.5) = 6 -> 6th smallest |z|
     assert multipliers[0.5] == 1.1
     # p=0.80 -> ceil(8.8) = 9 -> 9th smallest |z|
     assert multipliers[0.8] == 2.0
-    # p=0.95 -> ceil(10.45) = 11 -> clamped to n = 10 -> largest |z|
-    assert multipliers[0.95] == 2.2
+    # p=0.95 requires rank 11, so n=10 cannot support the guarantee.
+    with pytest.raises(ValueError, match="largest achievable level"):
+        conformal_multipliers(Z10, levels=(0.95,))
     # Rank clamps from below too: a (near-)zero level keeps the smallest |z|.
     assert conformal_multipliers(Z10, levels=(1e-9,))[1e-9] == 0.05
 
@@ -296,7 +308,7 @@ def test_conformal_small_calibration_exact_rank_coverage():
     # rank/10, not on the plug-in n*level quantile.
     rng = np.random.default_rng(31)
     n_calibration, n_test, replications = 9, 200, 50
-    levels = (0.5, 0.8, 0.95)
+    levels = (0.5, 0.8, 0.9)
     covered = {level: 0 for level in levels}
     total = 0
     for _ in range(replications):
@@ -306,7 +318,7 @@ def test_conformal_small_calibration_exact_rank_coverage():
         for level in levels:
             covered[level] += int(np.sum(np.abs(test_z) <= multipliers[level]))
         total += n_test
-    expectations = {0.5: 5 / 10, 0.8: 8 / 10, 0.95: 9 / 10}  # 95% rank clamps to n
+    expectations = {0.5: 5 / 10, 0.8: 8 / 10, 0.9: 9 / 10}
     for level in levels:
         empirical = covered[level] / total
         assert abs(empirical - expectations[level]) <= 0.02
@@ -327,20 +339,59 @@ def test_multipliers_approach_gaussian_quantiles_for_large_n():
 # --------------------------------------------------------------------------- #
 # calibrate_intervals
 # --------------------------------------------------------------------------- #
-def test_calibrate_intervals_matches_the_individual_pieces():
+@pytest.mark.parametrize("tail_fraction", (0.25, 0.5, 1.0))
+def test_calibrate_intervals_scale_split_invariance(tail_fraction):
     rng = np.random.default_rng(41)
     z = rng.standard_normal(120) * 1.2
     mu = rng.normal(0.0, 0.1, size=40)
     sigma = np.abs(rng.normal(1.0, 0.1, size=40)) + 0.05
-    result = calibrate_intervals(mu, sigma, z, tail_fraction=0.5, levels=(0.5, 0.9))
+    result = calibrate_intervals(
+        mu, sigma, z, tail_fraction=tail_fraction, levels=(0.5, 0.9)
+    )
     assert isinstance(result, CalibratedIntervals)
-    scale = fit_dispersion_scale(z, tail_fraction=0.5)
-    assert result.scale == scale
-    np.testing.assert_array_equal(result.sigma, sigma * np.sqrt(scale))
-    assert result.multipliers == conformal_multipliers(z, levels=(0.5, 0.9))
+    for s in (0.1, 0.5, 2.0, 10.0):
+        split = calibrate_intervals(
+            mu, s * sigma, z / s, tail_fraction=tail_fraction, levels=(0.5, 0.9)
+        )
+        for p in result.multipliers:
+            width = result.multipliers[p] * result.sigma
+            split_width = split.multipliers[p] * split.sigma
+            np.testing.assert_allclose(mu - width, split.mu - split_width, atol=1e-14)
+            np.testing.assert_allclose(mu + width, split.mu + split_width, atol=1e-14)
     np.testing.assert_array_equal(result.mu, mu)  # center passes through
     assert not np.shares_memory(result.mu, mu)  # defensive copy
     assert not np.shares_memory(result.sigma, sigma)
+
+
+def test_calibrate_intervals_nonunit_dispersion_regression():
+    # c=4, unscaled |z| order statistic at 80% is 2. Dispersion must not
+    # multiply the half-width by sqrt(c) a second time (the old result was 4).
+    z = np.tile([-2.0, 2.0], 50)
+    result = calibrate_intervals([3.0], [1.0], z, levels=(0.8,))
+    assert result.scale == 4.0
+    assert result.sigma[0] == 2.0
+    assert result.multipliers[0.8] == 1.0
+    assert result.multipliers[0.8] * result.sigma[0] == 2.0
+
+
+@pytest.mark.parametrize("sigma_scale", (0.5, 1.0, 3.0))
+def test_calibrate_intervals_fresh_normal_coverage(sigma_scale):
+    rng = np.random.default_rng(123)
+    # Physical residual SD=2; calibration and deployment use the SAME
+    # predicted-sigma convention, including deliberately mis-scaled sigmas.
+    z = 2.0 * rng.normal(size=50_000) / sigma_scale
+    sigma = sigma_scale * rng.uniform(0.5, 2.0, size=100_000)
+    mu = rng.normal(size=sigma.size)
+    y = mu + (2.0 / sigma_scale) * sigma * rng.normal(size=sigma.size)
+    result = calibrate_intervals(mu, sigma, z)
+    for p, q in result.multipliers.items():
+        coverage = np.mean(np.abs(y - result.mu) <= q * result.sigma)
+        assert coverage == pytest.approx(p, abs=0.01)
+
+
+def test_calibrate_intervals_surfaces_unsupported_level():
+    with pytest.raises(ValueError, match=r"n/\(n\+1\) = 0.9"):
+        calibrate_intervals([0.0], [1.0], np.ones(9), levels=(0.95,))
 
 
 def test_calibrate_intervals_z_may_differ_in_length_from_sigma():
@@ -362,6 +413,6 @@ def test_calibrate_intervals_rejects_mismatched_mu_sigma():
 
 
 def test_calibrate_intervals_is_frozen():
-    result = calibrate_intervals(np.zeros(2), np.ones(2), Z10)
+    result = calibrate_intervals(np.zeros(2), np.ones(2), Z10, levels=(0.8,))
     with pytest.raises(dataclasses.FrozenInstanceError):
         result.scale = 2.0  # type: ignore[misc]
