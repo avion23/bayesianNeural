@@ -13,6 +13,13 @@ from .config import RunConfig
 from .data import MarketSeries, PreparedData, prepare_data, read_parquet
 from .model import BayesianReturnModel
 from .progress import ProgressError, ProgressStore, build_run_identity
+from .recipe import (
+    RV6_HORIZONS,
+    ResidualRecipeResult,
+    fit_rv6_residualizer,
+    make_residual_data,
+    train_residual_recipe,
+)
 from .training import TrainingResult, train_model
 
 __all__ = [
@@ -22,6 +29,8 @@ __all__ = [
     "MarketSeries",
     "PreparedData",
     "RunConfig",
+    "RV6_HORIZONS",
+    "ResidualRecipeResult",
     "TrainingResult",
     "ProgressError",
     "ProgressStore",
@@ -30,10 +39,13 @@ __all__ = [
     "calibrate_intervals",
     "conformal_multipliers",
     "fit_dispersion_scale",
+    "fit_rv6_residualizer",
     "load_checkpoint_payload",
+    "make_residual_data",
     "prepare_data",
     "read_parquet",
     "save_checkpoint",
     "train_model",
+    "train_residual_recipe",
     "__version__",
 ]
