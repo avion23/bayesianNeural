@@ -514,7 +514,9 @@ Artifacts: `results/phase13/`.
 ## Phase 14 — kl_weight sensitivity: the prior-anchoring, quantified
 
 Question: the loss is NLL + 0.1*KL, so the weight "posterior" is
-q ∝ p(D|w) p(w)^0.1 - a 10x-widened prior. How much of the epistemic variance
+q ∝ p(w) p(D|w)^10 - a 10x-sharpened likelihood, not a 0.1-power prior
+(equivalently the same posterior at global temperature 0.1; phase-14's
+comparison is temperature-invariant). How much of the epistemic variance
 is prior anchoring, and does kl_weight=1.0 (the actual variational posterior)
 change the uncertainty claims?
 
@@ -591,6 +593,46 @@ calibration tried (static scalars: 0.003; walk-forward EWMA: sub-noise).
 
 Artifacts: `results/phase16/`.
 
+## Second first-principles review and the phase-17 challenge
+
+A fresh-eyes review (same skill, second pass over the post-phase-16 state)
+re-derived the mathematics (NPN moments, log-variance assembly, KL, CRPS:
+all correct), traced the requirements checks, and found ten items. Fixed:
+
+- Major, REAL: the shipped default config (kl_weight 0.01, warmup 10,
+  patience 20, target_mode delayed_return) had never produced any published
+  number. `config.canonical_vol.json` now pins the canonical protocol and is
+  CERTIFIED: `scripts/verify_canonical_config.py` reproduces the phase-8
+  final_comparison raw_f6_winner BTC rows bitwise, seeds 0/1/2 (corr
+  0.4220/0.4215/0.4633, 0.0 tolerance).
+- Doc drift: numeric test counts removed from README/requirements (they had
+  drifted to two different wrong values); the KL-tempering identity
+  corrected — the implemented objective's optimum is
+  q proportional to p(w) p(D|w)^(1/beta), a sharpened likelihood, same
+  posterior at global temperature beta; phase-14's relative claim is
+  temperature-invariant, no number changes.
+- Production-math asymmetries: the RV6 OLS incumbent is now IN the package
+  (`baseline.RvOls`, shared base with `HarRvOls`, bitwise-equal at HAR's
+  horizons; HarRvOls schema unchanged); phase-8's script-side training-loop
+  replica is pinned to `train_model` by a bitwise equality test (16 tensors
+  + per-epoch history, mutation-tested).
+- Observability/presentation: gap-dropped example counts exposed per split
+  on `PreparedData`; degenerate-target directional log-loss/Brier/ECE are
+  gated to None like the other directional metrics; the leaderboard renders
+  pooled CIs once instead of repeating them per asset row; pooled delta-CRPS
+  is normalized-unit going forward (raw-unit pooling was descriptive only).
+
+Phase 17 — the kl=1.0 leaderboard challenge (pre-registered single row,
+reproduction gate bitwise at kl=0.1, phase-15 bootstrap machinery reused):
+HONEST NEGATIVE. Pooled delta-NLL CI [+0.0010, +0.0174] — in the incumbent's
+favor; gate 1 fails. The arm reaches OLS-level correlation only by
+collapsing its variance head (BTC sigma_cv 0.168 -> 0.007): a
+near-deterministic mean machine that buys correlation with the density.
+The last live candidate is dead; RV6 OLS remains the point incumbent, raw
+f10 the uncertainty incumbent.
+
+Artifacts: `results/phase17/`, `docs/leaderboard.md`.
+
 ## Where this leaves the project
 
 - The showcase result is phase 2/5/8: a sampling-free analytical BNN that,
@@ -621,18 +663,21 @@ Artifacts: `results/phase16/`.
   checkpoint-ensemble posterior (real trajectory epistemic, posterior std
   0.27x prior, but the averaged-weight mean degrades corr 0.678 -> 0.595-0.630
   and climatology wins regress — phase 13), kl_weight=1.0 as an uncertainty
-  fix (coverage does not improve — phase 14), and causal walk-forward
+  fix (coverage does not improve — phase 14) and as a point-forecast
+  challenge (pooled delta-NLL CI [+0.0010, +0.0174] in the incumbent's
+  favor; it buys OLS-level correlation by collapsing sigma_cv to ~0.01 —
+  phase 17), and causal walk-forward
   dispersion calibration for DOGE (sub-noise — phase 16).
 - Open levers, in the order the evidence points: the variance-head
-  INFORMATION problem on the residual arm (now convergent across five
-  attacks — phases 9, 10, 12, 13, 16 — the conditional-variance signal the
-  raw arm's head exploits does not reach the residual recipe's head; any
-  further attempt should target what information the head sees, not
-  selection, ensembling, or the KL weight); a pre-registered leaderboard
-  challenge for the residual arm at kl_weight=1.0 (BTC corr 0.6899 / NLL
-  0.9660 vs the OLS incumbent 0.690/0.973 — the only untested candidate
-  that reached the incumbent's numbers, phase 14); and tails in-training
-  (post-hoc t is worthless — phase 11).  Process infrastructure now exists:
-  the frozen leaderboard rule (`docs/leaderboard.md`, phase 15), the
-  requirements table (`docs/requirements.md`), and the calibration layer in
-  the package (`bayesian_neural/calibration.py`, phase-11 findings).
+  INFORMATION problem on the residual arm (now convergent across six
+  attacks — phases 9, 10, 12, 13, 16, 17 — the conditional-variance signal
+  the raw arm's head exploits does not reach the residual recipe's head;
+  any further attempt should target what information the head sees, not
+  selection, ensembling, the KL weight, or calibration); and tails
+  in-training (post-hoc t is worthless — phase 11).  Process infrastructure
+  now exists: the frozen leaderboard rule (`docs/leaderboard.md`, phase 15;
+  first challenge applied, phase 17), the requirements table
+  (`docs/requirements.md`), the certified canonical config
+  (`config.canonical_vol.json`), and the calibration layer and RV6 OLS
+  incumbent in the package (`bayesian_neural/calibration.py`,
+  `baseline.RvOls`).

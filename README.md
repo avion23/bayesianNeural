@@ -116,7 +116,10 @@ KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m pytest -q
 ```
 
 `KMP_DUPLICATE_LIB_OK=TRUE` avoids an OpenMP duplicate-library abort between
-torch and numpy on macOS.  The suite is 56 tests.
+torch and numpy on macOS.  The suite passes; current count:
+`python3.13 -m pytest --collect-only | tail -1` (the extra `-q` from
+`pyproject.toml` `addopts` must not be stacked, or the summary line is
+suppressed).
 
 ## Training
 
@@ -146,6 +149,17 @@ The configuration JSON accepts every `RunConfig` field; add
 `"target_mode": "log_realized_volatility"` to train the volatility target
 (`config.example.json` omits it and therefore uses the `delayed_return`
 default).  Unknown keys are rejected.
+
+`config.canonical_vol.json` is the published-BNN configuration: it pins the
+canonical volatility protocol that every published BNN number (phases 8-16,
+including the phase-15 leaderboard) was measured with.  Published BNN numbers
+use this file; `config.example.json` is the legacy delayed-return default.
+It is verified to reproduce `results/phase8/final_comparison.json`'s
+`raw_f6_winner` BTC per-seed test rows bitwise (0.0 tolerance, seeds 0/1/2):
+
+```bash
+KMP_DUPLICATE_LIB_OK=TRUE python3.13 scripts/verify_canonical_config.py
+```
 
 ## Current results
 
