@@ -10,34 +10,49 @@ Mechanics: 10-anchor blocks of consecutive test anchors (10 x 549 one-minute bar
 
 ## Leaderboard
 
-Seed-mean +- seed-std over seeds 0/1/2 (deterministic references: single value). NLL in normalized target units, CRPS in raw-return units.
+Seed-mean +- seed-std over seeds 0/1/2 (deterministic references: single value). NLL in normalized target units, CRPS in raw-return units. Pooled delta-CRPS in the phase-15 artifact is in raw units (unit-incoherent across assets, descriptive only; the frozen gates use normalized delta-NLL and unit-free delta-corr); the pooling is normalized going forward (phase-15 script updated).
 
-| arm | asset | corr | NLL | CRPS | delta-CIs (as candidate) | date | artifact |
+Presentation note (restructured 2026-10-17, no numbers changed): the pooled delta-NLL CI is a POOLED quantity and is rendered ONCE per comparison in the rule-applications block below the table; per-asset rows carry per-asset quantities only (dcorr-lo). Per-asset delta-NLL CIs live in "Comparison intervals".
+
+| arm | asset | corr | NLL | CRPS | dcorr-lo (this asset, as candidate) | date | artifact |
 |---|---|---|---|---|---|---|---|
-| residual_rv6 | btc | 0.6784 +- 0.0105 | 0.9999 +- 0.0201 | 0.4108 +- 0.0081 | residual_rv6_vs_rv6_ols: dNLL [+0.0358, +0.0593], dcorr-lo (this asset) -0.0168<br>residual_rv6_vs_har3_ols: dNLL [-0.0369, -0.0086], dcorr-lo (this asset) +0.0484 | 2026-10-17 | `results/phase15/predictions/residual_rv6__btc__seed*.npz` |
-| raw_f10 | btc | 0.3099 +- 0.0173 | 1.2683 +- 0.0463 | 0.7000 +- 0.0437 | raw_f10_vs_climatology: dNLL [-0.2631, -0.1409], dcorr-lo (this asset) +0.2671 | 2026-10-17 | `results/phase15/predictions/raw_f10__btc__seed*.npz` |
-| raw_f6 | btc | 0.4356 +- 0.0240 | 1.1951 +- 0.0195 | 0.5324 +- 0.0079 | raw_f6_vs_rv6_ols: dNLL [+0.3052, +0.3799], dcorr-lo (this asset) -0.2935 | 2026-10-17 | `results/phase15/predictions/raw_f6__btc__seed*.npz` |
+| residual_rv6 | btc | 0.6784 +- 0.0105 | 0.9999 +- 0.0201 | 0.4108 +- 0.0081 | vs rv6_ols -0.0168; vs har3_ols +0.0484 | 2026-10-17 | `results/phase15/predictions/residual_rv6__btc__seed*.npz` |
+| raw_f10 | btc | 0.3099 +- 0.0173 | 1.2683 +- 0.0463 | 0.7000 +- 0.0437 | vs climatology +0.2671 | 2026-10-17 | `results/phase15/predictions/raw_f10__btc__seed*.npz` |
+| raw_f6 | btc | 0.4356 +- 0.0240 | 1.1951 +- 0.0195 | 0.5324 +- 0.0079 | vs rv6_ols -0.2935 | 2026-10-17 | `results/phase15/predictions/raw_f6__btc__seed*.npz` |
 | rv6_ols | btc | 0.6900 | 0.9726 | 0.4048 | - | 2026-10-17 | `results/phase15/predictions/rv6_ols__btc.npz` |
 | har3_ols | btc | 0.6154 | 1.0727 | 0.4427 | - | 2026-10-17 | `results/phase15/predictions/har3_ols__btc.npz` |
 | climatology | btc | 0.0000 | 1.5201 | 0.7000 | - | 2026-10-17 | `results/phase15/predictions/climatology__btc.npz` |
-| residual_rv6 | ethusdt | 0.6334 +- 0.0039 | 0.9964 +- 0.0119 | 0.3621 +- 0.0019 | residual_rv6_vs_rv6_ols: dNLL [+0.0358, +0.0593], dcorr-lo (this asset) -0.0185<br>residual_rv6_vs_har3_ols: dNLL [-0.0369, -0.0086], dcorr-lo (this asset) +0.0259 | 2026-10-17 | `results/phase15/predictions/residual_rv6__ethusdt__seed*.npz` |
-| raw_f10 | ethusdt | 0.2144 +- 0.0111 | 1.5069 +- 0.0858 | 0.7816 +- 0.1178 | raw_f10_vs_climatology: dNLL [-0.2631, -0.1409], dcorr-lo (this asset) +0.1643 | 2026-10-17 | `results/phase15/predictions/raw_f10__ethusdt__seed*.npz` |
-| raw_f6 | ethusdt | 0.4223 +- 0.0282 | 1.2682 +- 0.0516 | 0.5244 +- 0.0188 | raw_f6_vs_rv6_ols: dNLL [+0.3052, +0.3799], dcorr-lo (this asset) -0.2763 | 2026-10-17 | `results/phase15/predictions/raw_f6__ethusdt__seed*.npz` |
+| residual_rv6 | ethusdt | 0.6334 +- 0.0039 | 0.9964 +- 0.0119 | 0.3621 +- 0.0019 | vs rv6_ols -0.0185; vs har3_ols +0.0259 | 2026-10-17 | `results/phase15/predictions/residual_rv6__ethusdt__seed*.npz` |
+| raw_f10 | ethusdt | 0.2144 +- 0.0111 | 1.5069 +- 0.0858 | 0.7816 +- 0.1178 | vs climatology +0.1643 | 2026-10-17 | `results/phase15/predictions/raw_f10__ethusdt__seed*.npz` |
+| raw_f6 | ethusdt | 0.4223 +- 0.0282 | 1.2682 +- 0.0516 | 0.5244 +- 0.0188 | vs rv6_ols -0.2763 | 2026-10-17 | `results/phase15/predictions/raw_f6__ethusdt__seed*.npz` |
 | rv6_ols | ethusdt | 0.6454 | 0.9259 | 0.3468 | - | 2026-10-17 | `results/phase15/predictions/rv6_ols__ethusdt.npz` |
 | har3_ols | ethusdt | 0.5915 | 0.9859 | 0.3694 | - | 2026-10-17 | `results/phase15/predictions/har3_ols__ethusdt.npz` |
 | climatology | ethusdt | 0.0000 | 1.3074 | 0.5142 | - | 2026-10-17 | `results/phase15/predictions/climatology__ethusdt.npz` |
-| residual_rv6 | bnbusdt | 0.7746 +- 0.0019 | 0.8877 +- 0.0062 | 0.3360 +- 0.0046 | residual_rv6_vs_rv6_ols: dNLL [+0.0358, +0.0593], dcorr-lo (this asset) -0.0104<br>residual_rv6_vs_har3_ols: dNLL [-0.0369, -0.0086], dcorr-lo (this asset) +0.0114 | 2026-10-17 | `results/phase15/predictions/residual_rv6__bnbusdt__seed*.npz` |
-| raw_f10 | bnbusdt | 0.3802 +- 0.0258 | 1.2348 +- 0.0397 | 0.5436 +- 0.0273 | raw_f10_vs_climatology: dNLL [-0.2631, -0.1409], dcorr-lo (this asset) +0.3445 | 2026-10-17 | `results/phase15/predictions/raw_f10__bnbusdt__seed*.npz` |
-| raw_f6 | bnbusdt | 0.4694 +- 0.0148 | 1.2189 +- 0.0564 | 0.4917 +- 0.0250 | raw_f6_vs_rv6_ols: dNLL [+0.3052, +0.3799], dcorr-lo (this asset) -0.3558 | 2026-10-17 | `results/phase15/predictions/raw_f6__bnbusdt__seed*.npz` |
+| residual_rv6 | bnbusdt | 0.7746 +- 0.0019 | 0.8877 +- 0.0062 | 0.3360 +- 0.0046 | vs rv6_ols -0.0104; vs har3_ols +0.0114 | 2026-10-17 | `results/phase15/predictions/residual_rv6__bnbusdt__seed*.npz` |
+| raw_f10 | bnbusdt | 0.3802 +- 0.0258 | 1.2348 +- 0.0397 | 0.5436 +- 0.0273 | vs climatology +0.3445 | 2026-10-17 | `results/phase15/predictions/raw_f10__bnbusdt__seed*.npz` |
+| raw_f6 | bnbusdt | 0.4694 +- 0.0148 | 1.2189 +- 0.0564 | 0.4917 +- 0.0250 | vs rv6_ols -0.3558 | 2026-10-17 | `results/phase15/predictions/raw_f6__bnbusdt__seed*.npz` |
 | rv6_ols | bnbusdt | 0.7816 | 0.8582 | 0.3339 | - | 2026-10-17 | `results/phase15/predictions/rv6_ols__bnbusdt.npz` |
 | har3_ols | bnbusdt | 0.7547 | 0.9179 | 0.3526 | - | 2026-10-17 | `results/phase15/predictions/har3_ols__bnbusdt.npz` |
 | climatology | bnbusdt | 0.0000 | 2.0357 | 0.9593 | - | 2026-10-17 | `results/phase15/predictions/climatology__bnbusdt.npz` |
-| residual_rv6 | dogeusdt | 0.7291 +- 0.0043 | 0.7744 +- 0.0386 | 0.3426 +- 0.0100 | residual_rv6_vs_rv6_ols: dNLL [+0.0358, +0.0593], dcorr-lo (this asset) -0.0259<br>residual_rv6_vs_har3_ols: dNLL [-0.0369, -0.0086], dcorr-lo (this asset) +0.0121 | 2026-10-17 | `results/phase15/predictions/residual_rv6__dogeusdt__seed*.npz` |
-| raw_f10 | dogeusdt | 0.1715 +- 0.0526 | 1.2971 +- 0.0682 | 0.8522 +- 0.0905 | raw_f10_vs_climatology: dNLL [-0.2631, -0.1409], dcorr-lo (this asset) +0.0943 | 2026-10-17 | `results/phase15/predictions/raw_f10__dogeusdt__seed*.npz` |
-| raw_f6 | dogeusdt | 0.5189 +- 0.0171 | 1.1649 +- 0.0748 | 0.5185 +- 0.0156 | raw_f6_vs_rv6_ols: dNLL [+0.3052, +0.3799], dcorr-lo (this asset) -0.2778 | 2026-10-17 | `results/phase15/predictions/raw_f6__dogeusdt__seed*.npz` |
+| residual_rv6 | dogeusdt | 0.7291 +- 0.0043 | 0.7744 +- 0.0386 | 0.3426 +- 0.0100 | vs rv6_ols -0.0259; vs har3_ols +0.0121 | 2026-10-17 | `results/phase15/predictions/residual_rv6__dogeusdt__seed*.npz` |
+| raw_f10 | dogeusdt | 0.1715 +- 0.0526 | 1.2971 +- 0.0682 | 0.8522 +- 0.0905 | vs climatology +0.0943 | 2026-10-17 | `results/phase15/predictions/raw_f10__dogeusdt__seed*.npz` |
+| raw_f6 | dogeusdt | 0.5189 +- 0.0171 | 1.1649 +- 0.0748 | 0.5185 +- 0.0156 | vs rv6_ols -0.2778 | 2026-10-17 | `results/phase15/predictions/raw_f6__dogeusdt__seed*.npz` |
 | rv6_ols | dogeusdt | 0.7456 | 0.7072 | 0.3251 | - | 2026-10-17 | `results/phase15/predictions/rv6_ols__dogeusdt.npz` |
 | har3_ols | dogeusdt | 0.7039 | 0.7671 | 0.3461 | - | 2026-10-17 | `results/phase15/predictions/har3_ols__dogeusdt.npz` |
 | climatology | dogeusdt | 0.0000 | 1.1843 | 0.5043 | - | 2026-10-17 | `results/phase15/predictions/climatology__dogeusdt.npz` |
+
+### Rule applications (pooled delta-NLL 95% CIs -- rendered once per comparison)
+
+The pooled CI is stated here ONCE per comparison and is not repeated on per-asset rows. Gate 2 reads the per-asset dcorr-lo column above; per-asset delta-NLL CIs are in "Comparison intervals".
+
+| comparison | pooled dNLL 95% CI | gate 1: excludes 0 in candidate's favor | gate 2: every per-asset dcorr-lo > -0.01 |
+|---|---|---|---|
+| residual_rv6_vs_rv6_ols | [+0.0358, +0.0593] | no | no |
+| residual_rv6_vs_har3_ols | [-0.0369, -0.0086] | yes | yes |
+| raw_f10_vs_climatology | [-0.2631, -0.1409] | yes | yes |
+| raw_f6_vs_rv6_ols | [+0.3052, +0.3799] | no | no |
+
+Straw-man note: raw_f10_vs_climatology certifies the uncertainty claim (climatology is a straw man, not an incumbent); residual_rv6_vs_har3_ols and raw_f6_vs_rv6_ols are diagnostic comparisons reported through the same rule.
 
 ## Comparison intervals (pooled + per asset)
 
@@ -93,3 +108,28 @@ Seed-mean +- seed-std over seeds 0/1/2 (deterministic references: single value).
 Array-vs-package metric guards: all matched = True (tolerance 1e-09); per-cell diffs in results/phase15/predictions/cache__*.json.
 
 Run: 2026-10-17, seeds [0, 1, 2], B = 2000 draws, block = 10 anchors, wall 148s, numpy 2.5.3, torch 2.14.1.
+
+## Phase 17 -- the ONE pre-registered challenge: residual-RV6 at kl_weight=1.0 (2026-10-17)
+
+Phase 14 flagged one candidate that reached the point incumbent's numbers: residual-RV6 retrained at kl_weight=1.0, BTC corr 0.6899 / NLL 0.9660 vs incumbent RV6 OLS 0.6900 / 0.9726 (results/phase14/summary.json). Phase 17 pre-registered (script docstring, written BEFORE the run) the single challenge that hope earned: the exact phase-8/15 residual-RV6 recipe with the one switch kl_weight 0.1 -> 1.0 (kl_warmup_epochs=0, epochs=100, patience=40, min_epochs=10, window 61, RV6 = trailing log-RV at 61/183/549/1647/2745/12078 bars, train-only OLS residualizer, clipfix regime), one arm, 4 assets x 3 seeds (0/1/2), no grid, one test read. Reference = the SAVED phase-15 RV6 OLS predictions (`results/phase15/predictions/rv6_ols__<asset>.npz`), loaded read-only, never refit. Bootstrap = the phase-15 functions reused verbatim (block = 10 anchors, B = 2000, master seed 152026, comparison slot 0, pooled stream 999).
+
+Reproduction gate (PASSED before any kl=1.0 number was trusted): at kl_weight=0.1 the OFF switch reproduces the phase-15 residual_rv6 BTC per-seed rows BITWISE -- mu/variance/target/end_time_ns np.array_equal to `results/phase15/predictions/residual_rv6__btc__seed{0,1,2}.npz` on all 3 seeds; per-seed corr/NLL/CRPS within 1e-9 of the phase-15 cache and of the phase-14 canonical column; the kl=0.1 config is bit-identical to the phase-15 arm config.
+
+| arm | asset | corr | NLL | CRPS | dcorr-lo (this asset, vs rv6_ols) | date | artifact |
+|---|---|---|---|---|---|---|---|
+| residual_rv6_kl1 | btc | 0.6899 +- 0.0002 | 0.9660 +- 0.0022 | 0.4026 +- 0.0012 | -0.0002 | 2026-10-17 | `results/phase17/predictions/residual_rv6_kl1__btc__seed*.npz` |
+| residual_rv6_kl1 | ethusdt | 0.6453 +- 0.0005 | 0.9477 +- 0.0270 | 0.3489 +- 0.0040 | -0.0003 | 2026-10-17 | `results/phase17/predictions/residual_rv6_kl1__ethusdt__seed*.npz` |
+| residual_rv6_kl1 | bnbusdt | 0.7817 +- 0.0003 | 0.8379 +- 0.0035 | 0.3259 +- 0.0006 | -0.0003 | 2026-10-17 | `results/phase17/predictions/residual_rv6_kl1__bnbusdt__seed*.npz` |
+| residual_rv6_kl1 | dogeusdt | 0.7457 +- 0.0000 | 0.7577 +- 0.0000 | 0.3341 +- 0.0000 | -0.0000 | 2026-10-17 | `results/phase17/predictions/residual_rv6_kl1__dogeusdt__seed*.npz` |
+
+Rule application (frozen rule verbatim; deltas = candidate - reference):
+
+- Pooled dNLL seed-mean +0.0093, 95% CI [+0.0010, +0.0174] -- the CI excludes zero in the INCUMBENT's favor, not the candidate's; gate 1 FAILS.
+- Per-asset dcorr CI lower bounds: btc -0.0002, ethusdt -0.0003, bnbusdt -0.0003, dogeusdt -0.0000 -- all above -0.01; gate 2 passes.
+- Pooled dcorr seed-mean -0.0001 (95% CI [-0.0004, +0.0001]); pooled dCRPS (descriptive, raw units) seed-mean -0.0002 (95% CI [-0.0024, +0.0018]).
+
+**Verdict: honest negative -- the kl=1.0 hope dies with a CI.** Pooled dNLL seed-mean +0.0093 (95% CI [+0.0010, +0.0174], gate 1 failed), per-asset dcorr-lo btc -0.0002 / ethusdt -0.0003 / bnbusdt -0.0003 / dogeusdt -0.0000 (gate 2 passed). The correlation gate passes only because kl=1.0 collapses the variance head (sigma_cv 0.002-0.020 vs 0.096-0.224 at kl=0.1): the arm ties the OLS on correlation by becoming near-deterministic, and pays for it on NLL where it matters -- per-asset dNLL CIs ethusdt [+0.0043, +0.0382] and dogeusdt [+0.0395, +0.0610] against bnbusdt [-0.0323, -0.0080] and btc [-0.0284, +0.0134]. Point incumbent unchanged: rv6_ols.
+
+Descriptive addendum (NOT gating; kl=1.0 arm, this run, seed means, vs the kl=0.1 rows in results/phase14/summary.json = the phase-15 canonical column): epistemic share btc 0.2074 -> 0.1508, ethusdt 0.2203 -> 0.1456, bnbusdt 0.2477 -> 0.1805, dogeusdt 0.3289 -> 0.2750; sigma_cv btc 0.1682 -> 0.0068, ethusdt 0.2236 -> 0.0148, bnbusdt 0.0959 -> 0.0203, dogeusdt 0.1510 -> 0.0024; coverage 50/80/95 btc 0.527/0.850/0.964 -> 0.502/0.847/0.966, ethusdt 0.604/0.862/0.948 -> 0.609/0.877/0.972, bnbusdt 0.483/0.785/0.930 -> 0.509/0.812/0.942, dogeusdt 0.561/0.852/0.953 -> 0.632/0.903/0.971; climatology delta btc -0.0004 -> -0.0035, ethusdt +0.0368 -> +0.0229, bnbusdt +0.0071 -> -0.0023, dogeusdt +0.0226 -> +0.0298. The kl=1.0 arm improves interval coverage on 3/4 assets, but its sigma carries almost no example-level information (sigma_cv ~ 0), so the uncertainty incumbency (raw_f10) is untouched by this arm.
+
+Run: 2026-10-17, seeds [0, 1, 2], 15 trainings (3 reproduction-gate + 12 candidate), B = 2000 draws, block = 10 anchors, wall 65s, numpy 2.5.3, torch 2.14.1. Artifacts: results/phase17/{challenge.json, verdict.json, predictions/}; script scripts/phase17_kl1_challenge.py.
