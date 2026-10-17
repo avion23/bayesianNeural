@@ -386,6 +386,78 @@ quantile-based likelihood for the tail misspecification.
 
 Artifacts: `results/phase9/`. 
 
+## Phase 10 — variance-head surgery: the deterministic skip
+
+Question: phase 9 identified the residual recipe's variance head as asleep
+(sigma_cv 0.08-0.14, climatology losses 3/4). Does giving the log-variance
+output direct access to the vol-scale features wake it up?
+
+Method: `scripts/phase10_variance_head.py`. Design: `variance_skip_channels`
+— a zero-init deterministic linear map from selected input channels (bar-0
+values) into the log-variance output coordinate. Moment math is exact (a
+deterministic term shifts E[A] only; Var[A] unchanged), the default path is
+bit-identical, and a Bayesian skip variant was rejected after analysis: at
+the near-init posterior its prior-driven x'Sx term would inflate the
+aleatoric floor before any training. The `[hidden; rv]` ablation was derived
+away — the head is already linear in h, so a hidden skip reparametrizes an
+existing weight row. 10 new tests (72 passing); the phase-8 residual-RV6
+reference reproduced bitwise per seed.
+
+Result (honest negative): the skip barely opens — learned |w| 0.08-0.34;
+climatology criterion 1/4 (BTC, marginal); sigma_cv 0.11-0.18 (target was
+0.3+); test NLL worsens on all 4 assets (+0.007..+0.017); the corr guard
+fails on ETH/DOGE; validation-NLL selection still locks in near-init
+checkpoints (epochs 1-2 in 7/24 on-runs). Mechanism: the RV6 OLS residual
+target already absorbed the linear RV->level map, so little linear-in-RV
+aleatoric signal remains to learn. Do not adopt as default; keep the flag
+as a documented, bit-identical-when-off hook.
+
+Side finding: raw f10's variance head is the best variance quality measured
+in the project (sigma_cv 1.13, Spearman(sigma, |err|) 0.27, climatology
+delta -0.65) — at point corr 0.31. The BNN-uncertainty showcase lives on
+the raw arm. Redirect: selection semantics (the high-volatility validation
+slice locking in epoch-1 checkpoints) and mean/variance coupling under RV
+exposure, not head expressiveness.
+
+Artifacts: `results/phase10/`.
+
+## Phase 11 — post-hoc calibration: what works, what does not
+
+Question: can a sampling-free, retrain-free calibration layer fix the
+phase-9 defects (static-c failures, time-varying dispersion, fat tails),
+and how much is the tail actually worth?
+
+Method: `scripts/phase11_calibration.py`; arms raw f6, raw f10 (winner
+regime — the clipfix raw-f10 is confirmed collapsed, corr 0.138 vs 0.215 on
+BTC), and residual-RV6; 4 assets x 3 seeds; all published references
+reproduced bitwise. Calibration statistics fit on train-tail/validation
+only, evaluated on test.
+
+Result (narrative in `results/phase11/phase11_report.md`):
+
+- Regime-matched recalibration solves what static c could not: val-tail
+  windows flip the known failures — BTC raw +0.0161 -> -0.0081 (last 50% of
+  validation) and ETH raw +0.0178 -> -0.0079 (last 25%), both beating
+  static-c and no-cal. Most frequent winner (9/16 cells); worst case
+  +0.002 across 48 fits (static-c worst +0.018). No non-test scalar can fix
+  DOGE's time-varying dispersion (best gain 0.003).
+- Split-conformal quantiles: the showcase feature works. Validation-|z|
+  conformalization, zero retraining: mean test coverage 0.495/0.804/0.953
+  at nominal 0.50/0.80/0.95 (worst 95% cell 0.919), mean width 1.07x the
+  plain Gaussian at 95% (max 1.31). Marginal-only — regime-shift cells
+  under-cover at 50/80; conditional calibration is not fixed.
+- Tails: small and concentrated. The moment-preserving Student-t recovers
+  <=0.03 nats everywhere; in-train excess kurtosis (+0.66..+1.92) does not
+  transfer to test (+0.01..+0.94), so the t's flatter center is paid on
+  every point, and the val-fit t hurts in 5/16 cells (up to -0.015). Tail
+  share of the flagship's small gap ~31-42%; the raw arms' 0.22-0.43-nat
+  gaps are location error, untouchable by any variance calibration.
+- Recommendation: ship val-tail c and conformal quantiles in the reporting
+  path; do NOT ship a post-hoc t layer — tails belong in-training, if
+  chased at all.
+
+Artifacts: `results/phase11/`.
+
 ## Where this leaves the project
 
 - The showcase result is phase 2/5/8: a sampling-free analytical BNN matching
@@ -394,20 +466,25 @@ Artifacts: `results/phase9/`.
   directional metrics where the target has one sign.  Phase 8 upgraded both
   sides: the 6-column RV6 OLS becomes the strongest linear reference
   (0.690 BTC, beats HAR 4/4), and the residual-RV6 recipe is the strongest
-  BNN (0.678 +/- 0.010, beats HAR 4/4).
+  BNN (0.678 +/- 0.010, beats HAR 4/4).  Phase 11 adds the uncertainty
+  showcase piece: validation-z split conformalization gives finite-sample
+  marginal interval guarantees (coverage 0.495/0.804/0.953 at nominal
+  0.50/0.80/0.95) at 1.07x Gaussian width, zero retraining, still
+  sampling-free.
 - The negative results bound the claims: the delayed-return target is
   unpredictable at this horizon (phase 0), informative prior means do not help
   here (phases 4 and 7), the raw framing is unfixable by clip lifting or
   feature append alone (phases 6 and 8), and the BNN matches but does not
   beat the correctly specified linear model on correlation or test NLL on
   any asset (phase 8).
-- Open levers, in the order the evidence points: the variance head (phase 9
-  localized the defect — the residual arm's head emits a constant and loses
-  to climatology 3/4; the raw arm's is a coarse vol-burst alarm; routing the
-  RV scale into the log-variance output is the identified fix), Gaussian
-  tail misspecification (in-train excess kurtosis for every arm including
-  OLS), regime-matched recalibration, and prior variance structure.
-  Closed levers: informative prior means (phases 4, 7), input receptive
-  field (window 129 and multi-scale raw inputs made everything worse,
-  phase 8), and static post-hoc recalibration (helps only when val and test
-  regimes agree, phase 9).
+- Open levers, in the order the evidence points: selection semantics (the
+  high-volatility validation slice locks in near-init checkpoints on the
+  residual recipe — phases 9-10), conditional variance (DOGE's time-varying
+  dispersion that no scalar can fix; the raw arm's live head vs the
+  residual arm's inert one — phases 9-11), and tails in-training (post-hoc
+  t is worthless — phase 11).  Closed levers: informative prior means
+  (phases 4, 7), input receptive field (window 129 and multi-scale raw
+  inputs made everything worse, phase 8), static post-hoc recalibration
+  (superseded by val-tail c, phase 11), the variance-head skip (mechanism
+  correct, defect unfixed — phase 10), and the post-hoc tail layer
+  (phase 11).
