@@ -272,18 +272,142 @@ interacts with the KL — is the open lever.
 
 Artifact: `results/phase7/prior_retry.json`.  Script committed in 33de088.
 
+## Phase 8 — why raw fails, multi-scale inputs, and the RV6 baseline
+
+Question: the raw BNN sees HAR's information in its inputs (9-feature arm,
+phase 2) and still loses — is it optimization (clip), the loss (variance
+head vs mean), normalization drift, or information placement? And does
+multi-scale input, with or without the residual recipe, beat 0.632/0.615?
+
+Method: `scripts/phase8_multiscale.py`. Feature ladder appended to the 6
+base features (per-anchor trailing log-RV columns, the phase-2 mechanism
+generalized via the additive `multi_scale_log_rv_features` builder in
+`bayesian_neural/baseline.py`, drift-guarded by
+`tests/test_multiscale_features.py`): f9 (HAR's 549/2745/12078), f10 (+61),
+f12 (+183/1647), f12win (train-p1/p99 winsorized z), window-129 variant;
+regimes winner (clip=1, lr=3e-3) and clipfix (150, 1e-2); residual arms with
+the phase-2 recipe and with the residualization baseline swapped to a 6-column
+RV-ladder OLS; mean-only ablation (predictive variance pinned to the
+unconditional train variance); per-channel train/test z-drift table;
+3-seed BTC finals and an ETH/BNB/DOGE cross-asset check. Selection by
+validation NLL; all four published references reproduced bitwise first
+(`feature_grid.json → reference_reproduction`).
+
+Result
+(`results/phase8/{feature_grid,diagnostics,final_comparison,cross_asset}.json`,
+narrative in `results/phase8/phase8_report.md`):
+
+- New linear reference: OLS on six trailing log-RV columns
+  (61/183/549/1647/2745/12078) reaches BTC test corr 0.690 / NLL 0.9726 vs
+  HAR's 3 columns 0.615 / 1.073 — and beats every BNN arm recorded in
+  phases 1-7. Replicates 4/4 assets (+0.027..+0.054 over HAR).
+- H1 rejected: with the clip fix, RV-appended raw arms collapse (f9 0.119,
+  f12 0.113, f12win 0.088 vs 0.543 for raw f6); at winner settings they are
+  merely bad (0.25-0.31). Window 129: worse still (0.04-0.09). The clip fix
+  helps only the 6-feature arm.
+- H2 supported: mean-only training improves the mean on 5/5 raw arms
+  (raw f6 winner 0.422 -> 0.548 at clip=1 — i.e. most of the phase-6 clip
+  fix's benefit was relief from variance-head interference); the variance
+  head correlates only 0.02-0.30 with realized vol (aleatoric std
+  anti-correlates, -0.446, on the clip-fixed arm). But mean-only does not
+  rescue raw multi-scale (<= 0.28), so H2 is not the whole story.
+- H3 rejected: RV z-scores never leave the train range on test (out-of-train
+  <= 0.1%, none beyond |z|>5); the shift is a -0.5..-0.7 sigma level shift,
+  and winsorization does not help.
+- H4 supported and sharpened: swapping the recipe's residualization
+  baseline to the RV6 OLS gives (BTC, 3 seeds) corr 0.6784 +/- 0.0105, NLL
+  0.9999 +/- 0.0201, CRPS 0.4108 +/- 0.0081 — beats the 0.632 recipe
+  (+0.047), HAR (0.615), and raw-clipfix (0.519); replicates 4/4 assets
+  (ETH 0.6334 vs recipe 0.5873 — the phase-5 tie becomes a win; BNB 0.7746;
+  DOGE 0.7291), and beats HAR 4/4. Against the RV6 linear model itself the
+  BNN matches but does not beat it on correlation or NLL on any asset.
+- Naive arms stay broken under the clip fix: DOGE raw f6 + clipfix 0.352
+  +/- 0.334 (one dead seed), BTC raw f9 + clipfix 0.119. Residual-RV6 is
+  seed-stable everywhere (+/-0.002-0.010).
+
+Conclusion: placement, not optimization, normalization, or features alone,
+was binding — and the recipe's own residualization baseline was the
+bottleneck. Recommendation: adopt the RV6 OLS as the linear reference and
+the residual-RV6 construction as the BNN recipe; treat "BNN vs linear" as a
+tie on forecast quality and differentiate on distributional grounds.
+
+Artifacts: `results/phase8/`. Script committed with the phase-8 push;
+package addition `multi_scale_log_rv_features` (additive, default paths
+bit-identical; suite 62 passing).
+
+## Phase 9 — uncertainty honesty audit (first look at the predictive variance)
+
+Question: is the sampling-free analytical posterior's uncertainty actually
+honest — calibrated, discriminative, and more than a scaled climatological
+interval? Never asked before. Method: `scripts/phase9_uncertainty_audit.py`;
+arms raw 6-feature vol BNN, HAR-residual recipe, HAR-RV OLS, and an
+unconditional Gaussian reference; 4 assets x 3 seeds; runtime-verified
+decomposition (`total = aleatoric + epistemic`, 24/24 runs bitwise-faithful).
+Note the epistemic term has been inside every NLL the project ever reported
+(`model.py` clamps `total = aleatoric + epistemic` at the floor).
+
+Result (`results/phase9/{summary,calibration,decomposition,discrimination}.json`):
+
+- Calibration: mildly, systematically under-dispersed everywhere — test
+  mean z^2 > 1 in 7/8 BNN cells (raw BTC 1.086/cov95 0.939, worst raw BNB
+  1.395/cov95 0.912), and HAR's own OLS residuals under-cover identically
+  (BNB z^2 1.294, cov95 0.917). This is a regime property, not a BNN defect.
+- Misspecification: z is not N(0,1) anywhere — right skew and excess
+  kurtosis appear in-train for every arm including the linear baseline
+  (train exkurt +0.66..+3.06). The Gaussian likelihood is structurally
+  too thin-tailed for log-RV; scale recalibration cannot fix it.
+- Discrimination splits the arms. Raw: weakly yes (Spearman(sigma, |err|)
+  0.038-0.112; nine flat sigma deciles then a top decile at 2.4x error
+  contrast — a vol-burst alarm, sigma_cv 0.31-0.53). Residual: no at all
+  (Spearman -0.011..+0.092, sigma_cv 0.08-0.14 — the variance head emits
+  essentially a constant).
+- Versus its own constant train-variance climatology: raw wins 4/4 (BTC
+  deltaNLL -0.263, ETH -0.223, BNB -0.099, DOGE -0.002); residual loses
+  3/4 (BNB +0.0025, DOGE +0.0081, ETH +0.0211, BTC -0.0168). The flagship
+  recipe's "uncertainty" is a slightly mis-scaled constant interval; the
+  raw arm is the one that earns the BNN-uncertainty claim.
+- Why the residual arm is inert: its best checkpoints are epochs [1,1,2]
+  on every asset with posterior std 0.985-0.997x prior — near-init, so its
+  epistemic share (0.35-0.59 of test variance) is prior-driven. Raw arms
+  train (best epochs 6-14, posterior std 0.86-0.94x prior) and their final
+  epochs are overtrained the other way (aleatoric head collapses,
+  weight-variance dominates, epistemic share -> 0.98).
+- Phase-5's ETH/DOGE NLL lag localized: ETH is uniform under-dispersion
+  (no intra-test worsening; static recalibration recovers only 0.0165 of
+  0.0496); DOGE is time-varying dispersion the constant-sigma head ignores
+  entirely. Static validation-fit recalibration also hurts where val/test
+  regimes disagree (BTC/ETH raw +0.016/+0.018) — validation is a
+  high-volatility slice.
+
+Fixes identified, not implemented: route the RV features (or the head's own
+mean) into the log-variance output so the residual arm's head can see the
+vol scale; regime-matched or rolling recalibration c; heavy-tailed or
+quantile-based likelihood for the tail misspecification.
+
+Artifacts: `results/phase9/`. 
+
 ## Where this leaves the project
 
-- The showcase result is phase 2/5: a sampling-free analytical BNN matching or
-  narrowly beating HAR-RV OLS on volatility forecasting once the input
-  representation stops starving it (HAR-residual recipe), with honest
-  Gaussian NLL/CRPS and null directional metrics where the target has one
-  sign.
+- The showcase result is phase 2/5/8: a sampling-free analytical BNN matching
+  linear volatility forecasting once the input representation stops starving
+  it (HAR-residual recipe), with honest Gaussian NLL/CRPS and null
+  directional metrics where the target has one sign.  Phase 8 upgraded both
+  sides: the 6-column RV6 OLS becomes the strongest linear reference
+  (0.690 BTC, beats HAR 4/4), and the residual-RV6 recipe is the strongest
+  BNN (0.678 +/- 0.010, beats HAR 4/4).
 - The negative results bound the claims: the delayed-return target is
   unpredictable at this horizon (phase 0), informative prior means do not help
-  here (phases 4 and 7), and the BNN-vs-HAR correlation win is BTC-specific
-  (phase 5).
-- Open levers, in the order the evidence points: input receptive field
-  (multi-scale windows instead of a flat 61-bar window), prior variance
-  structure, per-split variance recalibration for regime-shifted test periods,
-  and epistemic-variance quality of the residual recipe.
+  here (phases 4 and 7), the raw framing is unfixable by clip lifting or
+  feature append alone (phases 6 and 8), and the BNN matches but does not
+  beat the correctly specified linear model on correlation or test NLL on
+  any asset (phase 8).
+- Open levers, in the order the evidence points: the variance head (phase 9
+  localized the defect — the residual arm's head emits a constant and loses
+  to climatology 3/4; the raw arm's is a coarse vol-burst alarm; routing the
+  RV scale into the log-variance output is the identified fix), Gaussian
+  tail misspecification (in-train excess kurtosis for every arm including
+  OLS), regime-matched recalibration, and prior variance structure.
+  Closed levers: informative prior means (phases 4, 7), input receptive
+  field (window 129 and multi-scale raw inputs made everything worse,
+  phase 8), and static post-hoc recalibration (helps only when val and test
+  regimes agree, phase 9).
