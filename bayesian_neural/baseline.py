@@ -71,6 +71,8 @@ def har_rv_features(
     less than a full trailing window average over the available prefix; this
     keeps every anchor evaluable on the identical anchor set as the BNN and
     only affects the earliest bars of a series.
+    Windows may span timestamp gaps; gap validity is the caller's contract,
+    since this builder accepts prices and bar indices, not timestamps.
     """
     if horizon <= 0:
         raise ValueError("horizon must be positive")
@@ -115,6 +117,8 @@ def multi_scale_log_rv_features(
     :func:`har_rv_features(close, horizon=h, anchors=...)` bitwise (guarded by
     ``tests/test_multiscale_features.py``); the default code path of the
     package never uses this function.
+    Windows may span timestamp gaps; gap validity is the caller's contract,
+    since this builder accepts prices and bar indices, not timestamps.
     """
     horizons = tuple(int(horizon) for horizon in horizons_bars)
     if not horizons or any(horizon <= 0 for horizon in horizons):

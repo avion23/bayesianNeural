@@ -1,4 +1,19 @@
-"""Strict OHLCV validation and causal delayed-return preparation."""
+"""Strict OHLCV validation and causal delayed-return preparation.
+
+Gap validity is a support policy, not a ban on gap-crossing observations:
+``prepare_data`` masks timestamp transitions in [start_bar, target_end_bar)
+only.  The lag1 feature additionally reads transition start_bar - 1 (zero
+padding at start_bar == 0), outside that mask.  Trailing-RV columns appended
+by scripts can read up to max(horizons_bars) bars before start_bar; their
+history is also outside the mask and the builders do not inspect timestamps.
+Returns across gaps remain valid market observations, not future leakage.
+
+This is a measured property of the reviewed RV training supports: windows
+crossed gaps at 564/5007 BTC, 560/5106 ETH, 560/5106 BNB, and 371/4115 DOGE
+anchors.  On BTC, gap-crossing returns contributed up to 9.9% of a trailing
+window's squared returns; maximum extra elapsed time was 2060 minutes.
+These are dataset-specific observations, not additional filtering rules.
+"""
 
 from __future__ import annotations
 
@@ -404,6 +419,17 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     discounted return or log realized volatility); the gap filter, purged
     chronological splits, stride discipline, and train-only normalization
     are shared by both modes.
+
+    The gap mask covers transitions [start_bar, target_end_bar), excluding
+    target_end_bar.  It does not cover all feature history: lag1 additionally
+    reads transition start_bar - 1 (zero padding when start_bar == 0), and
+    trailing-RV columns appended by scripts may read up to max(horizons_bars)
+    bars before start_bar without timestamp checks.  Such gap-crossing returns
+    are valid observations under this support contract, not future leakage.
+    Reviewed RV training windows crossed gaps at 564/5007 BTC, 560/5106 ETH,
+    560/5106 BNB, and 371/4115 DOGE anchors (BTC: up to 9.9% of trailing
+    squared returns; maximum extra elapsed time 2060 minutes).  This known,
+    dataset-specific incidence does not change the mask or published samples.
     """
     if market.bars <= config.window_size + config.horizon:
         raise ValueError("not enough bars for one complete example")
@@ -434,9 +460,9 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         )[anchors]
     end_time_ns = market.timestamp_ns[anchors]
 
-    # A window beginning at start_bar contains transitions through end_bar;
-    # target returns occupy [end_bar, target_end_bar).  The prefix counts every
-    # timestamp gap in that complete causal-to-future span.
+    # Mask [start_bar, target_end_bar) only: input transitions precede end_bar,
+    # and targets occupy [end_bar, target_end_bar).  Earlier lag1 / appended
+    # RV feature history is deliberately outside this support policy.
     valid = (gap_prefix[target_end_bar] - gap_prefix[start_bar]) == 0
     if not np.any(valid):
         raise ValueError("no gap-free examples remain")

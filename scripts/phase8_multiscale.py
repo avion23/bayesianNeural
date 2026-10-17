@@ -398,6 +398,8 @@ class DataBank:
             test,
             normalizer,
             self.prepared.expected_interval_ns,
+            # Metadata conservation under augmentation.
+            gap_dropped_examples=self.prepared.gap_dropped_examples,
         )
 
     def residual(self, spec: str) -> tuple[PreparedData, dict[str, np.ndarray]]:
@@ -475,6 +477,8 @@ class DataBank:
                     splits["test"],
                     normalizer,
                     prepared.expected_interval_ns,
+                    # Metadata conservation under augmentation / residualization.
+                    gap_dropped_examples=prepared.gap_dropped_examples,
                 ),
                 predictions,
                 coefficients,

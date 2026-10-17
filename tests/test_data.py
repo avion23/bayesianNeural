@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from bayesian_neural.baseline import har_rv_features, multi_scale_log_rv_features
 from bayesian_neural.config import RunConfig
 from bayesian_neural.data import (
     FEATURE_NAMES,
@@ -140,6 +141,71 @@ def test_gap_dropped_examples_counts_per_split():
     )
     data = prepare_data(gapped, _config())
     assert data.gap_dropped_examples == {"train": 9, "validation": 0, "test": 0}
+    # Transition 74 invalidates every candidate whose half-open mask contains
+    # it, including the left boundary start_bar == 74.
+    assert 74 not in data.train.start_bar
+    assert not np.any((data.train.start_bar <= 74) & (74 < data.train.target_end_bar))
+
+
+def test_gap_immediately_before_start_is_admitted_in_lag1():
+    market = _market()
+    timestamp = market.timestamp_ns.copy()
+    timestamp[5:] += 10 * 60_000_000_000  # Gap at transition 4.
+    gapped = MarketSeries(
+        timestamp, market.open, market.high, market.low, market.close, market.volume
+    )
+    data = prepare_data(gapped, _config())
+    # Starts 0..4 are rejected and counted before striding.  The first valid
+    # example starts at 5, but its lag1 still reads the gap-crossing return.
+    assert data.gap_dropped_examples == {"train": 5, "validation": 0, "test": 0}
+    assert data.train.start_bar[0] == 5
+    expected = np.float32(np.log(market.close[5]) - np.log(market.close[4]))
+    assert expected != 0.0
+    assert data.train.inputs[0, 0, 5] == expected
+
+
+def test_trailing_rv_features_include_gap_crossing_returns():
+    timestamp = np.arange(30, dtype=np.int64) * 60_000_000_000
+    timestamp[24:] += 10 * 60_000_000_000  # Gap at transition 23.
+    close = np.ones(30)
+    close[24:] = np.exp(2.0)
+    market = MarketSeries(timestamp, close, close, close, close, np.ones(30))
+    # At anchor 24 the only nonzero return is 2, across the timestamp gap.
+    # The 1-, 5-, and 22-return means of squared returns are 4, 4/5, 4/22.
+    expected = np.log(np.array([[4.0, 4.0 / 5, 4.0 / 22]]))
+    anchors = np.array([24])
+    np.testing.assert_array_equal(
+        har_rv_features(market.close, horizon=1, anchors=anchors), expected
+    )
+    np.testing.assert_array_equal(
+        multi_scale_log_rv_features(
+            market.close, horizons_bars=(1, 5, 22), anchors=anchors
+        ),
+        expected,
+    )
+
+
+@pytest.mark.parametrize("spec", ("f9", "f12win"))
+def test_phase8_augmentation_and_residual_conserve_gap_metadata(spec):
+    from scripts.phase8_multiscale import DataBank
+
+    market = _market()
+    timestamp = market.timestamp_ns.copy()
+    timestamp[75:] += 10 * 60_000_000_000
+    gapped = MarketSeries(
+        timestamp, market.open, market.high, market.low, market.close, market.volume
+    )
+    data = prepare_data(gapped, _config())
+    bank = DataBank(gapped, data)
+    augmented = bank.raw(spec)
+    residual, _, _ = bank.residual_vs(spec, (1, 5, 22))
+    assert data.gap_dropped_examples["train"] == 9
+    for transformed in (augmented, residual):
+        assert transformed.gap_dropped_examples == data.gap_dropped_examples
+        for name in ("train", "validation", "test"):
+            np.testing.assert_array_equal(
+                getattr(transformed, name).start_bar, getattr(data, name).start_bar
+            )
 
 
 def test_prepared_data_defaults_and_validates_gap_drop_counts():
