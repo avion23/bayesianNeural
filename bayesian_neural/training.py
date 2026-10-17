@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import random
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -331,6 +332,11 @@ def train_model(
 ) -> TrainingResult:
     """Train one model, select by validation Gaussian NLL, then test once.
 
+    Selection uses the chronological tail of the validation split covering
+    ``config.selection_val_tail_fraction`` of it (the default 1.0 selects
+    on the full split and is bitwise identical to the historical path).
+    Reported validation/test metrics always cover the full splits.
+
     ``close`` is the raw close series the prepared data was built from; it is
     required for the ``log_realized_volatility`` target mode so the HAR-RV
     baseline can be fitted on the same train anchors and evaluated on the
@@ -364,6 +370,17 @@ def train_model(
             data.validation, data
         )
         test_inputs, test_target = _normalized_tensors(data.test, data)
+        # Selection tensors: the chronological tail of the (chronologically
+        # ordered) validation split -- the last ceil(fraction * N_val)
+        # examples.  For the default fraction of 1.0 the slice is the full
+        # arrays, so every per-epoch selection decision is bitwise identical
+        # to the historical full-validation NLL path.  Final reported
+        # validation metrics below always use the full split.
+        tail_count = len(validation_target)
+        if config.selection_val_tail_fraction < 1.0:
+            tail_count = int(math.ceil(config.selection_val_tail_fraction * tail_count))
+        selection_inputs = validation_inputs[len(validation_inputs) - tail_count :]
+        selection_target = validation_target[len(validation_target) - tail_count :]
         identity = (
             dict(run_identity)
             if run_identity is not None
@@ -449,15 +466,20 @@ def train_model(
                     device,
                 )
                 model.reset_clamp_stats()
-                validation_predictions = predict_split(
+                # The per-epoch pass covers the selection tensors (full
+                # validation split by default, its chronological tail when
+                # ``selection_val_tail_fraction`` < 1).  The recorded
+                # ``validation_nll`` is the selection metric that drives the
+                # best-epoch and early-stopping decisions.
+                selection_predictions = predict_split(
                     model,
-                    validation_inputs,
-                    validation_target,
+                    selection_inputs,
+                    selection_target,
                     config.batch_size,
                     device,
                 )
                 clamp = model.clamp_stats
-                validation_nll = predictive_nll(validation_predictions)
+                selection_nll = predictive_nll(selection_predictions)
                 beta = kl_weight_for_epoch(config, epoch)
                 history.append(
                     {
@@ -467,7 +489,7 @@ def train_model(
                         "objective": objective,
                         "kl": kl_value,
                         "kl_weight": beta,
-                        "validation_nll": validation_nll,
+                        "validation_nll": selection_nll,
                         "learning_rate": float(optimizer.param_groups[0]["lr"]),
                         "log_variance_clamp_fraction": (
                             clamp.log_variance_max_clamp_fraction
@@ -475,8 +497,8 @@ def train_model(
                         "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
                     }
                 )
-                if validation_nll < best_metric:
-                    best_metric = validation_nll
+                if selection_nll < best_metric:
+                    best_metric = selection_nll
                     best_epoch = epoch
                     stale = 0
                     best_state = clone_state_dict(model.state_dict())

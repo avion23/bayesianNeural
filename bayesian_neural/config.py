@@ -76,6 +76,16 @@ class RunConfig:
     trade_threshold: float = 0.0
     threshold_sweep: tuple[float, ...] = ()
 
+    # Fraction of the validation split (chronological tail: the LAST
+    # ceil(f * N_val) examples) used for the per-epoch best-epoch selection
+    # metric inside ``train_model``.  The default 1.0 keeps selection
+    # bitwise identical to the historical full-validation Gaussian NLL
+    # path; values below 1.0 select on the validation tail only, which
+    # sits in a volatility regime closer to the test split (phase 12).
+    # Reported final validation metrics always cover the full split
+    # regardless of this fraction.
+    selection_val_tail_fraction: float = 1.0
+
     def __post_init__(self) -> None:
         if self.window_size <= 0 or self.horizon <= 0:
             raise ValueError("window_size and horizon must be positive")
@@ -183,6 +193,11 @@ class RunConfig:
             not math.isfinite(value) or value < 0.0 for value in self.threshold_sweep
         ):
             raise ValueError("threshold_sweep values must be non-negative")
+        if (
+            not math.isfinite(self.selection_val_tail_fraction)
+            or not 0.0 < self.selection_val_tail_fraction <= 1.0
+        ):
+            raise ValueError("selection_val_tail_fraction must be in (0, 1]")
 
     @property
     def resolved_train_stride(self) -> int:
