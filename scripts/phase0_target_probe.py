@@ -290,7 +290,6 @@ def run_probe(
     y_val = validation.targets.astype(np.float64)
     y_test = test.targets.astype(np.float64)
     labels = (y_train > 0).astype(np.float64)
-    labels_val = (y_val > 0).astype(np.float64)
     labels_test = (y_test > 0).astype(np.float64)
 
     # train-only standardization

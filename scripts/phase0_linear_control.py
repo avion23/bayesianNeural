@@ -302,7 +302,6 @@ def main() -> None:
     # ---- (a) constant baseline: train-mean predictor, train-variance Gaussian
     baseline_mean = float(np.mean(y["train"]))
     baseline_variance = max(float(np.var(y["train"])), np.finfo(np.float64).tiny)
-    baseline_loc = np.full_like(y["test"], baseline_mean)
     baseline_metrics = {
         name: metric_bundle(
             np.full_like(y[name], baseline_mean), y[name], target_scale, baseline_variance

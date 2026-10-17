@@ -602,7 +602,6 @@ def train_with_checkpoints(
                 output = model(train_inputs[start:end].to(device))
                 batch_target = train_target[start:end].to(device)
                 batch_nll = gaussian_nll(output.mean, output.total_variance, batch_target)
-                likelihood_weight = (end - start) / total
                 kl = model.kl_divergence()
                 loss = batch_nll + beta * kl / total
                 loss.backward()
@@ -734,7 +733,6 @@ def growth_experiment(
         num_threads=1,
         seed=0,
     )
-    started = time.perf_counter()
     states, gradient_stats = train_with_checkpoints(
         config, prepared, close, GROWTH_CHECKPOINTS
     )

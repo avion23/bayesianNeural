@@ -100,10 +100,11 @@ weights.  When a target has a single sign on a split (true for
 `log_realized_volatility`), directional accuracy and strategy metrics are
 reported as `null` with an explanatory note instead of misleading values.
 
-`baseline.py` provides two reference models evaluated on identical splits and
+`baseline.py` provides reference models evaluated on identical splits and
 targets: an unconditional Gaussian fitted on the training target, and a
 HAR-RV OLS baseline (trailing log realized-variance columns at 1x, 5x, and
-22x the horizon, Corsi 2009) with a train-residual Gaussian density.
+22x the horizon, Corsi 2009), plus configurable multi-scale RV OLS (including
+RV6), with train-residual Gaussian densities.
 
 ## Installation and tests
 
@@ -160,6 +161,40 @@ It is verified to reproduce `results/phase8/final_comparison.json`'s
 ```bash
 KMP_DUPLICATE_LIB_OK=TRUE python3.13 scripts/verify_canonical_config.py
 ```
+
+## Quickstart: reproduce the incumbents
+
+Run from the repository root with the processed data available (on macOS,
+set `KMP_DUPLICATE_LIB_OK=TRUE` as above):
+
+```python
+import json
+from dataclasses import replace
+from pathlib import Path
+import numpy as np
+from bayesian_neural import RunConfig, prepare_data, read_parquet, train_residual_recipe
+
+market = read_parquet("data/processed/btc_training.parquet")
+close = market.close
+config = RunConfig.from_dict(json.loads(Path("config.canonical_vol.json").read_text()))
+# Published residual-RV6 uses f10 inputs and the clipfix optimization regime.
+config = replace(config, input_features=10, learning_rate=0.01, gradient_clip=150.0)
+data = prepare_data(market, config)
+result = train_residual_recipe(config, close, data=data)
+prediction = result.predict(close)
+calibration = result.calibration
+intervals = {
+    level: (calibration.mu - q * calibration.sigma, calibration.mu + q * calibration.sigma)
+    for level, q in calibration.multipliers.items()
+}
+assert np.isfinite(prediction.location).all() and np.isfinite(prediction.total_variance).all()
+assert all(np.isfinite(bounds).all() for bounds in intervals.values())
+```
+
+This reproduces the published residual-RV6 arm (bitwise certification:
+`scripts/verify_recipe.py`); predictions and intervals use normalized target units.
+The points incumbent is RV6 OLS (`baseline.fit_rv_ols`), not this BNN.
+Uncertainty incumbency and its caveats follow `docs/leaderboard.md`.
 
 ## Current results
 
@@ -236,7 +271,7 @@ artifact fail closed; there is no compatibility fallback.
   counters.
 - `probability.py` — Gaussian NLL/CRPS, positive variance, and NPN moment
   formulas.
-- `baseline.py` — unconditional Gaussian and HAR-RV OLS reference models.
+- `baseline.py` — unconditional Gaussian, HAR-RV and multi-scale RV OLS references.
 - `config.py` — validated `RunConfig` (target modes, hidden sizes, strides).
 - `training.py` — one epoch-based AdamW path, validation selection, and one
   frozen test evaluation.

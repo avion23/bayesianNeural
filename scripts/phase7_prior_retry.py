@@ -1010,7 +1010,7 @@ def main() -> int:
         )
 
     # ----- Idea B teachers = residual scratch arm (run first, reused) --------- #
-    scratch_residual = run_arm(
+    run_arm(
         "a_residual_scratch",
         "HAR-residual scratch reference, zero-mean priors (phase-4 arm A; idea-B teachers)",
         "har_residual",
