@@ -840,6 +840,8 @@ def bootstrap_pooled(
     block_size: int,
     n_draws: int,
     rng: np.random.Generator,
+    *,
+    synchronized: bool = False,
 ) -> dict[str, Any]:
     """Pooled bootstrap: concatenate per-asset resampled index vectors.
 
@@ -857,7 +859,12 @@ def bootstrap_pooled(
     ``crps_per_example(..., target_scale=1.0)``.  Pooled delta-CRPS values
     are therefore NOT comparable with the per-asset raw-unit ones (they
     differ by each asset's target_scale weighting).
+
+    ``synchronized=True`` is an internal kernel switch: callers must first
+    align complete calendar bins via :func:`bootstrap_pooled_synchronized`.
     """
+    if synchronized and len({entry["n_usable"] for entry in per_asset}) != 1:
+        raise ValueError("synchronized kernel requires equal calendar-aligned lengths")
     n_seeds = len(SEEDS)
     assets: list[dict[str, Any]] = []
     total_usable = 0
@@ -911,9 +918,13 @@ def bootstrap_pooled(
     d_nll = np.empty((n_draws, n_seeds))
     d_crps = np.empty((n_draws, n_seeds))
     for draw in range(n_draws):
-        local_chunks = [
-            draw_indices(entry["usable"], block_size, rng) for entry in assets
-        ]
+        if synchronized:
+            shared = draw_indices(assets[0]["usable"], block_size, rng)
+            local_chunks = [shared] * len(assets)
+        else:
+            local_chunks = [
+                draw_indices(entry["usable"], block_size, rng) for entry in assets
+            ]
         ref_mu_pool = [
             entry["ref_mu"][chunk]
             for entry, chunk in zip(assets, local_chunks)
@@ -1014,6 +1025,115 @@ def bootstrap_pooled(
     }
 
 
+def bootstrap_pooled_synchronized(
+    per_asset: list[dict[str, Any]],
+    block_size: int,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Prospective only: share calendar-block draws across all assets.
+
+    Future uncertainty statements must pre-register synchronized pooling;
+    recorded rows keep independent pooling with the dependence caveat
+    (see docs/leaderboard.md).
+
+    Saved phase-15 anchors are NOT aligned: BTC/ETH and BTC/DOGE have no
+    identical end_time_ns, despite overlapping dates. Bin on the UTC Unix
+    epoch grid with width block_size * anchor cadence (10 * 549 minutes
+    for phase 15). Retain only bins containing block_size anchors in EVERY
+    asset. This excludes partial boundary bins and non-common exposure;
+    gaps/irregular cadence are rejected rather than silently interpolated.
+    Within each selected bin keep each asset's own chronological anchors.
+    Loss deltas are computed per asset on the same drawn bins then pooled
+    with equal anchor weights; correlation retains the historical pooled
+    Pearson estimand, not an average of asset correlations.
+    """
+    if not per_asset or block_size < 1:
+        raise ValueError("need assets and a positive block_size")
+    calendars = []
+    cadence = None
+    common = None
+    for entry in per_asset:
+        arrays = entry["arrays"]
+        times = np.asarray(arrays["reference"]["end_time_ns"], dtype=np.int64)
+        diffs = np.diff(times)
+        if len(diffs) == 0 or diffs[0] <= 0 or not np.all(diffs == diffs[0]):
+            raise ValueError("synchronized pooling requires regular increasing anchors")
+        if cadence is None:
+            cadence = int(diffs[0])
+        if not np.all(diffs == cadence):
+            raise ValueError("assets must have the same anchor cadence")
+        for candidate in arrays["candidate_seeds"]:
+            if not np.array_equal(candidate["end_time_ns"], times):
+                raise ValueError("candidate/reference timestamps must match within asset")
+        bins = times // (block_size * cadence)
+        ids, counts = np.unique(bins, return_counts=True)
+        complete = ids[counts == block_size]
+        common = complete if common is None else np.intersect1d(common, complete)
+        calendars.append((times, bins))
+    if common is None or len(common) < 2:
+        raise ValueError("need at least two common complete calendar bins")
+    aligned = []
+    for entry, (times, bins) in zip(per_asset, calendars):
+        idx = np.flatnonzero(np.isin(bins, common))
+        arrays = entry["arrays"]
+        # Only numeric prediction fields are needed by bootstrap_pooled.
+        def subset(prediction):
+            return {key: prediction[key][idx] for key in ("mu", "variance", "target")}
+        aligned.append({
+            "n_usable": len(idx),
+            "excluded_trailing_anchors": len(times) - len(idx),
+            "arrays": {
+                "reference": subset(arrays["reference"]),
+                "candidate_seeds": [subset(c) for c in arrays["candidate_seeds"]],
+            },
+        })
+    result = bootstrap_pooled(aligned, block_size, n_draws, rng, synchronized=True)
+    result["calendar_alignment"] = {
+        "grid_origin_ns": 0,
+        "bin_width_ns": block_size * cadence,
+        "common_complete_bins": common.tolist(),
+        "excluded_anchors_per_asset": [e["excluded_trailing_anchors"] for e in aligned],
+    }
+    return result
+
+
+def selfcheck_synchronized_pooling() -> dict[str, float]:
+    """Deterministic synthetic positively correlated loss check; writes nothing."""
+    rng = np.random.default_rng(905)
+    block_size, n_blocks, n_draws = 4, 80, 1000
+    shared = rng.normal(size=n_blocks)
+    per_asset = []
+    for asset_index in range(2):
+        target = rng.normal(size=block_size * n_blocks)
+        reference = {"mu": target * 0.2, "variance": np.ones(len(target)),
+                     "target": target,
+                     "end_time_ns": np.arange(len(target), dtype=np.int64) * 10 + asset_index * 3}
+        # The same block-level shock drives both assets' Gaussian loss changes.
+        loss = np.repeat(1.0 + 0.4 * shared + 0.05 * rng.normal(size=n_blocks), block_size)
+        candidate = dict(reference, mu=target + np.sqrt(2 * np.maximum(loss, 0.01)))
+        per_asset.append({"n_usable": len(target), "excluded_trailing_anchors": 0,
+                          "arrays": {"reference": reference,
+                                     "candidate_seeds": [candidate] * len(SEEDS)}})
+    independent = bootstrap_pooled(per_asset, block_size, n_draws, np.random.default_rng(17))
+    synchronized = bootstrap_pooled_synchronized(
+        per_asset, block_size, n_draws, np.random.default_rng(17)
+    )
+    repeat = bootstrap_pooled_synchronized(
+        per_asset, block_size, n_draws, np.random.default_rng(17)
+    )
+    for metric in synchronized["draws"]:
+        assert np.array_equal(synchronized["draws"][metric], repeat["draws"][metric])
+    ind = independent["draws"]["delta_nll"].mean(axis=1)
+    sync = synchronized["draws"]["delta_nll"].mean(axis=1)
+    ind_width = float(np.diff(np.percentile(ind, [2.5, 97.5]))[0])
+    sync_width = float(np.diff(np.percentile(sync, [2.5, 97.5]))[0])
+    assert sync_width > ind_width
+    assert sync.var() > ind.var()
+    return {"independent_ci_width": ind_width, "synchronized_ci_width": sync_width,
+            "variance_ratio": float(sync.var() / ind.var())}
+
+
 def summarize_delta(
     draws: np.ndarray, points: np.ndarray, favor_negative: bool
 ) -> dict[str, Any]:
@@ -1048,7 +1168,10 @@ def run_bootstrap(
     arrays_by_asset: dict[str, dict[Any, dict[str, np.ndarray]]],
     target_scales: dict[str, float],
     asset_keys: list[str],
+    pooling: str = "independent",
 ) -> dict[str, Any]:
+    if pooling not in ("independent", "synchronized"):
+        raise ValueError(f"unknown pooling: {pooling}")
     comparisons: dict[str, Any] = {}
     rule_applications: dict[str, Any] = {}
     for comp_index, (candidate, reference) in enumerate(COMPARISONS):
@@ -1102,7 +1225,8 @@ def run_bootstrap(
         rng = np.random.default_rng(
             [BOOTSTRAP_MASTER_SEED, comp_index, POOLED_STREAM_KEY]
         )
-        pooled = bootstrap_pooled(pooled_inputs, BLOCK_SIZE, N_DRAWS, rng)
+        pool = bootstrap_pooled_synchronized if pooling == "synchronized" else bootstrap_pooled
+        pooled = pool(pooled_inputs, BLOCK_SIZE, N_DRAWS, rng)
         pooled_summary = {
             "delta_corr": summarize_delta(
                 pooled["draws"]["delta_corr"],
@@ -1132,6 +1256,8 @@ def run_bootstrap(
             "reference": reference,
             "per_asset": per_asset_results,
             "pooled": pooled_summary,
+            **({"calendar_alignment": pooled["calendar_alignment"]}
+               if pooling == "synchronized" else {}),
         }
         rule_applications[name] = rule_verdict(
             candidate, reference, per_asset_results, pooled_summary
@@ -1356,6 +1482,7 @@ def write_leaderboard_doc(
     asset_keys: list[str],
     environment: dict[str, Any],
     wall_seconds: float,
+    pooling: str = "independent",
 ) -> None:
     date = rows["date"]
     lines: list[str] = []
@@ -1383,6 +1510,15 @@ def write_leaderboard_doc(
         "correlation gate uses per-asset delta-corr CI lower bounds."
     )
     lines.append("")
+    if pooling == "synchronized":
+        lines.append(
+            "PROSPECTIVE ONLY: pooled CIs use synchronized UTC-epoch calendar "
+            "bins on common complete exposure, not the historical independent "
+            "asset resampling. Future uncertainty statements must pre-register "
+            "this pooling choice; recorded rows are unchanged (dependence "
+            "caveat: docs/leaderboard.md). See bootstrap.json for alignment."
+        )
+        lines.append("")
     lines.append("## Leaderboard")
     lines.append("")
     lines.append(
@@ -1551,17 +1687,32 @@ def main() -> int:
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--doc", type=Path, default=DEFAULT_DOC)
+    parser.add_argument("--selfcheck", action="store_true", help="synthetic check only; no output files")
+    parser.add_argument(
+        "--pooling", choices=("independent", "synchronized"), default="independent",
+        help=("synchronized: prospective only — future uncertainty statements must "
+              "pre-register synchronized pooling; recorded rows keep independent pooling "
+              "with the dependence caveat (see docs/leaderboard.md)"),
+    )
     parser.add_argument(
         "--reuse", action="store_true",
         help="reuse cached per-example predictions when present",
     )
     args = parser.parse_args()
+    if args.selfcheck:
+        print(json.dumps(selfcheck_synchronized_pooling(), sort_keys=True))
+        return 0
     asset_keys = [key.strip() for key in args.assets.split(",") if key.strip()]
     unknown = [key for key in asset_keys if key not in ASSET_SPECS]
     if unknown:
         raise SystemExit(f"unknown assets: {unknown}")
     out_dir = args.out if args.out.is_absolute() else REPO_ROOT / args.out
     doc_path = args.doc if args.doc.is_absolute() else REPO_ROOT / args.doc
+    if args.pooling == "synchronized" and (
+        out_dir.resolve().is_relative_to(DEFAULT_OUT.resolve())
+        or doc_path.resolve() == DEFAULT_DOC.resolve()
+    ):
+        parser.error("prospective synchronized runs require separate --out and --doc paths")
     pred_dir = out_dir / "predictions"
     out_dir.mkdir(parents=True, exist_ok=True)
     pred_dir.mkdir(parents=True, exist_ok=True)
@@ -1604,7 +1755,7 @@ def main() -> int:
         asset: metas[asset]["target_scale"] for asset in asset_keys
     }
     print("bootstrap:", flush=True)
-    bootstrap = run_bootstrap(arrays_by_asset, target_scales, asset_keys)
+    bootstrap = run_bootstrap(arrays_by_asset, target_scales, asset_keys, args.pooling)
 
     # BTC reproduction gate (published per-seed/mean values).
     reproduction: dict[str, Any] = {}
@@ -1737,6 +1888,9 @@ def main() -> int:
                 "is applied to candidate, reference and all seeds (pairing)"
             ),
             "pooling": (
+                "synchronized UTC-epoch calendar bins; same resampled bin indices "
+                "across assets; common complete bins only (prospective)"
+                if args.pooling == "synchronized" else
                 "per draw, each asset independently draws its own blocks; "
                 "the per-asset resampled index vectors are concatenated "
                 "into one pooled anchor multiset; pooled losses are the "
@@ -1778,6 +1932,8 @@ def main() -> int:
                 "candidate": block["candidate"],
                 "reference": block["reference"],
                 **block["pooled"],
+                **({"calendar_alignment": block["calendar_alignment"]}
+                   if args.pooling == "synchronized" else {}),
             }
             for name, block in bootstrap["comparisons"].items()
         },
@@ -1806,6 +1962,7 @@ def main() -> int:
         asset_keys,
         provenance_start["environment"],
         time.perf_counter() - overall_started,
+        args.pooling,
     )
     print(f"wrote {doc_path}", flush=True)
 

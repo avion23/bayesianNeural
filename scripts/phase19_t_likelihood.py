@@ -93,8 +93,9 @@ Frozen-rule application ONLY if some (arm, nu) passes that descriptive bar
 verbatim (phase-15 bootstrap functions, byte-identical conventions:
 10-anchor blocks, B = 2000, paired index vectors, seed-mean CIs) against
 the arm's OWN incumbent reference -- saved phase-15 RV6 OLS predictions for
-residual_rv6 (comparison slot 0) and saved phase-15 climatology predictions
-for raw_f10 (comparison slot 2).  The outcome is reported here and in
+residual_rv6 (comparison slot 0) and the saved phase-18 residual_rv6_cv
+uncertainty seat for raw_f10 (comparison slot 2, seed-matched). Climatology
+remains a diagnostic only. The outcome is reported here and in
 verdict.json only; docs/leaderboard.md is never written by this script (the
 main session lands a row if one ever passes).  Expected honest negative.
 
@@ -143,6 +144,7 @@ from bayesian_neural.training import train_model  # noqa: E402
 
 DEFAULT_OUT = REPO_ROOT / "results" / "phase19"
 PHASE15_PRED = REPO_ROOT / "results" / "phase15" / "predictions"
+PHASE18_PRED = REPO_ROOT / "results" / "phase18" / "predictions"
 PHASE13_JSON = REPO_ROOT / "results" / "phase13" / "ensemble_posterior.json"
 PHASE14_SUMMARY = REPO_ROOT / "results" / "phase14" / "summary.json"
 PHASE10_RAW_CHECK = REPO_ROOT / "results" / "phase10" / "raw_arm_check.json"
@@ -164,14 +166,17 @@ NOISE_SIGMAS = 2.0
 ASSET_TARGET = 2  # of 4 assets for the descriptive NLL pass
 GUARD_ATOL = phase15.GUARD_ATOL  # 1e-9
 
-# Frozen-rule comparison slots, read from phase 15's own table (the slot
-# index keys the bootstrap RNG streams, phase-15 convention).
+# Phase 18 replaced the uncertainty seat with residual_rv6_cv (val-tail-c
+# on ETH/BNB/DOGE, V0 on BTC); the point seat remains rv6_ols. Preserve the
+# phase-15 RNG slots, NOT its obsolete raw_f10 -> climatology promotion
+# target. That target is diagnostic only; phase 19 had no material pairs,
+# so its recorded verdict was unaffected (frozen_rule_applied=false).
 COMPARISON_SLOTS: dict[str, tuple[int, str]] = {}
 for _index, (_candidate, _reference) in enumerate(phase15.COMPARISONS):
     if _candidate == "residual_rv6" and _reference == "rv6_ols":
         COMPARISON_SLOTS["residual_rv6"] = (_index, _reference)
     if _candidate == "raw_f10" and _reference == "climatology":
-        COMPARISON_SLOTS["raw_f10"] = (_index, _reference)
+        COMPARISON_SLOTS["raw_f10"] = (_index, "residual_rv6_cv")
 
 PROVENANCE_FILES = (
     "scripts/phase2_har_seed.py",
@@ -936,6 +941,42 @@ def reference_guard(
     }
 
 
+def combine_seed_matched(boots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Select seed k's delta against reference k; all runs share RNG indices."""
+    result = dict(boots[0])
+    for section in ("draws", "points"):
+        result[section] = {
+            metric: np.stack(
+                [boot[section][metric][..., k] for k, boot in enumerate(boots)], axis=-1
+            )
+            for metric in boots[0][section]
+        }
+    return result
+
+
+def uncertainty_seat_reference(asset: str, seed: int) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Load the actual phase-18 seat, not a newly fitted calibration.
+
+    Files: results/phase18/predictions/residual_rv6_cv__<asset>__seed<k>.npz;
+    cache__<asset>.json records the validation-selected variant and c_v3.
+    """
+    path = phase15.npz_path(PHASE18_PRED, "residual_rv6_cv", asset, seed)
+    reference = phase15.load_arrays(path)
+    cache = json.loads((PHASE18_PRED / f"cache__{asset}.json").read_text())
+    original = phase15.load_arrays(phase15.npz_path(PHASE15_PRED, "residual_rv6", asset, seed))
+    variant = cache["winner_variant"]
+    if variant not in ("V0_no_cal", "V3_val_tail50"):
+        raise ValueError(f"unexpected recorded phase-18 seat variant: {variant}")
+    factor = 1.0 if variant == "V0_no_cal" else float(cache["fits_per_seed"][str(seed)]["c_v3"])
+    matches = all(np.array_equal(reference[key], original[key])
+                  for key in ("mu", "target", "end_time_ns"))
+    matches = matches and np.array_equal(reference["variance"], original["variance"] * factor)
+    if not matches:
+        raise ValueError(f"recorded uncertainty seat mismatch: {path}")
+    return reference, {"label": str(path.relative_to(REPO_ROOT)),
+                       "variant": variant, "matches": True}
+
+
 def apply_frozen_rule(
     pair: str, candidate_seed_arrays: dict[str, list[dict[str, np.ndarray]]],
     target_scales: dict[str, float], asset_keys: list[str],
@@ -943,7 +984,7 @@ def apply_frozen_rule(
     """The frozen leaderboard rule, phase-15 functions verbatim.
 
     The candidate (t arm) is scored against ITS OWN incumbent reference
-    (residual_rv6 -> rv6_ols; raw_f10 -> climatology) with byte-identical
+    (residual_rv6 -> rv6_ols; raw_f10 -> phase-18 residual_rv6_cv) with the
     bootstrap conventions: comparison slot, master seed, block size, draws,
     pooling sentinel.
     """
@@ -956,31 +997,41 @@ def apply_frozen_rule(
     )
     per_asset: dict[str, Any] = {}
     pooled_inputs: list[dict[str, Any]] = []
+    pooled_by_seed: list[list[dict[str, Any]]] = [[] for _ in SEEDS]
     guards: dict[str, Any] = {}
     for asset_index, asset in enumerate(asset_keys):
-        reference = phase15.load_arrays(
-            phase15.npz_path(PHASE15_PRED, reference_name, asset, None)
-        )
         target_scale = target_scales[asset]
-        guards[f"{reference_name}__{asset}"] = reference_guard(
-            asset, reference_name, reference, target_scale
-        )
-        rng = np.random.default_rng(
-            [phase15.BOOTSTRAP_MASTER_SEED, comp_index, asset_index]
-        )
-        bootstrap = phase15.bootstrap_comparison(
-            candidate_seed_arrays[asset],
-            reference,
-            target_scale,
-            phase15.BLOCK_SIZE,
-            phase15.N_DRAWS,
-            rng,
-        )
-        bootstrap["arrays"] = {
-            "candidate_seeds": candidate_seed_arrays[asset],
-            "reference": reference,
-        }
-        pooled_inputs.append(bootstrap)
+        if reference_name == "residual_rv6_cv":
+            references = []
+            for seed in SEEDS:
+                reference, guard = uncertainty_seat_reference(asset, seed)
+                references.append(reference)
+                guards[f"{reference_name}__{asset}__seed{seed}"] = guard
+        else:
+            reference = phase15.load_arrays(
+                phase15.npz_path(PHASE15_PRED, reference_name, asset, None)
+            )
+            references = [reference]
+            guards[f"{reference_name}__{asset}"] = reference_guard(
+                asset, reference_name, reference, target_scale
+            )
+        boots = []
+        for k, reference in enumerate(references):
+            for candidate in candidate_seed_arrays[asset]:
+                if not np.array_equal(candidate["end_time_ns"], reference["end_time_ns"]):
+                    raise ValueError(f"candidate/seat anchor mismatch: {asset}")
+            boot = phase15.bootstrap_comparison(
+                candidate_seed_arrays[asset], reference, target_scale,
+                phase15.BLOCK_SIZE, phase15.N_DRAWS,
+                np.random.default_rng([phase15.BOOTSTRAP_MASTER_SEED, comp_index, asset_index]),
+            )
+            boot["arrays"] = {"candidate_seeds": candidate_seed_arrays[asset], "reference": reference}
+            boots.append(boot)
+            if reference_name == "residual_rv6_cv":
+                pooled_by_seed[k].append(boot)
+            else:
+                pooled_inputs.append(boot)
+        bootstrap = combine_seed_matched(boots) if len(boots) > 1 else boots[0]
         per_asset[asset] = {
             "delta_corr": phase15.summarize_delta(
                 bootstrap["draws"]["delta_corr"],
@@ -1005,12 +1056,12 @@ def apply_frozen_rule(
             f"{per_asset[asset]['delta_nll']['seed_mean_ci95'][1]:+.4f}]",
             flush=True,
         )
-    rng = np.random.default_rng(
-        [phase15.BOOTSTRAP_MASTER_SEED, comp_index, phase15.POOLED_STREAM_KEY]
-    )
-    pooled = phase15.bootstrap_pooled(
-        pooled_inputs, phase15.BLOCK_SIZE, phase15.N_DRAWS, rng
-    )
+    groups = pooled_by_seed if reference_name == "residual_rv6_cv" else [pooled_inputs]
+    pooled_boots = [phase15.bootstrap_pooled(
+        group, phase15.BLOCK_SIZE, phase15.N_DRAWS,
+        np.random.default_rng([phase15.BOOTSTRAP_MASTER_SEED, comp_index, phase15.POOLED_STREAM_KEY]),
+    ) for group in groups]
+    pooled = combine_seed_matched(pooled_boots) if len(pooled_boots) > 1 else pooled_boots[0]
     pooled_summary = {
         "delta_corr": phase15.summarize_delta(
             pooled["draws"]["delta_corr"], pooled["points"]["delta_corr"],
