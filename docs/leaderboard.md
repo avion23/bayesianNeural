@@ -181,3 +181,42 @@ Point application: pooled delta-NLL -0.017822, 95% CI **[-0.022627, -0.013491]**
 Uncertainty application (reported, no leaderboard rows): champion residual recipe, seeds 0/1/2, val-tail-50 scalar c on every asset, versus the actual installed phase-18 arrays (BTC V0_no_cal, other assets V3_val_tail50). Pooled delta-NLL -0.008308, 95% CI **[-0.017544, +0.000804]**; delta-corr CIs BTC [+0.013070, +0.029750], ETH [-0.014835, +0.011795], BNB [+0.003139, +0.011360], DOGE [-0.003437, +0.014503]. **Both gates fail** (NLL includes zero; ETH corr lower bound < -0.01). The uncertainty seat remains phase-18 residual_rv6_cv; no combined-title claim.
 
 Guard limitation, disclosed before the climb: phase-15 NPZs contain test predictions only, so the requested saved-validation reconciliation is unavailable. RV6 validation NLL was instead independently reconstructed from the phase-15 lstsq path and checked against package `fit_rv_ols`: BTC 1.184069445348, ETH 1.169818032908, BNB 0.860577447750, DOGE 0.829272592870; maximum absolute difference **1.11e-16**. This is a reconstructed-path guard, not a saved-validation comparison. Training's automatic test diagnostics used validation placeholders; actual test predictions were restored only after fitting calibration. Full trajectory, descriptive ladders, both applications and calibration fits: `results/phase20/{hillclimb.json,verdict.json,predictions/}`. Suite and repository Ruff checks pass; no package or test changes.
+
+## Phase 21 -- deeper validation-only ladder hillclimb (2026-10-17)
+
+**Both applications pass: the point and uncertainty seats are reseated, by distinct arms sharing the selected ladder.** Champion: **5/30/100/120/150/300/400/500/800/1300/2000/12000/18000/20000/24000 bars**. The OLS point arm is not the residual uncertainty arm; this is not a claim that one arm holds both titles or that the variance-head defect is fixed.
+
+Pre-registration: `scripts/phase21_ladder_hillclimb2.py` docstring and `results/phase21/preregistration.json`. Shared four-asset validation NLL only; train-only OLS; extended 36-horizon pool; exhaustive single ADD/DROP/SWAP, PAIR-ADD and two-for-two PAIR-SWAP. The latter interpretation was explicitly fixed before execution; actual initial neighborhood 17,111, not the approximate 1,100 estimate. Phase-20 saved champion validation objective reproduced **exactly** at 3.9689162814319614; maximum per-asset difference against independent package OLS 4.44e-16. No test arrays opened before selection. The initial shell timed out during validation step 5; the unchanged deterministic selection was replayed without a timeout, before either test application.
+
+**Phase 20 was not locally optimal under the richer move set.** Trajectory (added/dropped horizons, summed validation objective, wall seconds):
+
+| step | added | dropped | before | after | seconds | outcome |
+|---|---|---|---|---|---|---|
+| 1 | 1300, 18000 | 1600, 1647 | 3.968916281 | 3.887231187 | 25.864 | accepted |
+| 2 | 5, 2000 | 1000, 2400 | 3.887231187 | 3.860429017 | 23.925 | accepted |
+| 3 | 300, 12000 | 250, 9000 | 3.860429017 | 3.855250361 | 23.874 | accepted |
+| 4 | 120, 150 | none | 3.855250361 | 3.853563369 | 23.875 | accepted |
+| 5 | 500, 24000 | none | 3.853563369 | 3.852786339 | 34.899 | accepted |
+| 6 | 1000 | none | 3.852786339 | 3.852774475 | 41.186 | rejected: improvement 0.000011863 < 0.0001 |
+
+The frozen champion is locally optimal **at the pre-registered >1e-4 acceptance threshold**, not an exact mathematical local minimum. Neighborhood counts: 17,111 for steps 1-4, 20,322 for step 5, 22,611 for step 6. Completed run wall time 234.57s (excluding the interrupted validation-only attempt).
+
+Only passing applications receive rows. Corr/NLL/CRPS are full-test metrics (residual rows mean +- sample std over seeds 0/1/2; CRPS raw-return units). Delta-corr CIs compare point rows against phase-20 champion OLS and residual rows against phase-18 residual_rv6_cv:
+
+| arm | asset | corr | NLL | CRPS | delta-corr 95% CI | date | artifact |
+|---|---|---|---|---|---|---|---|
+| phase21_champion_ols | btc | 0.734443 | 0.899600 | 0.376186 | [+0.017067, +0.031000] | 2026-10-17 | `results/phase21/predictions/champion_ols__btc.npz` |
+| phase21_champion_ols | ethusdt | 0.679732 | 0.882333 | 0.331105 | [+0.012062, +0.028495] | 2026-10-17 | `results/phase21/predictions/champion_ols__ethusdt.npz` |
+| phase21_champion_ols | bnbusdt | 0.791498 | 0.832319 | 0.325585 | [+0.002437, +0.008078] | 2026-10-17 | `results/phase21/predictions/champion_ols__bnbusdt.npz` |
+| phase21_champion_ols | dogeusdt | 0.755227 | 0.692999 | 0.319890 | [+0.001437, +0.013199] | 2026-10-17 | `results/phase21/predictions/champion_ols__dogeusdt.npz` |
+| phase21_champion_residual | btc | 0.728457 +- 0.002102 | 0.929482 +- 0.003165 | 0.379415 +- 0.001347 | [+0.038918, +0.063036] | 2026-10-17 | `results/phase21/predictions/champion_residual__btc__seed*.npz` |
+| phase21_champion_residual | ethusdt | 0.647881 +- 0.009277 | 0.968959 +- 0.032553 | 0.350265 +- 0.008180 | [+0.003389, +0.026293] | 2026-10-17 | `results/phase21/predictions/champion_residual__ethusdt__seed*.npz` |
+| phase21_champion_residual | bnbusdt | 0.784027 +- 0.001249 | 0.860692 +- 0.010614 | 0.327858 +- 0.004002 | [+0.004790, +0.015021] | 2026-10-17 | `results/phase21/predictions/champion_residual__bnbusdt__seed*.npz` |
+| phase21_champion_residual | dogeusdt | 0.732977 +- 0.007934 | 0.759072 +- 0.004964 | 0.339546 +- 0.002956 | [-0.007172, +0.015232] | 2026-10-17 | `results/phase21/predictions/champion_residual__dogeusdt__seed*.npz` |
+
+Exactly two frozen-rule applications, phase-15 bootstrap kernels, 10-anchor blocks, B=2000, slots 0/2:
+
+- **POINT PASS** vs saved phase-20 champion OLS: pooled delta-NLL -0.022507, 95% CI **[-0.027268, -0.017990]**; every per-asset delta-corr lower bound > -0.01. OLS deterministic seed slots are identical copies, not independent fits.
+- **UNCERTAINTY PASS** vs saved phase-18 installed residual_rv6_cv arrays (BTC V0_no_cal, ETH/BNB/DOGE V3_val_tail50): pooled delta-NLL -0.030803, 95% CI **[-0.039317, -0.022179]**; every per-asset delta-corr lower bound > -0.01. Challenger: incumbent residual recipe refit on the selected ladder, three seeds, validation-tail-50 c on every asset; no recalibration of the reference. Test diagnostics used validation placeholders until c was fitted.
+
+Independent-asset pooling retains the cross-asset-dependence caveat; these frozen gates do not isolate uncertainty quality from mean improvements. Full trajectory, guards, both applications, calibration fits and arrays: `results/phase21/{hillclimb.json,verdict.json,predictions/}`. Suite: 331 passed; repository Ruff clean. Script-only, no package/test changes, no commit.

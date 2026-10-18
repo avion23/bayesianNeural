@@ -744,16 +744,52 @@ a seat.
 
 Artifacts: `results/phase20/`, `docs/leaderboard.md`.
 
+## Phase 21 — deeper hillclimb with pair moves: both seats reseat on one ladder
+
+Question: phase 20's champion hit the step cap while still improving and
+single moves only. Was it a local optimum, and how much further can the
+ladder go?
+
+Method: `scripts/phase21_ladder_hillclimb2.py`; start = phase-20 champion;
+extended 36-horizon pool; exhaustive single ADD/DROP/SWAP plus PAIR-ADD and
+two-for-two PAIR-SWAP (initial neighborhood 17,111 moves, ~24 s/step);
+same guards (phase-20 objective reproduced exactly, 4.44e-16 vs independent
+package OLS), same two pre-registered frozen-rule applications. One
+disclosed incident: the initial shell timed out during validation step 5;
+the deterministic selection was replayed unchanged before either test
+application.
+
+Result: 5 accepted moves (3.9689 -> 3.8528 summed validation NLL), then a
+CERTIFIED local optimum under the richer neighborhood (step 6 rejected at
++0.0000119). Phase 20's champion was NOT locally optimal — the pair moves'
+first step alone found +0.0817 (added 1300/18000, dropped 1600/1647).
+Champion ladder: **5/30/100/120/150/300/400/500/800/1300/2000/12000/18000/
+20000/24000** — fine short scales (5/120/150) and very long scales (24000)
+carry real signal RV6 never saw.
+
+Rule applications: BOTH PASS. (A) Point seat: champion OLS vs phase-20
+champion, pooled delta-NLL CI [-0.0273, -0.0180]; BTC corr 0.711 -> 0.734,
+NLL 0.940 -> 0.900. (B) Uncertainty seat: residual recipe on the champion
+ladder (+val-tail-50 c) vs the phase-18 seat, pooled delta-NLL CI
+[-0.0393, -0.0222], all per-asset corr gates pass. Both seats reseat on the
+selected ladder — as DISTINCT arms (OLS point arm, residual-BNN uncertainty
+arm); the leaderboard notes explicitly this is not a one-arm-both-titles
+claim and the variance-head defect is not fixed. The frozen gates also do
+not isolate uncertainty quality from mean improvements.
+
+Artifacts: `results/phase21/`, `docs/leaderboard.md`.
+
 ## Where this leaves the project
 
 - The incumbents, per the frozen rule (phase-15 bootstrap machinery):
-  **champion-ladder OLS** (30/100/250/400/800/1000/1600/1647/2400/9000/20000
-  bars; BTC corr 0.711 / NLL 0.940 — reseated by phase 20's validation-only
-  hillclimb, pooled delta-NLL CI [-0.0226, -0.0135] vs RV6 OLS) for points,
-  and **residual_rv6_cv** (phase 18) for the uncertainty seat.  recipe.
-  RV6_HORIZONS stays as published — it certifies the phase-15 residual
-  artifact, and the champion-ladder residual BNN failed its uncertainty
-  application (phase 20), earning no seat.
+  **champion-ladder OLS** (5/30/100/120/150/300/400/500/800/1300/2000/12000/
+  18000/20000/24000 bars; BTC corr 0.734 / NLL 0.900 — reseated by phase 21's
+  deeper hillclimb, a certified local optimum under exhaustive single+pair
+  moves) for points, and **phase-21 champion residual (+val-tail-50 c)** for
+  the uncertainty seat (same ladder, reseated from residual_rv6_cv in the
+  same phase — distinct arms; the variance-head caveat is unchanged).
+  recipe.RV6_HORIZONS stays as published — it certifies the phase-15
+  residual artifact lineage.
 - The showcase result is phase 2/5/8: a sampling-free analytical BNN that,
   once the input representation stops starving it (residual recipe), gets
   close to linear volatility forecasting with honest Gaussian NLL/CRPS and
