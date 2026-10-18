@@ -709,15 +709,59 @@ and in-training — are now closed; the Gaussian NLL stays.
 
 Artifacts: `results/phase19/`.
 
+## Phase 20 — validation-only OLS ladder hillclimb: the point seat changes hands
+
+Question: the RV6 ladder was picked from a small factor-3 grid in phase 8
+and never optimized. Can a disciplined hillclimb over trailing-RV horizons
+improve the point incumbent — without contaminating the test block?
+
+Method: `scripts/phase20_ols_hillclimb.py`. The climb is VALIDATION-ONLY and
+deterministic (closed-form OLS): start at RV6, exhaustively evaluate every
+single ADD/DROP/SWAP move from an 18-horizon pool, accept the best move iff
+it improves the summed four-asset validation NLL by > 1e-4, repeat (cap 10
+accepted steps). OLS fits are train-only throughout. Exactly TWO frozen-rule
+test applications follow selection, both pre-registered before the climb:
+(A) champion OLS vs RV6 OLS (point seat), (B) residual recipe refit on the
+champion ladder vs the phase-18 uncertainty seat. Phase-15 bootstrap kernels
+(10-anchor blocks, B=2000). Guard: the RV6 start champion's validation NLL
+reconciled with the package fit_rv_ols path at 1.11e-16 (reconstructed-path
+guard — phase-15 saved no validation arrays; disclosed).
+
+Result: the climb accepted 11 improvements (4.0437 -> 3.9689 summed
+validation NLL) and hit the ten-step cap — a strong move but NOT a certified
+local optimum, disclosed. Champion ladder: **30/100/250/400/800/1000/1600/
+1647/2400/9000/20000** — a denser short-scale covering than RV6, keeping only
+1647 from the original. Rule application (A) PASSES both gates: pooled
+delta-NLL CI [-0.0226, -0.0135], per-asset delta-corr lower bounds all above
+the -0.01 floor; BTC corr 0.690 -> 0.711, NLL 0.973 -> 0.940 (full rows in
+`docs/leaderboard.md`). **The point seat reseats to champion-ladder OLS.**
+Rule application (B) FAILS (pooled delta-NLL CI [-0.0175, +0.0008] includes
+zero; ETH corr gate fails) — the uncertainty seat remains residual_rv6_cv,
+and no combined-title claim is made. Package note: recipe.RV6_HORIZONS stays
+as published (it certifies the phase-15 residual artifact); the champion
+ladder is an OLS-arm row, and the champion-ladder residual BNN did not earn
+a seat.
+
+Artifacts: `results/phase20/`, `docs/leaderboard.md`.
+
 ## Where this leaves the project
 
+- The incumbents, per the frozen rule (phase-15 bootstrap machinery):
+  **champion-ladder OLS** (30/100/250/400/800/1000/1600/1647/2400/9000/20000
+  bars; BTC corr 0.711 / NLL 0.940 — reseated by phase 20's validation-only
+  hillclimb, pooled delta-NLL CI [-0.0226, -0.0135] vs RV6 OLS) for points,
+  and **residual_rv6_cv** (phase 18) for the uncertainty seat.  recipe.
+  RV6_HORIZONS stays as published — it certifies the phase-15 residual
+  artifact, and the champion-ladder residual BNN failed its uncertainty
+  application (phase 20), earning no seat.
 - The showcase result is phase 2/5/8: a sampling-free analytical BNN that,
   once the input representation stops starving it (residual recipe), gets
   close to linear volatility forecasting with honest Gaussian NLL/CRPS and
   null directional metrics where the target has one sign.  Phase 8 upgraded
-  both sides: the 6-column RV6 OLS is the strongest model outright (0.690
-  BTC), and the residual-RV6 recipe is the strongest BNN (0.678 +/- 0.010,
-  beats HAR 4/4).  Phase 11 adds the uncertainty showcase piece:
+  both sides: the 6-column RV6 OLS was the strongest model outright (0.690
+  BTC) until phase 20's ladder hillclimb, and the residual-RV6 recipe is the
+  strongest BNN (0.678 +/- 0.010, beats HAR 4/4).  Phase 11 adds the
+  uncertainty showcase piece:
   validation-z split conformalization gives finite-sample marginal interval
   guarantees (coverage 0.495/0.804/0.953 at nominal 0.50/0.80/0.95) at
   1.07x Gaussian width, zero retraining, still sampling-free; it now lives
