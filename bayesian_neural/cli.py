@@ -1,4 +1,4 @@
-"""Base-model training and prediction CLI; see README for the residual recipe."""
+"""Volatility base-model CLI; see README for the residual recipe."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from .training import train_model
 
 def _load_config(path: str | None) -> RunConfig:
     if path is None:
-        return RunConfig()
+        path = Path(__file__).resolve().parents[1] / "config.canonical_vol_15m.json"
     with open(path, "r", encoding="utf-8") as stream:
         return RunConfig.from_dict(json.load(stream))
 
@@ -138,15 +138,19 @@ def cmd_predict(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Sampling-free analytical diagonal Gaussian return forecasting",
-        epilog="See README.md for canonical volatility configs and the residual-recipe API.",
+        description="Sampling-free analytical diagonal Gaussian Bitcoin volatility forecasting",
+        epilog="Default: config.canonical_vol_15m.json (15-minute BTC volatility). "
+        "Use config.canonical_vol.json for the published 9-hour recipe; "
+        "see README.md for the residual-recipe API.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     train = subparsers.add_parser("train")
     train.add_argument("--data", required=True)
     train.add_argument(
-        "--config", help="RunConfig JSON; omitted uses legacy delayed-return defaults"
+        "--config",
+        help="RunConfig JSON; omitted loads config.canonical_vol_15m.json "
+        "(15-minute BTC volatility); config.canonical_vol.json is the published 9-hour recipe",
     )
     train.add_argument("--exchange")
     train.add_argument("--symbol")

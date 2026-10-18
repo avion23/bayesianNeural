@@ -1,4 +1,4 @@
-"""Strict OHLCV validation and causal delayed-return preparation.
+"""Strict OHLCV validation and causal volatility/legacy-return preparation.
 
 Gap validity is a support policy, not a ban on gap-crossing observations:
 ``prepare_data`` masks timestamp transitions in [start_bar, target_end_bar)

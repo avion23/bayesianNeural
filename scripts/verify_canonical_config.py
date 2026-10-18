@@ -3,8 +3,8 @@
 
 Every published BNN number (phases 8-16, including the phase-15 leaderboard)
 was measured with the canonical volatility protocol recorded in
-``config.canonical_vol.json`` -- NOT with the repository defaults in
-``bayesian_neural/config.py`` / ``config.example.json`` (which keep the legacy
+``config.canonical_vol.json`` -- NOT with the dataclass defaults in
+``bayesian_neural/config.py`` (which keep the legacy
 ``delayed_return`` target, ``kl_weight=0.01``, ``kl_warmup_epochs=10``,
 ``patience=20``, ``min_epochs=5``).  This script makes that claim checkable:
 it trains the raw 6-feature winner-regime arm (the phase-15 incumbent regime;

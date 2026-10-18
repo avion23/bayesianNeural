@@ -2,7 +2,9 @@
 
 A causal, sampling-free analytical Bayesian neural network for financial
 time-series targets, used as a showcase of the method: one model path,
-analytical moment propagation, no posterior sampling.  The canonical pipeline is:
+analytical moment propagation, no posterior sampling.
+The project forecasts Bitcoin volatility; price-direction prediction was tested and honestly rejected (phases 0 and 22, `docs/research_log.md`) and is out of scope.
+The canonical pipeline is:
 
 ```text
 validated OHLCV Parquet
@@ -23,7 +25,8 @@ joint posterior calculation.  Prediction uses moments only: there are no
 posterior samples, dropout passes, ensembles, or Student-t wrappers.
 
 `RunConfig` selects the target with `target_mode`
-(`delayed_return`, the default, or `log_realized_volatility`) and the hidden
+(`log_realized_volatility`, used by the CLI default, or the legacy
+`delayed_return`, retained in the dataclass defaults for reproduction) and the hidden
 widths with `hidden_sizes` (default `(128, 64)`, bit-identical to the
 historical hardcoded shape).  `input_features` defaults to 0, which resolves
 to the six base features; a nonzero value enables wider input windows such as
@@ -127,7 +130,7 @@ suppressed).
 ```bash
 bayesian-neural train \
   --data data/BTC_USDT_1m.parquet \
-  --config config.example.json \
+  --config config.canonical_vol_15m.json \
   --exchange binance \
   --symbol BTC_USDT \
   --output results/btc
@@ -140,21 +143,20 @@ input and configuration:
 ```bash
 bayesian-neural train --resume \
   --data data/BTC_USDT_1m.parquet \
-  --config config.example.json \
+  --config config.canonical_vol_15m.json \
   --exchange binance \
   --symbol BTC_USDT \
   --output results/btc
 ```
 
-The configuration JSON accepts every `RunConfig` field; add
-`"target_mode": "log_realized_volatility"` to train the volatility target
-(`config.example.json` omits it and therefore uses the `delayed_return`
-default).  Unknown keys are rejected.
+The configuration JSON accepts every `RunConfig` field; unknown keys are
+rejected.  Omitting `--config` loads `config.canonical_vol_15m.json`, the
+15-minute BTC volatility configuration.
 
-`config.canonical_vol.json` is the published-BNN configuration: it pins the
+`config.canonical_vol.json` is the published 9-hour BNN configuration: it pins the
 canonical volatility protocol that every published BNN number (phases 8-16,
 including the phase-15 leaderboard) was measured with.  Published BNN numbers
-use this file; `config.example.json` is the legacy delayed-return default.
+use this file rather than the 15-minute CLI default.
 It is verified to reproduce `results/phase8/final_comparison.json`'s
 `raw_f6_winner` BTC per-seed test rows bitwise (0.0 tolerance, seeds 0/1/2):
 

@@ -1,4 +1,8 @@
-"""Validated configuration for the delayed-reward diagonal Gaussian BNN."""
+"""Validated configuration for the volatility diagonal Gaussian BNN.
+
+The CLI loads the 15-minute volatility config; dataclass defaults retain the
+legacy delayed-return setup for research reproduction.
+"""
 
 from __future__ import annotations
 
