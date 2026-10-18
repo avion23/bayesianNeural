@@ -779,6 +779,127 @@ not isolate uncertainty quality from mean improvements.
 
 Artifacts: `results/phase21/`, `docs/leaderboard.md`.
 
+## Phase 22 — the 15-minute reconfiguration: volatility strongly YES, direction economically null
+
+Question (owner pivot): the target use case became 15-minute BTC up/down
+markets. Two pre-registered questions before anything is built on them:
+(A) is 15-minute volatility forecastable with the existing stack? (B) is
+15-minute DIRECTION forecastable — proved at exactly this horizon, not
+assumed from phase 0's 549-minute null?
+
+Pre-registration (frozen in `scripts/phase22_15m_reconfiguration.py`):
+both parts use phase-15's 10-anchor-block bootstrap, B=2000, 95% CIs.
+(A) 15m volatility is forecastable iff the better ladder's delta-NLL vs
+climatology CI excludes zero in the ladder's favor, with "better" frozen
+as lower VALIDATION NLL. (B) matched-capacity ridge (phase-0 alpha grid,
+validation Gaussian NLL) and L2 logistic (C grid, validation log loss);
+the primary control is the one with higher VALIDATION directional accuracy
+(ties favor ridge); direction is forecastable iff the primary accuracy CI
+excludes 0.50 upward — expected NULL, reported either way.
+
+Method: `config.canonical_vol_15m.json` (canonical config with only
+horizon changed 549 -> 15; all zero strides resolve to 15; same purged
+70/15/15 splits, train-only robust scaling). Volatility arms: HAR-convention
+OLS ladders (15,75,330) [1x/5x/22x] and (5,15,60,240), plus unconditional
+Gaussian climatology, on log-RV. Direction arm: the same causal 61x6 OHLCV
+windows flattened to 366 columns predicting the raw close log return over
+[t,t+15). Full stride-15 volume (~36.6x stride-549); closed-form fits only,
+no torch training — 21 s total.
+
+Result (A): HAR (15,75,330) test corr **0.8187**, NLL **0.7576**, CRPS
+0.2820; delta-NLL vs climatology **-0.6790**, CI **[-0.6964, -0.6618]**;
+climatology NLL 1.4366; short ladder similar (NLL 0.7695). The rule FIRES
+YES — and 15m correlation is HIGHER than the published 9h target's 0.734,
+because short-horizon RV is dominated by persistence of the just-observed
+wobble.
+
+Result (B): primary logistic accuracy **50.8866%**, CI
+[50.4073, 51.3814] — the registered rule technically fires YES on the huge
+stride-15 sample; ridge 50.4364% [49.9190, 50.9234] (spans 0.50) and the
+continuous-return corr 0.0070 [-0.0089, 0.0237] (spans zero). The money
+test kills it: the always-on sign strategy averages **-0.11 bps/trade before
+fees** (-10.11 at 5 bps/side), and this is underlying-return proxy, not
+binary-contract P&L. Statistical detectability at N~40k is not a tradable
+edge.
+
+Verdict: (A) YES with numbers — 15m volatility is strongly forecastable.
+(B) statistically detectable but ECONOMICALLY NULL: an accuracy-only rule
+firing YES while gross returns are negative is recorded as a
+magnitude-vs-significance lesson; phase 0's direction conclusion is
+reproduced at 15 minutes, and the owner confirmed direction is out of
+scope. Actual fees, spreads and market settlement remain unmodeled.
+
+Artifacts: `scripts/phase22_15m_reconfiguration.py`,
+`config.canonical_vol_15m.json`, `results/phase22/`.
+
+## Phase 23 — volatility-only fair values for 15-minute up/down windows
+
+Pre-registration (frozen in `scripts/phase23_fairvalue_validation.py` before
+running): (A) compare calculator, always-0.5 and hard-sign Brier at remaining
+minutes 15/10/5/2/1 and pooled; calculator wins against each control iff its
+pooled Brier is lower. (B) compare the same calculator with HAR forecast
+volatility versus constant TRAIN 15-minute return std; improvement requires
+the paired delta-Brier 95% CI to exclude zero downward. No test tuning,
+direction prediction, model selection or leaderboard challenge.
+
+Method: phase-22 BTC 1-minute data and 15-minute canonical configuration,
+window=61, horizon=strides=15, purged chronological 70/15/15 splits and
+train-only scaling. Fit HAR-(15,75,330) OLS on 184,336 TRAIN windows, predict
+once at each of 39,531 non-overlapping TEST window starts, and keep that
+forecast fixed throughout each window. The target is **log mean** squared
+minute returns, not log sum or log std: undo division-only normalization and
+convert with `sigma15 = sqrt(15 * exp(mu_normalized * target_scale))`.
+This is a plug-in log-RV point forecast, without a lognormal residual-variance
+correction. At each checkpoint, use the observed log move from the strike
+and `Phi(x / (sigma15 * sqrt(tau/15)))`; strict terminal price increases are
+positive outcomes (25 TEST ties are negative). Exact zero-uncertainty ties
+in the public calculator return 0.5 by convention, not an exchange rule.
+Constant sigma is TRAIN raw 15-minute return std, 0.004212253; model TEST
+median sigma is 0.001774135. All windows have complete contiguous data.
+
+Results (Brier; lower is better):
+
+| minutes left | calculator | always 0.5 | hard-sign | constant sigma | delta vs constant |
+|---|---|---|---|---|---|
+| 15 | 0.250000000 | 0.250000000 | 0.250000000 | 0.250000000 | 0.000000000 |
+| 10 | 0.210190551 | 0.250000000 | 0.335660621 | 0.217719701 | -0.007529150 |
+| 5 | 0.142318713 | 0.250000000 | 0.206711189 | 0.162874415 | -0.020555702 |
+| 2 | 0.080263386 | 0.250000000 | 0.109312944 | 0.106284507 | -0.026021122 |
+| 1 | 0.053472675 | 0.250000000 | 0.071058157 | 0.076564398 | -0.023091722 |
+| pooled | **0.147249065** | 0.250000000 | 0.194548582 | 0.162688604 | **-0.015439539** |
+
+Paired phase-15-style block bootstrap: 2,000 draws, blocks of 100 consecutive
+windows (1,500 minutes), seed 232026; average the five checkpoints within
+each window before pooled inference. The last 31 windows are excluded only
+from resampling, not point estimates. Pooled delta-Brier 95% CI is
+**[-0.016613236, -0.014348323]**; per-checkpoint CIs are in the JSON artifact.
+The checkpoint stratification sanity check behaves as expected: all arms
+score 0.25 before any move, and probabilistic smoothing beats hard-sign most
+strongly mid-window (at tau=10, hard-sign even loses to always-0.5).
+This is a time-stratified Brier check, not a reliability/resolution decomposition.
+
+Verdict: **A passes against both controls** (0.147249065 < 0.194548582 and
+0.25); **B passes** (delta -0.015439539, CI wholly negative). The known
+within-window move is information, not a predicted direction: the calculator
+is exactly 0.5 at window start regardless of forecast volatility. The constant
+baseline is materially wider than typical TEST model sigma, so this result
+is against the specified TRAIN-climatology baseline, not all possible
+constant or calibrated probability baselines.
+
+Limitations: no fees/spreads, actual-market settlement rules remain
+unverified, driftless Gaussian log returns are an approximation, and constant
+per-minute variance within each window is THE time-scaling assumption
+(reasonable under volatility persistence, but not guaranteed). Single BTC
+historical split, fixed block length, plug-in uncertainty rather than a
+variance-mixture integration; no live-market calibration or profit claim.
+
+Where this leaves the project: a small application now translates the
+proven volatility forecast and observed move into fair probabilities without
+reopening direction research. It changes neither model incumbency nor seats.
+
+Artifacts: `bayesian_neural/fair_value.py`, `tests/test_fair_value.py`,
+`scripts/phase23_fairvalue_validation.py`, `results/phase23/{validation,verdict}.json`.
+
 ## Where this leaves the project
 
 - The incumbents, per the frozen rule (phase-15 bootstrap machinery):
@@ -802,6 +923,16 @@ Artifacts: `results/phase21/`, `docs/leaderboard.md`.
   guarantees (coverage 0.495/0.804/0.953 at nominal 0.50/0.80/0.95) at
   1.07x Gaussian width, zero retraining, still sampling-free; it now lives
   in the package (`bayesian_neural/calibration.py`).
+- Scope and applications (owner-confirmed, phase 22): the project forecasts
+  VOLATILITY ONLY — direction was tested at 15 minutes and is economically
+  null (phase 22), reproducing phase 0 at the new horizon. Two 15-minute
+  applications ship: `config.canonical_vol_15m.json` (the horizon-15
+  reconfiguration; HAR-(15,75,330) test corr 0.819, delta-NLL CI excluding
+  zero) and the fair-value calculator (`bayesian_neural/fair_value.py`,
+  phase 23), which converts the known within-window move plus forecast
+  volatility into probabilities (pooled test Brier 0.147 vs 0.195 hard-sign;
+  the forecast itself contributes a significant improvement, delta-Brier CI
+  [-0.0166, -0.0143]) — arithmetic over the window, not a direction model.
 - The negative results bound the claims: the delayed-return target is
   unpredictable at this horizon (phase 0), informative prior means do not help
   here (phases 4 and 7), the raw framing is unfixable by clip lifting or

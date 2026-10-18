@@ -251,6 +251,20 @@ assets.  On the delayed-return target the honest result is a null: a matched
 ridge control gets test correlation −0.008 with a bootstrap CI spanning zero
 (`results/phase0/linear_control.json`).
 
+## Fair-value calculator for 15-minute up/down windows
+
+Known move so far + forecast wobble + time left gives a fair probability of
+finishing above the window's starting price. This uses volatility only, not a
+direction prediction, assuming driftless log returns and constant per-minute
+variance within the window. Phase 23's pooled test Brier is **0.147249** versus
+0.194549 for hard-sign and 0.162689 for constant volatility (paired delta
+95% CI [-0.016613, -0.014348]). It does not account for Polymarket fees/spreads
+or unverified settlement rules; these are idealized probabilities, not a profit claim.
+
+```bash
+KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m bayesian_neural.fair_value --strike 100000 --current 100050 --minutes-left 10 --sigma15 0.0027 --market-yes 0.55
+```
+
 ## Prediction and checkpoints
 
 ```bash
