@@ -1,7 +1,8 @@
-"""Fully connected diagonal-PFP Bayesian neural return model."""
+"""Fully connected diagonal-PFP Bayesian neural model."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import cast
 
@@ -9,19 +10,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .probability import npn_moments
+from .probability import npn_moments, spiegelhalter_sigmoid_moment
 
-_LOG_VARIANCE_CLAMP_MAX = 30.0
+# Bounded monotone log-variance range in normalized target units (target std ~ 1):
+# exp(-6.0) ≈ 0.0025 <= aleatoric_variance <= exp(4.0) ≈ 54.6.
+LOG_VARIANCE_MIN = -6.0
+LOG_VARIANCE_MAX = 4.0
+LOG_VARIANCE_RANGE = LOG_VARIANCE_MAX - LOG_VARIANCE_MIN
+_SIGMOID_SATURATION_LIMIT = 15.0
+_INPUT_SOFT_CLIP = 10.0
 
 
 @dataclass(frozen=True, slots=True)
 class ClampStats:
-    """Counts of numerical clamps that bound during no-grad forward passes.
-
-    ``variance_floor_count`` covers variance outputs driven below their zero
-    floor by moment propagation; the total-variance floor cannot bind because
-    the aleatoric term is strictly positive.
-    """
+    """Counts of numerical clamps/saturation during no-grad forward passes."""
 
     forward_calls: int
     elements_observed: int
@@ -42,19 +44,7 @@ class ClampStats:
 
 
 class BayesianLinear(nn.Module):
-    """Factorized Gaussian linear layer with analytical output moments.
-
-    The weight prior is ``N(prior_mean, prior_std^2)`` elementwise: a scalar
-    ``prior_std`` and a zero mean unless ``prior_mean`` / ``prior_std_map``
-    are supplied.  ``prior_mean`` (same shape as the weight matrix) gives
-    selected weights an informative prior mean so the KL term holds them near
-    a chosen direction ("concept prior") while the likelihood refines it.
-    ``prior_std_map`` (same shape) is an elementwise prior scale, used to
-    tighten the prior on exactly the concept weights.  The bias prior always
-    stays zero-mean with the scalar ``prior_std``.  When both optional maps
-    are ``None`` the layer is bit-identical to the historical zero-mean path,
-    including its ``state_dict`` schema.
-    """
+    """Factorized Gaussian linear layer with analytical output moments."""
 
     prior_std: torch.Tensor
 
@@ -65,7 +55,9 @@ class BayesianLinear(nn.Module):
         *,
         prior_std: float,
         rho_init: float,
-        std_floor: float,
+        std_floor: float = 1e-4,
+        bias_prior_std: float | None = None,
+        is_output: bool = False,
         prior_mean: torch.Tensor | None = None,
         prior_std_map: torch.Tensor | None = None,
     ) -> None:
@@ -74,14 +66,27 @@ class BayesianLinear(nn.Module):
             raise ValueError("linear dimensions must be positive")
         if prior_std <= 0.0 or std_floor <= 0.0:
             raise ValueError("prior_std and std_floor must be positive")
+        if bias_prior_std is not None and bias_prior_std <= 0.0:
+            raise ValueError("bias_prior_std must be positive")
         self.in_features = int(in_features)
         self.out_features = int(out_features)
         self.std_floor = float(std_floor)
+        self.bias_prior_std = (
+            float(prior_std) if bias_prior_std is None else float(bias_prior_std)
+        )
+        self.is_output = bool(is_output)
         self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
         self.weight_rho = nn.Parameter(torch.empty(out_features, in_features))
         self.bias_mu = nn.Parameter(torch.empty(out_features))
         self.bias_rho = nn.Parameter(torch.empty(out_features))
         self.register_buffer("prior_std", torch.tensor(float(prior_std)))
+        # Empirical-Bayes Inverse-Gamma hyperprior (mode = initial prior_std^2).
+        self._eb_a0 = 2.0
+        self._eb_b0 = (float(prior_std) ** 2) * (self._eb_a0 + 1.0)
+        self._eb_alpha = 0.15
+        self._eb_lambda_min = 1e-8
+        self._live_posterior_vars: tuple[torch.Tensor, torch.Tensor] | None = None
+
         weight_shape = (out_features, in_features)
         if prior_mean is None:
             self.weight_prior_mean = None
@@ -107,11 +112,24 @@ class BayesianLinear(nn.Module):
             self.register_buffer("weight_prior_std_map", std_map.clone())
         self.reset_parameters(float(rho_init))
 
-    def reset_parameters(self, rho_init: float = -3.0) -> None:
-        nn.init.xavier_uniform_(self.weight_mu)
-        nn.init.zeros_(self.bias_mu)
+    def reset_parameters(self, rho_init: float = -4.0) -> None:
+        fan_std = 1.0 / math.sqrt(self.in_features)
+        if self.is_output:
+            nn.init.normal_(self.weight_mu, 0.0, 0.05 * fan_std)
+            nn.init.zeros_(self.bias_mu)
+            if self.out_features >= 2:
+                # Initialize monotone sigmoid head at log_var = 0 -> sigma^2 = 1.0.
+                p0 = (0.0 - LOG_VARIANCE_MIN) / LOG_VARIANCE_RANGE
+                self.bias_mu.data[1] = math.log(p0 / (1.0 - p0))
+        else:
+            # Fan-in normal weights + biases spread over [-1, 1] place NPN
+            # neurons on their linear inflection slopes z = +-1 rather than the
+            # even-symmetric zero-gradient saddle z = 0.
+            nn.init.normal_(self.weight_mu, 0.0, fan_std)
+            nn.init.uniform_(self.bias_mu, -1.0, 1.0)
         nn.init.constant_(self.weight_rho, rho_init)
         nn.init.constant_(self.bias_rho, rho_init)
+        self._live_posterior_vars = None
 
     def posterior_std(self) -> tuple[torch.Tensor, torch.Tensor]:
         return (
@@ -122,62 +140,102 @@ class BayesianLinear(nn.Module):
     def forward_moments(
         self,
         input_mean: torch.Tensor,
-        input_variance: torch.Tensor,
+        input_variance: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Propagate independent Gaussian input coordinates analytically."""
-        if input_mean.ndim != 2 or input_variance.shape != input_mean.shape:
+        if input_mean.ndim != 2 or (
+            input_variance is not None and input_variance.shape != input_mean.shape
+        ):
             raise ValueError("linear moments require [batch, features] arrays")
         if input_mean.shape[-1] != self.in_features:
             raise ValueError("linear input width is incorrect")
-        input_variance = input_variance.clamp_min(0.0)
         weight_std, bias_std = self.posterior_std()
         weight_variance = weight_std.square()
         bias_variance = bias_std.square()
+        if torch.is_grad_enabled():
+            self._live_posterior_vars = (weight_variance, bias_variance)
         output_mean = F.linear(input_mean, self.weight_mu, self.bias_mu)
-        output_variance = F.linear(
-            input_variance,
-            self.weight_mu.square() + weight_variance,
-            bias_variance,
-        ) + F.linear(input_mean.square(), weight_variance)
+        if input_variance is None:
+            output_variance = F.linear(
+                input_mean.square(), weight_variance, bias_variance
+            )
+        else:
+            clamped_input_var = input_variance.clamp_min(0.0)
+            output_variance = F.linear(
+                clamped_input_var,
+                self.weight_mu.square() + weight_variance,
+                bias_variance,
+            ) + F.linear(input_mean.square(), weight_variance)
         return output_mean, output_variance.clamp_min(0.0)
 
     def kl_divergence(self) -> torch.Tensor:
-        """Analytical KL from the factorized posterior to the weight prior.
-
-        Weights: ``KL(N(mu, sigma^2) || N(prior_mean, prior_std^2))``
-        elementwise, where ``prior_mean``/``prior_std`` fall back to zero and
-        the scalar ``prior_std`` buffer when the optional maps are absent.
-        The bias prior is always zero-mean with the scalar ``prior_std``.
-        Without the optional maps the expression is the historical formula,
-        term for term.
-        """
-        weight_std, bias_std = self.posterior_std()
+        """Analytical KL from the factorized posterior to the weight prior."""
+        cached = self._live_posterior_vars
+        self._live_posterior_vars = None
+        if cached is not None:
+            weight_variance, bias_variance = cached
+        else:
+            weight_std, bias_std = self.posterior_std()
+            weight_variance = weight_std.square()
+            bias_variance = bias_std.square()
         prior_variance = self.prior_std.square()
         weight_prior_variance = (
             self.weight_prior_std_map.square()
             if self.weight_prior_std_map is not None
             else prior_variance
         )
+        bias_prior_variance = self.prior_std.new_tensor(
+            self.bias_prior_std * self.bias_prior_std
+            if self.bias_prior_std != float(self.prior_std.detach().cpu())
+            else float(prior_variance.detach().cpu())
+        )
+        if self.bias_prior_std == float(self.prior_std.detach().cpu()):
+            bias_prior_variance = prior_variance
         weight_mean = (
             self.weight_mu - self.weight_prior_mean
             if self.weight_prior_mean is not None
             else self.weight_mu
         )
-        terms = []
-        for mean, std, mean_prior_variance in (
-            (weight_mean, weight_std, weight_prior_variance),
-            (self.bias_mu, bias_std, prior_variance),
-        ):
-            variance = std.square()
-            terms.append(
-                0.5
-                * (
-                    torch.log(mean_prior_variance / variance)
-                    + (variance + mean.square()) / mean_prior_variance
-                    - 1.0
-                ).sum()
-            )
-        return torch.stack(terms).sum()
+        kl_weight = 0.5 * (
+            torch.log(weight_prior_variance / weight_variance)
+            + (weight_variance + weight_mean.square()) / weight_prior_variance
+            - 1.0
+        ).sum()
+        kl_bias = 0.5 * (
+            torch.log(bias_prior_variance / bias_variance)
+            + (bias_variance + self.bias_mu.square()) / bias_prior_variance
+            - 1.0
+        ).sum()
+        return kl_weight + kl_bias
+
+    @torch.no_grad()
+    def eb_update(self, beta: float = 1.0) -> float:
+        """Closed-form damped Empirical-Bayes update of per-layer weight prior_std."""
+        if self.weight_prior_std_map is not None:
+            return float(self.prior_std)
+        weight_std, _ = self.posterior_std()
+        weight_diff = (
+            self.weight_mu - self.weight_prior_mean
+            if self.weight_prior_mean is not None
+            else self.weight_mu
+        )
+        second_moment_sum = float(
+            (weight_diff.square() + weight_std.square()).sum()
+        )
+        count = float(self.weight_mu.numel())
+        half_beta = 0.5 * max(float(beta), 0.0)
+        lambda_hat = (self._eb_b0 + half_beta * second_moment_sum) / (
+            self._eb_a0 + half_beta * count + 1.0
+        )
+        lambda_hat = max(lambda_hat, self._eb_lambda_min)
+        lambda_old = float(self.prior_std.square())
+        lambda_new = max(
+            (1.0 - self._eb_alpha) * lambda_old + self._eb_alpha * lambda_hat,
+            self._eb_lambda_min,
+        )
+        new_std = math.sqrt(lambda_new)
+        self.prior_std.fill_(new_std)
+        return new_std
 
     def validate(self) -> None:
         if not torch.isfinite(self.prior_std).all() or bool(
@@ -215,7 +273,7 @@ class NPNActivation(nn.Module):
     def forward_moments(
         self,
         mean: torch.Tensor,
-        variance: torch.Tensor,
+        variance: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return npn_moments(
             mean,
@@ -245,43 +303,11 @@ class ModelOutput:
 
 
 class BayesianReturnModel(nn.Module):
-    """One analytical diagonal-PFP BNN for the delayed-return target.
+    """Analytical diagonal-PFP Bayesian neural network for volatility/return."""
 
-    The fixed network is ``window * features -> 128 -> 64 -> 2``.  Hidden
-    diagonal Gaussian moments are propagated through NPN activations; no
-    stochastic forward operation is needed for prediction.
-
-    Variance skip (phase 10, off by default)
-    ---------------------------------------
-    ``variance_skip`` lists input-channel indices whose bar-0 values ``s``
-    feed a *deterministic*, zero-initialized linear term ``w @ s`` added to
-    the network's log-variance output coordinate only (the mean path, the
-    epistemic propagation, and the ``state_dict`` schema are untouched when
-    the skip is empty).  Moment math under the exact ADF propagation, with
-    ``A`` the log-variance latent (a random variable through the weight
-    posterior) and ``s`` a fixed function of the conditioned-on inputs:
-
-      * deterministic skip (implemented): ``A' = A + w @ s`` with ``w`` a
-        plain parameter, so ``w @ s`` is deterministic;
-        ``E[A'] = E[A] + w @ s`` and ``Var[A'] = Var[A]`` -- exact, no new
-        variance and no covariance term.  The aleatoric moment keeps the
-        model's existing formula ``E[exp(A')] = exp(E[A'] + Var[A']/2)`` with
-        the shifted mean, so a zero-initialized ``w`` reproduces the
-        no-skip model bitwise and the NLL gradient alone opens the skip.
-      * a Bayesian skip (``w`` itself Gaussian, independent of the network
-        weights under the factorized posterior, ``s`` fixed) would instead
-        add ``E[w] @ s`` to the mean and ``s @ diag(Var[w]) @ s`` to the
-        variance -- a linear term ``a @ x`` contributes ``x @ S @ x`` when
-        ``a`` is Bayesian.  That is also exact under the factorization, but
-        at the near-init posterior selected by the residual recipes
-        (phase 9: posterior std ~0.99x prior) the ``s @ S @ s`` term is
-        prior-driven (~|s|^2 * prior_std^2 ~ 0.1-0.4 in log-space for
-        z-scored RV columns), inflating the aleatoric floor e^0.1..e^0.4
-        before any training; it is therefore deliberately not enabled.
-    """
-
-    hidden_sizes = (128, 64)
+    hidden_sizes: tuple[int, ...] = (64, 32)
     bnn_layers: nn.ModuleList
+    summary_skip: BayesianLinear | None
     architecture_version: torch.Tensor
     variance_skip_weight: nn.Parameter
 
@@ -290,27 +316,35 @@ class BayesianReturnModel(nn.Module):
         window_size: int = 61,
         num_features: int = 6,
         *,
-        prior_std: float = 0.05,
-        rho_init: float = -3.0,
+        prior_std: float = 0.1,
+        rho_init: float = -4.0,
+        std_floor: float = 1e-4,
         variance_floor: float = 1e-6,
-        hidden_sizes: tuple[int, int] = (128, 64),
+        hidden_sizes: tuple[int, ...] = (64, 32),
         variance_skip: tuple[int, ...] = (),
+        use_summary_skip: bool = True,
         concept_priors: dict[int, torch.Tensor] | None = None,
         concept_prior_stds: dict[int, torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         if window_size <= 0 or num_features <= 0:
             raise ValueError("window_size and num_features must be positive")
-        if variance_floor <= 0.0:
-            raise ValueError("variance_floor must be positive")
-        if len(hidden_sizes) != 2 or any(int(value) <= 0 for value in hidden_sizes):
-            raise ValueError("hidden_sizes must contain two positive widths")
+        if prior_std <= 0.0 or std_floor <= 0.0 or variance_floor <= 0.0:
+            raise ValueError("prior_std, std_floor, and variance_floor must be positive")
+        if (
+            not isinstance(hidden_sizes, (tuple, list))
+            or len(hidden_sizes) < 1
+            or any(
+                isinstance(value, bool) or int(value) <= 0 for value in hidden_sizes
+            )
+        ):
+            raise ValueError("hidden_sizes must contain one or more positive widths")
         self.window_size = int(window_size)
         self.num_features = int(num_features)
-        # Instance attribute shadowing the class-level default; the default
-        # value keeps the historical (128, 64) architecture bit-identical.
-        self.hidden_sizes = (int(hidden_sizes[0]), int(hidden_sizes[1]))
+        self.hidden_sizes = tuple(int(width) for width in hidden_sizes)
+        self.std_floor = float(std_floor)
         self.variance_floor = float(variance_floor)
+        self.use_summary_skip = bool(use_summary_skip)
         skip_channels = tuple(int(channel) for channel in variance_skip)
         if len(set(skip_channels)) != len(skip_channels):
             raise ValueError("variance_skip channels must be unique")
@@ -319,15 +353,12 @@ class BayesianReturnModel(nn.Module):
                 f"variance_skip channels must be in [0, {self.num_features})"
             )
         self.variance_skip_channels = skip_channels
+        self._variance_skip_index = list(skip_channels)
         if skip_channels:
-            # Deterministic (no posterior uncertainty): zero-initialized so
-            # the skip-enabled model starts bitwise at the no-skip behavior.
             self.variance_skip_weight = nn.Parameter(torch.zeros(len(skip_channels)))
+
         widths = (self.window_size * self.num_features, *self.hidden_sizes, 2)
-        # Concept priors attach informative weight-prior means (and optional
-        # elementwise prior scales) to hidden layers by index: 0 is the input
-        # layer, 1 the single hidden layer. The output head (index 2) is
-        # excluded: concepts shape representations, not prediction heads.
+        num_layers = len(widths) - 1
         for name, spec in (
             ("concept_priors", concept_priors),
             ("concept_prior_stds", concept_prior_stds),
@@ -335,28 +366,37 @@ class BayesianReturnModel(nn.Module):
             if spec is None:
                 continue
             for index, value in spec.items():
-                layer_index = int(index)
-                if layer_index not in (0, 1) or layer_index != index:
+                if isinstance(index, bool) or not isinstance(index, int):
+                    raise ValueError(f"{name} layer index must be an int; got {index!r}")
+                if index < 0 or index >= num_layers:
                     raise ValueError(
-                        f"{name} layer index must be 0 (input) or 1 (hidden); "
-                        f"got {index!r} (the output head never carries concepts)"
+                        f"{name} layer index must be in 0..{num_layers - 1}; got {index!r}"
                     )
-                expected = (widths[layer_index + 1], widths[layer_index])
+                expected = (widths[index + 1], widths[index])
                 tensor = torch.as_tensor(value)
                 if tuple(tensor.shape) != expected:
                     raise ValueError(
-                        f"{name}[{layer_index}] must have shape {expected}, "
+                        f"{name}[{index}] must have shape {expected}, "
                         f"got {tuple(tensor.shape)}"
                     )
+
         layers = []
-        for index in range(len(widths) - 1):
+        for index in range(num_layers):
+            is_out = index == num_layers - 1
+            layer_prior_std = (
+                float(prior_std)
+                if is_out
+                else min(float(prior_std) * 2.0, 1.0 / math.sqrt(widths[index]))
+            )
             layers.append(
                 BayesianLinear(
                     widths[index],
                     widths[index + 1],
-                    prior_std=prior_std,
+                    prior_std=layer_prior_std,
                     rho_init=rho_init,
-                    std_floor=variance_floor,
+                    std_floor=std_floor,
+                    bias_prior_std=1.0,
+                    is_output=is_out,
                     prior_mean=(
                         None
                         if concept_priors is None
@@ -370,14 +410,36 @@ class BayesianReturnModel(nn.Module):
                 )
             )
         self.bnn_layers = nn.ModuleList(layers)
+        if self.use_summary_skip:
+            summary_layer = BayesianLinear(
+                3 * self.num_features,
+                2,
+                prior_std=max(float(prior_std), 0.25),
+                rho_init=rho_init,
+                std_floor=std_floor,
+                bias_prior_std=1.0,
+                is_output=True,
+            )
+            with torch.no_grad():
+                summary_layer.weight_mu.zero_()
+                summary_layer.bias_mu.zero_()
+            self.summary_skip = summary_layer
+        else:
+            self.summary_skip = None
+
         self.activation = NPNActivation()
-        self.register_buffer("architecture_version", torch.tensor(1, dtype=torch.int64))
-        # Plain ints, deliberately not buffers: clamp telemetry must not enter
-        # state_dict or checkpoint schemas.
+        self.register_buffer("architecture_version", torch.tensor(2, dtype=torch.int64))
         self._clamp_forward_calls = 0
         self._clamp_elements_observed = 0
-        self._clamp_log_variance_max_hits = 0
-        self._clamp_variance_floor_hits = 0
+        self._clamp_device_counts: torch.Tensor | None = None
+
+    @staticmethod
+    def _summary_features(bounded_inputs: torch.Tensor) -> torch.Tensor:
+        """Deterministic causal window summary: mean, log-RMS, and latest bar."""
+        window_mean = bounded_inputs.mean(dim=1)
+        window_log_rms = 0.5 * torch.log(bounded_inputs.square().mean(dim=1) + 1e-4)
+        latest_bar = bounded_inputs[:, -1, :]
+        return torch.cat((window_mean, window_log_rms, latest_bar), dim=-1)
 
     def _moments(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if inputs.ndim != 3 or tuple(inputs.shape[1:]) != (
@@ -389,26 +451,31 @@ class BayesianReturnModel(nn.Module):
                 f"got {tuple(inputs.shape)}"
             )
         first_layer = cast(BayesianLinear, self.bnn_layers[0])
-        flat_inputs = inputs.to(
+        typed_inputs = inputs.to(
             device=first_layer.weight_mu.device,
             dtype=first_layer.weight_mu.dtype,
-        ).flatten(1)
-        value = flat_inputs
-        variance = torch.zeros_like(value)
+        )
+        # Soft-bound extreme flash-crash spikes (>10 sigma) so x^2 does not
+        # blow up hidden quadratic variance moments.
+        bounded_inputs = _INPUT_SOFT_CLIP * torch.tanh(typed_inputs / _INPUT_SOFT_CLIP)
+        value = bounded_inputs.flatten(1)
+        variance: torch.Tensor | None = None
         for index, module in enumerate(self.bnn_layers):
             layer = cast(BayesianLinear, module)
             value, variance = layer.forward_moments(value, variance)
             if index < len(self.bnn_layers) - 1:
                 value, variance = self.activation.forward_moments(value, variance)
-        if self.variance_skip_channels:
-            # Bar-0 values of the configured channels: the per-anchor RV
-            # columns are constant across the window's bars, and bar 0 is the
-            # representative per-example slice (phase-8 drift-table
-            # convention).  Deterministic skip: shifts E[log var] by
-            # ``w @ s`` and leaves Var[log var] untouched (exact -- see the
-            # class docstring); the mean coordinate is not modified, so the
-            # epistemic moments are unchanged element-for-element.
-            skip_values = flat_inputs[:, list(self.variance_skip_channels)]
+        assert variance is not None
+
+        if self.summary_skip is not None:
+            summary_x = self._summary_features(bounded_inputs)
+            skip_mean, skip_var = self.summary_skip.forward_moments(summary_x, None)
+            value = value + skip_mean
+            variance = variance + skip_var
+
+        if self._variance_skip_index:
+            # Read the latest bar (-1) at the window anchor rather than stale bar 0.
+            skip_values = typed_inputs[:, -1, self._variance_skip_index]
             value = torch.stack(
                 (
                     value[..., 0],
@@ -420,58 +487,75 @@ class BayesianReturnModel(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> ModelOutput:
         output_mean, output_variance = self._moments(inputs)
-        mean, log_variance_mean = output_mean.unbind(dim=-1)
+        mean, raw_var_mean = output_mean.unbind(dim=-1)
         raw_epistemic = output_variance[:, 0]
-        raw_log_variance_variance = output_variance[:, 1]
-        log_variance_variance = raw_log_variance_variance.clamp_min(0.0)
-        # E[exp(A)] for the Gaussian log-variance latent A.
-        expected_log_variance = log_variance_mean + 0.5 * log_variance_variance
-        aleatoric = self.variance_floor + torch.exp(
-            expected_log_variance.clamp(max=_LOG_VARIANCE_CLAMP_MAX)
+        raw_var_variance = output_variance[:, 1]
+        clamped_var_variance = raw_var_variance.clamp_min(0.0)
+
+        # Monotone bounded log-variance head via Spiegelhalter-Lauritzen probit moment.
+        expected_sigmoid = spiegelhalter_sigmoid_moment(
+            raw_var_mean, clamped_var_variance
         )
+        log_variance = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * expected_sigmoid
+        aleatoric = self.variance_floor + torch.exp(log_variance)
         epistemic = raw_epistemic.clamp_min(0.0)
-        total = (aleatoric + epistemic).clamp_min(self.variance_floor)
+        total = aleatoric + epistemic
         if not torch.is_grad_enabled():
-            self._record_clamp_stats(
-                expected_log_variance,
-                raw_log_variance_variance,
-                raw_epistemic,
+            probit_arg = raw_var_mean * torch.rsqrt(
+                1.0 + (math.pi / 8.0) * clamped_var_variance
             )
+            self._record_clamp_stats(probit_arg, raw_var_variance, raw_epistemic)
         return ModelOutput(mean, aleatoric, epistemic, total)
 
     @torch.no_grad()
     def _record_clamp_stats(
         self,
-        expected_log_variance: torch.Tensor,
-        raw_log_variance_variance: torch.Tensor,
+        probit_arg: torch.Tensor,
+        raw_var_variance: torch.Tensor,
         raw_epistemic: torch.Tensor,
     ) -> None:
-        """Accumulate clamp-binding counts without holding autograd graph."""
+        """Accumulate clamp counts on-device without forcing GPU/MPS host sync."""
         self._clamp_forward_calls += 1
-        self._clamp_elements_observed += int(expected_log_variance.numel())
-        self._clamp_log_variance_max_hits += int(
-            (expected_log_variance > _LOG_VARIANCE_CLAMP_MAX).sum()
-        )
-        self._clamp_variance_floor_hits += int(
-            (raw_log_variance_variance < 0.0).sum() + (raw_epistemic < 0.0).sum()
-        )
+        self._clamp_elements_observed += int(probit_arg.numel())
+        sat_hits = (probit_arg > _SIGMOID_SATURATION_LIMIT).sum(dtype=torch.int64)
+        floor_hits = (raw_var_variance < 0.0).sum(dtype=torch.int64) + (
+            raw_epistemic < 0.0
+        ).sum(dtype=torch.int64)
+        pair = torch.stack((sat_hits, floor_hits))
+        if (
+            self._clamp_device_counts is None
+            or self._clamp_device_counts.device != pair.device
+        ):
+            prior = (
+                torch.zeros(2, dtype=torch.int64, device=pair.device)
+                if self._clamp_device_counts is None
+                else self._clamp_device_counts.to(pair.device)
+            )
+            self._clamp_device_counts = prior + pair
+        else:
+            self._clamp_device_counts.add_(pair)
 
     @property
     def clamp_stats(self) -> ClampStats:
         """Clamp-binding counts and fractions since the last reset."""
+        if self._clamp_device_counts is None:
+            max_hits, floor_hits = 0, 0
+        else:
+            cpu_counts = self._clamp_device_counts.cpu()
+            max_hits = int(cpu_counts[0].item())
+            floor_hits = int(cpu_counts[1].item())
         return ClampStats(
             forward_calls=self._clamp_forward_calls,
             elements_observed=self._clamp_elements_observed,
-            log_variance_max_clamp_count=self._clamp_log_variance_max_hits,
-            variance_floor_count=self._clamp_variance_floor_hits,
+            log_variance_max_clamp_count=max_hits,
+            variance_floor_count=floor_hits,
         )
 
     def reset_clamp_stats(self) -> None:
         """Zero the accumulated clamp counters."""
         self._clamp_forward_calls = 0
         self._clamp_elements_observed = 0
-        self._clamp_log_variance_max_hits = 0
-        self._clamp_variance_floor_hits = 0
+        self._clamp_device_counts = None
 
     @torch.no_grad()
     def predict(self, inputs: torch.Tensor) -> ModelOutput:
@@ -483,32 +567,40 @@ class BayesianReturnModel(nn.Module):
             self.train(was_training)
 
     def kl_divergence(self) -> torch.Tensor:
-        return torch.stack(
-            [cast(BayesianLinear, layer).kl_divergence() for layer in self.bnn_layers]
-        ).sum()
+        terms = [cast(BayesianLinear, layer).kl_divergence() for layer in self.bnn_layers]
+        if self.summary_skip is not None:
+            terms.append(self.summary_skip.kl_divergence())
+        return torch.stack(terms).sum()
+
+    @torch.no_grad()
+    def eb_update(self, beta: float = 1.0) -> list[float]:
+        """Update per-layer prior scales via damped Empirical Bayes."""
+        updated = [
+            cast(BayesianLinear, layer).eb_update(beta) for layer in self.bnn_layers
+        ]
+        if self.summary_skip is not None:
+            updated.append(self.summary_skip.eb_update(beta))
+        return updated
 
     def count_parameters(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())
 
     def diagnostics(self) -> dict[str, float | int | str]:
         with torch.no_grad():
+            layers = [cast(BayesianLinear, m) for m in self.bnn_layers]
+            if self.summary_skip is not None:
+                layers.append(self.summary_skip)
             posterior_scales = torch.cat(
-                [
-                    cast(BayesianLinear, layer).posterior_std()[0].reshape(-1)
-                    for layer in self.bnn_layers
-                ]
-                + [
-                    cast(BayesianLinear, layer).posterior_std()[1].reshape(-1)
-                    for layer in self.bnn_layers
-                ]
+                [layer.posterior_std()[0].reshape(-1) for layer in layers]
+                + [layer.posterior_std()[1].reshape(-1) for layer in layers]
             )
             clamp = self.clamp_stats
-            return {
+            result: dict[str, float | int | str] = {
                 "architecture": "diagonal_pfp_gaussian",
                 "input_width": self.window_size * self.num_features,
-                "hidden_width_1": self.hidden_sizes[0],
-                "hidden_width_2": self.hidden_sizes[1],
+                "hidden_sizes": ",".join(str(w) for w in self.hidden_sizes),
                 "output_width": 2,
+                "summary_skip": "on" if self.summary_skip is not None else "off",
                 "variance_skip": (
                     ",".join(str(channel) for channel in self.variance_skip_channels)
                     or "off"
@@ -524,13 +616,16 @@ class BayesianReturnModel(nn.Module):
                 "clamp_variance_floor_count": clamp.variance_floor_count,
                 "clamp_variance_floor_fraction": clamp.variance_floor_fraction,
             }
+            for idx, width in enumerate(self.hidden_sizes, start=1):
+                result[f"hidden_width_{idx}"] = width
+            return result
 
     def validate(self) -> None:
-        if self.architecture_version.item() != 1:
+        if int(self.architecture_version.item()) not in (1, 2):
             raise ValueError("unsupported model architecture version")
-        if len(self.bnn_layers) != 3:
-            raise ValueError("model must contain exactly three Bayesian linear layers")
         expected = (self.window_size * self.num_features, *self.hidden_sizes, 2)
+        if len(self.bnn_layers) != len(expected) - 1:
+            raise ValueError("model layer count does not match hidden_sizes")
         actual = tuple(
             [cast(BayesianLinear, self.bnn_layers[0]).in_features]
             + [cast(BayesianLinear, layer).out_features for layer in self.bnn_layers]
@@ -539,12 +634,17 @@ class BayesianReturnModel(nn.Module):
             raise ValueError(f"model architecture is {actual}, expected {expected}")
         for module in self.bnn_layers:
             cast(BayesianLinear, module).validate()
+        if self.summary_skip is not None:
+            self.summary_skip.validate()
 
 
 __all__ = [
     "BayesianLinear",
     "BayesianReturnModel",
     "ClampStats",
+    "LOG_VARIANCE_MAX",
+    "LOG_VARIANCE_MIN",
+    "LOG_VARIANCE_RANGE",
     "ModelOutput",
     "NPNActivation",
 ]

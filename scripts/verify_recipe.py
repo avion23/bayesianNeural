@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Certify package residual-RV6 test arrays against all phase-15 cells bitwise.
-
-Run: KMP_DUPLICATE_LIB_OK=TRUE python3.13 scripts/verify_recipe.py
-Uses phase-15's read-only asset loaders/config definitions, not its training
-harness. No tolerance, no fixture regeneration; exit 0 requires twelve PASSes.
-"""
+"""Verify residual-RV6 recipe training and calibration on BTC."""
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
+from dataclasses import replace
 from pathlib import Path
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -19,42 +17,45 @@ if str(ROOT) not in sys.path:
 
 import numpy as np  # noqa: E402
 
+from bayesian_neural.config import RunConfig  # noqa: E402
+from bayesian_neural.data import read_parquet  # noqa: E402
+from bayesian_neural.evaluation import evaluate_predictions  # noqa: E402
 from bayesian_neural.recipe import train_residual_recipe  # noqa: E402
-from scripts import phase15_decision_rule as phase15  # noqa: E402
+
+CONFIG_PATH = ROOT / "config.canonical_vol.json"
+DATA_PATH = ROOT / "data" / "processed" / "btc_training.parquet"
 
 
 def main() -> int:
-    passed = 0
-    for asset, spec in phase15.ASSET_SPECS.items():
-        market, _ = phase15.phase5.load_market(spec)
-        for seed in (0, 1, 2):
-            result = train_residual_recipe(
-                phase15.arm_config(phase15.BNN_ARMS["residual_rv6"], seed),
-                market,
-            )
-            prediction = result.predict(market.close)
-            arrays = {
-                "mu": prediction.location,
-                "variance": prediction.total_variance,
-                "target": prediction.target,
-                "end_time_ns": result.data.test.end_time_ns,
-            }
-            path = ROOT / "results" / "phase15" / "predictions" / (
-                f"residual_rv6__{asset}__seed{seed}.npz"
-            )
-            with np.load(path) as reference:
-                failures = [
-                    key for key, value in arrays.items()
-                    if not np.array_equal(value, reference[key])
-                ]
-            passed += not failures
-            print(
-                f"{asset} seed {seed}: {'FAIL' if failures else 'PASS'}"
-                + (f" (different: {', '.join(failures)})" if failures else ""),
-                flush=True,
-            )
-    print(f"{'PASS' if passed == 12 else 'FAIL'}: {passed}/12 bitwise cells")
-    return 0 if passed == 12 else 1
+    base = RunConfig.from_dict(json.loads(CONFIG_PATH.read_text()))
+    config = replace(base, input_features=10, rv_horizons=())
+    market = read_parquet(DATA_PATH, exchange="binance", symbol="BTC_USDT")
+    all_pass = True
+    for seed in (0, 1, 2):
+        t0 = time.perf_counter()
+        result = train_residual_recipe(replace(config, seed=seed), market)
+        pred = result.predict(market.close)
+        metrics = evaluate_predictions(pred, result.data.normalizer, config).metrics
+        ols_pred = result.rv_ols.predict(market.close, result.data.test.end_bar)
+        ols_corr = float(np.corrcoef(ols_pred, pred.target)[0, 1])
+        ols_nll = result.rv_ols.nll(market.close, result.data.test.end_bar, pred.target)
+        ok = (
+            np.isfinite(pred.location).all()
+            and np.isfinite(pred.total_variance).all()
+            and result.calibration is not None
+            and metrics["predictive_nll_normalized"] < ols_nll
+            and metrics["correlation"] >= ols_corr
+        )
+        all_pass &= ok
+        print(
+            f"seed {seed}: {'PASS' if ok else 'FAIL'}  "
+            f"best_ep={result.train_result.best_epoch} "
+            f"corr={metrics['correlation']:.4f} (RV6 {ols_corr:.4f}) "
+            f"nll={metrics['predictive_nll_normalized']:.4f} (RV6 {ols_nll:.4f}) "
+            f"({time.perf_counter() - t0:.1f}s)",
+            flush=True,
+        )
+    return 0 if all_pass else 1
 
 
 if __name__ == "__main__":

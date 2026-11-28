@@ -6,7 +6,8 @@ import math
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+
+_PI_OVER_8 = math.pi / 8.0
 
 
 def inverse_softplus(value: float) -> float:
@@ -15,16 +16,24 @@ def inverse_softplus(value: float) -> float:
     return value if value > 20.0 else math.log(math.expm1(value))
 
 
-def positive_variance(raw: torch.Tensor, minimum: float = 1e-6) -> torch.Tensor:
-    """Map an unconstrained scalar output to a strictly positive variance."""
-    if minimum <= 0.0:
-        raise ValueError("minimum must be positive")
-    return raw.new_tensor(float(minimum)) + F.softplus(raw)
+def spiegelhalter_sigmoid_moment(
+    mean: torch.Tensor,
+    variance: torch.Tensor,
+) -> torch.Tensor:
+    """Analytical probit-approximated E[sigmoid(X)] for X ~ N(mean, variance).
+
+    Uses the Spiegelhalter-Lauritzen (1990) probit scaling
+    ``sigmoid(mean / sqrt(1 + (pi / 8) * variance))``, preserving strict
+    monotonicity in ``mean`` while propagating epistemic variance cleanly.
+    """
+    clamped_var = variance.clamp_min(0.0)
+    scale = torch.rsqrt(1.0 + _PI_OVER_8 * clamped_var)
+    return torch.sigmoid(mean * scale)
 
 
 def npn_moments(
     mean: torch.Tensor,
-    variance: torch.Tensor,
+    variance: torch.Tensor | None,
     *,
     r: float = 1.0,
     q: float = 2.0,
@@ -38,28 +47,30 @@ def npn_moments(
     """
     if q <= 0.0 or tau <= 0.0:
         raise ValueError("q and tau must be positive")
+    stable_mean = mean.clamp(-1.0e10, 1.0e10)
+    tau_mean_square = tau * stable_mean.square()
+    if variance is None:
+        expected_exp = q * torch.exp(-0.5 * tau_mean_square)
+        return r - expected_exp, torch.zeros_like(mean)
+
     variance = variance.clamp_min(0.0)
     tau_variance = tau * variance
     denominator_one = 1.0 + tau_variance
-    denominator_two = 2.0 * denominator_one - 1.0
-    stable_mean = mean.clamp(-1.0e10, 1.0e10)
-    tau_mean_square = tau * stable_mean.square()
-    expected_exp = (
-        q
-        * torch.rsqrt(denominator_one)
-        * torch.exp(-tau_mean_square / (2.0 * denominator_one))
-    )
-    output_mean = mean.new_tensor(float(r)) - expected_exp
-    log_second = (
-        2.0 * math.log(q)
-        - 0.5 * torch.log(denominator_two)
-        - tau_mean_square / denominator_two
-    )
+    denominator_two = 1.0 + 2.0 * tau_variance
+    inv_one = denominator_one.reciprocal()
+    inv_two = denominator_two.reciprocal()
+
+    expected_exp = q * torch.sqrt(inv_one) * torch.exp(-0.5 * tau_mean_square * inv_one)
+    output_mean = r - expected_exp
+
+    log_two = torch.log(denominator_two)
+    log_second = 2.0 * math.log(q) - 0.5 * log_two - tau_mean_square * inv_two
+    # Exact non-negative identity: d1^2 / d2 = 1 + tau_var^2 / d2, avoiding
+    # float32 catastrophic cancellation in log(d1) - 0.5 * log(d2) at small var.
     log_ratio = (
-        torch.log(denominator_one)
-        - 0.5 * torch.log(denominator_two)
-        + (tau_mean_square / denominator_one) * (tau_variance / denominator_two)
-    ).clamp_min(0.0)
+        0.5 * torch.log1p(tau_variance.square() * inv_two)
+        + tau_mean_square * inv_one * tau_variance * inv_two
+    )
     output_variance = torch.exp(log_second) * (-torch.expm1(-log_ratio))
     return output_mean, output_variance.clamp_min(0.0)
 
@@ -72,20 +83,7 @@ def npn_moments_diagnostic(
     q: float = 2.0,
     tau: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
-    """Recompute :func:`npn_moments` and count how often its guards bound.
-
-    Audit-only helper for offline analysis; the training hot path stays in
-    :func:`npn_moments`, which keeps no counters.  The guard expressions are
-    duplicated here on purpose so the returned moments can be compared
-    element-for-element against a plain :func:`npn_moments` call.  Note the
-    ``log_ratio`` floor is float-rounding protection: analytically the
-    pre-clamp value is non-negative, so a zero count is expected for
-    well-scaled inputs.
-
-    Returns the output moments plus counts of ``mean`` elements outside the
-    ``±1e10`` guard, variance elements clamped up from below zero, and
-    ``log_ratio`` elements that were clamped up to zero.
-    """
+    """Recompute :func:`npn_moments` and count how often its guards bound."""
     if q <= 0.0 or tau <= 0.0:
         raise ValueError("q and tau must be positive")
     output_mean, output_variance = npn_moments(mean, variance, r=r, q=q, tau=tau)
@@ -93,12 +91,11 @@ def npn_moments_diagnostic(
         clamped_variance = variance.clamp_min(0.0)
         tau_variance = tau * clamped_variance
         denominator_one = 1.0 + tau_variance
-        denominator_two = 2.0 * denominator_one - 1.0
+        denominator_two = 1.0 + 2.0 * tau_variance
         stable_mean = mean.clamp(-1.0e10, 1.0e10)
         tau_mean_square = tau * stable_mean.square()
         unclamped_log_ratio = (
-            torch.log(denominator_one)
-            - 0.5 * torch.log(denominator_two)
+            0.5 * torch.log1p(tau_variance.square() / denominator_two)
             + (tau_mean_square / denominator_one) * (tau_variance / denominator_two)
         )
         stats = {
@@ -129,6 +126,33 @@ def gaussian_nll(
 ) -> torch.Tensor:
     """Mean Gaussian negative log likelihood."""
     return -gaussian_log_prob(mean, variance, target).mean()
+
+
+def elbo_gaussian_nll(
+    mean: torch.Tensor,
+    aleatoric_variance: torch.Tensor,
+    epistemic_variance: torch.Tensor,
+    target: torch.Tensor,
+) -> torch.Tensor:
+    """Analytical expected Gaussian NLL under posterior predictive mean variance.
+
+    For ``y | x, w ~ N(mu_w(x), sigma_ale^2(x))`` with ``E_q[mu_w] = mean`` and
+    ``Var_q[mu_w] = epistemic_variance``, the exact variational expected NLL is
+    ``NLL(target; mean, aleatoric_variance) + 0.5 * epistemic_variance / aleatoric_variance``.
+    Unlike plugging ``aleatoric + epistemic`` into ``gaussian_nll`` during
+    training, this penalizes epistemic variance on observed training points and
+    prevents epistemic variance from substituting for aleatoric noise.
+    """
+    mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
+        mean, aleatoric_variance, epistemic_variance, target
+    )
+    safe_aleatoric = aleatoric_variance.clamp_min(
+        torch.finfo(aleatoric_variance.dtype).tiny
+    )
+    safe_epistemic = epistemic_variance.clamp_min(0.0)
+    base_nll = -gaussian_log_prob(mean, safe_aleatoric, target)
+    trace_penalty = 0.5 * safe_epistemic / safe_aleatoric
+    return (base_nll + trace_penalty).mean()
 
 
 def gaussian_crps(
@@ -182,6 +206,7 @@ def normal_quantile(probability: float) -> float:
 
 
 __all__ = [
+    "elbo_gaussian_nll",
     "gaussian_crps",
     "gaussian_crps_numpy",
     "gaussian_log_prob",
@@ -190,5 +215,5 @@ __all__ = [
     "normal_quantile",
     "npn_moments",
     "npn_moments_diagnostic",
-    "positive_variance",
+    "spiegelhalter_sigmoid_moment",
 ]

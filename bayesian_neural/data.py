@@ -1,23 +1,8 @@
-"""Strict OHLCV validation and causal volatility/legacy-return preparation.
-
-Gap validity is a support policy, not a ban on gap-crossing observations:
-``prepare_data`` masks timestamp transitions in [start_bar, target_end_bar)
-only.  The lag1 feature additionally reads transition start_bar - 1 (zero
-padding at start_bar == 0), outside that mask.  Trailing-RV columns appended
-by scripts can read up to max(horizons_bars) bars before start_bar; their
-history is also outside the mask and the builders do not inspect timestamps.
-Returns across gaps remain valid market observations, not future leakage.
-
-This is a measured property of the reviewed RV training supports: windows
-crossed gaps at 564/5007 BTC, 560/5106 ETH, 560/5106 BNB, and 371/4115 DOGE
-anchors.  On BTC, gap-crossing returns contributed up to 9.9% of a trailing
-window's squared returns; maximum extra elapsed time was 2060 minutes.
-These are dataset-specific observations, not additional filtering rules.
-"""
+"""Strict OHLCV validation and causal volatility/legacy-return preparation."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +22,7 @@ FEATURE_NAMES = (
     "lag1_close_log_return",
 )
 _VOLUME_FLOOR = 1e-12
+_NORMAL_IQR_FACTOR = 1.3489795003921634
 # Mean squared returns are floored here before taking a logarithm so that
 # degenerate flat-price windows produce a finite (very negative) log-RV
 # target/feature instead of -inf.  Shared by targets and HAR-RV features.
@@ -160,11 +146,12 @@ class ExampleSplit:
 
 @dataclass(frozen=True, slots=True)
 class Normalizer:
-    """Train-only robust feature scaling and target scale."""
+    """Train-only robust feature scaling and target center/scale."""
 
     feature_center: np.ndarray
     feature_scale: np.ndarray
     target_scale: float
+    target_center: float = 0.0
 
     def __post_init__(self) -> None:
         center = np.asarray(self.feature_center, dtype=np.float32)
@@ -177,12 +164,21 @@ class Normalizer:
             raise ValueError("feature scales must be positive")
         if not np.isfinite(self.target_scale) or self.target_scale <= 0.0:
             raise ValueError("target_scale must be positive and finite")
+        if not np.isfinite(self.target_center):
+            raise ValueError("target_center must be finite")
         object.__setattr__(self, "feature_center", np.ascontiguousarray(center))
         object.__setattr__(self, "feature_scale", np.ascontiguousarray(scale))
         object.__setattr__(self, "target_scale", float(self.target_scale))
+        object.__setattr__(self, "target_center", float(self.target_center))
 
     @classmethod
-    def fit(cls, inputs: np.ndarray, targets: np.ndarray) -> "Normalizer":
+    def fit(
+        cls,
+        inputs: np.ndarray,
+        targets: np.ndarray,
+        *,
+        center_targets: bool | None = None,
+    ) -> "Normalizer":
         if len(inputs) == 0 or len(targets) == 0:
             raise ValueError("cannot fit normalization on empty data")
         flattened = np.asarray(inputs, dtype=np.float64).reshape(-1, inputs.shape[-1])
@@ -191,13 +187,25 @@ class Normalizer:
             flattened, 25.0, axis=0
         )
         standard = np.std(flattened, axis=0)
-        scale = np.maximum(np.where(iqr > 1e-8, iqr, standard), 1e-6)
+        # Match Gaussian-consistent IQR scaling and take max with std so
+        # heavy-tailed 1-minute return series do not stay inflated above unit std.
+        scale = np.maximum(np.maximum(iqr / _NORMAL_IQR_FACTOR, standard), 1e-6)
 
         target = np.asarray(targets, dtype=np.float64).reshape(-1)
-        target_iqr = float(np.percentile(target, 75.0) - np.percentile(target, 25.0))
-        target_sigma = float(np.std(target))
-        target_scale = max(target_iqr / 1.3489795003921634, target_sigma, 1e-8)
-        return cls(center, scale, target_scale)
+        if center_targets is None:
+            # Strictly single-sign targets (such as log realized volatility < 0)
+            # must be centered so the zero-mean network prior does not face a
+            # large systematic offset; zero-straddling return/residual targets
+            # keep 0.0 as the sign origin unless centering is explicitly requested.
+            center_targets = bool(np.all(target < 0.0) or np.all(target > 0.0))
+        target_center = float(np.mean(target)) if center_targets else 0.0
+        centered_target = target - target_center
+        target_iqr = float(
+            np.percentile(centered_target, 75.0) - np.percentile(centered_target, 25.0)
+        )
+        target_sigma = float(np.std(centered_target))
+        target_scale = max(target_iqr / _NORMAL_IQR_FACTOR, target_sigma, 1e-8)
+        return cls(center, scale, target_scale, target_center)
 
     def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
         return (
@@ -206,30 +214,35 @@ class Normalizer:
         ).astype(np.float32, copy=False)
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
-        return (np.asarray(targets, dtype=np.float32) / self.target_scale).astype(
-            np.float32, copy=False
-        )
+        return (
+            (np.asarray(targets, dtype=np.float32) - np.float32(self.target_center))
+            / np.float32(self.target_scale)
+        ).astype(np.float32, copy=False)
 
     def denormalize_targets(self, targets: np.ndarray) -> np.ndarray:
-        return np.asarray(targets) * self.target_scale
+        return np.asarray(targets) * self.target_scale + self.target_center
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "feature_center": self.feature_center.tolist(),
             "feature_scale": self.feature_scale.tolist(),
             "target_scale": self.target_scale,
+            "target_center": self.target_center,
         }
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "Normalizer":
         if not isinstance(value, Mapping):
             raise ValueError("invalid normalizer object")
-        if set(value) != {"feature_center", "feature_scale", "target_scale"}:
+        required = {"feature_center", "feature_scale", "target_scale"}
+        allowed = required | {"target_center"}
+        if not required.issubset(value) or not set(value).issubset(allowed):
             raise ValueError("invalid normalizer keys")
         return cls(
             np.asarray(value["feature_center"], dtype=np.float32),
             np.asarray(value["feature_scale"], dtype=np.float32),
             float(value["target_scale"]),
+            float(value.get("target_center", 0.0)),
         )
 
 
@@ -240,9 +253,6 @@ class PreparedData:
     test: ExampleSplit
     normalizer: Normalizer
     expected_interval_ns: int
-    # Examples lost to the gap filter per split ("train", "validation",
-    # "test"), counted before striding.  ``prepare_data`` always reports the
-    # measured counts; hand-constructed instances default to zeros.
     gap_dropped_examples: Mapping[str, int] = field(
         default_factory=lambda: {"train": 0, "validation": 0, "test": 0}
     )
@@ -348,12 +358,7 @@ def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
 
 
 def compute_features(market: MarketSeries) -> np.ndarray:
-    """Compute the six causal OHLCV-return features.
-
-    Volume is non-negative in the input contract; flooring it before taking a
-    logarithm keeps zero-volume bars finite.  The other five columns are
-    ordinary log returns of the raw OHLCV columns.
-    """
+    """Compute the six causal OHLCV-return features."""
     ohlc = np.column_stack((market.open, market.high, market.low, market.close))
     log_values = np.column_stack((ohlc, np.maximum(market.volume, _VOLUME_FLOOR)))
     with np.errstate(divide="raise", invalid="raise", over="raise"):
@@ -367,18 +372,36 @@ def compute_features(market: MarketSeries) -> np.ndarray:
     return np.ascontiguousarray(features.astype(np.float32, copy=False))
 
 
+def _trailing_log_rv_columns(
+    close: np.ndarray,
+    *,
+    horizons_bars: Sequence[int],
+    anchors: np.ndarray,
+) -> np.ndarray:
+    """Causal trailing log realized-variance columns for anchor bars."""
+    prices = np.asarray(close, dtype=np.float64).reshape(-1)
+    rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
+    with np.errstate(divide="raise", invalid="raise"):
+        returns = np.diff(np.log(prices))
+    prefix = np.concatenate(
+        (np.zeros(1, dtype=np.float64), np.cumsum(returns * returns))
+    )
+    columns = []
+    for horizon in horizons_bars:
+        start = np.maximum(rows - int(horizon), 0)
+        counts = np.maximum(rows - start, 1)
+        mean_variance = (prefix[rows] - prefix[start]) / counts
+        columns.append(np.log(np.maximum(mean_variance, RV_VARIANCE_FLOOR)))
+    return np.column_stack(columns).astype(np.float32, copy=False)
+
+
 def discounted_close_targets(
     close: np.ndarray,
     *,
     horizon: int,
     gamma: float,
 ) -> np.ndarray:
-    """Return every discounted sum of future raw close log returns.
-
-    Row ``anchor`` uses returns from ``close[anchor]`` through
-    ``close[anchor + horizon]``.  It therefore never includes a feature that
-    occurs after the input window ending at ``anchor``.
-    """
+    """Return every discounted sum of future raw close log returns."""
     if horizon <= 0 or not 0.0 < gamma <= 1.0:
         raise ValueError("horizon must be positive and gamma must be in (0, 1]")
     prices = np.asarray(close, dtype=np.float64).reshape(-1)
@@ -392,14 +415,7 @@ def discounted_close_targets(
 
 
 def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
-    """Return log realized variance over the next ``horizon`` close returns.
-
-    Row ``anchor`` is ``log(mean(r_k ** 2))`` for the raw close log returns
-    from ``close[anchor]`` through ``close[anchor + horizon]``, mirroring the
-    causality of :func:`discounted_close_targets`: it never includes a return
-    after the input window ending at ``anchor``.  The mean variance is
-    floored at :data:`RV_VARIANCE_FLOOR` before the logarithm.
-    """
+    """Return log realized variance over the next ``horizon`` close returns."""
     if horizon <= 0:
         raise ValueError("horizon must be positive")
     prices = np.asarray(close, dtype=np.float64).reshape(-1)
@@ -413,24 +429,7 @@ def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
 
 
 def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
-    """Build causal windows, mode-selected targets, purged splits, and scaling.
-
-    ``config.target_mode`` selects the target construction (delayed
-    discounted return or log realized volatility); the gap filter, purged
-    chronological splits, stride discipline, and train-only normalization
-    are shared by both modes.
-
-    The gap mask covers transitions [start_bar, target_end_bar), excluding
-    target_end_bar.  It does not cover all feature history: lag1 additionally
-    reads transition start_bar - 1 (zero padding when start_bar == 0), and
-    trailing-RV columns appended by scripts may read up to max(horizons_bars)
-    bars before start_bar without timestamp checks.  Such gap-crossing returns
-    are valid observations under this support contract, not future leakage.
-    Reviewed RV training windows crossed gaps at 564/5007 BTC, 560/5106 ETH,
-    560/5106 BNB, and 371/4115 DOGE anchors (BTC: up to 9.9% of trailing
-    squared returns; maximum extra elapsed time 2060 minutes).  This known,
-    dataset-specific incidence does not change the mask or published samples.
-    """
+    """Build causal windows, mode-selected targets, purged splits, and scaling."""
     if market.bars <= config.window_size + config.horizon:
         raise ValueError("not enough bars for one complete example")
     interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
@@ -460,9 +459,6 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         )[anchors]
     end_time_ns = market.timestamp_ns[anchors]
 
-    # Mask [start_bar, target_end_bar) only: input transitions precede end_bar,
-    # and targets occupy [end_bar, target_end_bar).  Earlier lag1 / appended
-    # RV feature history is deliberately outside this support policy.
     valid = (gap_prefix[target_end_bar] - gap_prefix[start_bar]) == 0
     if not np.any(valid):
         raise ValueError("no gap-free examples remain")
@@ -474,10 +470,6 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     if not 0 < train_boundary < validation_boundary < market.bars:
         raise ValueError("split boundaries are invalid")
 
-    # Observability: count the candidate examples each split loses to the
-    # gap filter (before striding).  Candidates are the same masks used for
-    # the splits below without the ``valid`` term; examples in the purge
-    # zones between boundaries belong to no split and are never counted.
     gap_dropped_examples = {
         "train": int(np.sum(~valid & (target_end_bar < train_boundary))),
         "validation": int(
@@ -491,11 +483,24 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     }
 
     def gather(rows: np.ndarray) -> ExampleSplit:
+        base_inputs = windows[rows]
+        row_anchors = anchors[rows]
+        if config.rv_horizons:
+            rv_cols = _trailing_log_rv_columns(
+                market.close,
+                horizons_bars=config.rv_horizons,
+                anchors=row_anchors,
+            )
+            broadcast_rv = np.broadcast_to(
+                rv_cols[:, None, :],
+                (*base_inputs.shape[:2], len(config.rv_horizons)),
+            )
+            base_inputs = np.concatenate((base_inputs, broadcast_rv), axis=2)
         return ExampleSplit(
-            windows[rows],
+            base_inputs,
             targets[rows],
             start_bar[rows],
-            anchors[rows],
+            row_anchors,
             target_end_bar[rows],
             end_time_ns[rows],
         )
@@ -518,10 +523,19 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
             raise ValueError(f"{name} split has no examples")
 
     splits = (gather(train_rows), gather(validation_rows), gather(test_rows))
-    for split in splits:
+    eval_splits = (
+        splits
+        if config.resolved_train_stride >= config.horizon
+        else (splits[1], splits[2])
+    )
+    for split in eval_splits:
         if len(split) > 1 and np.any(split.end_bar[1:] < split.target_end_bar[:-1]):
             raise ValueError("target intervals overlap after striding")
-    normalizer = Normalizer.fit(splits[0].inputs, splits[0].targets)
+    normalizer = Normalizer.fit(
+        splits[0].inputs,
+        splits[0].targets,
+        center_targets=(config.target_mode == "log_realized_volatility"),
+    )
     return PreparedData(*splits, normalizer, int(interval), gap_dropped_examples)
 
 
@@ -542,4 +556,18 @@ def latest_window(
     )
     if np.any(invalid):
         raise ValueError("latest inference window crosses a timestamp gap")
-    return compute_features(market)[-config.window_size :]
+    window = compute_features(market)[-config.window_size :]
+    if config.rv_horizons:
+        rv_cols = _trailing_log_rv_columns(
+            market.close,
+            horizons_bars=config.rv_horizons,
+            anchors=np.array([market.bars - 1], dtype=np.int64),
+        )
+        broadcast_rv = np.broadcast_to(
+            rv_cols[0, None, :],
+            (config.window_size, len(config.rv_horizons)),
+        )
+        window = np.concatenate((window, broadcast_rv), axis=1).astype(
+            np.float32, copy=False
+        )
+    return window

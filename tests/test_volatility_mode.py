@@ -138,7 +138,8 @@ def test_vol_mode_ignores_gamma_for_target_construction():
 
 
 def test_target_mode_is_validated_and_round_trips():
-    assert RunConfig().target_mode == "delayed_return"
+    assert RunConfig().target_mode == "log_realized_volatility"
+    assert RunConfig(target_mode="delayed_return").target_mode == "delayed_return"
     assert _vol_config().target_mode == "log_realized_volatility"
     with pytest.raises(ValueError, match="target_mode"):
         RunConfig(target_mode="log_realized_volability")

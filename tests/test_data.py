@@ -29,6 +29,7 @@ def _config(**changes):
         window_size=5,
         horizon=4,
         gamma=0.5,
+        target_mode="delayed_return",
         train_fraction=0.50,
         validation_fraction=0.25,
     )
@@ -240,6 +241,26 @@ def test_prepared_data_defaults_and_validates_gap_drop_counts():
         )
 
 
-def test_overlapping_target_stride_is_rejected():
-    with pytest.raises(ValueError, match="overlapping targets"):
-        RunConfig(horizon=5, train_stride=1)
+def test_overlapping_train_stride_allowed_while_overlapping_eval_stride_rejected():
+    market = _market()
+    dense_cfg = _config(horizon=4, train_stride=1)
+    dense_data = prepare_data(market, dense_cfg)
+    default_data = prepare_data(market, _config(horizon=4))
+    assert len(dense_data.train) > len(default_data.train)
+    # Validation and test splits remain strictly non-overlapping.
+    for split in (dense_data.validation, dense_data.test):
+        assert np.all(split.end_bar[1:] >= split.target_end_bar[:-1])
+    with pytest.raises(ValueError, match="evaluation_stride"):
+        RunConfig(horizon=5, evaluation_stride=1)
+
+
+def test_volatility_normalizer_centers_targets_and_roundtrips():
+    market = _market()
+    vol_cfg = _config(target_mode="log_realized_volatility", rv_horizons=(4, 12))
+    data = prepare_data(market, vol_cfg)
+    assert data.train.inputs.shape[-1] == 8
+    norm_train_y = data.normalizer.normalize_targets(data.train.targets)
+    assert norm_train_y.mean() == pytest.approx(0.0, abs=1e-5)
+    assert data.normalizer.target_center < 0.0
+    recovered = data.normalizer.denormalize_targets(norm_train_y)
+    np.testing.assert_allclose(recovered, data.train.targets, rtol=1e-5)

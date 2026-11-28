@@ -29,7 +29,7 @@ from .evaluation import (
     predictive_nll,
 )
 from .model import BayesianReturnModel
-from .probability import gaussian_nll
+from .probability import elbo_gaussian_nll, gaussian_nll
 from .progress import (
     ProgressStore,
     build_run_identity,
@@ -38,6 +38,9 @@ from .progress import (
     cpu_tree,
     restore_rng_state,
 )
+
+_EB_BURNIN_EPOCHS = 3
+_SHUFFLE_EPOCH_STRIDE = 1_000_003
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +54,6 @@ class TrainingResult:
     history: tuple[dict[str, float | str], ...]
     best_epoch: int
     duration_seconds: float
-    # Test-split HAR-RV baseline metrics; populated only for the
-    # log_realized_volatility target mode.
     har_baseline: EvaluationResult | None = None
 
     def summary(self) -> dict[str, Any]:
@@ -168,10 +169,16 @@ class _ProgressReporter:
 
 def resolve_device(name: str) -> torch.device:
     if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
     device = torch.device(name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but is unavailable")
+    if device.type == "mps" and not torch.backends.mps.is_available():
+        raise ValueError("MPS was requested but is unavailable")
     return device
 
 
@@ -181,19 +188,17 @@ def build_model(
     concept_priors: Mapping[int, torch.Tensor] | None = None,
     concept_prior_stds: Mapping[int, torch.Tensor] | None = None,
 ) -> BayesianReturnModel:
-    """Build the fixed model; optional concept priors pass through unchanged.
-
-    The default (``None``) path is untouched: zero-mean scalar-std priors on
-    every layer.
-    """
+    """Build the configured analytical diagonal-PFP Bayesian model."""
     return BayesianReturnModel(
         window_size=config.window_size,
         num_features=config.resolved_input_features,
         prior_std=config.prior_std,
         rho_init=config.rho_init,
+        std_floor=config.std_floor,
         variance_floor=config.variance_floor,
         hidden_sizes=tuple(config.hidden_sizes),
         variance_skip=tuple(config.variance_skip_channels),
+        use_summary_skip=config.use_summary_skip,
         concept_priors=None if concept_priors is None else dict(concept_priors),
         concept_prior_stds=(
             None if concept_prior_stds is None else dict(concept_prior_stds)
@@ -220,6 +225,17 @@ def kl_weight_for_epoch(config: RunConfig, epoch: int) -> float:
     if config.kl_warmup_epochs == 0:
         return config.kl_weight
     return config.kl_weight * min(1.0, epoch / config.kl_warmup_epochs)
+
+
+def lr_for_epoch(config: RunConfig, epoch: int) -> float:
+    """Deterministic cosine learning-rate decay across configured epochs."""
+    if config.epochs <= 1:
+        return config.learning_rate
+    progress = min(max(epoch - 1, 0), config.epochs - 1) / float(config.epochs - 1)
+    min_lr = 0.05 * config.learning_rate
+    return min_lr + 0.5 * (config.learning_rate - min_lr) * (
+        1.0 + math.cos(math.pi * progress)
+    )
 
 
 @torch.no_grad()
@@ -254,14 +270,57 @@ def predict_split(
 
 
 def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Optimizer:
-    return torch.optim.AdamW(
-        model.parameters(),
-        lr=config.learning_rate,
-        weight_decay=config.weight_decay,
-    )
+    """Create AdamW with variational parameters exempted from decoupled L2 decay.
+
+    Variational means and rho scales are already regularized by the analytical
+    KL divergence to the prior; applying decoupled weight_decay to ``weight_rho``
+    pulls ``rho -> 0`` (``softplus(0) ≈ 0.693``), inflating posterior scales.
+    """
+    mu_params: list[torch.nn.Parameter] = []
+    rho_params: list[torch.nn.Parameter] = []
+    deterministic_params: list[torch.nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if name.endswith(("_mu",)):
+            mu_params.append(param)
+        elif name.endswith(("_rho",)):
+            rho_params.append(param)
+        else:
+            deterministic_params.append(param)
+
+    groups: list[dict[str, Any]] = []
+    if mu_params:
+        groups.append(
+            {
+                "params": mu_params,
+                "lr": config.learning_rate,
+                "weight_decay": 0.0,
+                "lr_scale": 1.0,
+            }
+        )
+    if rho_params:
+        groups.append(
+            {
+                "params": rho_params,
+                "lr": config.learning_rate * 2.0,
+                "weight_decay": 0.0,
+                "lr_scale": 2.0,
+            }
+        )
+    if deterministic_params:
+        groups.append(
+            {
+                "params": deterministic_params,
+                "lr": config.learning_rate,
+                "weight_decay": config.weight_decay,
+                "lr_scale": 1.0,
+            }
+        )
+    return torch.optim.AdamW(groups, lr=config.learning_rate, weight_decay=0.0)
 
 
-def _clip_gradients(model: BayesianReturnModel, clip: float) -> None:
+def _clip_gradients(model: torch.nn.Module, clip: float) -> None:
     if clip > 0.0:
         torch.nn.utils.clip_grad_norm_(
             model.parameters(), clip, error_if_nonfinite=True
@@ -284,23 +343,56 @@ def train_epoch(
     config: RunConfig,
     epoch: int,
     device: torch.device,
+    *,
+    shuffle: bool = False,
 ) -> tuple[float, float, float]:
-    """Run one chronological mini-batch epoch and return NLL, KL, objective."""
+    """Run one mini-batch epoch and return NLL, KL, objective."""
     model.train()
     total_examples = len(target)
     beta = kl_weight_for_epoch(config, epoch)
+    # Effective independent sample count keeps KL temperature invariant when
+    # overlapping training windows (train_stride < horizon) are configured.
+    stride_ratio = min(1.0, config.resolved_train_stride / float(config.horizon))
+    effective_examples = max(1.0, total_examples * stride_ratio)
+
     total_nll = 0.0
     total_kl = 0.0
     total_objective = 0.0
-    ranges = tuple(_ranges(total_examples, config.batch_size))
-    for start, end in ranges:
+
+    if shuffle and total_examples > config.batch_size:
+        gen = torch.Generator()
+        gen.manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE * int(epoch))
+        permutation: torch.Tensor | None = torch.randperm(
+            total_examples, generator=gen
+        )
+    else:
+        permutation = None
+
+    for start, end in _ranges(total_examples, config.batch_size):
         optimizer.zero_grad(set_to_none=True)
-        output = model(inputs[start:end].to(device))
-        batch_target = target[start:end].to(device)
-        batch_nll = gaussian_nll(output.mean, output.total_variance, batch_target)
+        if permutation is None:
+            batch_inputs = inputs[start:end].to(device)
+            batch_target = target[start:end].to(device)
+        else:
+            batch_idx = permutation[start:end]
+            batch_inputs = inputs[batch_idx].to(device)
+            batch_target = target[batch_idx].to(device)
+
+        output = model(batch_inputs)
+        aleatoric = getattr(output, "aleatoric_variance", None)
+        epistemic = getattr(output, "epistemic_variance", None)
+        if aleatoric is not None and epistemic is not None:
+            batch_nll = elbo_gaussian_nll(
+                output.mean, aleatoric, epistemic, batch_target
+            )
+        else:
+            batch_nll = gaussian_nll(
+                output.mean, output.total_variance, batch_target
+            )
+
         likelihood_weight = (end - start) / total_examples
         kl = model.kl_divergence()
-        loss = batch_nll + beta * kl / total_examples
+        loss = batch_nll + beta * kl / effective_examples
         if not torch.isfinite(loss):
             raise FloatingPointError(f"non-finite objective at epoch {epoch}")
         loss.backward()
@@ -330,24 +422,7 @@ def train_model(
     concept_priors: Mapping[int, torch.Tensor] | None = None,
     concept_prior_stds: Mapping[int, torch.Tensor] | None = None,
 ) -> TrainingResult:
-    """Train one model, select by validation Gaussian NLL, then test once.
-
-    Selection uses the chronological tail of the validation split covering
-    ``config.selection_val_tail_fraction`` of it (the default 1.0 selects
-    on the full split and is bitwise identical to the historical path).
-    Reported validation/test metrics always cover the full splits.
-
-    ``close`` is the raw close series the prepared data was built from; it is
-    required for the ``log_realized_volatility`` target mode so the HAR-RV
-    baseline can be fitted on the same train anchors and evaluated on the
-    same test anchors as the model.
-
-    ``concept_priors`` / ``concept_prior_stds`` optionally attach informative
-    weight-prior means and elementwise prior scales to hidden layers (see
-    ``BayesianReturnModel``); both default to ``None`` for the unchanged
-    zero-mean path. They are not part of ``RunConfig`` and are not covered by
-    progress-store resume identities, so callers using them must not resume.
-    """
+    """Train one model, select by validation Gaussian NLL, then test once."""
     store = _progress_store(progress)
     if resume and store is None:
         raise ValueError("resume requires a progress store")
@@ -358,9 +433,10 @@ def train_model(
     if device.type == "cuda":
         torch.cuda.manual_seed_all(config.seed)
     previous_determinism = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     previous_threads = torch.get_num_threads()
-    torch.use_deterministic_algorithms(True)
-    if previous_threads != config.num_threads:
+    torch.use_deterministic_algorithms(True, warn_only=(device.type == "mps"))
+    if config.num_threads > 0 and previous_threads != config.num_threads:
         torch.set_num_threads(config.num_threads)
 
     started = time.perf_counter()
@@ -370,12 +446,6 @@ def train_model(
             data.validation, data
         )
         test_inputs, test_target = _normalized_tensors(data.test, data)
-        # Selection tensors: the chronological tail of the (chronologically
-        # ordered) validation split -- the last ceil(fraction * N_val)
-        # examples.  For the default fraction of 1.0 the slice is the full
-        # arrays, so every per-epoch selection decision is bitwise identical
-        # to the historical full-validation NLL path.  Final reported
-        # validation metrics below always use the full split.
         tail_count = len(validation_target)
         if config.selection_val_tail_fraction < 1.0:
             tail_count = int(math.ceil(config.selection_val_tail_fraction * tail_count))
@@ -456,6 +526,10 @@ def train_model(
             stale < config.patience or start_epoch - 1 < config.min_epochs
         ):
             for epoch in range(start_epoch, config.epochs + 1):
+                epoch_lr = lr_for_epoch(config, epoch)
+                for group in optimizer.param_groups:
+                    group["lr"] = epoch_lr * float(group.get("lr_scale", 1.0))
+
                 train_nll, kl_value, objective = train_epoch(
                     model,
                     train_inputs,
@@ -464,13 +538,13 @@ def train_model(
                     config,
                     epoch,
                     device,
+                    shuffle=True,
                 )
+                beta = kl_weight_for_epoch(config, epoch)
+                if config.eb_enabled and epoch >= _EB_BURNIN_EPOCHS:
+                    model.eb_update(max(beta, 0.05))
+
                 model.reset_clamp_stats()
-                # The per-epoch pass covers the selection tensors (full
-                # validation split by default, its chronological tail when
-                # ``selection_val_tail_fraction`` < 1).  The recorded
-                # ``validation_nll`` is the selection metric that drives the
-                # best-epoch and early-stopping decisions.
                 selection_predictions = predict_split(
                     model,
                     selection_inputs,
@@ -480,7 +554,6 @@ def train_model(
                 )
                 clamp = model.clamp_stats
                 selection_nll = predictive_nll(selection_predictions)
-                beta = kl_weight_for_epoch(config, epoch)
                 history.append(
                     {
                         "stage": "training",
@@ -490,7 +563,7 @@ def train_model(
                         "kl": kl_value,
                         "kl_weight": beta,
                         "validation_nll": selection_nll,
-                        "learning_rate": float(optimizer.param_groups[0]["lr"]),
+                        "learning_rate": float(epoch_lr),
                         "log_variance_clamp_fraction": (
                             clamp.log_variance_max_clamp_fraction
                         ),
@@ -528,7 +601,6 @@ def train_model(
         validation_predictions = predict_split(
             model, validation_inputs, validation_target, config.batch_size, device
         )
-        # This is the only model prediction pass over the frozen test split.
         test_predictions = predict_split(
             model, test_inputs, test_target, config.batch_size, device
         )
@@ -554,9 +626,6 @@ def train_model(
                 aleatoric_variance=np.full(count, har_baseline.residual_variance),
                 epistemic_variance=np.zeros(count),
                 total_variance=np.full(count, har_baseline.residual_variance),
-                # Normalized targets: HAR was fitted on normalized train
-                # targets, so its scores are comparable in normalized units
-                # with the model's and the unconditional baseline's.
                 target=test_target.detach().cpu().numpy(),
             )
             har_result = evaluate_predictions(har_predictions, data.normalizer, config)
@@ -589,4 +658,6 @@ def train_model(
     finally:
         if torch.get_num_threads() != previous_threads:
             torch.set_num_threads(previous_threads)
-        torch.use_deterministic_algorithms(previous_determinism)
+        torch.use_deterministic_algorithms(
+            previous_determinism, warn_only=previous_warn_only
+        )

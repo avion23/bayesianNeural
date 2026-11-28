@@ -59,6 +59,22 @@ def test_invalid_prices_and_window():
         fair_value(0, 100, 15, .001)
     with pytest.raises(ValueError):
         sigma_remaining(.001, 15, 0)
+    with pytest.raises(ValueError):
+        sigma_remaining(-.001, 15, 15)
+    with pytest.raises(ValueError):
+        fair_value(100, 100, 15, .001, market_yes=1.5)
+    with pytest.raises(ValueError):
+        prob_up(float("nan"), .001)
+
+
+def test_gauss_hermite_marginalized_prob_up():
+    # Zero log_sigma_std matches exact point plug-in.
+    point = prob_up(.001, .002, log_sigma_std=0.0)
+    assert point == pytest.approx(prob_up(.001, .002))
+    # Epistemic uncertainty over log-volatility softens extreme confidence toward 0.5.
+    uncertain = prob_up(.004, .002, log_sigma_std=0.6)
+    assert .5 < uncertain < prob_up(.004, .002, log_sigma_std=0.0)
+    assert prob_up(0.0, .002, log_sigma_std=0.5) == pytest.approx(.5)
 
 
 def test_cli_main(capsys):

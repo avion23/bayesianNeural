@@ -23,14 +23,19 @@ from bayesian_neural.data import (
     PreparedData,
     prepare_data,
 )
-from bayesian_neural.model import BayesianReturnModel
+from bayesian_neural.model import (
+    LOG_VARIANCE_MIN,
+    LOG_VARIANCE_RANGE,
+    BayesianReturnModel,
+)
+from bayesian_neural.probability import spiegelhalter_sigmoid_moment
 from bayesian_neural.training import build_model, train_epoch, train_model
 
 _SKIP_CHANNELS = (6, 7)
 
 
-def _historical_state_dict_keys() -> list[str]:
-    return [
+def _historical_state_dict_keys(summary_skip: bool = True) -> list[str]:
+    keys = [
         "architecture_version",
         "bnn_layers.0.bias_mu",
         "bnn_layers.0.bias_rho",
@@ -48,6 +53,17 @@ def _historical_state_dict_keys() -> list[str]:
         "bnn_layers.2.weight_mu",
         "bnn_layers.2.weight_rho",
     ]
+    if summary_skip:
+        keys.extend(
+            [
+                "summary_skip.bias_mu",
+                "summary_skip.bias_rho",
+                "summary_skip.prior_std",
+                "summary_skip.weight_mu",
+                "summary_skip.weight_rho",
+            ]
+        )
+    return sorted(keys)
 
 
 # --------------------------------------------------------------------------- #
@@ -95,7 +111,7 @@ def test_zero_initialized_skip_is_bitwise_identical_to_the_base_model():
     skip_model.load_state_dict(base.state_dict(), strict=False)
     assert "variance_skip_weight" in sorted(skip_model.state_dict())
     assert skip_model.variance_skip_weight.shape == (len(_SKIP_CHANNELS),)
-    assert float(skip_model.variance_skip_weight.abs().sum()) == 0.0
+    assert float(skip_model.variance_skip_weight.detach().abs().sum()) == 0.0
     inputs = torch.randn(11, 2, 8)
     base_out, skip_out = base.predict(inputs), skip_model.predict(inputs)
     assert torch.equal(base_out.mean, skip_out.mean)
@@ -119,18 +135,17 @@ def test_skip_shifts_only_the_log_variance_mean():
     inputs = torch.randn(9, 2, 8)
     base_mean, base_variance = base._moments(inputs)
     output = skip_model.predict(inputs)
-    skip_values = inputs[:, 0, list(_SKIP_CHANNELS)]
+    skip_values = inputs[:, -1, list(_SKIP_CHANNELS)]
     shift = skip_values @ skip_model.variance_skip_weight
-    # The mean path and the epistemic moments are bitwise untouched.
     assert torch.equal(output.mean, base_mean[:, 0])
     assert torch.equal(output.epistemic_variance, base_variance[:, 0])
-    # Aleatoric: E[exp(A')] = exp(E[A] + w@s + Var[A]/2), floored and clamped
-    # exactly as the model assembles it.
-    expected_log_variance = base_mean[:, 1] + shift + 0.5 * base_variance[:, 1]
-    expected = base.variance_floor + torch.exp(expected_log_variance.clamp(max=30.0))
+    expected_sig = spiegelhalter_sigmoid_moment(
+        base_mean[:, 1] + shift, base_variance[:, 1]
+    )
+    expected_log_variance = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * expected_sig
+    expected = base.variance_floor + torch.exp(expected_log_variance)
     assert torch.equal(output.aleatoric_variance, expected)
     assert torch.equal(output.total_variance, expected + base_variance[:, 0])
-    # The shift must actually be input-dependent (not a disguised bias).
     assert not torch.equal(shift, torch.full_like(shift, shift[0].item()))
 
 

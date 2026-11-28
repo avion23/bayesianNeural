@@ -48,14 +48,18 @@ def test_residual_targets_exact_and_metadata_preserved(synthetic):
         original, actual = getattr(data, name), getattr(residual, name)
         expected = (
             original.targets
-            - ols.predict(market.close, original.end_bar) * data.normalizer.target_scale
+            - data.normalizer.denormalize_targets(
+                ols.predict(market.close, original.end_bar)
+            )
         ).astype(np.float32)
         np.testing.assert_array_equal(actual.targets, expected)
         for field in ("inputs", "start_bar", "end_bar", "target_end_bar", "end_time_ns"):
             np.testing.assert_array_equal(getattr(actual, field), getattr(original, field))
     assert residual.gap_dropped_examples == data.gap_dropped_examples
     assert residual.expected_interval_ns == data.expected_interval_ns
-    normalizer = Normalizer.fit(residual.train.inputs, residual.train.targets)
+    normalizer = Normalizer.fit(
+        residual.train.inputs, residual.train.targets, center_targets=False
+    )
     assert residual.normalizer.target_scale == normalizer.target_scale
     changed = replace(data, validation=replace(data.validation, targets=data.validation.targets + 100))
     _, refitted = make_residual_data(changed, config, market.close)

@@ -1,8 +1,4 @@
-"""Validated configuration for the volatility diagonal Gaussian BNN.
-
-The CLI loads the 15-minute volatility config; dataclass defaults retain the
-legacy delayed-return setup for research reproduction.
-"""
+"""Validated configuration for the analytical diagonal Gaussian volatility BNN."""
 
 from __future__ import annotations
 
@@ -10,7 +6,7 @@ import math
 from dataclasses import asdict, dataclass, fields
 from typing import Any
 
-_DEVICES = ("auto", "cpu", "cuda")
+_DEVICES = ("auto", "cpu", "cuda", "mps")
 _TARGET_MODES = ("delayed_return", "log_realized_volatility")
 # Must equal len(FEATURE_NAMES) in bayesian_neural.data; a test guards the
 # equality because importing data.py here would create a circular import.
@@ -19,75 +15,57 @@ _DEFAULT_INPUT_FEATURES = 6
 
 @dataclass(frozen=True, slots=True)
 class RunConfig:
-    """Configuration for the one supported training path.
-
-    The network shape is intentionally fixed: ``61 x 6 -> 128 -> 64 -> 2``
-    by default.  ``target_mode`` selects the target: ``delayed_return``
-    builds the discounted future-close sum from ``gamma`` and ``horizon``,
-    while ``log_realized_volatility`` builds the log mean squared future raw
-    close return over ``horizon`` bars and ignores ``gamma`` for target
-    construction (``gamma`` stays validated either way).  The analytical KL
-    weight is warmed up over epochs.
-    """
+    """Configuration for the analytical diagonal-PFP Bayesian neural network."""
 
     window_size: int = 61
     horizon: int = 549
     gamma: float = 0.9998
-    target_mode: str = "delayed_return"
-    # Zero resolves to len(FEATURE_NAMES); nonzero enables extended input
-    # windows (e.g. HAR-RV seeded features) without changing the default path.
+    target_mode: str = "log_realized_volatility"
+    # Zero resolves to len(FEATURE_NAMES) + len(rv_horizons); nonzero sets an
+    # explicit total input feature width (e.g. externally augmented splits).
     input_features: int = 0
-    # Two hidden-layer widths. The historical hardcoded architecture is
-    # (128, 64); the default is unchanged and bit-identical to it.
-    hidden_sizes: tuple[int, int] = (128, 64)
-    # Input-channel indices (zero-based, within one bar's feature row) whose
-    # bar-0 values feed a deterministic zero-init linear skip into the
-    # log-variance output (phase 10).  Empty tuple (default) disables the
-    # skip: the path, the state_dict schema, and the config identity are all
-    # bit-identical to the historical model.  Typical use: the per-anchor
-    # trailing log-RV columns appended by the multi-scale recipes (channels
-    # 6..9 for the f10 feature set), giving the variance head a direct read
-    # of the volatility scale that does not pass through the hidden stack.
+    # Trailing realized-variance horizons (in bars) automatically appended by
+    # prepare_data and latest_window when non-empty.
+    rv_horizons: tuple[int, ...] = ()
+    # Hidden-layer widths (any positive depth >= 1).
+    hidden_sizes: tuple[int, ...] = (64, 32)
     variance_skip_channels: tuple[int, ...] = ()
+    use_summary_skip: bool = True
 
-    prior_std: float = 0.05
-    rho_init: float = -3.0
+    prior_std: float = 0.1
+    rho_init: float = -4.0
+    std_floor: float = 1e-4
     variance_floor: float = 1e-6
+    eb_enabled: bool = True
 
     train_fraction: float = 0.70
     validation_fraction: float = 0.15
-    # Zero resolves to horizon, so target intervals do not overlap.
+    # Zero resolves to horizon; positive train_stride < horizon is permitted
+    # for overlapping training windows while evaluation remains non-overlapping.
     train_stride: int = 0
     evaluation_stride: int = 0
     expected_interval_ns: int = 0
     gap_tolerance: float = 0.01
 
     batch_size: int = 256
-    epochs: int = 100
-    patience: int = 20
+    epochs: int = 60
+    patience: int = 25
     min_epochs: int = 5
-    learning_rate: float = 3e-3
+    learning_rate: float = 1e-3
     weight_decay: float = 0.0
-    gradient_clip: float = 1.0
-    kl_weight: float = 0.01
-    kl_warmup_epochs: int = 10
+    gradient_clip: float = 10.0
+    kl_weight: float = 0.5
+    kl_warmup_epochs: int = 5
 
     seed: int = 0
-    num_threads: int = 1
+    # Zero leaves PyTorch's native thread pool unchanged; >= 1 pins threads.
+    num_threads: int = 0
     device: str = "cpu"
 
     fee_bps: float = 0.0
     trade_threshold: float = 0.0
     threshold_sweep: tuple[float, ...] = ()
 
-    # Fraction of the validation split (chronological tail: the LAST
-    # ceil(f * N_val) examples) used for the per-epoch best-epoch selection
-    # metric inside ``train_model``.  The default 1.0 keeps selection
-    # bitwise identical to the historical full-validation Gaussian NLL
-    # path; values below 1.0 select on the validation tail only, which
-    # sits in a volatility regime closer to the test split (phase 12).
-    # Reported final validation metrics always cover the full split
-    # regardless of this fraction.
     selection_val_tail_fraction: float = 1.0
 
     def __post_init__(self) -> None:
@@ -95,8 +73,23 @@ class RunConfig:
             raise ValueError("window_size and horizon must be positive")
         if self.input_features < 0:
             raise ValueError("input_features must be non-negative")
+        rv_h = tuple(self.rv_horizons)
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            for value in rv_h
+        ):
+            raise ValueError("rv_horizons must contain positive integers")
+        object.__setattr__(self, "rv_horizons", rv_h)
+        if self.input_features > 0 and rv_h and self.input_features != (
+            _DEFAULT_INPUT_FEATURES + len(rv_h)
+        ):
+            raise ValueError(
+                f"input_features={self.input_features} conflicts with "
+                f"rv_horizons of length {len(rv_h)}"
+            )
         if (
-            len(self.hidden_sizes) != 2
+            not isinstance(self.hidden_sizes, (tuple, list))
+            or len(self.hidden_sizes) < 1
             or any(
                 isinstance(value, bool)
                 or not isinstance(value, int)
@@ -104,27 +97,38 @@ class RunConfig:
                 for value in self.hidden_sizes
             )
         ):
-            raise ValueError("hidden_sizes must be two positive integers")
-        skip_channels = self.variance_skip_channels
+            raise ValueError("hidden_sizes must be one or more positive integers")
+        object.__setattr__(
+            self, "hidden_sizes", tuple(int(v) for v in self.hidden_sizes)
+        )
+        skip_channels = tuple(self.variance_skip_channels)
         if any(
-            isinstance(value, bool) or not isinstance(value, int) for value in skip_channels
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in skip_channels
         ):
             raise ValueError("variance_skip_channels must contain integers")
         if len(set(skip_channels)) != len(skip_channels):
             raise ValueError("variance_skip_channels must be unique")
         if any(
-            value < 0 or value >= self.resolved_input_features for value in skip_channels
+            value < 0 or value >= self.resolved_input_features
+            for value in skip_channels
         ):
             raise ValueError(
                 "variance_skip_channels entries must index the input features "
                 f"(0..{self.resolved_input_features - 1})"
             )
+        object.__setattr__(self, "variance_skip_channels", skip_channels)
+        if not isinstance(self.use_summary_skip, bool):
+            raise ValueError("use_summary_skip must be a boolean")
+        if not isinstance(self.eb_enabled, bool):
+            raise ValueError("eb_enabled must be a boolean")
         if self.target_mode not in _TARGET_MODES:
             raise ValueError("target_mode must be one of: " + ", ".join(_TARGET_MODES))
         if not math.isfinite(self.gamma) or not 0.0 < self.gamma <= 1.0:
             raise ValueError("gamma must be in (0, 1]")
         for name, value in (
             ("prior_std", self.prior_std),
+            ("std_floor", self.std_floor),
             ("variance_floor", self.variance_floor),
             ("learning_rate", self.learning_rate),
         ):
@@ -150,25 +154,21 @@ class RunConfig:
             raise ValueError("gap_tolerance must be in [0, 1)")
         if self.train_stride < 0 or self.evaluation_stride < 0:
             raise ValueError("strides must be non-negative")
-        if self.resolved_train_stride < self.horizon:
-            raise ValueError(
-                "train_stride must be at least horizon; overlapping targets "
-                "are not supported"
-            )
         if self.resolved_evaluation_stride < self.horizon:
             raise ValueError(
-                "evaluation_stride must be at least horizon; overlapping targets "
-                "are not supported"
+                "evaluation_stride must be at least horizon; overlapping evaluation "
+                "targets are not supported"
             )
         for name, value in (
             ("batch_size", self.batch_size),
             ("epochs", self.epochs),
             ("patience", self.patience),
             ("min_epochs", self.min_epochs),
-            ("num_threads", self.num_threads),
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
+        if self.num_threads < 0:
+            raise ValueError("num_threads must be non-negative")
         if self.min_epochs > self.epochs:
             raise ValueError("min_epochs cannot exceed epochs")
         if self.kl_warmup_epochs < 0:
@@ -213,11 +213,16 @@ class RunConfig:
 
     @property
     def resolved_input_features(self) -> int:
-        return self.input_features or _DEFAULT_INPUT_FEATURES
+        if self.input_features > 0:
+            return self.input_features
+        return _DEFAULT_INPUT_FEATURES + len(self.rv_horizons)
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["threshold_sweep"] = list(self.threshold_sweep)
+        value["hidden_sizes"] = list(self.hidden_sizes)
+        value["rv_horizons"] = list(self.rv_horizons)
+        value["variance_skip_channels"] = list(self.variance_skip_channels)
         return value
 
     @classmethod
@@ -233,6 +238,8 @@ class RunConfig:
             data["threshold_sweep"] = tuple(float(x) for x in data["threshold_sweep"])
         if "hidden_sizes" in data:
             data["hidden_sizes"] = tuple(int(x) for x in data["hidden_sizes"])
+        if "rv_horizons" in data:
+            data["rv_horizons"] = tuple(int(x) for x in data["rv_horizons"])
         if "variance_skip_channels" in data:
             data["variance_skip_channels"] = tuple(
                 int(x) for x in data["variance_skip_channels"]

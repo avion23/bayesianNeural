@@ -44,8 +44,9 @@ def _config():
 
 def test_cpu_training_selects_validation_nll_and_checkpoint_roundtrips(tmp_path: Path):
     config = _config()
-    data = prepare_data(_market(), config)
-    result = train_model(config, data)
+    market = _market()
+    data = prepare_data(market, config)
+    result = train_model(config, data, close=market.close)
     assert 1 <= result.best_epoch <= config.epochs
     assert result.validation.metrics["sample_count"] == len(data.validation)
     assert result.test.metrics["sample_count"] == len(data.test)
@@ -66,14 +67,46 @@ def test_cpu_training_selects_validation_nll_and_checkpoint_roundtrips(tmp_path:
     )
     assert torch.isfinite(output.mean).all()
     assert torch.isfinite(output.total_variance).all()
-    prediction = predictor.predict_market(_market())
+    prediction = predictor.predict_market(market)
     assert prediction["total_variance"] > 0.0
+    assert prediction["predicted_volatility"] > 0.0
     assert prediction["interval_95_lower"] < prediction["interval_95_upper"]
+
+
+def test_multiscale_and_concept_checkpoint_loads_and_predicts(tmp_path: Path):
+    market = _market(220)
+    config = RunConfig(
+        window_size=5,
+        horizon=3,
+        rv_horizons=(3, 15),
+        train_fraction=0.5,
+        validation_fraction=0.25,
+        batch_size=8,
+        epochs=2,
+        patience=2,
+        min_epochs=1,
+        device="cpu",
+        seed=3,
+    )
+    data = prepare_data(market, config)
+    result = train_model(
+        config,
+        data,
+        close=market.close,
+        concept_priors={0: torch.zeros(64, 5 * 8)},
+    )
+    ckpt = tmp_path / "multiscale_concept.pt"
+    save_checkpoint(ckpt, result)
+    predictor = BayesianPredictor.load(ckpt)
+    pred = predictor.predict_market(market)
+    assert pred["predicted_volatility"] > 0.0
+    assert pred["total_variance"] > 0.0
 
 
 def test_schema_six_artifact_fails_closed(tmp_path: Path):
     config = _config()
-    result = train_model(config, prepare_data(_market(), config))
+    market = _market()
+    result = train_model(config, prepare_data(market, config), close=market.close)
     checkpoint = tmp_path / "checkpoint.pt"
     save_checkpoint(checkpoint, result)
     payload = torch.load(checkpoint, map_location="cpu", weights_only=True)

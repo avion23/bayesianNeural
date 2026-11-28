@@ -61,6 +61,7 @@ __all__ = [
     "apply_dispersion_scale",
     "calibrate_intervals",
     "conformal_multipliers",
+    "fit_center_offset",
     "fit_dispersion_scale",
 ]
 
@@ -69,6 +70,8 @@ _DEFAULT_LEVELS = (0.5, 0.8, 0.95)
 
 def _validated_vector(values: Iterable[float], name: str) -> np.ndarray:
     """Return ``values`` as a finite, non-empty, 1-D float64 array."""
+    if not isinstance(values, (np.ndarray, list, tuple)):
+        values = list(values)
     array = np.asarray(values, dtype=np.float64)
     if array.ndim != 1:
         raise ValueError(f"{name} must be 1-D, got shape {array.shape}")
@@ -124,6 +127,22 @@ def fit_dispersion_scale(z: Iterable[float], tail_fraction: float = 1.0) -> floa
     window = array[-count:]
     mean_square = float(np.mean(window**2))
     return max(mean_square, float(np.finfo(np.float64).tiny))
+
+
+def fit_center_offset(
+    residuals: Iterable[float], tail_fraction: float = 1.0
+) -> float:
+    """Mean of ``residuals`` (``y - mu``) over the trailing ``tail_fraction``.
+
+    Removes systematic center bias on a held-out split independently of
+    dispersion calibration.
+    """
+    array = _validated_vector(residuals, "residuals")
+    fraction = float(tail_fraction)
+    if not np.isfinite(fraction) or not 0.0 < fraction <= 1.0:
+        raise ValueError(f"tail_fraction must be in (0, 1], got {tail_fraction!r}")
+    count = max(1, int(array.size * fraction))
+    return float(np.mean(array[-count:]))
 
 
 def apply_dispersion_scale(sigma: Iterable[float], scale: float) -> np.ndarray:
@@ -296,15 +315,14 @@ def calibrate_intervals(
     """
     center = _validated_vector(mu, "mu")
     spread = _validated_vector(sigma, "sigma")
+    z_vector = _validated_vector(z, "z")
     if center.shape != spread.shape:
         raise ValueError(
             "mu and sigma must have the same shape, got "
             f"{center.shape} vs {spread.shape}"
         )
-    scale = fit_dispersion_scale(z, tail_fraction=tail_fraction)
-    multipliers = conformal_multipliers(
-        _validated_vector(z, "z") / np.sqrt(scale), levels=levels
-    )
+    scale = fit_dispersion_scale(z_vector, tail_fraction=tail_fraction)
+    multipliers = conformal_multipliers(z_vector / np.sqrt(scale), levels=levels)
     return CalibratedIntervals(
         mu=np.array(center, dtype=np.float64, copy=True),
         sigma=apply_dispersion_scale(spread, scale),

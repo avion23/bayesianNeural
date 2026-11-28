@@ -6,6 +6,7 @@ from .calibration import (
     apply_dispersion_scale,
     calibrate_intervals,
     conformal_multipliers,
+    fit_center_offset,
     fit_dispersion_scale,
 )
 from .checkpoint import BayesianPredictor, load_checkpoint_payload, save_checkpoint
@@ -38,6 +39,7 @@ __all__ = [
     "build_run_identity",
     "calibrate_intervals",
     "conformal_multipliers",
+    "fit_center_offset",
     "fit_dispersion_scale",
     "fit_rv6_residualizer",
     "load_checkpoint_payload",

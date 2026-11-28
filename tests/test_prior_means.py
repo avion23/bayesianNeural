@@ -1,5 +1,7 @@
 """Informative weight-prior means ("concept units"): mechanism and guards."""
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -187,23 +189,23 @@ def test_layer_prior_map_validation_rejects_bad_shapes_and_scales():
 
 def test_model_concept_priors_are_validated():
     torch.manual_seed(0)
-    mean = torch.zeros(128, 12)
-    std_map = torch.full((128, 12), 0.01)
-    # The output head (index 2) never carries concepts.
-    with pytest.raises(ValueError, match="output head"):
-        BayesianReturnModel(2, 6, concept_priors={2: torch.zeros(2, 128)})
+    mean = torch.zeros(64, 12)
+    std_map = torch.full((64, 12), 0.01)
     with pytest.raises(ValueError, match="layer index"):
         BayesianReturnModel(2, 6, concept_priors={5: mean})
     with pytest.raises(ValueError, match="layer index"):
         BayesianReturnModel(2, 6, concept_prior_stds={-1: std_map})
     # Shapes are checked against the layer they target.
     with pytest.raises(ValueError, match=r"concept_priors\[0\] must have shape"):
-        BayesianReturnModel(2, 6, concept_priors={0: torch.zeros(128, 11)})
+        BayesianReturnModel(2, 6, concept_priors={0: torch.zeros(64, 11)})
     with pytest.raises(ValueError, match=r"concept_prior_stds\[1\] must have shape"):
-        BayesianReturnModel(2, 6, concept_prior_stds={1: torch.zeros(64, 127)})
+        BayesianReturnModel(2, 6, concept_prior_stds={1: torch.zeros(32, 63)})
     # Non-integer keys are rejected outright.
     with pytest.raises(ValueError, match="layer index"):
         BayesianReturnModel(2, 6, concept_priors={"0": mean})
+    # Output head (index 2) is also supported when shapes match.
+    out_model = BayesianReturnModel(2, 6, concept_priors={2: torch.zeros(2, 32)})
+    assert out_model.bnn_layers[2].weight_prior_mean is not None
     # A valid spec builds buffers on the targeted layer only.
     model = BayesianReturnModel(
         2, 6, concept_priors={0: mean}, concept_prior_stds={0: std_map}
@@ -217,9 +219,9 @@ def test_model_concept_priors_are_validated():
 def test_concept_priors_change_kl_but_never_the_forward_pass():
     torch.manual_seed(1)
     default = BayesianReturnModel(window_size=3, num_features=4)
-    mean = torch.zeros(128, 12)
+    mean = torch.zeros(64, 12)
     mean[:, ::3] = 1.0
-    std_map = torch.full((128, 12), 0.01)
+    std_map = torch.full((64, 12), 0.01)
     concept = BayesianReturnModel(
         window_size=3,
         num_features=4,
@@ -233,6 +235,15 @@ def test_concept_priors_change_kl_but_never_the_forward_pass():
     assert torch.equal(left.mean, right.mean)
     assert torch.equal(left.total_variance, right.total_variance)
     assert not torch.isclose(default.kl_divergence(), concept.kl_divergence())
+
+
+def test_empirical_bayes_updates_layer_prior_scale():
+    layer = _tiny_layer()
+    before = float(layer.prior_std)
+    updated = layer.eb_update(beta=1.0)
+    assert math.isfinite(updated) and updated > 0.0
+    assert updated != before
+    assert float(layer.prior_std) == pytest.approx(updated)
 
 
 def test_build_and_train_accept_concept_priors_end_to_end():
@@ -284,13 +295,13 @@ def test_build_and_train_accept_concept_priors_end_to_end():
         Normalizer.fit(train.inputs, train.targets),
         prepared.expected_interval_ns,
     )
-    # window 5 x 9 features -> input width 45; layer 0 weights are [128, 45].
-    mean = torch.zeros(128, 45)
+    # window 5 x 9 features -> input width 45; layer 0 weights are [64, 45].
+    mean = torch.zeros(64, 45)
     indices = torch.tensor(
         [row * 9 + channel for row in range(5) for channel in (1, 2, 3)]
     )
     mean[:, indices] = 1.0
-    std_map = torch.full((128, 45), 0.05)
+    std_map = torch.full((64, 45), 0.05)
     std_map[:, indices] = 0.01
     result = train_model(
         config,
@@ -301,19 +312,17 @@ def test_build_and_train_accept_concept_priors_end_to_end():
     )
     layer = result.model.bnn_layers[0]
     assert layer.weight_prior_mean is not None
-    assert torch.equal(layer.weight_prior_mean[:, indices], torch.ones(128, 15))
+    assert torch.equal(layer.weight_prior_mean[:, indices], torch.ones(64, 15))
     assert torch.allclose(
-        layer.weight_prior_std_map[:, indices], torch.full((128, 15), 0.01)
+        layer.weight_prior_std_map[:, indices], torch.full((64, 15), 0.01)
     )
     assert np.isfinite(result.test.metrics["correlation"])
     assert result.model.diagnostics()["kl_divergence"] > 0.0
-    # The default builder path is untouched; explicit maps pass through
-    # (checked on the config's 9-feature width, where layer 0 is [128, 45]).
     assert build_model(config).bnn_layers[0].weight_prior_mean is None
     built = build_model(
         config,
-        concept_priors={0: torch.zeros(128, 45)},
-        concept_prior_stds={0: torch.full((128, 45), 0.05)},
+        concept_priors={0: torch.zeros(64, 45)},
+        concept_prior_stds={0: torch.full((64, 45), 0.05)},
     )
     assert built.bnn_layers[0].weight_prior_mean is not None
     assert built.bnn_layers[0].weight_prior_std_map is not None

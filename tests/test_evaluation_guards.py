@@ -9,7 +9,7 @@ import torch
 from bayesian_neural.config import RunConfig
 from bayesian_neural.data import MarketSeries, Normalizer, prepare_data
 from bayesian_neural.evaluation import PredictionArrays, evaluate_predictions
-from bayesian_neural.model import BayesianLinear, BayesianReturnModel
+from bayesian_neural.model import LOG_VARIANCE_MAX, BayesianLinear, BayesianReturnModel
 from bayesian_neural.probability import npn_moments, npn_moments_diagnostic
 from bayesian_neural.training import train_model
 
@@ -169,7 +169,10 @@ def test_model_clamp_stats_accumulate_only_without_grad():
     assert stats.log_variance_max_clamp_fraction == pytest.approx(1.0)
     assert stats.variance_floor_count >= 0
     assert stats.variance_floor_fraction <= 1.0
-    assert output.aleatoric_variance.max() <= model.variance_floor + math.exp(30.0)
+    assert (
+        output.aleatoric_variance.max()
+        <= model.variance_floor + math.exp(LOG_VARIANCE_MAX) + 1e-5
+    )
     model.reset_clamp_stats()
     assert model.clamp_stats.forward_calls == 0
     assert model.clamp_stats.elements_observed == 0
@@ -207,7 +210,7 @@ def test_training_history_reports_per_epoch_clamp_fractions():
         device="cpu",
         seed=7,
     )
-    result = train_model(config, prepare_data(market, config))
+    result = train_model(config, prepare_data(market, config), close=market.close)
     assert result.history
     for entry in result.history:
         assert 0.0 <= entry["log_variance_clamp_fraction"] <= 1.0

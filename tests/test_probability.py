@@ -2,12 +2,20 @@ import math
 
 import torch
 
-from bayesian_neural.model import BayesianLinear, BayesianReturnModel, NPNActivation
+from bayesian_neural.model import (
+    LOG_VARIANCE_MIN,
+    LOG_VARIANCE_RANGE,
+    BayesianLinear,
+    BayesianReturnModel,
+    NPNActivation,
+)
 from bayesian_neural.probability import (
+    elbo_gaussian_nll,
     gaussian_crps,
     gaussian_nll,
     inverse_softplus,
     npn_moments,
+    spiegelhalter_sigmoid_moment,
 )
 
 
@@ -49,8 +57,11 @@ def test_npn_moments_and_model_uncertainty_decomposition():
     inputs = torch.randn(4, 3, 6)
     output = model(inputs)
     output_mean, output_variance = model._moments(inputs)
+    expected_sig = spiegelhalter_sigmoid_moment(
+        output_mean[:, 1], output_variance[:, 1]
+    )
     expected_aleatoric = model.variance_floor + torch.exp(
-        (output_mean[:, 1] + 0.5 * output_variance[:, 1]).clamp(max=30.0)
+        LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * expected_sig
     )
     torch.testing.assert_close(output.aleatoric_variance, expected_aleatoric)
     torch.testing.assert_close(
@@ -59,6 +70,12 @@ def test_npn_moments_and_model_uncertainty_decomposition():
     )
     assert torch.all(output.aleatoric_variance > 0.0)
     assert torch.all(output.epistemic_variance >= 0.0)
+    # Zero epistemic variance makes elbo_gaussian_nll equal gaussian_nll.
+    y = torch.randn(4)
+    torch.testing.assert_close(
+        elbo_gaussian_nll(output.mean, output.aleatoric_variance, torch.zeros(4), y),
+        gaussian_nll(output.mean, output.aleatoric_variance, y),
+    )
 
 
 def test_analytical_nll_crps_and_kl_reach_all_posterior_scales():

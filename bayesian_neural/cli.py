@@ -167,7 +167,9 @@ def build_parser() -> argparse.ArgumentParser:
     predict.add_argument("--data", required=True)
     predict.add_argument("--exchange")
     predict.add_argument("--symbol")
-    predict.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    predict.add_argument(
+        "--device", default="cpu", choices=("auto", "cpu", "cuda", "mps")
+    )
     predict.set_defaults(function=cmd_predict)
     return parser
 

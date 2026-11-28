@@ -150,6 +150,7 @@ def prepared_data_fingerprint(data: PreparedData) -> str:
     _hash_array(digest, data.normalizer.feature_center)
     _hash_array(digest, data.normalizer.feature_scale)
     digest.update(repr(float(data.normalizer.target_scale)).encode("ascii"))
+    digest.update(repr(float(data.normalizer.target_center)).encode("ascii"))
     return digest.hexdigest()
 
 

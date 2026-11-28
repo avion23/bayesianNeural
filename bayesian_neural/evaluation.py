@@ -125,7 +125,9 @@ def _direction_calibration_error(
             error += (
                 len(group)
                 / len(order)
-                * abs(float(np.mean(probability[group])) - float(np.mean(event[group])))
+                * abs(
+                    float(np.mean(probability[group])) - float(np.mean(event[group]))
+                )
             )
     return float(error)
 
@@ -138,24 +140,16 @@ def evaluate_predictions(
     baseline: UnconditionalGaussian | None = None,
     include_threshold_sweep: bool = False,
 ) -> EvaluationResult:
-    """Evaluate a frozen split without using trading metrics for selection.
-
-    Directional metrics assume the target takes both signs.  When every
-    target value is positive (or negative), ``(prediction * target) > 0``
-    is trivially satisfied and the directional accuracy is meaningless, so
-    it is reported as ``None`` and flagged through ``directional_metrics_valid``
-    plus a ``directional_accuracy_note``.  The probabilistic directional
-    scores (``directional_log_loss``, ``brier_score``, and
-    ``direction_calibration_ece``) are conditioned on the same degenerate
-    sign event and are reported as ``None`` under the same note.  Strategy
-    metrics are gated out for the same reason and replaced by
-    ``strategy_metrics_note``.
-    """
+    """Evaluate a frozen split without using trading metrics for selection."""
     from scipy.stats import kstest, norm, spearmanr
 
     target_scale = normalizer.target_scale
-    location = predictions.location * target_scale
-    target = predictions.target * target_scale
+    location = np.asarray(
+        normalizer.denormalize_targets(predictions.location), dtype=np.float64
+    )
+    target = np.asarray(
+        normalizer.denormalize_targets(predictions.target), dtype=np.float64
+    )
     total_std = np.sqrt(predictions.total_variance) * target_scale
     error = target - location
     absolute_error = np.abs(error)
@@ -163,9 +157,6 @@ def evaluate_predictions(
     target_positive_rate = float(np.mean(target > 0.0))
     target_sign_degenerate = bool(np.all(target > 0.0) or np.all(target < 0.0))
     if target_sign_degenerate:
-        # Conditioned on the degenerate sign event, these scores are
-        # meaningless; report JSON nulls (allow_nan=False-safe) like
-        # directional_accuracy instead of numbers over a constant event.
         directional_log_loss: float | None = None
         brier: float | None = None
         calibration_ece: float | None = None
@@ -198,8 +189,11 @@ def evaluate_predictions(
     correlation = 0.0
     if np.std(location) > 1e-12 and np.std(target) > 1e-12:
         correlation = float(np.nan_to_num(np.corrcoef(location, target)[0, 1]))
-    spearman_result = spearmanr(total_std, absolute_error)
-    uncertainty_rank = float(np.nan_to_num(cast(float, spearman_result[0])))
+    uncertainty_rank = 0.0
+    if np.std(total_std) > 1e-12 and np.std(absolute_error) > 1e-12:
+        spearman_result = spearmanr(total_std, absolute_error)
+        uncertainty_rank = float(np.nan_to_num(cast(float, spearman_result[0])))
+
     final_nll = predictive_nll(predictions)
     final_crps = predictive_crps(predictions, target_scale)
     metrics: dict[str, Any] = {
@@ -215,8 +209,6 @@ def evaluate_predictions(
         "target_positive_rate": target_positive_rate,
         "target_sign_degenerate": target_sign_degenerate,
         "directional_metrics_valid": not target_sign_degenerate,
-        # None (JSON null) instead of NaN: progress persistence serializes
-        # with allow_nan=False and plain json.dump would emit invalid JSON.
         "directional_accuracy": (
             None if target_sign_degenerate else float(np.mean(location * target > 0.0))
         ),

@@ -416,3 +416,11 @@ def test_calibrate_intervals_is_frozen():
     result = calibrate_intervals(np.zeros(2), np.ones(2), Z10, levels=(0.8,))
     with pytest.raises(dataclasses.FrozenInstanceError):
         result.scale = 2.0  # type: ignore[misc]
+
+
+def test_calibrate_intervals_accepts_single_pass_generator():
+    gen = (float(val) for val in Z10)
+    result = calibrate_intervals(np.zeros(2), np.ones(2), gen, levels=(0.5, 0.8))
+    expected = calibrate_intervals(np.zeros(2), np.ones(2), Z10, levels=(0.5, 0.8))
+    assert result.scale == expected.scale
+    assert result.multipliers == expected.multipliers

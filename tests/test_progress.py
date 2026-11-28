@@ -30,6 +30,7 @@ def _config():
     return RunConfig(
         window_size=5,
         horizon=3,
+        target_mode="delayed_return",
         train_fraction=0.5,
         validation_fraction=0.25,
         batch_size=8,

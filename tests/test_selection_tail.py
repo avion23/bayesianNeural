@@ -24,9 +24,12 @@ from bayesian_neural.config import RunConfig
 from bayesian_neural.data import MarketSeries, prepare_data
 from bayesian_neural.evaluation import predictive_nll
 from bayesian_neural.training import (
+    _EB_BURNIN_EPOCHS,
     _normalized_tensors,
     _optimizer,
     build_model,
+    kl_weight_for_epoch,
+    lr_for_epoch,
     predict_split,
     train_epoch,
     train_model,
@@ -58,6 +61,7 @@ def _config(seed: int = 7, **overrides: object) -> RunConfig:
     values: dict[str, object] = dict(
         window_size=5,
         horizon=3,
+        target_mode="delayed_return",
         train_fraction=0.5,
         validation_fraction=0.25,
         batch_size=8,
@@ -73,18 +77,13 @@ def _config(seed: int = 7, **overrides: object) -> RunConfig:
 
 
 def _trace_selection_nlls(config: RunConfig, data) -> tuple[dict[int, float], ...]:
-    """Replica of the ``train_model`` epoch loop (same primitives, same
-    seeding) that records, per epoch, the predictive NLL on each selection
-    tensor variant.  The training trajectory is shared because the per-epoch
-    validation passes consume no RNG, so epoch ``e`` holds the same model
-    state that ``train_model`` sees at epoch ``e`` for every fraction."""
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
     previous_determinism = torch.are_deterministic_algorithms_enabled()
     previous_threads = torch.get_num_threads()
     torch.use_deterministic_algorithms(True)
-    if previous_threads != config.num_threads:
+    if config.num_threads > 0 and previous_threads != config.num_threads:
         torch.set_num_threads(config.num_threads)
     try:
         device = torch.device(config.device)
@@ -106,9 +105,22 @@ def _trace_selection_nlls(config: RunConfig, data) -> tuple[dict[int, float], ..
         optimizer = _optimizer(model, config)
         traces: tuple[dict[int, float], ...] = tuple({} for _ in TAIL_FRACTIONS)
         for epoch in range(1, config.epochs + 1):
+            epoch_lr = lr_for_epoch(config, epoch)
+            for group in optimizer.param_groups:
+                group["lr"] = epoch_lr * float(group.get("lr_scale", 1.0))
             train_epoch(
-                model, train_inputs, train_target, optimizer, config, epoch, device
+                model,
+                train_inputs,
+                train_target,
+                optimizer,
+                config,
+                epoch,
+                device,
+                shuffle=True,
             )
+            beta = kl_weight_for_epoch(config, epoch)
+            if config.eb_enabled and epoch >= _EB_BURNIN_EPOCHS:
+                model.eb_update(max(beta, 0.05))
             model.reset_clamp_stats()
             for index, (inputs, target) in enumerate(selection):
                 predictions = predict_split(
