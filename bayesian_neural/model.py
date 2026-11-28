@@ -10,7 +10,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .probability import npn_moments, spiegelhalter_sigmoid_moment
+from .probability import (
+    lognormal_aleatoric_moments,
+    npn_moments,
+    npn_offdiag_covariance,
+)
 
 LOG_VARIANCE_MIN = -6.0
 LOG_VARIANCE_MAX = 4.0
@@ -311,6 +315,24 @@ class NPNActivation(nn.Module):
 
 
 @dataclass(frozen=True, slots=True)
+class PrecomputedInputs:
+    """Contiguous pre-transformed tensors for zero-redundancy epoch/eval loops."""
+
+    flat_bounded: torch.Tensor
+    summary_x: torch.Tensor | None
+    vov_x: torch.Tensor | None
+    skip_x: torch.Tensor | None
+
+    def slice_batch(self, index: slice | torch.Tensor) -> "PrecomputedInputs":
+        return PrecomputedInputs(
+            flat_bounded=self.flat_bounded[index],
+            summary_x=None if self.summary_x is None else self.summary_x[index],
+            vov_x=None if self.vov_x is None else self.vov_x[index],
+            skip_x=None if self.skip_x is None else self.skip_x[index],
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ModelOutput:
     """Gaussian predictive moments in normalized target units."""
 
@@ -547,6 +569,98 @@ class BayesianReturnModel(nn.Module):
         )
         self.summary_whiten.copy_(whiten)
 
+    @torch.no_grad()
+    def precompute_inputs(self, inputs: torch.Tensor) -> PrecomputedInputs:
+        """Transform static dataset inputs once outside multi-epoch training loops."""
+        if inputs.ndim != 3 or tuple(inputs.shape[1:]) != (
+            self.window_size,
+            self.num_features,
+        ):
+            raise ValueError(
+                f"expected [batch, {self.window_size}, {self.num_features}], "
+                f"got {tuple(inputs.shape)}"
+            )
+        first_layer = cast(BayesianLinear, self.bnn_layers[0])
+        typed = inputs.to(
+            device=first_layer.weight_mu.device,
+            dtype=first_layer.weight_mu.dtype,
+        )
+        bounded = _INPUT_SOFT_CLIP * torch.tanh(typed / _INPUT_SOFT_CLIP)
+        summary_raw = (
+            self._summary_features(bounded) if self.summary_skip is not None else None
+        )
+        vov_x = self._vov_features(bounded) if self.vov_head is not None else None
+        skip_x = (
+            typed[:, -1, self._variance_skip_index]
+            if self._variance_skip_index
+            else None
+        )
+        return PrecomputedInputs(
+            bounded.flatten(1).contiguous(), summary_raw, vov_x, skip_x
+        )
+
+    def _moments_from_parts(
+        self,
+        flat_bounded: torch.Tensor,
+        summary_raw: torch.Tensor | None,
+        vov_x: torch.Tensor | None,
+        skip_x: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        value = flat_bounded
+        variance: torch.Tensor | None = None
+        last_idx = len(self.bnn_layers) - 1
+        penultimate_idx = last_idx - 1
+        offdiag_cov_h: torch.Tensor | None = None
+
+        for index, module in enumerate(self.bnn_layers):
+            layer = cast(BayesianLinear, module)
+            prev_var = variance
+            value, variance = layer.forward_moments(value, variance)
+            if index < last_idx:
+                if (
+                    index == penultimate_idx
+                    and prev_var is not None
+                    and layer.out_features <= 128
+                ):
+                    w_mu = layer.weight_mu
+                    scaled_v = prev_var.clamp_min(0.0).unsqueeze(1) * w_mu.unsqueeze(0)
+                    cov_z = torch.matmul(scaled_v, w_mu.T)
+                    offdiag_cov_h = npn_offdiag_covariance(
+                        value,
+                        variance,
+                        cov_z,
+                        q=self.activation.q,
+                        tau=self.activation.tau,
+                    )
+                value, variance = self.activation.forward_moments(value, variance)
+            elif offdiag_cov_h is not None:
+                w_out = layer.weight_mu
+                cw = torch.matmul(offdiag_cov_h, w_out.T)
+                offdiag_out_var = (cw * w_out.T.unsqueeze(0)).sum(dim=1)
+                variance = (variance + offdiag_out_var).clamp_min(0.0)
+        assert variance is not None
+
+        if self.summary_skip is not None and summary_raw is not None:
+            summary_x = summary_raw @ self.summary_whiten
+            skip_mean, skip_var = self.summary_skip.forward_moments(summary_x, None)
+            value = value + skip_mean
+            variance = variance + skip_var
+
+        mean_col, var_col = value[:, 0], value[:, 1]
+        epi_col, vvar_col = variance[:, 0], variance[:, 1]
+
+        if self.vov_head is not None and vov_x is not None:
+            vov_mean, vov_var = self.vov_head.forward_moments(vov_x, None)
+            var_col = var_col + vov_mean.squeeze(-1)
+            vvar_col = vvar_col + vov_var.squeeze(-1)
+
+        if skip_x is not None:
+            var_col = var_col + skip_x @ self.variance_skip_weight
+
+        return torch.stack((mean_col, var_col), dim=-1), torch.stack(
+            (epi_col, vvar_col), dim=-1
+        )
+
     def _moments(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if inputs.ndim != 3 or tuple(inputs.shape[1:]) != (
             self.window_size,
@@ -562,50 +676,36 @@ class BayesianReturnModel(nn.Module):
             dtype=first_layer.weight_mu.dtype,
         )
         bounded_inputs = _INPUT_SOFT_CLIP * torch.tanh(typed_inputs / _INPUT_SOFT_CLIP)
-        value = bounded_inputs.flatten(1)
-        variance: torch.Tensor | None = None
-        for index, module in enumerate(self.bnn_layers):
-            layer = cast(BayesianLinear, module)
-            value, variance = layer.forward_moments(value, variance)
-            if index < len(self.bnn_layers) - 1:
-                value, variance = self.activation.forward_moments(value, variance)
-        assert variance is not None
-
-        if self.summary_skip is not None:
-            summary_x = self._summary_features(bounded_inputs) @ self.summary_whiten
-            skip_mean, skip_var = self.summary_skip.forward_moments(summary_x, None)
-            value = value + skip_mean
-            variance = variance + skip_var
-
-        mean_col, var_col = value[:, 0], value[:, 1]
-        epi_col, vvar_col = variance[:, 0], variance[:, 1]
-
-        if self.vov_head is not None:
-            vov_x = self._vov_features(bounded_inputs)
-            vov_mean, vov_var = self.vov_head.forward_moments(vov_x, None)
-            var_col = var_col + vov_mean.squeeze(-1)
-            vvar_col = vvar_col + vov_var.squeeze(-1)
-
-        if self._variance_skip_index:
-            skip_values = typed_inputs[:, -1, self._variance_skip_index]
-            var_col = var_col + skip_values @ self.variance_skip_weight
-
-        return torch.stack((mean_col, var_col), dim=-1), torch.stack(
-            (epi_col, vvar_col), dim=-1
+        summary_raw = (
+            self._summary_features(bounded_inputs)
+            if self.summary_skip is not None
+            else None
+        )
+        vov_x = self._vov_features(bounded_inputs) if self.vov_head is not None else None
+        skip_x = (
+            typed_inputs[:, -1, self._variance_skip_index]
+            if self._variance_skip_index
+            else None
+        )
+        return self._moments_from_parts(
+            bounded_inputs.flatten(1), summary_raw, vov_x, skip_x
         )
 
-    def forward(self, inputs: torch.Tensor) -> ModelOutput:
-        output_mean, output_variance = self._moments(inputs)
+    def _head_from_moments(
+        self, output_mean: torch.Tensor, output_variance: torch.Tensor
+    ) -> ModelOutput:
         mean, raw_var_mean = output_mean.unbind(dim=-1)
         raw_epistemic = output_variance[:, 0]
         raw_var_variance = output_variance[:, 1]
         clamped_var_variance = raw_var_variance.clamp_min(0.0)
 
-        expected_sigmoid = spiegelhalter_sigmoid_moment(
-            raw_var_mean, clamped_var_variance
+        aleatoric, _ = lognormal_aleatoric_moments(
+            raw_var_mean,
+            clamped_var_variance,
+            log_min=LOG_VARIANCE_MIN,
+            log_range=LOG_VARIANCE_RANGE,
+            variance_floor=self.variance_floor,
         )
-        log_variance = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * expected_sigmoid
-        aleatoric = self.variance_floor + torch.exp(log_variance)
         epistemic = raw_epistemic.clamp_min(0.0)
         total = aleatoric + epistemic
         if not torch.is_grad_enabled():
@@ -614,6 +714,19 @@ class BayesianReturnModel(nn.Module):
             )
             self._record_clamp_stats(probit_arg, raw_var_variance, raw_epistemic)
         return ModelOutput(mean, aleatoric, epistemic, total)
+
+    def forward_precomputed(self, precomputed: PrecomputedInputs) -> ModelOutput:
+        output_mean, output_variance = self._moments_from_parts(
+            precomputed.flat_bounded,
+            precomputed.summary_x,
+            precomputed.vov_x,
+            precomputed.skip_x,
+        )
+        return self._head_from_moments(output_mean, output_variance)
+
+    def forward(self, inputs: torch.Tensor) -> ModelOutput:
+        output_mean, output_variance = self._moments(inputs)
+        return self._head_from_moments(output_mean, output_variance)
 
     @torch.no_grad()
     def _record_clamp_stats(

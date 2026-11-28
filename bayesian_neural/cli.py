@@ -1,4 +1,4 @@
-"""Volatility base-model CLI; see README for the residual recipe."""
+"""Command-line interface for analytical NPN-PFP BNN training and inference."""
 
 from __future__ import annotations
 

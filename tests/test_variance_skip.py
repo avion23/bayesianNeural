@@ -28,7 +28,7 @@ from bayesian_neural.model import (
     LOG_VARIANCE_RANGE,
     BayesianReturnModel,
 )
-from bayesian_neural.probability import spiegelhalter_sigmoid_moment
+from bayesian_neural.probability import lognormal_aleatoric_moments
 from bayesian_neural.training import build_model, train_epoch, train_model
 
 _SKIP_CHANNELS = (6, 7)
@@ -145,11 +145,13 @@ def test_skip_shifts_only_the_log_variance_mean():
     shift = skip_values @ skip_model.variance_skip_weight
     assert torch.equal(output.mean, base_mean[:, 0])
     assert torch.equal(output.epistemic_variance, base_variance[:, 0])
-    expected_sig = spiegelhalter_sigmoid_moment(
-        base_mean[:, 1] + shift, base_variance[:, 1]
+    expected, _ = lognormal_aleatoric_moments(
+        base_mean[:, 1] + shift,
+        base_variance[:, 1],
+        log_min=LOG_VARIANCE_MIN,
+        log_range=LOG_VARIANCE_RANGE,
+        variance_floor=base.variance_floor,
     )
-    expected_log_variance = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * expected_sig
-    expected = base.variance_floor + torch.exp(expected_log_variance)
     assert torch.equal(output.aleatoric_variance, expected)
     assert torch.equal(output.total_variance, expected + base_variance[:, 0])
     assert not torch.equal(shift, torch.full_like(shift, shift[0].item()))

@@ -1,87 +1,82 @@
-# Mathematics
+# Mathematical Specification
 
 ## 1. Targets
 
-Let `p_t` be the raw close price at bar `t`.  Define the future close log
-returns after an input window ending at `t` as
+Given raw positive close prices $p_t$, future log returns over horizon $H$ are
+$r_i = \log(p_{t+i+1} / p_{t+i})$ for $i = 0, \dots, H-1$:
 
 ```text
-r_i = log(p_(t+i+1) / p_(t+i)),  i = 0, ..., H-1.
+log_realized_volatility:  y_t = log(max(mean(r_i^2), 1e-24))
+delayed_return:           y_t = sum_{i=0..H-1} gamma^i r_i
 ```
 
-`RunConfig.target_mode` selects one of two targets derived from raw close prices:
+## 2. Analytical Moment Propagation (Weierstrass / NPN-PFP)
 
-```text
-log_realized_volatility:   y_t = log(max(mean(r_i^2), 1e-24))
-delayed_return:            y_t = sum(i=0..H-1) gamma^i r_i
-```
-
-## 2. Causal features and analytical moment propagation
-
-Alongside the six per-bar OHLCV log-return features, optional causal trailing
-horizons supply gap-rate-normalized close realized variance (`rv_horizons`),
-Garman–Klass + overnight-jump intrabar variance (`gk_horizons`):
-
-```text
-gk_t = (log(O_t / C_(t-1)))^2 + 0.5 * (log(H_t / L_t))^2 - (2 ln 2 - 1) * (log(C_t / O_t))^2,
-```
-
-and downside semivariance (`semivariance_horizons`, `r_t^2 * 1_{r_t < 0}`).
-
-For a factorized Gaussian linear layer `W_jk ~ N(mu_jk, s_jk^2)`,
-`b_j ~ N(mu_bj, s_bj^2)` with `s = std_floor + softplus(rho)` and diagonal
-Gaussian input moments `(m_k, v_k)`:
+For a factorized Gaussian linear layer $W_{jk} \sim \mathcal{N}(\mu_{jk}, s_{jk}^2)$,
+$b_j \sim \mathcal{N}(\mu_{bj}, s_{bj}^2)$ with $s = \text{std\_floor} + \operatorname{softplus}(\rho)$
+and input moments $(m_k, v_k)$:
 
 ```text
 mean_j = sum_k mu_jk m_k + mu_bj
-var_j  = sum_k [s_jk^2 m_k^2 + (mu_jk^2 + s_jk^2) v_k] + s_bj^2.
+var_j  = sum_k [s_jk^2 m_k^2 + (mu_jk^2 + s_jk^2) v_k] + s_bj^2
 ```
 
-For the NPN activation `v(x) = r - q exp(-tau x^2 / 2)` (`r=1, q=2, tau=1`),
-both `E[v(X)]` and `Var[v(X)]` are evaluated analytically in closed form via
-completing the square (`d_1 = 1 + tau v`, `d_2 = 1 + 2 tau v`, using the exact
-non-negative log-ratio identity `0.5 * log1p(tau^2 v^2 / d_2)` to prevent
-float32 cancellation at small `v`).
+At Layer 0 (and deterministic skip heads), $v_k = 0$, so `var_j` is **100% exact**
+even when input features are arbitrarily correlated.
 
-## 3. Monotone variance head and variational ELBO objective
-
-Let `(m_mu, v_mu)` and `(m_a, v_a)` be the propagated output moments (summing
-the deep NPN stack, the ZCA-whitened deterministic-input `summary_skip`, and the
-variance-only `vov_head`).  Aleatoric variance uses a monotone bounded sigmoid
-mapping `[LOG_VARIANCE_MIN, LOG_VARIANCE_MAX] = [-6, 4]` with the
-Spiegelhalter–Lauritzen probit moment:
+### Scalar NPN Moments
+Under $v(z) = r - q \exp(-\frac{\tau}{2} z^2)$ ($r=1, q=2, \tau=1$) for $Z \sim \mathcal{N}(\mu, v)$,
+completing the square yields exact closed-form moments ($d_1 = 1 + \tau v$, $d_2 = 1 + 2\tau v$):
 
 ```text
-p_sig              = sigmoid(m_a / sqrt(1 + (pi / 8) * max(v_a, 0)))
-aleatoric_variance = variance_floor + exp(-6 + 10 * p_sig)
-epistemic_variance = max(v_mu, 0)
-total_variance     = aleatoric_variance + epistemic_variance.
+E[v(Z)]   = r - q * d_1^(-1/2) * exp(-0.5 * tau * mu^2 / d_1)
+Var[v(Z)] = q^2 * d_2^(-1/2) * exp(-tau * mu^2 / d_2) * (-expm1(-log_ratio))
+log_ratio = 0.5 * log1p(tau^2 * v^2 / d_2) + tau^2 * mu^2 * v / (d_1 * d_2)
 ```
 
-Training minimizes the analytical variational expected NLL plus warmed KL:
+### Exact Last-Hidden-Layer Bivariate Weierstrass Covariance
+At the final hidden layer ($D \le 128$, default $32$), pre-activations acquire
+off-diagonal covariance $C_{ij} = \sum_k \mu_{ik} v_k \mu_{jk}$ ($i \ne j$).
+The bivariate Gaussian convolution of $\exp(-\frac{\tau}{2}(z_i^2 + z_j^2))$ has exact
+determinant $\det_{ij} = d_i d_j - \tau^2 C_{ij}^2 \ge 1$ and cancellation-free off-diagonal
+activation covariance:
 
 ```text
-L_ELBO = 1/2 [log(2 pi aleatoric_variance)
-              + ((y - mean)^2 + epistemic_variance) / aleatoric_variance]
-         + beta_e * KL(q || p) / N_eff,
+Cov(v(Z_i), v(Z_j)) = q^2 * e_i * e_j * expm1(Delta_ij)
+Delta_ij = -0.5 * log1p(-tau^2 C_ij^2 / (d_i d_j))
+           + (0.5 * tau / det_ij) * [2 tau C_ij mu_i mu_j - tau^2 C_ij^2 (mu_i^2/d_i + mu_j^2/d_j)]
 ```
 
-which penalizes epistemic variance on observed training data instead of allowing
-epistemic spread to substitute for aleatoric noise, while evaluation scores the
-marginal predictive density `Normal(mean, total_variance)` via Gaussian NLL and
-CRPS.  After burn-in, each layer's weight prior variance `prior_std^2` updates
-once per epoch via damped Inverse-Gamma Empirical Bayes (`eb_update`).
+which propagates into output coordinate $o \in \{0, 1\}$ via $\sum_{i \ne j} W_{\text{out},oi}\,\operatorname{Cov}(h_i, h_j)\,W_{\text{out},oj}$.
 
-## 4. Gauss–Hermite marginalized up/down probabilities
+## 3. Closed-Form Log-Normal Variance Head & Variational ELBO
 
-In `fair_value.py`, for log move `x` and remaining horizon volatility posterior
-`log(sigma) ~ Normal(log(sigma_rem), s_log^2)`, `prob_up` integrates
-`Phi(x / sigma)` analytically using 16-node Gauss–Hermite quadrature without
-Monte Carlo sampling.
+For output variance pre-activation $Z_a \sim \mathcal{N}(m_a, v_a)$ mapped onto
+$[L_{\min}, L_{\max}] = [-6, 4]$ via $u = \operatorname{sigmoid}(Z_a)$:
 
-## 5. Splits and normalization
+```text
+scale     = (1 + (pi / 8) * max(v_a, 0))^(-1/2)
+u_bar     = sigmoid(m_a * scale)
+Var[u]    = u_bar * (1 - u_bar) * (1 - scale)
+mu_logv   = L_min + (L_max - L_min) * u_bar
+var_logv  = (L_max - L_min)^2 * Var[u]
+aleatoric = variance_floor + exp(mu_logv + 0.5 * var_logv)
+epistemic = max(v_mu, 0)
+total     = aleatoric + epistemic
+```
 
-Train, validation, and test splits are chronological and purged across complete
-feature-and-target spans.  Feature centers, Gaussian-consistent IQR/std scales,
-and target center/scale (centering single-sign `log_realized_volatility` targets
-on train) are fitted on training examples only.
+Training minimizes the exact variational expected Gaussian NLL plus warmed KL:
+
+```text
+L_ELBO = 0.5 * [log(2 pi * aleatoric) + ((y - mean)^2 + epistemic) / aleatoric]
+         + beta_e * KL(q || p) / N_eff
+```
+
+with per-layer Inverse-Gamma Empirical Bayes prior updates (`eb_update`).
+
+## 4. Gauss–Hermite Binary Option Pricing
+
+`fair_value.py` integrates $\Phi(\Delta \log S / \sigma_{\text{rem}})$ over
+$\log \sigma \sim \mathcal{N}(\log \sigma_{\text{rem}}, s_{\log\sigma}^2)$ using
+16-node deterministic Gauss–Hermite quadrature (an adaptive heavy-tailed scale
+mixture of normals with zero Monte Carlo sampling).

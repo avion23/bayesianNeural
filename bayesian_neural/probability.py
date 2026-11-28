@@ -20,13 +20,40 @@ def inverse_softplus(value: float) -> float:
     return value if value > 20.0 else math.log(math.expm1(value))
 
 
+def spiegelhalter_sigmoid_moments(
+    mean: torch.Tensor,
+    variance: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Analytical probit E[sigmoid(X)] and Var[sigmoid(X)] for X ~ N(mean, variance)."""
+    clamped_var = variance.clamp_min(0.0)
+    scale = torch.rsqrt(1.0 + _PI_OVER_8 * clamped_var)
+    e_sig = torch.sigmoid(mean * scale)
+    var_sig = (e_sig * (1.0 - e_sig) * (1.0 - scale)).clamp_min(0.0)
+    return e_sig, var_sig
+
+
 def spiegelhalter_sigmoid_moment(
     mean: torch.Tensor,
     variance: torch.Tensor,
 ) -> torch.Tensor:
     """Analytical probit-approximated E[sigmoid(X)] for X ~ N(mean, variance)."""
-    clamped_var = variance.clamp_min(0.0)
-    return torch.sigmoid(mean * torch.rsqrt(1.0 + _PI_OVER_8 * clamped_var))
+    return spiegelhalter_sigmoid_moments(mean, variance)[0]
+
+
+def lognormal_aleatoric_moments(
+    raw_mean: torch.Tensor,
+    raw_variance: torch.Tensor,
+    *,
+    log_min: float,
+    log_range: float,
+    variance_floor: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Closed-form log-normal E[sigma_ale^2] and Var[log sigma_ale^2] under bounded sigmoid."""
+    e_sig, var_sig = spiegelhalter_sigmoid_moments(raw_mean, raw_variance)
+    mu_log_var = log_min + log_range * e_sig
+    var_log_var = (log_range * log_range) * var_sig
+    aleatoric = variance_floor + torch.exp(mu_log_var + 0.5 * var_log_var)
+    return aleatoric, var_log_var
 
 
 def _npn_core(
@@ -74,6 +101,44 @@ def npn_moments(
         mean, variance, float(r), float(q), 2.0 * math.log(q), float(tau)
     )
     return out_mean, out_var
+
+
+def npn_offdiag_covariance(
+    mean: torch.Tensor,
+    diag_variance: torch.Tensor,
+    covariance: torch.Tensor,
+    *,
+    q: float = 2.0,
+    tau: float = 1.0,
+) -> torch.Tensor:
+    """Exact bivariate Weierstrass off-diagonal Cov(v(Z_i), v(Z_j)) for correlated Z."""
+    if q <= 0.0 or tau <= 0.0:
+        raise ValueError("q and tau must be positive")
+    stable_mean = mean.clamp(-1.0e10, 1.0e10)
+    v = diag_variance.clamp_min(0.0)
+    d = 1.0 + tau * v
+    inv_d = d.reciprocal()
+    mu_sq_over_d = stable_mean.square() * inv_d
+    e_1d = torch.sqrt(inv_d) * torch.exp(-0.5 * tau * mu_sq_over_d)
+
+    d_prod = d.unsqueeze(-1) * d.unsqueeze(-2)
+    max_c_sq = v.unsqueeze(-1) * v.unsqueeze(-2)
+    tau_c = tau * covariance
+    tau_c_sq = torch.minimum(tau_c.square(), (tau * tau) * max_c_sq)
+    ratio_c = (tau_c_sq / d_prod).clamp(max=1.0 - 1e-7)
+    det = (d_prod - tau_c_sq).clamp_min(1.0)
+
+    mu_prod = stable_mean.unsqueeze(-1) * stable_mean.unsqueeze(-2)
+    mu_sq_sum = mu_sq_over_d.unsqueeze(-1) + mu_sq_over_d.unsqueeze(-2)
+    delta = (
+        -0.5 * torch.log1p(-ratio_c)
+        + (0.5 * tau / det) * (2.0 * tau_c * mu_prod - tau_c_sq * mu_sq_sum)
+    ).clamp(max=40.0)
+
+    cov_h = (q * q) * (e_1d.unsqueeze(-1) * e_1d.unsqueeze(-2)) * torch.expm1(delta)
+    width = mean.shape[-1]
+    offdiag_mask = 1.0 - torch.eye(width, device=mean.device, dtype=mean.dtype)
+    return cov_h * offdiag_mask
 
 
 def npn_moments_diagnostic(
@@ -192,8 +257,11 @@ __all__ = [
     "gaussian_log_prob",
     "gaussian_nll",
     "inverse_softplus",
+    "lognormal_aleatoric_moments",
     "normal_quantile",
     "npn_moments",
     "npn_moments_diagnostic",
+    "npn_offdiag_covariance",
     "spiegelhalter_sigmoid_moment",
+    "spiegelhalter_sigmoid_moments",
 ]

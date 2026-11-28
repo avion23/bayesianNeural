@@ -28,7 +28,7 @@ from .evaluation import (
     evaluate_predictions,
     predictive_nll,
 )
-from .model import BayesianReturnModel
+from .model import BayesianReturnModel, PrecomputedInputs
 from .probability import elbo_gaussian_nll, gaussian_nll
 from .progress import (
     ProgressStore,
@@ -244,6 +244,8 @@ def predict_split(
     target: torch.Tensor,
     batch_size: int,
     device: torch.device,
+    *,
+    precomputed: PrecomputedInputs | None = None,
 ) -> PredictionArrays:
     count = len(inputs)
     if count == 0:
@@ -256,12 +258,17 @@ def predict_split(
     tot = np.empty(count, dtype=np.float32)
     try:
         for start, end in _ranges(count, batch_size):
-            batch_x = (
-                inputs[start:end]
-                if inputs.device == device
-                else inputs[start:end].to(device)
-            )
-            output = model(batch_x)
+            if precomputed is not None:
+                output = model.forward_precomputed(
+                    precomputed.slice_batch(slice(start, end))
+                )
+            else:
+                batch_x = (
+                    inputs[start:end]
+                    if inputs.device == device
+                    else inputs[start:end].to(device)
+                )
+                output = model(batch_x)
             loc[start:end] = output.mean.cpu().numpy()
             alea[start:end] = output.aleatoric_variance.cpu().numpy()
             epi[start:end] = output.epistemic_variance.cpu().numpy()
@@ -354,6 +361,7 @@ def train_epoch(
     device: torch.device,
     *,
     shuffle: bool = False,
+    precomputed: PrecomputedInputs | None = None,
 ) -> tuple[float, float, float]:
     """Run one mini-batch epoch with single end-of-epoch host sync."""
     model.train()
@@ -362,7 +370,11 @@ def train_epoch(
     stride_ratio = min(1.0, config.resolved_train_stride / float(config.horizon))
     effective_examples = max(1.0, total_examples * stride_ratio)
 
-    dev_inputs = inputs if inputs.device == device else inputs.to(device)
+    dev_inputs = (
+        inputs
+        if precomputed is not None or inputs.device == device
+        else inputs.to(device)
+    )
     dev_target = target if target.device == device else target.to(device)
 
     if shuffle and total_examples > config.batch_size:
@@ -380,15 +392,14 @@ def train_epoch(
 
     for start, end in _ranges(total_examples, config.batch_size):
         optimizer.zero_grad(set_to_none=True)
-        if permutation is None:
-            batch_inputs = dev_inputs[start:end]
-            batch_target = dev_target[start:end]
+        index: slice | torch.Tensor = (
+            slice(start, end) if permutation is None else permutation[start:end]
+        )
+        batch_target = dev_target[index]
+        if precomputed is not None:
+            output = model.forward_precomputed(precomputed.slice_batch(index))
         else:
-            batch_idx = permutation[start:end]
-            batch_inputs = dev_inputs[batch_idx]
-            batch_target = dev_target[batch_idx]
-
-        output = model(batch_inputs)
+            output = model(dev_inputs[index])
         aleatoric = getattr(output, "aleatoric_variance", None)
         epistemic = getattr(output, "epistemic_variance", None)
         if aleatoric is not None and epistemic is not None:
@@ -552,6 +563,16 @@ def train_model(
         dev_train_inputs = train_inputs.to(device)
         dev_train_target = train_target.to(device)
         dev_selection_inputs = selection_inputs.to(device)
+        precomputed_train = (
+            model.precompute_inputs(dev_train_inputs)
+            if not model._variance_skip_index
+            else None
+        )
+        precomputed_selection = (
+            model.precompute_inputs(dev_selection_inputs)
+            if not model._variance_skip_index
+            else None
+        )
 
         if phase != "final" and (
             stale < config.patience or start_epoch - 1 < config.min_epochs
@@ -570,6 +591,7 @@ def train_model(
                     epoch,
                     device,
                     shuffle=True,
+                    precomputed=precomputed_train,
                 )
                 beta = kl_weight_for_epoch(config, epoch)
                 if config.eb_enabled and epoch >= _EB_BURNIN_EPOCHS:
@@ -582,6 +604,7 @@ def train_model(
                     selection_target,
                     config.batch_size,
                     device,
+                    precomputed=precomputed_selection,
                 )
                 clamp = model.clamp_stats
                 selection_nll = predictive_nll(selection_predictions)

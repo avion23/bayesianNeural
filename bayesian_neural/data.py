@@ -1,4 +1,4 @@
-"""Strict OHLCV validation and causal volatility/legacy-return preparation."""
+"""Causal market validation, multi-scale feature builders, and purged splits."""
 
 from __future__ import annotations
 

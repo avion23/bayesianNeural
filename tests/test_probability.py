@@ -14,8 +14,9 @@ from bayesian_neural.probability import (
     gaussian_crps,
     gaussian_nll,
     inverse_softplus,
+    lognormal_aleatoric_moments,
     npn_moments,
-    spiegelhalter_sigmoid_moment,
+    npn_offdiag_covariance,
 )
 
 
@@ -57,13 +58,31 @@ def test_npn_moments_and_model_uncertainty_decomposition():
     inputs = torch.randn(4, 3, 6)
     output = model(inputs)
     output_mean, output_variance = model._moments(inputs)
-    expected_sig = spiegelhalter_sigmoid_moment(
-        output_mean[:, 1], output_variance[:, 1]
+    expected_aleatoric, var_log_var = lognormal_aleatoric_moments(
+        output_mean[:, 1],
+        output_variance[:, 1],
+        log_min=LOG_VARIANCE_MIN,
+        log_range=LOG_VARIANCE_RANGE,
+        variance_floor=model.variance_floor,
     )
-    expected_aleatoric = model.variance_floor + torch.exp(
-        LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * expected_sig
-    )
+    assert torch.all(var_log_var >= 0.0)
     torch.testing.assert_close(output.aleatoric_variance, expected_aleatoric)
+    # Exact bivariate Weierstrass off-diagonal covariance vanishes at zero input cov
+    # and matches Monte Carlo covariance on correlated inputs.
+    z_mu = torch.tensor([[0.6, -0.4]])
+    z_var = torch.tensor([[0.5, 0.8]])
+    zero_cov = torch.zeros((1, 2, 2), dtype=torch.float32)
+    assert float(
+        npn_offdiag_covariance(z_mu, z_var, zero_cov).abs().max()
+    ) == 0.0
+    corr_cov = torch.tensor([[[0.5, 0.35], [0.35, 0.8]]])
+    exact_cov = npn_offdiag_covariance(z_mu, z_var, corr_cov)[0, 0, 1]
+    gen = torch.Generator().manual_seed(7)
+    chol = torch.linalg.cholesky(corr_cov[0])
+    draws = z_mu + torch.randn((50_000, 2), generator=gen) @ chol.T
+    acts = NPNActivation()(draws)
+    mc_cov = ((acts[:, 0] - acts[:, 0].mean()) * (acts[:, 1] - acts[:, 1].mean())).mean()
+    torch.testing.assert_close(exact_cov, mc_cov, rtol=0.03, atol=0.01)
     torch.testing.assert_close(
         output.total_variance,
         output.aleatoric_variance + output.epistemic_variance,
