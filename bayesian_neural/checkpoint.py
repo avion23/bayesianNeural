@@ -34,8 +34,10 @@ _CHECKPOINT_KEYS = {
 
 def _feature_names_for_config(config: RunConfig) -> list[str]:
     names = list(FEATURE_NAMES)
-    if config.rv_horizons:
+    if config.rv_horizons or config.gk_horizons or config.semivariance_horizons:
         names.extend(f"log_rv_{horizon}" for horizon in config.rv_horizons)
+        names.extend(f"log_gk_{horizon}" for horizon in config.gk_horizons)
+        names.extend(f"log_semivar_{horizon}" for horizon in config.semivariance_horizons)
     elif config.resolved_input_features > len(names):
         for idx in range(len(names), config.resolved_input_features):
             names.append(f"extra_feature_{idx}")
@@ -76,7 +78,10 @@ def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
     config = RunConfig.from_dict(payload["config"])
     expected_names = _feature_names_for_config(config)
     saved_names = list(payload["feature_names"])
-    if saved_names not in (list(FEATURE_NAMES), expected_names):
+    if saved_names != expected_names and not (
+        config.resolved_input_features == len(FEATURE_NAMES)
+        and saved_names == list(FEATURE_NAMES)
+    ):
         raise ValueError("checkpoint feature contract is incompatible")
     Normalizer.from_dict(payload["normalizer"])
     if int(payload["expected_interval_ns"]) <= 0:

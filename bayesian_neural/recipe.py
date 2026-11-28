@@ -122,10 +122,12 @@ def train_residual_recipe(
         raise ValueError("residual recipe requires input_features=10 (f10)")
     if isinstance(close, MarketSeries):
         if data is None:
-            base_cfg = (
-                replace(config, input_features=0, rv_horizons=())
-                if config.rv_horizons
-                else config
+            base_cfg = replace(
+                config,
+                input_features=0,
+                rv_horizons=(),
+                gk_horizons=(),
+                semivariance_horizons=(),
             )
             data = prepare_data(close, base_cfg)
         close = close.close

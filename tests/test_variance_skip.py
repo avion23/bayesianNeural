@@ -61,6 +61,12 @@ def _historical_state_dict_keys(summary_skip: bool = True) -> list[str]:
                 "summary_skip.prior_std",
                 "summary_skip.weight_mu",
                 "summary_skip.weight_rho",
+                "summary_whiten",
+                "vov_head.bias_mu",
+                "vov_head.bias_rho",
+                "vov_head.prior_std",
+                "vov_head.weight_mu",
+                "vov_head.weight_rho",
             ]
         )
     return sorted(keys)

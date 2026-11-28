@@ -31,30 +31,17 @@ def spiegelhalter_sigmoid_moment(
     return torch.sigmoid(mean * scale)
 
 
-def npn_moments(
+def _npn_moments_fused(
     mean: torch.Tensor,
-    variance: torch.Tensor | None,
-    *,
-    r: float = 1.0,
-    q: float = 2.0,
-    tau: float = 1.0,
+    variance: torch.Tensor,
+    r: float,
+    q: float,
+    log_q_sq: float,
+    tau: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Propagate diagonal Gaussian moments through the NPN activation.
-
-    The scalar integrals are analytical. Treating each hidden coordinate as
-    independent after every layer is the diagonal assumed-density
-    approximation used by the supported network.
-    """
-    if q <= 0.0 or tau <= 0.0:
-        raise ValueError("q and tau must be positive")
     stable_mean = mean.clamp(-1.0e10, 1.0e10)
     tau_mean_square = tau * stable_mean.square()
-    if variance is None:
-        expected_exp = q * torch.exp(-0.5 * tau_mean_square)
-        return r - expected_exp, torch.zeros_like(mean)
-
-    variance = variance.clamp_min(0.0)
-    tau_variance = tau * variance
+    tau_variance = tau * variance.clamp_min(0.0)
     denominator_one = 1.0 + tau_variance
     denominator_two = 1.0 + 2.0 * tau_variance
     inv_one = denominator_one.reciprocal()
@@ -63,16 +50,33 @@ def npn_moments(
     expected_exp = q * torch.sqrt(inv_one) * torch.exp(-0.5 * tau_mean_square * inv_one)
     output_mean = r - expected_exp
 
-    log_two = torch.log(denominator_two)
-    log_second = 2.0 * math.log(q) - 0.5 * log_two - tau_mean_square * inv_two
-    # Exact non-negative identity: d1^2 / d2 = 1 + tau_var^2 / d2, avoiding
-    # float32 catastrophic cancellation in log(d1) - 0.5 * log(d2) at small var.
+    log_second = (
+        log_q_sq - 0.5 * torch.log(denominator_two) - tau_mean_square * inv_two
+    )
     log_ratio = (
         0.5 * torch.log1p(tau_variance.square() * inv_two)
         + tau_mean_square * inv_one * tau_variance * inv_two
     )
     output_variance = torch.exp(log_second) * (-torch.expm1(-log_ratio))
     return output_mean, output_variance.clamp_min(0.0)
+
+
+def npn_moments(
+    mean: torch.Tensor,
+    variance: torch.Tensor | None,
+    *,
+    r: float = 1.0,
+    q: float = 2.0,
+    tau: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Propagate diagonal Gaussian moments through the NPN activation."""
+    if q <= 0.0 or tau <= 0.0:
+        raise ValueError("q and tau must be positive")
+    if variance is None:
+        stable_mean = mean.clamp(-1.0e10, 1.0e10)
+        expected_exp = q * torch.exp(-0.5 * tau * stable_mean.square())
+        return r - expected_exp, torch.zeros_like(mean)
+    return _npn_moments_fused(mean, variance, float(r), float(q), 2.0 * math.log(q), float(tau))
 
 
 def npn_moments_diagnostic(

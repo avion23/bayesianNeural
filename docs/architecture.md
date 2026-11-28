@@ -3,35 +3,34 @@
 ## One supported path
 
 ```text
-Parquet OHLCV
+Parquet / CSV OHLCV
     -> MarketSeries validation and gap mask
-    -> raw causal OHLCV returns + lag-1 close return
-    -> mode-selected target (discounted close return or log realized variance)
+    -> 6 causal OHLCV log-return features (+ optional causal RV / Garman-Klass / semivariance ladders)
+    -> mode-selected target (log realized variance or legacy discounted close return)
     -> purged chronological train/validation/test
-    -> train-only robust scaling
-    -> flatten(window, features)
-    -> BayesianLinear(128) -> NPN
-    -> BayesianLinear(64) -> NPN
-    -> BayesianLinear(2)
-    -> Gaussian predictive moments
+    -> train-only robust scaling + target centering (for single-sign log-RV targets)
+    -> soft-clipped inputs -> flatten(window, features)
+    -> BayesianLinear(64) -> NPN -> BayesianLinear(32) -> NPN -> BayesianLinear(2)
+       + ZCA-whitened Bayesian summary_skip + Bayesian vov_head (variance coordinate)
+    -> Monotone bounded sigmoid + Spiegelhalter-Lauritzen probit variance head
+    -> Gaussian predictive moments (mean, aleatoric, epistemic, total)
 ```
 
-There is no alternate model mode.  The default shape is `61 x 6 -> 128 -> 64
--> 2`.  The two hidden widths are configurable through `RunConfig.hidden_sizes`
-(default `(128, 64)`, bit-identical to the historical hardcoded shape) and the
-input width through `RunConfig.input_features` (default 0, which resolves to
-the six base features); `target_mode` selects between the two target formulas
-below.  The data layer, splits, and normalization are shared by both modes.
+The default hidden architecture is `hidden_sizes=(64, 32)` (any depth `>= 1` of
+positive layer widths is configurable through `RunConfig.hidden_sizes`).
+`RunConfig.target_mode` defaults to `"log_realized_volatility"` (`"delayed_return"`
+remains available for legacy reproduction).  Devices `"auto"`, `"cpu"`, `"cuda"`,
+and `"mps"` (Apple Silicon) are supported.
 
 ## Data contract
 
 `MarketSeries` requires strictly increasing unique timestamps, finite values,
 positive OHLC prices, non-negative volume, and valid high/low relationships.
-Parquet input is filtered to one exchange/symbol/timeframe stream and is sorted
+Parquet input is filtered to one exchange/symbol/timeframe stream and sorted
 chronologically.  Rows whose complete input and future target interval crosses
 a timestamp gap are removed.
 
-The six feature names are:
+The six base per-bar feature names are:
 
 ```text
 open_log_return
@@ -42,68 +41,56 @@ volume_log_return
 lag1_close_log_return
 ```
 
-Volume is floored before taking its logarithm.  Targets use raw, unclipped
-close prices and never inspect a reward column:
+When `rv_horizons`, `gk_horizons`, or `semivariance_horizons` are configured on
+`RunConfig`, `prepare_data` and `latest_window` append gap-rate-normalized
+causal trailing close-to-close realized variance, Garman–Klass + overnight-jump
+intrabar range variance, and downside semivariance columns at each anchor.
 
-```text
-delayed_return:
-  sum(gamma**i * log(close[t+i+1] / close[t+i]) for i in range(horizon))
-log_realized_volatility:
-  log(mean(log(close[t+i+1] / close[t+i])**2 for i in range(horizon)))
-```
-
-with the mean squared return floored before its logarithm.  Split boundaries
-purge complete windows and horizons.  Target intervals are
-strided by at least the horizon.  Feature centers/scales and target scale are
-fit from training examples and reused unchanged for validation, test, and
-inference.
+Split boundaries purge complete windows and horizons.  Validation and test
+intervals are always strided by at least `horizon` (non-overlapping);
+`train_stride` defaults to `horizon` and permits `1 <= train_stride < horizon`
+with effective-sample KL scaling.  Feature centers/scales, target center/scale,
+and the `summary_whiten` ZCA matrix are fitted on training examples only.
 
 ## Model and state
 
-`BayesianLinear` stores independent Gaussian means and unconstrained scale
-parameters for every weight and bias.  The weight prior defaults to
-zero-mean `N(0, prior_std^2)` elementwise; an optional elementwise
-`prior_mean` and per-weight prior-std map can be supplied, exposed at the
-model level as `concept_priors` (used by the phase 4/7 study scripts).
-Forward clamp counts (variance floor, log-variance upper clamp) are tracked
-as plain counters and reported in run summaries.  For diagonal Gaussian input
-moments
-`(m, v)`, output moments are:
+`BayesianLinear` stores factorized Gaussian `(mu, rho)` posteriors with hard
+standard-deviation floor `std_floor` (`1e-4` default) and per-layer damped
+Inverse-Gamma Empirical Bayes prior variance updates (`eb_update`, enabled by
+`eb_enabled=True`).  Hidden biases initialize across `[-1, 1]` with `O(1)` bias
+prior scale so NPN units operate across their maximum-slope inflection points
+`z = +-1` as well as the symmetric origin valley.
+
+For diagonal Gaussian input moments `(m, v)`, linear output moments are:
 
 ```text
 E[z]       = W_mu m + b_mu
 Var[z]_j   = sum_k (m_k^2 Var[W_jk] + v_k E[W_jk^2]) + Var[b_j]
 ```
 
-The NPN activation has analytical scalar Gaussian moments.  Replacing the
-hidden joint distribution by diagonal moments after each layer is the ADF
-approximation and is the only nonlinear uncertainty approximation in the
-canonical path.
+(with the zero-variance input fast path used at Layer 0, `summary_skip`, and
+`vov_head`, where inputs are observed deterministic functions of `x`).
 
-The first final-layer moment variance is epistemic uncertainty for the mean.
-The second final-layer output is a Gaussian latent log variance.  Its moments
-are converted to expected conditional noise variance with
-`variance_floor + exp(log_variance_mean + log_variance_variance / 2)` (with a
-finite upper clamp for numerical stability).  Both final rows therefore
-participate in the likelihood, and their aleatoric/epistemic sum is the
-Gaussian predictive variance used by training and reporting.
+The second final-layer coordinate maps through a bounded monotone sigmoid with
+the Spiegelhalter–Lauritzen probit moment:
+
+```text
+E[sigmoid(h)] ≈ sigmoid(m_a / sqrt(1 + (pi / 8) * v_a))
+log_var       = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * E[sigmoid(h)]
+aleatoric     = variance_floor + exp(log_var)
+```
 
 ## Training and evaluation
 
-Each chronological mini-batch step uses mean Gaussian NLL plus a linearly
-warmed analytical KL divided by the training example count.  AdamW performs
-the updates.  Validation Gaussian predictive NLL alone selects the best state;
-patience is an optional stopping rule based on that same metric.  After
-restoring the best state, validation is reported and the test split is run once.
+Each shuffled mini-batch epoch optimizes the analytical variational ELBO
+(`elbo_gaussian_nll`: expected Gaussian NLL under `aleatoric` plus the exact
+epistemic trace penalty `0.5 * epistemic / aleatoric`) plus linearly warmed
+analytical KL scaled by effective independent training horizons, using AdamW
+(variational parameters exempted from decoupled weight decay) with deterministic
+cosine LR annealing and Empirical Bayes prior updates.  Validation Gaussian
+predictive NLL selects the best epoch; the frozen best state is evaluated on
+test once.
 
-`progress.py` stores only tensor/primitive state with rotating atomic files.
-It preserves optimizer, best-state, history, and RNG state at completed epoch
-boundaries.  The public checkpoint is separate and uses strict schema 7.
-
-## Complexity
-
-For batch size `B`, input width `D`, and the default hidden widths 128 and
-64, moment
-propagation is the cost of three dense linear layers and stores one mean and
-one diagonal variance per hidden coordinate.  Inference is a single forward
-pass with no sampling loop, Jacobian construction, or data-dependent state.
+`fair_value.py` prices 15-minute up/down probabilities and supports 16-node
+deterministic Gauss–Hermite quadrature over log-normal volatility uncertainty
+(`log_sigma_std`).

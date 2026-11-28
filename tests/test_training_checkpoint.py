@@ -79,6 +79,8 @@ def test_multiscale_and_concept_checkpoint_loads_and_predicts(tmp_path: Path):
         window_size=5,
         horizon=3,
         rv_horizons=(3, 15),
+        gk_horizons=(3,),
+        semivariance_horizons=(3,),
         train_fraction=0.5,
         validation_fraction=0.25,
         batch_size=8,
@@ -93,7 +95,7 @@ def test_multiscale_and_concept_checkpoint_loads_and_predicts(tmp_path: Path):
         config,
         data,
         close=market.close,
-        concept_priors={0: torch.zeros(64, 5 * 8)},
+        concept_priors={0: torch.zeros(64, 5 * 10)},
     )
     ckpt = tmp_path / "multiscale_concept.pt"
     save_checkpoint(ckpt, result)

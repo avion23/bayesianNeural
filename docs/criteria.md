@@ -1,36 +1,38 @@
 # Supported-system criteria
 
-The implementation is intentionally one small, auditable path rather than a
-collection of interchangeable architectures.
+The implementation provides one auditable, sampling-free analytical Bayesian
+neural network path for volatility forecasting.
 
 ## Required behavior
 
-1. Derive the configured target — the discounted future-close sum or the log
-   realized variance — from raw unclipped prices.
-2. Use only causal OHLCV-return features and a lag-1 close return.
-3. Reject invalid market streams and gap-crossing examples.
-4. Keep chronological, purged, non-overlapping train/validation/test splits.
-5. Fit normalization on training data only.
-6. Use the `flatten -> 128 -> NPN -> 64 -> NPN -> 2` network (default widths;
-   configurable through `hidden_sizes`, default `(128, 64)`).
-7. Propagate factorized Gaussian moments without sampling.
-8. Report aleatoric, epistemic, and additive total variance.
-9. Train with Gaussian NLL plus scheduled analytical KL using AdamW.
-10. Select epochs only by validation predictive NLL and test once afterward.
-11. Preserve useful atomic epoch progress and strict incompatible checkpoints.
-12. Report proper scores, calibration, direction (null with a note when the
-    split target has a single sign), and fee/turnover diagnostics.
+1. Derive the configured target — `log_realized_volatility` (default) or legacy
+   `delayed_return` — causally from raw unclipped prices.
+2. Use only causal OHLCV log-return features and optional causal trailing
+   close-RV, Garman–Klass range-RV, and downside semivariance ladders.
+3. Reject invalid market streams and gap-crossing input-to-target spans.
+4. Keep chronological, purged splits with non-overlapping validation/test
+   evaluation intervals.
+5. Fit normalization (`feature_center`, `feature_scale`, `target_center`,
+   `target_scale`) and `summary_whiten` ZCA preconditioning on training data only.
+6. Propagate factorized Gaussian moments analytically through `BayesianLinear`
+   layers, `NPNActivation` (`hidden_sizes`, default `(64, 32)`), `summary_skip`,
+   `vov_head`, and the Spiegelhalter–Lauritzen monotone sigmoid variance head
+   without Monte Carlo sampling.
+7. Report aleatoric, epistemic, and additive total variance.
+8. Train with the analytical variational ELBO (`elbo_gaussian_nll`), scheduled
+   KL divergence, AdamW (with variational parameters exempted from decoupled
+   weight decay), cosine LR decay, and damped Empirical Bayes prior updates.
+9. Select checkpoints strictly by validation predictive Gaussian NLL and score
+   the frozen best model on test once.
+10. Preserve atomic epoch progress and schema-validated checkpoints across
+    `"auto"`, `"cpu"`, `"cuda"`, and `"mps"` devices.
+11. Support deterministic Gauss–Hermite log-normal volatility marginalization in
+    `fair_value.py` and validation-fitted dispersion/center/conformal calibration
+    in `calibration.py`.
 
 ## Approximation boundary
 
-The factorized posterior and diagonal assumed-density moment propagation are
-approximations.  They do not represent a full joint posterior over all
-nonlinear network weights.  The source and documentation use that language
-explicitly; no exact-integral claim is made for the network.
-
-## Verification scope
-
-Focused tests cover the target formula and causality, gap rejection and split
-purging, train-only scaling, analytical moments and variance decomposition,
-KL gradients, CPU training/checkpoint smoke behavior, schema rejection, and
-normal progress events, including bitwise phase-8 replica state equivalence; separate certificate scripts verify published references.
+Factorized weight posteriors, diagonal assumed-density filtering (ADF) across
+hidden layers, and the Spiegelhalter–Lauritzen probit moment on the output
+variance head are deterministic analytical approximations rather than exact
+full-covariance posteriors.

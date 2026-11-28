@@ -169,11 +169,10 @@ class _ProgressReporter:
 
 def resolve_device(name: str) -> torch.device:
     if name == "auto":
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
+        # CUDA wins for throughput; on Apple Silicon, AMX multi-core CPU is
+        # faster than MPS kernel-launch overhead for compact tabular MLPs
+        # (explicit device="mps" remains supported).
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     device = torch.device(name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but is unavailable")
@@ -253,7 +252,12 @@ def predict_split(
     values = {name: [] for name in ("location", "aleatoric", "epistemic", "total")}
     try:
         for start, end in _ranges(len(inputs), batch_size):
-            output = model.predict(inputs[start:end].to(device))
+            batch_x = (
+                inputs[start:end]
+                if inputs.device == device
+                else inputs[start:end].to(device)
+            )
+            output = model(batch_x)
             values["location"].append(output.mean.cpu())
             values["aleatoric"].append(output.aleatoric_variance.cpu())
             values["epistemic"].append(output.epistemic_variance.cpu())
@@ -270,33 +274,40 @@ def predict_split(
 
 
 def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Optimizer:
-    """Create AdamW with variational parameters exempted from decoupled L2 decay.
-
-    Variational means and rho scales are already regularized by the analytical
-    KL divergence to the prior; applying decoupled weight_decay to ``weight_rho``
-    pulls ``rho -> 0`` (``softplus(0) ≈ 0.693``), inflating posterior scales.
-    """
-    mu_params: list[torch.nn.Parameter] = []
+    """Create AdamW with variational parameters exempted from decoupled L2 decay."""
+    base_mu: list[torch.nn.Parameter] = []
+    skip_mu: list[torch.nn.Parameter] = []
     rho_params: list[torch.nn.Parameter] = []
     deterministic_params: list[torch.nn.Parameter] = []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if name.endswith(("_mu",)):
-            mu_params.append(param)
-        elif name.endswith(("_rho",)):
+        if name.startswith("summary_skip.") and name.endswith("_mu"):
+            skip_mu.append(param)
+        elif name.endswith("_mu"):
+            base_mu.append(param)
+        elif name.endswith("_rho"):
             rho_params.append(param)
         else:
             deterministic_params.append(param)
 
     groups: list[dict[str, Any]] = []
-    if mu_params:
+    if base_mu:
         groups.append(
             {
-                "params": mu_params,
+                "params": base_mu,
                 "lr": config.learning_rate,
                 "weight_decay": 0.0,
                 "lr_scale": 1.0,
+            }
+        )
+    if skip_mu:
+        groups.append(
+            {
+                "params": skip_mu,
+                "lr": config.learning_rate * 3.0,
+                "weight_decay": 0.0,
+                "lr_scale": 3.0,
             }
         )
     if rho_params:
@@ -346,37 +357,38 @@ def train_epoch(
     *,
     shuffle: bool = False,
 ) -> tuple[float, float, float]:
-    """Run one mini-batch epoch and return NLL, KL, objective."""
+    """Run one mini-batch epoch with single end-of-epoch host sync."""
     model.train()
     total_examples = len(target)
     beta = kl_weight_for_epoch(config, epoch)
-    # Effective independent sample count keeps KL temperature invariant when
-    # overlapping training windows (train_stride < horizon) are configured.
     stride_ratio = min(1.0, config.resolved_train_stride / float(config.horizon))
     effective_examples = max(1.0, total_examples * stride_ratio)
 
-    total_nll = 0.0
-    total_kl = 0.0
-    total_objective = 0.0
+    dev_inputs = inputs if inputs.device == device else inputs.to(device)
+    dev_target = target if target.device == device else target.to(device)
 
     if shuffle and total_examples > config.batch_size:
         gen = torch.Generator()
         gen.manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE * int(epoch))
         permutation: torch.Tensor | None = torch.randperm(
             total_examples, generator=gen
-        )
+        ).to(device)
     else:
         permutation = None
+
+    nll_accum = torch.zeros((), dtype=torch.float64, device=device)
+    kl_accum = torch.zeros((), dtype=torch.float64, device=device)
+    obj_accum = torch.zeros((), dtype=torch.float64, device=device)
 
     for start, end in _ranges(total_examples, config.batch_size):
         optimizer.zero_grad(set_to_none=True)
         if permutation is None:
-            batch_inputs = inputs[start:end].to(device)
-            batch_target = target[start:end].to(device)
+            batch_inputs = dev_inputs[start:end]
+            batch_target = dev_target[start:end]
         else:
             batch_idx = permutation[start:end]
-            batch_inputs = inputs[batch_idx].to(device)
-            batch_target = target[batch_idx].to(device)
+            batch_inputs = dev_inputs[batch_idx]
+            batch_target = dev_target[batch_idx]
 
         output = model(batch_inputs)
         aleatoric = getattr(output, "aleatoric_variance", None)
@@ -393,15 +405,22 @@ def train_epoch(
         likelihood_weight = (end - start) / total_examples
         kl = model.kl_divergence()
         loss = batch_nll + beta * kl / effective_examples
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"non-finite objective at epoch {epoch}")
         loss.backward()
         _clip_gradients(model, config.gradient_clip)
         optimizer.step()
-        total_nll += likelihood_weight * float(batch_nll.detach())
-        total_kl += likelihood_weight * float(kl.detach())
-        total_objective += likelihood_weight * float(loss.detach())
-    return total_nll, total_kl, total_objective
+
+        nll_accum = nll_accum + likelihood_weight * batch_nll.detach().to(torch.float64)
+        kl_accum = kl_accum + likelihood_weight * kl.detach().to(torch.float64)
+        obj_accum = obj_accum + likelihood_weight * loss.detach().to(torch.float64)
+
+    metrics_cpu = torch.stack((nll_accum, kl_accum, obj_accum)).cpu()
+    if not torch.isfinite(metrics_cpu).all():
+        raise FloatingPointError(f"non-finite objective at epoch {epoch}")
+    return (
+        float(metrics_cpu[0].item()),
+        float(metrics_cpu[1].item()),
+        float(metrics_cpu[2].item()),
+    )
 
 
 def _progress_store(value: ProgressStore | str | Path | None) -> ProgressStore | None:
@@ -426,6 +445,11 @@ def train_model(
     store = _progress_store(progress)
     if resume and store is None:
         raise ValueError("resume requires a progress store")
+    if config.target_mode == "log_realized_volatility" and close is None:
+        raise ValueError(
+            "log_realized_volatility requires the raw close series "
+            "for the HAR-RV baseline"
+        )
     device = resolve_device(config.device)
     random.seed(config.seed)
     np.random.seed(config.seed)
@@ -466,6 +490,11 @@ def train_model(
             concept_priors=concept_priors,
             concept_prior_stds=concept_prior_stds,
         ).to(device)
+        if resume_state is not None and resume_state["phase"] == "prepare":
+            resume_state = None
+        if resume_state is None:
+            model.fit_summary_whitening(train_inputs)
+
         optimizer = _optimizer(model, config)
         history: list[dict[str, float | str]] = []
         best_state: dict[str, torch.Tensor] | None = None
@@ -474,8 +503,6 @@ def train_model(
         stale = 0
         phase = "training"
         start_epoch = 1
-        if resume_state is not None and resume_state["phase"] == "prepare":
-            resume_state = None
         if resume_state is not None:
             phase = str(resume_state["phase"])
             if phase not in {"training", "final"}:
@@ -494,6 +521,17 @@ def train_model(
             restore_rng_state(resume_state["rng_state"])
             start_epoch = int(resume_state["epoch"]) + 1
 
+        baseline = fit_unconditional_gaussian(train_target.numpy())
+        har_baseline: HarRvOls | None = None
+        if config.target_mode == "log_realized_volatility":
+            assert close is not None
+            har_baseline = fit_har_rv(
+                close,
+                horizon=config.horizon,
+                anchors=data.train.end_bar,
+                targets=train_target.numpy(),
+            )
+
         reporter = None
         if store is not None or progress_callback is not None:
             reporter = _ProgressReporter(
@@ -508,20 +546,10 @@ def train_model(
                 model, history, "training", 0, examples=0, optimizer=optimizer
             )
 
-        baseline = fit_unconditional_gaussian(train_target.numpy())
-        har_baseline: HarRvOls | None = None
-        if config.target_mode == "log_realized_volatility":
-            if close is None:
-                raise ValueError(
-                    "log_realized_volatility requires the raw close series "
-                    "for the HAR-RV baseline"
-                )
-            har_baseline = fit_har_rv(
-                close,
-                horizon=config.horizon,
-                anchors=data.train.end_bar,
-                targets=train_target.numpy(),
-            )
+        dev_train_inputs = train_inputs.to(device)
+        dev_train_target = train_target.to(device)
+        dev_selection_inputs = selection_inputs.to(device)
+
         if phase != "final" and (
             stale < config.patience or start_epoch - 1 < config.min_epochs
         ):
@@ -532,8 +560,8 @@ def train_model(
 
                 train_nll, kl_value, objective = train_epoch(
                     model,
-                    train_inputs,
-                    train_target,
+                    dev_train_inputs,
+                    dev_train_target,
                     optimizer,
                     config,
                     epoch,
@@ -547,7 +575,7 @@ def train_model(
                 model.reset_clamp_stats()
                 selection_predictions = predict_split(
                     model,
-                    selection_inputs,
+                    dev_selection_inputs,
                     selection_target,
                     config.batch_size,
                     device,
@@ -620,6 +648,7 @@ def train_model(
         )
         har_result: EvaluationResult | None = None
         if har_baseline is not None:
+            assert close is not None
             count = len(data.test)
             har_predictions = PredictionArrays(
                 location=har_baseline.predict(close, data.test.end_bar),
@@ -643,6 +672,7 @@ def train_model(
                 stale_count=stale,
             )
         model.cpu()
+        model.reset_clamp_stats()
         return TrainingResult(
             model=model,
             config=config,

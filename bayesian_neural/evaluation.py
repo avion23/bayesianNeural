@@ -226,7 +226,9 @@ def evaluate_predictions(
             np.mean(np.sqrt(predictions.aleatoric_variance) * target_scale)
         ),
         "mean_epistemic_std_raw": float(
-            np.mean(np.sqrt(predictions.epistemic_variance) * target_scale)
+            np.mean(
+                np.sqrt(np.maximum(predictions.epistemic_variance, 0.0)) * target_scale
+            )
         ),
         "mean_total_std_raw": float(np.mean(total_std)),
         **{

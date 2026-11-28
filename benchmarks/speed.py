@@ -90,7 +90,12 @@ def _mc_sample_forward(
     """Sequential Monte-Carlo weight-sampling baseline for speed comparison."""
     bounded = 10.0 * torch.tanh(inputs / 10.0)
     flat = bounded.flatten(1)
-    summary_x = model._summary_features(bounded) if model.summary_skip is not None else None
+    summary_x = (
+        model._summary_features(bounded) @ model.summary_whiten
+        if model.summary_skip is not None
+        else None
+    )
+    vov_x = model._vov_features(bounded) if model.vov_head is not None else None
     means = []
     aleatorics = []
     for _ in range(samples):
@@ -109,8 +114,17 @@ def _mc_sample_forward(
             sw = s_layer.weight_mu + sw_std * torch.randn_like(s_layer.weight_mu)
             sb = s_layer.bias_mu + sb_std * torch.randn_like(s_layer.bias_mu)
             h = h + F.linear(summary_x, sw, sb)
+        var_shift = 0.0
+        if model.vov_head is not None and vov_x is not None:
+            v_layer = model.vov_head
+            vw_std, vb_std = v_layer.posterior_std()
+            vw = v_layer.weight_mu + vw_std * torch.randn_like(v_layer.weight_mu)
+            vb = v_layer.bias_mu + vb_std * torch.randn_like(v_layer.bias_mu)
+            var_shift = F.linear(vov_x, vw, vb).squeeze(-1)
         means.append(h[:, 0])
-        log_var = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * torch.sigmoid(h[:, 1])
+        log_var = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * torch.sigmoid(
+            h[:, 1] + var_shift
+        )
         aleatorics.append(model.variance_floor + torch.exp(log_var))
     stacked_means = torch.stack(means, dim=0)
     stacked_ale = torch.stack(aleatorics, dim=0)

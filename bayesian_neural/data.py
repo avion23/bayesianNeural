@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,8 +12,6 @@ import numpy as np
 
 from .config import RunConfig
 
-# Each row is the log change from bar t to bar t+1.  The final column is the
-# previous close-return, so every feature row is available before its target.
 FEATURE_NAMES = (
     "open_log_return",
     "high_log_return",
@@ -23,9 +22,7 @@ FEATURE_NAMES = (
 )
 _VOLUME_FLOOR = 1e-12
 _NORMAL_IQR_FACTOR = 1.3489795003921634
-# Mean squared returns are floored here before taking a logarithm so that
-# degenerate flat-price windows produce a finite (very negative) log-RV
-# target/feature instead of -inf.  Shared by targets and HAR-RV features.
+_GK_CLOSE_OPEN_COEFF = 2.0 * math.log(2.0) - 1.0
 RV_VARIANCE_FLOOR = 1e-24
 
 
@@ -181,37 +178,46 @@ class Normalizer:
     ) -> "Normalizer":
         if len(inputs) == 0 or len(targets) == 0:
             raise ValueError("cannot fit normalization on empty data")
-        flattened = np.asarray(inputs, dtype=np.float64).reshape(-1, inputs.shape[-1])
-        center = np.median(flattened, axis=0)
-        iqr = np.percentile(flattened, 75.0, axis=0) - np.percentile(
-            flattened, 25.0, axis=0
-        )
-        standard = np.std(flattened, axis=0)
-        # Match Gaussian-consistent IQR scaling and take max with std so
-        # heavy-tailed 1-minute return series do not stay inflated above unit std.
-        scale = np.maximum(np.maximum(iqr / _NORMAL_IQR_FACTOR, standard), 1e-6)
+        arr = np.asarray(inputs, dtype=np.float32)
+        num_features = arr.shape[-1]
+        centers = np.empty(num_features, dtype=np.float64)
+        scales = np.empty(num_features, dtype=np.float64)
+        for col_idx in range(num_features):
+            col_slice = arr[..., col_idx]
+            # Static anchor-level features broadcast across window_size have
+            # identical empirical CDFs on bar 0, saving 61x sort memory & time.
+            if (
+                col_slice.ndim == 2
+                and col_slice.shape[1] > 1
+                and np.array_equal(col_slice[:, 0], col_slice[:, -1])
+                and np.array_equal(col_slice[:, 0], col_slice[:, col_slice.shape[1] // 2])
+            ):
+                sample_1d = col_slice[:, 0]
+            else:
+                sample_1d = col_slice.reshape(-1)
+            q25, med, q75 = np.quantile(sample_1d, (0.25, 0.50, 0.75))
+            std_val = float(np.std(sample_1d, dtype=np.float64))
+            iqr_val = float(q75 - q25)
+            centers[col_idx] = float(med)
+            scales[col_idx] = max(iqr_val / _NORMAL_IQR_FACTOR, std_val, 1e-6)
 
         target = np.asarray(targets, dtype=np.float64).reshape(-1)
         if center_targets is None:
-            # Strictly single-sign targets (such as log realized volatility < 0)
-            # must be centered so the zero-mean network prior does not face a
-            # large systematic offset; zero-straddling return/residual targets
-            # keep 0.0 as the sign origin unless centering is explicitly requested.
             center_targets = bool(np.all(target < 0.0) or np.all(target > 0.0))
         target_center = float(np.mean(target)) if center_targets else 0.0
         centered_target = target - target_center
-        target_iqr = float(
-            np.percentile(centered_target, 75.0) - np.percentile(centered_target, 25.0)
-        )
+        tq25, tq75 = np.quantile(centered_target, (0.25, 0.75))
+        target_iqr = float(tq75 - tq25)
         target_sigma = float(np.std(centered_target))
         target_scale = max(target_iqr / _NORMAL_IQR_FACTOR, target_sigma, 1e-8)
-        return cls(center, scale, target_scale, target_center)
+        return cls(centers, scales, target_scale, target_center)
 
     def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
-        return (
-            (np.asarray(inputs, dtype=np.float32) - self.feature_center)
-            / self.feature_scale
-        ).astype(np.float32, copy=False)
+        arr = np.asarray(inputs, dtype=np.float32)
+        out = np.empty_like(arr, dtype=np.float32)
+        np.subtract(arr, self.feature_center, out=out)
+        np.divide(out, self.feature_scale, out=out)
+        return out
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
         return (
@@ -338,7 +344,8 @@ def read_parquet(
     missing = [name for name in required if name not in frame.columns]
     if missing:
         raise ValueError("missing OHLCV columns: " + ", ".join(missing))
-    frame = frame.sort(timestamp)
+    if not frame[timestamp].is_sorted():
+        frame = frame.sort(timestamp)
     return MarketSeries.from_mapping(
         {
             timestamp: frame[timestamp].to_numpy(),
@@ -372,26 +379,65 @@ def compute_features(market: MarketSeries) -> np.ndarray:
     return np.ascontiguousarray(features.astype(np.float32, copy=False))
 
 
-def _trailing_log_rv_columns(
-    close: np.ndarray,
+def _multiscale_volatility_columns(
+    market: MarketSeries,
     *,
-    horizons_bars: Sequence[int],
+    rv_horizons: Sequence[int],
+    gk_horizons: Sequence[int],
+    semivariance_horizons: Sequence[int],
     anchors: np.ndarray,
+    interval_ns: int,
 ) -> np.ndarray:
-    """Causal trailing log realized-variance columns for anchor bars."""
-    prices = np.asarray(close, dtype=np.float64).reshape(-1)
+    """Causal gap-rate-normalized close RV, Garman-Klass range RV, and downside semivariance."""
     rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
-    with np.errstate(divide="raise", invalid="raise"):
-        returns = np.diff(np.log(prices))
-    prefix = np.concatenate(
-        (np.zeros(1, dtype=np.float64), np.cumsum(returns * returns))
+    dt_bars = np.maximum(
+        np.diff(market.timestamp_ns) / float(max(interval_ns, 1)), 1.0
     )
-    columns = []
-    for horizon in horizons_bars:
-        start = np.maximum(rows - int(horizon), 0)
-        counts = np.maximum(rows - start, 1)
-        mean_variance = (prefix[rows] - prefix[start]) / counts
-        columns.append(np.log(np.maximum(mean_variance, RV_VARIANCE_FLOOR)))
+    with np.errstate(divide="raise", invalid="raise"):
+        returns = np.diff(np.log(market.close))
+    sq_rate = (returns * returns) / dt_bars
+    columns: list[np.ndarray] = []
+
+    if rv_horizons:
+        prefix_rv = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(sq_rate)))
+        for horizon in rv_horizons:
+            start = np.maximum(rows - int(horizon), 0)
+            counts = np.maximum(rows - start, 1)
+            mean_var = (prefix_rv[rows] - prefix_rv[start]) / counts
+            columns.append(np.log(np.maximum(mean_var, RV_VARIANCE_FLOOR)))
+
+    if gk_horizons:
+        with np.errstate(divide="raise", invalid="raise"):
+            log_hl = np.log(market.high[1:] / market.low[1:])
+            log_co = np.log(market.close[1:] / market.open[1:])
+            log_oc = np.log(market.open[1:] / market.close[:-1])
+        gk_var = (
+            np.maximum(
+                log_oc * log_oc
+                + 0.5 * log_hl * log_hl
+                - _GK_CLOSE_OPEN_COEFF * log_co * log_co,
+                RV_VARIANCE_FLOOR,
+            )
+            / dt_bars
+        )
+        prefix_gk = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(gk_var)))
+        for horizon in gk_horizons:
+            start = np.maximum(rows - int(horizon), 0)
+            counts = np.maximum(rows - start, 1)
+            mean_gk = (prefix_gk[rows] - prefix_gk[start]) / counts
+            columns.append(np.log(np.maximum(mean_gk, RV_VARIANCE_FLOOR)))
+
+    if semivariance_horizons:
+        neg_sq_rate = np.where(returns < 0.0, sq_rate, 0.0)
+        prefix_neg = np.concatenate(
+            (np.zeros(1, dtype=np.float64), np.cumsum(neg_sq_rate))
+        )
+        for horizon in semivariance_horizons:
+            start = np.maximum(rows - int(horizon), 0)
+            counts = np.maximum(rows - start, 1)
+            mean_neg = (prefix_neg[rows] - prefix_neg[start]) / counts
+            columns.append(np.log(np.maximum(mean_neg, RV_VARIANCE_FLOOR)))
+
     return np.column_stack(columns).astype(np.float32, copy=False)
 
 
@@ -415,7 +461,7 @@ def discounted_close_targets(
 
 
 def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
-    """Return log realized variance over the next ``horizon`` close returns."""
+    """Return log realized variance over the next ``horizon`` close returns in O(N)."""
     if horizon <= 0:
         raise ValueError("horizon must be positive")
     prices = np.asarray(close, dtype=np.float64).reshape(-1)
@@ -423,8 +469,11 @@ def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
         raise ValueError("close prices must be finite, positive, and span the horizon")
     with np.errstate(divide="raise", invalid="raise"):
         returns = np.diff(np.log(prices))
-    squared = np.lib.stride_tricks.sliding_window_view(returns * returns, horizon)
-    mean_variance = np.maximum(np.mean(squared, axis=1), RV_VARIANCE_FLOOR)
+    prefix = np.concatenate(
+        (np.zeros(1, dtype=np.float64), np.cumsum(returns * returns))
+    )
+    window_sums = prefix[horizon:] - prefix[:-horizon]
+    mean_variance = np.maximum(window_sums / float(horizon), RV_VARIANCE_FLOOR)
     return np.asarray(np.log(mean_variance), dtype=np.float32)
 
 
@@ -481,23 +530,31 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         ),
         "test": int(np.sum(~valid & (start_bar >= validation_boundary))),
     }
+    has_multiscale = bool(
+        config.rv_horizons or config.gk_horizons or config.semivariance_horizons
+    )
 
     def gather(rows: np.ndarray) -> ExampleSplit:
-        base_inputs = windows[rows]
         row_anchors = anchors[rows]
-        if config.rv_horizons:
-            rv_cols = _trailing_log_rv_columns(
-                market.close,
-                horizons_bars=config.rv_horizons,
+        if has_multiscale:
+            extra_cols = _multiscale_volatility_columns(
+                market,
+                rv_horizons=config.rv_horizons,
+                gk_horizons=config.gk_horizons,
+                semivariance_horizons=config.semivariance_horizons,
                 anchors=row_anchors,
+                interval_ns=int(interval),
             )
-            broadcast_rv = np.broadcast_to(
-                rv_cols[:, None, :],
-                (*base_inputs.shape[:2], len(config.rv_horizons)),
+            total_feat = windows.shape[2] + extra_cols.shape[1]
+            split_inputs = np.empty(
+                (len(rows), config.window_size, total_feat), dtype=np.float32
             )
-            base_inputs = np.concatenate((base_inputs, broadcast_rv), axis=2)
+            split_inputs[:, :, : windows.shape[2]] = windows[rows]
+            split_inputs[:, :, windows.shape[2] :] = extra_cols[:, None, :]
+        else:
+            split_inputs = np.ascontiguousarray(windows[rows], dtype=np.float32)
         return ExampleSplit(
-            base_inputs,
+            split_inputs,
             targets[rows],
             start_bar[rows],
             row_anchors,
@@ -549,25 +606,49 @@ def latest_window(
         raise ValueError("expected_interval_ns must be positive")
     if market.bars < config.window_size + 1:
         raise ValueError("not enough bars for one inference window")
-    differences = np.diff(market.timestamp_ns[-(config.window_size + 1) :])
+    # Include the extra transition feeding lag1_close_log_return when present.
+    gap_span = min(market.bars, config.window_size + 2)
+    differences = np.diff(market.timestamp_ns[-gap_span:])
     invalid = (
         np.abs(differences - expected_interval_ns) / float(expected_interval_ns)
         > config.gap_tolerance
     )
     if np.any(invalid):
         raise ValueError("latest inference window crosses a timestamp gap")
-    window = compute_features(market)[-config.window_size :]
-    if config.rv_horizons:
-        rv_cols = _trailing_log_rv_columns(
-            market.close,
-            horizons_bars=config.rv_horizons,
-            anchors=np.array([market.bars - 1], dtype=np.int64),
+
+    all_horizons = (
+        *config.rv_horizons,
+        *config.gk_horizons,
+        *config.semivariance_horizons,
+    )
+    max_lookback = max((config.window_size + 2, *(h + 2 for h in all_horizons)))
+    if market.bars > max_lookback:
+        tail = MarketSeries(
+            market.timestamp_ns[-max_lookback:],
+            market.open[-max_lookback:],
+            market.high[-max_lookback:],
+            market.low[-max_lookback:],
+            market.close[-max_lookback:],
+            market.volume[-max_lookback:],
         )
-        broadcast_rv = np.broadcast_to(
-            rv_cols[0, None, :],
-            (config.window_size, len(config.rv_horizons)),
+    else:
+        tail = market
+
+    window = compute_features(tail)[-config.window_size :]
+    if all_horizons:
+        extra_cols = _multiscale_volatility_columns(
+            tail,
+            rv_horizons=config.rv_horizons,
+            gk_horizons=config.gk_horizons,
+            semivariance_horizons=config.semivariance_horizons,
+            anchors=np.array([tail.bars - 1], dtype=np.int64),
+            interval_ns=expected_interval_ns,
         )
-        window = np.concatenate((window, broadcast_rv), axis=1).astype(
+        broadcast_cols = np.broadcast_to(
+            extra_cols[0, None, :],
+            (config.window_size, extra_cols.shape[1]),
+        )
+        window = np.concatenate((window, broadcast_cols), axis=1).astype(
             np.float32, copy=False
         )
     return window

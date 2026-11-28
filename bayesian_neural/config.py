@@ -21,12 +21,14 @@ class RunConfig:
     horizon: int = 549
     gamma: float = 0.9998
     target_mode: str = "log_realized_volatility"
-    # Zero resolves to len(FEATURE_NAMES) + len(rv_horizons); nonzero sets an
-    # explicit total input feature width (e.g. externally augmented splits).
+    # Zero resolves to 6 + len(rv_horizons) + len(gk_horizons) + len(semivariance_horizons);
+    # nonzero sets an explicit total input feature width for externally augmented splits.
     input_features: int = 0
-    # Trailing realized-variance horizons (in bars) automatically appended by
-    # prepare_data and latest_window when non-empty.
+    # Causal trailing close-to-close, Garman-Klass intrabar range, and downside
+    # semivariance log-variance horizons (in bars) appended by prepare_data/latest_window.
     rv_horizons: tuple[int, ...] = ()
+    gk_horizons: tuple[int, ...] = ()
+    semivariance_horizons: tuple[int, ...] = ()
     # Hidden-layer widths (any positive depth >= 1).
     hidden_sizes: tuple[int, ...] = (64, 32)
     variance_skip_channels: tuple[int, ...] = ()
@@ -73,19 +75,27 @@ class RunConfig:
             raise ValueError("window_size and horizon must be positive")
         if self.input_features < 0:
             raise ValueError("input_features must be non-negative")
-        rv_h = tuple(self.rv_horizons)
-        if any(
-            isinstance(value, bool) or not isinstance(value, int) or value <= 0
-            for value in rv_h
-        ):
-            raise ValueError("rv_horizons must contain positive integers")
-        object.__setattr__(self, "rv_horizons", rv_h)
-        if self.input_features > 0 and rv_h and self.input_features != (
-            _DEFAULT_INPUT_FEATURES + len(rv_h)
+        for field_name in ("rv_horizons", "gk_horizons", "semivariance_horizons"):
+            horizons = tuple(getattr(self, field_name))
+            if any(
+                isinstance(value, bool) or not isinstance(value, int) or value <= 0
+                for value in horizons
+            ):
+                raise ValueError(f"{field_name} must contain positive integers")
+            object.__setattr__(self, field_name, horizons)
+        extra_count = (
+            len(self.rv_horizons)
+            + len(self.gk_horizons)
+            + len(self.semivariance_horizons)
+        )
+        if (
+            self.input_features > 0
+            and extra_count > 0
+            and self.input_features != _DEFAULT_INPUT_FEATURES + extra_count
         ):
             raise ValueError(
                 f"input_features={self.input_features} conflicts with "
-                f"rv_horizons of length {len(rv_h)}"
+                f"{extra_count} configured multi-scale horizon features"
             )
         if (
             not isinstance(self.hidden_sizes, (tuple, list))
@@ -215,13 +225,20 @@ class RunConfig:
     def resolved_input_features(self) -> int:
         if self.input_features > 0:
             return self.input_features
-        return _DEFAULT_INPUT_FEATURES + len(self.rv_horizons)
+        return (
+            _DEFAULT_INPUT_FEATURES
+            + len(self.rv_horizons)
+            + len(self.gk_horizons)
+            + len(self.semivariance_horizons)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["threshold_sweep"] = list(self.threshold_sweep)
         value["hidden_sizes"] = list(self.hidden_sizes)
         value["rv_horizons"] = list(self.rv_horizons)
+        value["gk_horizons"] = list(self.gk_horizons)
+        value["semivariance_horizons"] = list(self.semivariance_horizons)
         value["variance_skip_channels"] = list(self.variance_skip_channels)
         return value
 
@@ -236,14 +253,15 @@ class RunConfig:
         data = dict(value)
         if "threshold_sweep" in data:
             data["threshold_sweep"] = tuple(float(x) for x in data["threshold_sweep"])
-        if "hidden_sizes" in data:
-            data["hidden_sizes"] = tuple(int(x) for x in data["hidden_sizes"])
-        if "rv_horizons" in data:
-            data["rv_horizons"] = tuple(int(x) for x in data["rv_horizons"])
-        if "variance_skip_channels" in data:
-            data["variance_skip_channels"] = tuple(
-                int(x) for x in data["variance_skip_channels"]
-            )
+        for tuple_key in (
+            "hidden_sizes",
+            "rv_horizons",
+            "gk_horizons",
+            "semivariance_horizons",
+            "variance_skip_channels",
+        ):
+            if tuple_key in data:
+                data[tuple_key] = tuple(int(x) for x in data[tuple_key])
         return cls(**data)
 
 

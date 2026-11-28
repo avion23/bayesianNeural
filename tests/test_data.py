@@ -256,11 +256,21 @@ def test_overlapping_train_stride_allowed_while_overlapping_eval_stride_rejected
 
 def test_volatility_normalizer_centers_targets_and_roundtrips():
     market = _market()
-    vol_cfg = _config(target_mode="log_realized_volatility", rv_horizons=(4, 12))
+    vol_cfg = _config(
+        target_mode="log_realized_volatility",
+        rv_horizons=(4, 12),
+        gk_horizons=(4, 12),
+        semivariance_horizons=(4,),
+    )
     data = prepare_data(market, vol_cfg)
-    assert data.train.inputs.shape[-1] == 8
+    assert data.train.inputs.shape[-1] == 11
     norm_train_y = data.normalizer.normalize_targets(data.train.targets)
     assert norm_train_y.mean() == pytest.approx(0.0, abs=1e-5)
     assert data.normalizer.target_center < 0.0
     recovered = data.normalizer.denormalize_targets(norm_train_y)
     np.testing.assert_allclose(recovered, data.train.targets, rtol=1e-5)
+    from bayesian_neural.data import latest_window
+
+    lw = latest_window(market, vol_cfg, data.expected_interval_ns)
+    assert lw.shape == (vol_cfg.window_size, 11)
+    assert np.isfinite(lw).all()

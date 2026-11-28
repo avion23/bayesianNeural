@@ -28,7 +28,13 @@ DATA_PATH = ROOT / "data" / "processed" / "btc_training.parquet"
 
 def main() -> int:
     base = RunConfig.from_dict(json.loads(CONFIG_PATH.read_text()))
-    config = replace(base, input_features=10, rv_horizons=())
+    config = replace(
+        base,
+        input_features=10,
+        rv_horizons=(),
+        gk_horizons=(),
+        semivariance_horizons=(),
+    )
     market = read_parquet(DATA_PATH, exchange="binance", symbol="BTC_USDT")
     all_pass = True
     for seed in (0, 1, 2):

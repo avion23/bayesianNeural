@@ -102,6 +102,7 @@ def _trace_selection_nlls(config: RunConfig, data) -> tuple[dict[int, float], ..
                 )
             )
         model = build_model(config).to(device)
+        model.fit_summary_whitening(train_inputs)
         optimizer = _optimizer(model, config)
         traces: tuple[dict[int, float], ...] = tuple({} for _ in TAIL_FRACTIONS)
         for epoch in range(1, config.epochs + 1):

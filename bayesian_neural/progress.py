@@ -155,10 +155,11 @@ def prepared_data_fingerprint(data: PreparedData) -> str:
 
 
 def _source_identity(cwd: str | Path | None = None) -> dict[str, str] | None:
+    repo_cwd = Path(__file__).resolve().parents[1] if cwd is None else cwd
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            cwd=cwd,
+            cwd=repo_cwd,
             check=True,
             capture_output=True,
             text=True,
