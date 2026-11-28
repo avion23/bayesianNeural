@@ -287,18 +287,28 @@ class BayesianLinear(nn.Module):
 
 
 class NPNActivation(nn.Module):
-    """The scalar NPN activation used between Bayesian linear layers."""
+    """Scalar Stein-Weierstrass activation f(x) = alpha*x + r - q*exp(-tau*x^2/2)."""
 
-    def __init__(self, r: float = 1.0, q: float = 2.0, tau: float = 1.0) -> None:
+    def __init__(
+        self,
+        r: float = 1.0,
+        q: float = 2.0,
+        tau: float = 1.0,
+        alpha: float = 0.0,
+    ) -> None:
         super().__init__()
         if q <= 0.0 or tau <= 0.0:
             raise ValueError("q and tau must be positive")
+        if not math.isfinite(alpha):
+            raise ValueError("alpha must be finite")
         self.r = float(r)
         self.q = float(q)
         self.tau = float(tau)
+        self.alpha = float(alpha)
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
-        return self.r - self.q * torch.exp(-self.tau * value.square() / 2.0)
+        out = self.r - self.q * torch.exp(-self.tau * value.square() / 2.0)
+        return out + self.alpha * value if self.alpha != 0.0 else out
 
     def forward_moments(
         self,
@@ -311,6 +321,7 @@ class NPNActivation(nn.Module):
             r=self.r,
             q=self.q,
             tau=self.tau,
+            alpha=self.alpha,
         )
 
 
@@ -357,6 +368,7 @@ class BayesianReturnModel(nn.Module):
     bnn_layers: nn.ModuleList
     summary_skip: BayesianLinear | None
     vov_head: BayesianLinear | None
+    summary_mean: torch.Tensor
     summary_whiten: torch.Tensor
     architecture_version: torch.Tensor
     variance_skip_weight: nn.Parameter
@@ -373,6 +385,8 @@ class BayesianReturnModel(nn.Module):
         hidden_sizes: tuple[int, ...] = (64, 32),
         variance_skip: tuple[int, ...] = (),
         use_summary_skip: bool = True,
+        stein_alpha: float = 0.10,
+        input_leak: float = 0.05,
         concept_priors: dict[int, torch.Tensor] | None = None,
         concept_prior_stds: dict[int, torch.Tensor] | None = None,
     ) -> None:
@@ -381,6 +395,10 @@ class BayesianReturnModel(nn.Module):
             raise ValueError("window_size and num_features must be positive")
         if prior_std <= 0.0 or std_floor <= 0.0 or variance_floor <= 0.0:
             raise ValueError("prior_std, std_floor, and variance_floor must be positive")
+        if not math.isfinite(stein_alpha) or stein_alpha < 0.0:
+            raise ValueError("stein_alpha must be non-negative")
+        if not math.isfinite(input_leak) or not 0.0 <= input_leak < 1.0:
+            raise ValueError("input_leak must be in [0, 1)")
         if (
             not isinstance(hidden_sizes, (tuple, list))
             or len(hidden_sizes) < 1
@@ -395,6 +413,8 @@ class BayesianReturnModel(nn.Module):
         self.std_floor = float(std_floor)
         self.variance_floor = float(variance_floor)
         self.use_summary_skip = bool(use_summary_skip)
+        self.stein_alpha = float(stein_alpha)
+        self.input_leak = float(input_leak)
         skip_channels = tuple(int(channel) for channel in variance_skip)
         if len(set(skip_channels)) != len(skip_channels):
             raise ValueError("variance_skip channels must be unique")
@@ -476,6 +496,9 @@ class BayesianReturnModel(nn.Module):
                 summary_layer.bias_mu.zero_()
             self.summary_skip = summary_layer
             self.register_buffer(
+                "summary_mean", torch.zeros(summary_dim, dtype=torch.float32)
+            )
+            self.register_buffer(
                 "summary_whiten", torch.eye(summary_dim, dtype=torch.float32)
             )
             dyn = min(self.num_features, 6)
@@ -497,7 +520,7 @@ class BayesianReturnModel(nn.Module):
             self.summary_skip = None
             self.vov_head = None
 
-        self.activation = NPNActivation()
+        self.activation = NPNActivation(alpha=self.stein_alpha)
         self.register_buffer("architecture_version", torch.tensor(2, dtype=torch.int64))
         self._clamp_forward_calls = 0
         self._clamp_elements_observed = 0
@@ -548,24 +571,64 @@ class BayesianReturnModel(nn.Module):
             parts.extend([rv_std, rv_slope, rv_max])
         return torch.cat(parts, dim=-1)
 
+    def _bound_inputs(self, typed_inputs: torch.Tensor) -> torch.Tensor:
+        bounded = _INPUT_SOFT_CLIP * torch.tanh(typed_inputs / _INPUT_SOFT_CLIP)
+        if self.input_leak > 0.0:
+            bounded = bounded + self.input_leak * typed_inputs.clamp(-1.0e4, 1.0e4)
+        return bounded
+
+    @staticmethod
+    def _skip_source(typed_inputs: torch.Tensor) -> torch.Tensor:
+        """Unbounded, odd, globally monotone Johnson asinh transform for linear skip."""
+        return _INPUT_SOFT_CLIP * torch.asinh(typed_inputs / _INPUT_SOFT_CLIP)
+
+    @staticmethod
+    def _summary_variance(
+        typed_inputs: torch.Tensor,
+        skip_inputs: torch.Tensor,
+        typed_variance: torch.Tensor,
+    ) -> torch.Tensor:
+        """First-order delta-method variance of _summary_features for uncertain inputs."""
+        asinh_deriv_sq = (
+            1.0 + (typed_inputs / _INPUT_SOFT_CLIP).square()
+        ).reciprocal()
+        clamped_var = (typed_variance.clamp_min(0.0) * asinh_deriv_sq).clamp_min(0.0)
+        w_inv = 1.0 / float(skip_inputs.shape[1])
+        mean_var = clamped_var.mean(dim=1) * w_inv
+        msq = skip_inputs.square().mean(dim=1) + 1e-4
+        log_rms_var = (
+            0.25 * w_inv * (skip_inputs.square() * clamped_var).mean(dim=1) / msq.square()
+        )
+        latest_var = clamped_var[:, -1, :]
+        return torch.cat((mean_var, log_rms_var, latest_var), dim=-1)
+
     @torch.no_grad()
     def fit_summary_whitening(
         self, train_inputs: torch.Tensor, reg: float = 1e-3
     ) -> None:
-        """Fit ZCA decorrelation matrix on training summary features only."""
+        """Fit centered ZCA Mahalanobis whitening on training summary features."""
         if self.summary_skip is None or len(train_inputs) < 2:
             return
         first_layer = cast(BayesianLinear, self.bnn_layers[0])
         cpu_inputs = train_inputs.detach().to(device="cpu", dtype=torch.float32)
-        bounded = _INPUT_SOFT_CLIP * torch.tanh(cpu_inputs / _INPUT_SOFT_CLIP)
-        summary = self._summary_features(bounded).to(dtype=torch.float64)
-        cov = (summary.T @ summary) / float(len(summary)) + reg * torch.eye(
-            summary.shape[1], dtype=torch.float64
+        summary = self._summary_features(self._skip_source(cpu_inputs)).to(
+            dtype=torch.float64
+        )
+        s_mean = summary.mean(dim=0, keepdim=True)
+        centered = summary - s_mean
+        cov = (centered.T @ centered) / float(len(centered)) + reg * torch.eye(
+            centered.shape[1], dtype=torch.float64
         )
         eigvals, eigvecs = torch.linalg.eigh(cov)
         whiten = (eigvecs @ torch.diag(eigvals.clamp_min(reg).rsqrt()) @ eigvecs.T).to(
             device=first_layer.weight_mu.device,
             dtype=first_layer.weight_mu.dtype,
+        )
+        self.summary_mean.copy_(
+            s_mean.squeeze(0).to(
+                device=first_layer.weight_mu.device,
+                dtype=first_layer.weight_mu.dtype,
+            )
         )
         self.summary_whiten.copy_(whiten)
 
@@ -585,9 +648,11 @@ class BayesianReturnModel(nn.Module):
             device=first_layer.weight_mu.device,
             dtype=first_layer.weight_mu.dtype,
         )
-        bounded = _INPUT_SOFT_CLIP * torch.tanh(typed / _INPUT_SOFT_CLIP)
+        bounded = self._bound_inputs(typed)
         summary_raw = (
-            self._summary_features(bounded) if self.summary_skip is not None else None
+            self._summary_features(self._skip_source(typed)) - self.summary_mean
+            if self.summary_skip is not None
+            else None
         )
         vov_x = self._vov_features(bounded) if self.vov_head is not None else None
         skip_x = (
@@ -605,9 +670,11 @@ class BayesianReturnModel(nn.Module):
         summary_raw: torch.Tensor | None,
         vov_x: torch.Tensor | None,
         skip_x: torch.Tensor | None,
+        flat_input_variance: torch.Tensor | None = None,
+        summary_raw_variance: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         value = flat_bounded
-        variance: torch.Tensor | None = None
+        variance: torch.Tensor | None = flat_input_variance
         last_idx = len(self.bnn_layers) - 1
         penultimate_idx = last_idx - 1
         offdiag_cov_h: torch.Tensor | None = None
@@ -631,6 +698,7 @@ class BayesianReturnModel(nn.Module):
                         cov_z,
                         q=self.activation.q,
                         tau=self.activation.tau,
+                        alpha=self.activation.alpha,
                     )
                 value, variance = self.activation.forward_moments(value, variance)
             elif offdiag_cov_h is not None:
@@ -642,7 +710,14 @@ class BayesianReturnModel(nn.Module):
 
         if self.summary_skip is not None and summary_raw is not None:
             summary_x = summary_raw @ self.summary_whiten
-            skip_mean, skip_var = self.summary_skip.forward_moments(summary_x, None)
+            summary_var = (
+                None
+                if summary_raw_variance is None
+                else summary_raw_variance @ self.summary_whiten.square()
+            )
+            skip_mean, skip_var = self.summary_skip.forward_moments(
+                summary_x, summary_var
+            )
             value = value + skip_mean
             variance = variance + skip_var
 
@@ -661,7 +736,11 @@ class BayesianReturnModel(nn.Module):
             (epi_col, vvar_col), dim=-1
         )
 
-    def _moments(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _moments(
+        self,
+        inputs: torch.Tensor,
+        input_variance: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if inputs.ndim != 3 or tuple(inputs.shape[1:]) != (
             self.window_size,
             self.num_features,
@@ -670,17 +749,41 @@ class BayesianReturnModel(nn.Module):
                 f"expected [batch, {self.window_size}, {self.num_features}], "
                 f"got {tuple(inputs.shape)}"
             )
+        if input_variance is not None and input_variance.shape != inputs.shape:
+            raise ValueError(
+                f"input_variance shape {tuple(input_variance.shape)} must match "
+                f"inputs {tuple(inputs.shape)}"
+            )
         first_layer = cast(BayesianLinear, self.bnn_layers[0])
         typed_inputs = inputs.to(
             device=first_layer.weight_mu.device,
             dtype=first_layer.weight_mu.dtype,
         )
-        bounded_inputs = _INPUT_SOFT_CLIP * torch.tanh(typed_inputs / _INPUT_SOFT_CLIP)
+        bounded_inputs = self._bound_inputs(typed_inputs)
+        skip_inputs = (
+            self._skip_source(typed_inputs) if self.summary_skip is not None else None
+        )
         summary_raw = (
-            self._summary_features(bounded_inputs)
-            if self.summary_skip is not None
+            self._summary_features(skip_inputs) - self.summary_mean
+            if skip_inputs is not None
             else None
         )
+        flat_var: torch.Tensor | None = None
+        summary_var: torch.Tensor | None = None
+        if input_variance is not None:
+            typed_var = input_variance.to(
+                device=first_layer.weight_mu.device,
+                dtype=first_layer.weight_mu.dtype,
+            )
+            if not torch.isfinite(typed_var).all() or bool(torch.any(typed_var < 0.0)):
+                raise ValueError("input_variance must be finite and non-negative")
+            sech_sq = 1.0 - torch.tanh(typed_inputs / _INPUT_SOFT_CLIP).square()
+            deriv = sech_sq + self.input_leak
+            flat_var = (deriv.square() * typed_var).flatten(1)
+            if skip_inputs is not None:
+                summary_var = self._summary_variance(
+                    typed_inputs, skip_inputs, typed_var
+                )
         vov_x = self._vov_features(bounded_inputs) if self.vov_head is not None else None
         skip_x = (
             typed_inputs[:, -1, self._variance_skip_index]
@@ -688,7 +791,12 @@ class BayesianReturnModel(nn.Module):
             else None
         )
         return self._moments_from_parts(
-            bounded_inputs.flatten(1), summary_raw, vov_x, skip_x
+            bounded_inputs.flatten(1),
+            summary_raw,
+            vov_x,
+            skip_x,
+            flat_var,
+            summary_var,
         )
 
     def _head_from_moments(
@@ -724,8 +832,12 @@ class BayesianReturnModel(nn.Module):
         )
         return self._head_from_moments(output_mean, output_variance)
 
-    def forward(self, inputs: torch.Tensor) -> ModelOutput:
-        output_mean, output_variance = self._moments(inputs)
+    def forward(
+        self,
+        inputs: torch.Tensor,
+        input_variance: torch.Tensor | None = None,
+    ) -> ModelOutput:
+        output_mean, output_variance = self._moments(inputs, input_variance)
         return self._head_from_moments(output_mean, output_variance)
 
     @torch.no_grad()
@@ -779,11 +891,15 @@ class BayesianReturnModel(nn.Module):
         self._clamp_device_counts = None
 
     @torch.no_grad()
-    def predict(self, inputs: torch.Tensor) -> ModelOutput:
+    def predict(
+        self,
+        inputs: torch.Tensor,
+        input_variance: torch.Tensor | None = None,
+    ) -> ModelOutput:
         was_training = self.training
         self.eval()
         try:
-            return self(inputs)
+            return self(inputs, input_variance=input_variance)
         finally:
             self.train(was_training)
 
@@ -855,10 +971,11 @@ class BayesianReturnModel(nn.Module):
             raise ValueError(f"model architecture is {actual}, expected {expected}")
         for layer in self._all_bayesian_layers():
             layer.validate()
-        if self.summary_skip is not None and not torch.isfinite(
-            self.summary_whiten
-        ).all():
-            raise ValueError("non-finite summary_whiten buffer")
+        if self.summary_skip is not None:
+            if not torch.isfinite(self.summary_mean).all():
+                raise ValueError("non-finite summary_mean buffer")
+            if not torch.isfinite(self.summary_whiten).all():
+                raise ValueError("non-finite summary_whiten buffer")
         if self._variance_skip_index and not torch.isfinite(
             self.variance_skip_weight
         ).all():

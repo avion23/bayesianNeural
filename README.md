@@ -1,26 +1,27 @@
 # bayesianNeural
 
-Sampling-free analytical Bayesian neural network for financial volatility forecasting and binary contract valuation. Propagates exact closed-form Gaussian moments through exponential-quadratic (`NPN`) activations, exact bivariate Weierstrass covariance at the final hidden layer, and a closed-form log-normal variance head — **zero Monte Carlo sampling, zero dropout**.
+Sampling-free analytical Bayesian neural network for financial volatility forecasting and binary contract valuation. Propagates exact closed-form Gaussian moments through Stein–Weierstrass (`NPN`) activations, exact bivariate Weierstrass + Stein off-diagonal covariance at the final hidden layer, centered ZCA Mahalanobis linear skip heads, and an 11-node Gauss–Hermite variance head — **zero Monte Carlo sampling, zero dropout**.
 
 ```text
-OHLCV or irregular tick windows
+OHLCV or irregular tick windows (+ optional Layer-0 input_variance)
   -> causal return + multi-scale RV / Garman-Klass / downside semivariance ladders
-  -> purged chronological splits + train-only robust scaling & ZCA whitening
-  -> BayesianLinear(64) -> NPN -> BayesianLinear(32) -> Exact 32x32 Weierstrass NPN -> BayesianLinear(2)
-     + Bayesian summary_skip + heteroskedastic vov_head
-  -> closed-form log-normal Spiegelhalter-Lauritzen variance head
+  -> purged chronological splits + train-only robust scaling & centered ZCA Mahalanobis whitening
+  -> BayesianLinear(64) -> Stein-Weierstrass -> BayesianLinear(32) -> Exact 32x32 Weierstrass+Stein -> BayesianLinear(2)
+     + unbounded Johnson-asinh Bayesian summary_skip + heteroskedastic vov_head
+  -> 11-node Gauss-Hermite stochastic-dominance variance head
   -> (mean, aleatoric_variance, epistemic_variance, total_variance)
 ```
 
 ## Core Design
 
 - **Analytical Probabilistic Forward Pass (`PFP`)**:
-  - Exact Layer-0 variance propagation under arbitrary input correlations.
-  - Closed-form scalar Weierstrass moments through `v(x) = 1 - 2 * exp(-x^2 / 2)`.
-  - Exact `D×D` bivariate Weierstrass off-diagonal covariance propagation at the final hidden layer (`npn_offdiag_covariance`), matching converged `MC(600)` epistemic std at `r = 0.989` (`1.8%` median error) and total std at `r = 0.998` (`2.0%` median error) while running **20x–50x faster** on low-latency CPU batches.
-- **Closed-Form Log-Normal Variance Head & Variational ELBO**:
-  - Propagates both `E[sigmoid(Z)]` and `Var[sigmoid(Z)]` into exact log-normal `E[exp(log_var)]`, eliminating Jensen bias.
-  - Optimizes `elbo_gaussian_nll` + warmed analytical KL with variational-safe `AdamW`, cosine LR decay, posterior `std_floor` (`1e-4`), and damped Inverse-Gamma Empirical Bayes per-layer prior updates (`eb_update`).
+  - Exact Layer-0 variance propagation under arbitrary input correlations, plus optional `input_variance` propagation for stale/irregular tick state uncertainty.
+  - Closed-form Stein–Weierstrass moments through `f(x) = alpha*x + 1 - 2*exp(-x^2 / 2)` (`stein_alpha=0.10`), breaking radial evenness and preventing trunk OOD epistemic collapse.
+  - Exact `D×D` bivariate Weierstrass + Stein off-diagonal covariance at the final hidden layer (`npn_offdiag_covariance`), matching converged `MC(600)` aleatoric std within `~0.9%` and epistemic std within `~1.8%` while running **20x–50x faster** on low-latency CPU batches.
+  - Unbounded Johnson-`asinh` centered ZCA `summary_skip` so epistemic uncertainty widens monotonically with Mahalanobis shock distance (`1σ -> 50σ+`).
+- **Stochastic-Dominance Variance Head & Tail-Robust Variational Objectives**:
+  - Evaluates `E[exp(log_var)]` via 11-node Gauss–Hermite quadrature, guaranteeing strict monotonicity and exact upper bounds without Jensen or MGF overshoot.
+  - Supports `elbo_gaussian` (near-Gaussian log-RV), exact closed-form `elbo_crps` (linear tail growth), and 7-node GH `elbo_student_t` (heavy-tailed raw returns), with explicit `effective_sample_size` ($N_{\text{eff}}$) KL scaling and damped Empirical Bayes (`eb_update`).
 - **Marginalized Binary Contract Pricer (`fair_value.py`)**:
   - Integrates `Phi(log(S / K) / sigma_rem)` over log-normal volatility uncertainty via 16-node Gauss–Hermite quadrature.
 

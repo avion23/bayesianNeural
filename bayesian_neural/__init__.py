@@ -10,7 +10,7 @@ Small, flat, libcurl-style public API:
 
 from __future__ import annotations
 
-__version__ = "5.1.0"
+__version__ = "5.2.0"
 
 from .calibration import (
     CalibratedIntervals,
@@ -40,6 +40,7 @@ from .evaluation import (
 )
 from .fair_value import fair_value, prob_up, sigma_remaining
 from .model import BayesianLinear, BayesianReturnModel, ModelOutput
+from .probability import elbo_gaussian_crps, elbo_gaussian_nll, elbo_student_t_nll
 from .progress import ProgressError, ProgressStore, build_run_identity
 from .recipe import (
     RV6_HORIZONS,
@@ -74,6 +75,9 @@ __all__ = [
     "build_run_identity",
     "calibrate_intervals",
     "conformal_multipliers",
+    "elbo_gaussian_crps",
+    "elbo_gaussian_nll",
+    "elbo_student_t_nll",
     "evaluate_predictions",
     "fair_value",
     "fit_center_offset",

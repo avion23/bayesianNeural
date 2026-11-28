@@ -8,6 +8,7 @@ from typing import Any
 
 _DEVICES = ("auto", "cpu", "cuda", "mps")
 _TARGET_MODES = ("delayed_return", "log_realized_volatility")
+_LOSS_MODES = ("elbo_gaussian", "elbo_student_t", "elbo_crps")
 # Must equal len(FEATURE_NAMES) in bayesian_neural.data; a test guards the
 # equality because importing data.py here would create a circular import.
 _DEFAULT_INPUT_FEATURES = 6
@@ -33,12 +34,17 @@ class RunConfig:
     hidden_sizes: tuple[int, ...] = (64, 32)
     variance_skip_channels: tuple[int, ...] = ()
     use_summary_skip: bool = True
+    stein_alpha: float = 0.10
+    input_leak: float = 0.05
 
     prior_std: float = 0.1
     rho_init: float = -4.0
     std_floor: float = 1e-4
     variance_floor: float = 1e-6
     eb_enabled: bool = True
+    loss_mode: str = "elbo_gaussian"
+    student_t_df: float = 4.5
+    effective_sample_size: float = 0.0
 
     train_fraction: float = 0.70
     validation_fraction: float = 0.15
@@ -134,6 +140,19 @@ class RunConfig:
             raise ValueError("eb_enabled must be a boolean")
         if self.target_mode not in _TARGET_MODES:
             raise ValueError("target_mode must be one of: " + ", ".join(_TARGET_MODES))
+        if self.loss_mode not in _LOSS_MODES:
+            raise ValueError("loss_mode must be one of: " + ", ".join(_LOSS_MODES))
+        if not math.isfinite(self.student_t_df) or self.student_t_df <= 2.0:
+            raise ValueError("student_t_df must be strictly greater than 2")
+        if not math.isfinite(self.stein_alpha) or self.stein_alpha < 0.0:
+            raise ValueError("stein_alpha must be non-negative")
+        if not math.isfinite(self.input_leak) or not 0.0 <= self.input_leak < 1.0:
+            raise ValueError("input_leak must be in [0, 1)")
+        if (
+            not math.isfinite(self.effective_sample_size)
+            or self.effective_sample_size < 0.0
+        ):
+            raise ValueError("effective_sample_size must be non-negative")
         if not math.isfinite(self.gamma) or not 0.0 < self.gamma <= 1.0:
             raise ValueError("gamma must be in (0, 1]")
         for name, value in (

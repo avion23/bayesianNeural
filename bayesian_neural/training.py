@@ -29,7 +29,12 @@ from .evaluation import (
     predictive_nll,
 )
 from .model import BayesianReturnModel, PrecomputedInputs
-from .probability import elbo_gaussian_nll, gaussian_nll
+from .probability import (
+    elbo_gaussian_crps,
+    elbo_gaussian_nll,
+    elbo_student_t_nll,
+    gaussian_nll,
+)
 from .progress import (
     ProgressStore,
     build_run_identity,
@@ -198,6 +203,8 @@ def build_model(
         hidden_sizes=tuple(config.hidden_sizes),
         variance_skip=tuple(config.variance_skip_channels),
         use_summary_skip=config.use_summary_skip,
+        stein_alpha=config.stein_alpha,
+        input_leak=config.input_leak,
         concept_priors=None if concept_priors is None else dict(concept_priors),
         concept_prior_stds=(
             None if concept_prior_stds is None else dict(concept_prior_stds)
@@ -368,7 +375,11 @@ def train_epoch(
     total_examples = len(target)
     beta = kl_weight_for_epoch(config, epoch)
     stride_ratio = min(1.0, config.resolved_train_stride / float(config.horizon))
-    effective_examples = max(1.0, total_examples * stride_ratio)
+    effective_examples = (
+        float(config.effective_sample_size)
+        if config.effective_sample_size > 0.0
+        else max(1.0, total_examples * stride_ratio)
+    )
 
     dev_inputs = (
         inputs
@@ -403,9 +414,24 @@ def train_epoch(
         aleatoric = getattr(output, "aleatoric_variance", None)
         epistemic = getattr(output, "epistemic_variance", None)
         if aleatoric is not None and epistemic is not None:
-            batch_nll = elbo_gaussian_nll(
-                output.mean, aleatoric, epistemic, batch_target
-            )
+            if config.loss_mode == "elbo_gaussian":
+                batch_nll = elbo_gaussian_nll(
+                    output.mean, aleatoric, epistemic, batch_target
+                )
+            elif config.loss_mode == "elbo_student_t":
+                batch_nll = elbo_student_t_nll(
+                    output.mean,
+                    aleatoric,
+                    epistemic,
+                    batch_target,
+                    df=config.student_t_df,
+                )
+            elif config.loss_mode == "elbo_crps":
+                batch_nll = elbo_gaussian_crps(
+                    output.mean, aleatoric, epistemic, batch_target
+                )
+            else:
+                raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
         else:
             batch_nll = gaussian_nll(
                 output.mean, output.total_variance, batch_target

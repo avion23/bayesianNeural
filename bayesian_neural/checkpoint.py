@@ -115,7 +115,12 @@ class BayesianPredictor:
     def load(cls, path: str | Path, device: str = "cpu") -> "BayesianPredictor":
         payload = load_checkpoint_payload(path)
         config = RunConfig.from_dict(payload["config"])
-        state_dict = payload["model_state_dict"]
+        state_dict = dict(payload["model_state_dict"])
+        if "summary_whiten" in state_dict and "summary_mean" not in state_dict:
+            whiten = state_dict["summary_whiten"]
+            state_dict["summary_mean"] = torch.zeros(
+                whiten.shape[0], dtype=whiten.dtype, device=whiten.device
+            )
         concept_priors, concept_stds = _extract_concept_buffers(state_dict)
         model = build_model(
             config,

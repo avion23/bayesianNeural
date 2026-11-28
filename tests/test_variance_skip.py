@@ -56,6 +56,7 @@ def _historical_state_dict_keys(summary_skip: bool = True) -> list[str]:
     if summary_skip:
         keys.extend(
             [
+                "summary_mean",
                 "summary_skip.bias_mu",
                 "summary_skip.bias_rho",
                 "summary_skip.prior_std",

@@ -88,14 +88,14 @@ def _mc_sample_forward(
     model: BayesianReturnModel, inputs: torch.Tensor, samples: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sequential Monte-Carlo weight-sampling baseline for speed comparison."""
-    bounded = 10.0 * torch.tanh(inputs / 10.0)
-    flat = bounded.flatten(1)
+    pre = model.precompute_inputs(inputs)
+    flat = pre.flat_bounded
     summary_x = (
-        model._summary_features(bounded) @ model.summary_whiten
-        if model.summary_skip is not None
+        pre.summary_x @ model.summary_whiten
+        if model.summary_skip is not None and pre.summary_x is not None
         else None
     )
-    vov_x = model._vov_features(bounded) if model.vov_head is not None else None
+    vov_x = pre.vov_x
     means = []
     aleatorics = []
     for _ in range(samples):
