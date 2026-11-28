@@ -245,32 +245,30 @@ def predict_split(
     batch_size: int,
     device: torch.device,
 ) -> PredictionArrays:
-    if len(inputs) == 0:
+    count = len(inputs)
+    if count == 0:
         raise ValueError("cannot predict an empty split")
     was_training = model.training
     model.eval()
-    values = {name: [] for name in ("location", "aleatoric", "epistemic", "total")}
+    loc = np.empty(count, dtype=np.float32)
+    alea = np.empty(count, dtype=np.float32)
+    epi = np.empty(count, dtype=np.float32)
+    tot = np.empty(count, dtype=np.float32)
     try:
-        for start, end in _ranges(len(inputs), batch_size):
+        for start, end in _ranges(count, batch_size):
             batch_x = (
                 inputs[start:end]
                 if inputs.device == device
                 else inputs[start:end].to(device)
             )
             output = model(batch_x)
-            values["location"].append(output.mean.cpu())
-            values["aleatoric"].append(output.aleatoric_variance.cpu())
-            values["epistemic"].append(output.epistemic_variance.cpu())
-            values["total"].append(output.total_variance.cpu())
+            loc[start:end] = output.mean.cpu().numpy()
+            alea[start:end] = output.aleatoric_variance.cpu().numpy()
+            epi[start:end] = output.epistemic_variance.cpu().numpy()
+            tot[start:end] = output.total_variance.cpu().numpy()
     finally:
         model.train(was_training)
-    return PredictionArrays(
-        torch.cat(values["location"]).numpy(),
-        torch.cat(values["aleatoric"]).numpy(),
-        torch.cat(values["epistemic"]).numpy(),
-        torch.cat(values["total"]).numpy(),
-        target.detach().cpu().numpy(),
-    )
+    return PredictionArrays(loc, alea, epi, tot, target.detach().cpu().numpy())
 
 
 def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Optimizer:
@@ -475,15 +473,20 @@ def train_model(
             tail_count = int(math.ceil(config.selection_val_tail_fraction * tail_count))
         selection_inputs = validation_inputs[len(validation_inputs) - tail_count :]
         selection_target = validation_target[len(validation_target) - tail_count :]
-        identity = (
-            dict(run_identity)
-            if run_identity is not None
-            else build_run_identity(config, data)
-        )
-        resume_state = None if store is None else store.prepare(identity, resume=resume)
+        identity: dict[str, Any] | None = None
+        resume_state = None
         manifest_elapsed = 0.0
-        if store is not None and resume_state is not None:
-            manifest_elapsed = float(store.read_manifest().get("elapsed_seconds", 0.0))
+        if store is not None:
+            identity = (
+                dict(run_identity)
+                if run_identity is not None
+                else build_run_identity(config, data)
+            )
+            resume_state = store.prepare(identity, resume=resume)
+            if resume_state is not None:
+                manifest_elapsed = float(
+                    store.read_manifest().get("elapsed_seconds", 0.0)
+                )
 
         model = build_model(
             config,

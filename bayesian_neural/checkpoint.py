@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from .config import RunConfig
-from .data import FEATURE_NAMES, MarketSeries, Normalizer, latest_window
+from .data import FEATURE_NAMES, MarketSeries, Normalizer, feature_names_for_config, latest_window
 from .model import BayesianReturnModel, ModelOutput
 from .probability import normal_quantile
 from .training import TrainingResult, build_model, resolve_device
@@ -32,18 +32,6 @@ _CHECKPOINT_KEYS = {
 }
 
 
-def _feature_names_for_config(config: RunConfig) -> list[str]:
-    names = list(FEATURE_NAMES)
-    if config.rv_horizons or config.gk_horizons or config.semivariance_horizons:
-        names.extend(f"log_rv_{horizon}" for horizon in config.rv_horizons)
-        names.extend(f"log_gk_{horizon}" for horizon in config.gk_horizons)
-        names.extend(f"log_semivar_{horizon}" for horizon in config.semivariance_horizons)
-    elif config.resolved_input_features > len(names):
-        for idx in range(len(names), config.resolved_input_features):
-            names.append(f"extra_feature_{idx}")
-    return names
-
-
 def save_checkpoint(path: str | Path, result: TrainingResult) -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -51,7 +39,7 @@ def save_checkpoint(path: str | Path, result: TrainingResult) -> None:
     payload = {
         "schema_version": SCHEMA_VERSION,
         "model_type": MODEL_TYPE,
-        "feature_names": _feature_names_for_config(result.config),
+        "feature_names": feature_names_for_config(result.config),
         "config": result.config.to_dict(),
         "normalizer": result.data.normalizer.to_dict(),
         "expected_interval_ns": result.data.expected_interval_ns,
@@ -76,7 +64,7 @@ def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
     if payload["model_type"] != MODEL_TYPE:
         raise ValueError("checkpoint model_type is incompatible")
     config = RunConfig.from_dict(payload["config"])
-    expected_names = _feature_names_for_config(config)
+    expected_names = feature_names_for_config(config)
     saved_names = list(payload["feature_names"])
     if saved_names != expected_names and not (
         config.resolved_input_features == len(FEATURE_NAMES)

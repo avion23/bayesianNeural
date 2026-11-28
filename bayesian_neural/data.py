@@ -441,6 +441,39 @@ def _multiscale_volatility_columns(
     return np.column_stack(columns).astype(np.float32, copy=False)
 
 
+def feature_names_for_config(config: RunConfig) -> list[str]:
+    """Canonical feature-name vector matching ``config.resolved_input_features``."""
+    names = list(FEATURE_NAMES)
+    if config.rv_horizons or config.gk_horizons or config.semivariance_horizons:
+        names.extend(f"log_rv_{horizon}" for horizon in config.rv_horizons)
+        names.extend(f"log_gk_{horizon}" for horizon in config.gk_horizons)
+        names.extend(f"log_semivar_{horizon}" for horizon in config.semivariance_horizons)
+    elif config.resolved_input_features > len(names):
+        names.extend(
+            f"extra_feature_{idx}"
+            for idx in range(len(names), config.resolved_input_features)
+        )
+    return names
+
+
+def _discounted_targets_at(
+    close: np.ndarray,
+    anchors: np.ndarray,
+    *,
+    horizon: int,
+    gamma: float,
+) -> np.ndarray:
+    """Evaluate discounted close log-return sums only at requested anchor indices."""
+    with np.errstate(divide="raise", invalid="raise"):
+        returns = np.diff(np.log(np.asarray(close, dtype=np.float64).reshape(-1)))
+    if gamma == 1.0:
+        prefix = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(returns)))
+        return np.asarray(prefix[anchors + horizon] - prefix[anchors], dtype=np.float32)
+    windows = np.lib.stride_tricks.sliding_window_view(returns, horizon)[anchors]
+    weights = np.power(float(gamma), np.arange(horizon, dtype=np.float64))
+    return np.asarray(windows @ weights, dtype=np.float32)
+
+
 def discounted_close_targets(
     close: np.ndarray,
     *,
@@ -455,8 +488,16 @@ def discounted_close_targets(
         raise ValueError("close prices must be finite, positive, and span the horizon")
     with np.errstate(divide="raise", invalid="raise"):
         returns = np.diff(np.log(prices))
-    windows = np.lib.stride_tricks.sliding_window_view(returns, horizon)
+    if gamma == 1.0:
+        prefix = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(returns)))
+        return np.asarray(prefix[horizon:] - prefix[:-horizon], dtype=np.float32)
     weights = np.power(float(gamma), np.arange(horizon, dtype=np.float64))
+    if horizon >= 64 and len(returns) >= 4 * horizon:
+        from scipy.signal import oaconvolve
+
+        conv = oaconvolve(returns, weights[::-1], mode="valid")
+        return np.asarray(conv, dtype=np.float32)
+    windows = np.lib.stride_tricks.sliding_window_view(returns, horizon)
     return np.asarray(windows @ weights, dtype=np.float32)
 
 
@@ -500,12 +541,6 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     )
     start_bar = anchors - config.window_size
     target_end_bar = anchors + config.horizon
-    if config.target_mode == "log_realized_volatility":
-        targets = realized_vol_targets(market.close, horizon=config.horizon)[anchors]
-    else:
-        targets = discounted_close_targets(
-            market.close, horizon=config.horizon, gamma=config.gamma
-        )[anchors]
     end_time_ns = market.timestamp_ns[anchors]
 
     valid = (gap_prefix[target_end_bar] - gap_prefix[start_bar]) == 0
@@ -533,9 +568,24 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     has_multiscale = bool(
         config.rv_horizons or config.gk_horizons or config.semivariance_horizons
     )
+    vol_targets = (
+        realized_vol_targets(market.close, horizon=config.horizon)
+        if config.target_mode == "log_realized_volatility"
+        else None
+    )
 
     def gather(rows: np.ndarray) -> ExampleSplit:
         row_anchors = anchors[rows]
+        split_targets = (
+            vol_targets[row_anchors]
+            if vol_targets is not None
+            else _discounted_targets_at(
+                market.close,
+                row_anchors,
+                horizon=config.horizon,
+                gamma=config.gamma,
+            )
+        )
         if has_multiscale:
             extra_cols = _multiscale_volatility_columns(
                 market,
@@ -555,7 +605,7 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
             split_inputs = np.ascontiguousarray(windows[rows], dtype=np.float32)
         return ExampleSplit(
             split_inputs,
-            targets[rows],
+            split_targets,
             start_bar[rows],
             row_anchors,
             target_end_bar[rows],

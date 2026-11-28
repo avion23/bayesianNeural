@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, cast
 
 import numpy as np
 import torch
+from scipy.special import ndtr, ndtri
+from scipy.stats import kstest, spearmanr
 
 from .baseline import UnconditionalGaussian
 from .config import RunConfig
 from .data import Normalizer
 from .probability import gaussian_crps_numpy, gaussian_nll
 
+_QUANTILE_LEVELS = np.arange(0.05, 1.0, 0.05)
+_QUANTILE_Z = ndtri(_QUANTILE_LEVELS)[:, None]
+_INTERVAL_HALF_Z = {level: float(ndtri(0.5 + level / 200.0)) for level in (50, 80, 95)}
+
 
 @dataclass(frozen=True, slots=True)
 class PredictionArrays:
-    """Normalized predictive moments collected for one split."""
+    """Normalized predictive moments collected in flat Structure-of-Arrays form."""
 
     location: np.ndarray
     aleatoric_variance: np.ndarray
@@ -28,7 +35,7 @@ class PredictionArrays:
         target = np.asarray(self.target, dtype=np.float64).reshape(-1)
         if len(target) == 0 or not np.isfinite(target).all():
             raise ValueError("prediction arrays require finite non-empty targets")
-        object.__setattr__(self, "target", target)
+        object.__setattr__(self, "target", np.ascontiguousarray(target))
         for name in (
             "location",
             "aleatoric_variance",
@@ -38,7 +45,7 @@ class PredictionArrays:
             value = np.asarray(getattr(self, name), dtype=np.float64).reshape(-1)
             if len(value) != len(target) or not np.isfinite(value).all():
                 raise ValueError("prediction arrays must have equal finite lengths")
-            object.__setattr__(self, name, value)
+            object.__setattr__(self, name, np.ascontiguousarray(value))
         if np.any(self.aleatoric_variance <= 0.0):
             raise ValueError("aleatoric variance must be positive")
         if np.any(self.epistemic_variance < -1e-12):
@@ -93,7 +100,9 @@ def _strategy_metrics(
         1.0,
         np.where(location < -threshold, -1.0, 0.0),
     )
-    turnover = np.abs(position - np.concatenate(([0.0], position[:-1])))
+    turnover = np.empty_like(position)
+    turnover[0] = abs(float(position[0]))
+    turnover[1:] = np.abs(position[1:] - position[:-1])
     gross = position * target
     fees = turnover * (fee_bps / 10_000.0)
     active = position != 0.0
@@ -140,9 +149,7 @@ def evaluate_predictions(
     baseline: UnconditionalGaussian | None = None,
     include_threshold_sweep: bool = False,
 ) -> EvaluationResult:
-    """Evaluate a frozen split without using trading metrics for selection."""
-    from scipy.stats import kstest, norm, spearmanr
-
+    """Evaluate a frozen split using pure vectorized NumPy/Cephes ufuncs."""
     target_scale = normalizer.target_scale
     location = np.asarray(
         normalizer.denormalize_targets(predictions.location), dtype=np.float64
@@ -153,7 +160,7 @@ def evaluate_predictions(
     total_std = np.sqrt(predictions.total_variance) * target_scale
     error = target - location
     absolute_error = np.abs(error)
-    probability_up = norm.cdf(location / total_std)
+    probability_up = ndtr(location / total_std)
     target_positive_rate = float(np.mean(target > 0.0))
     target_sign_degenerate = bool(np.all(target > 0.0) or np.all(target < 0.0))
     if target_sign_degenerate:
@@ -170,21 +177,22 @@ def evaluate_predictions(
         calibration_ece = _direction_calibration_error(probability_up, event)
 
     standardized = error / total_std
-    pit = norm.cdf(standardized)
+    pit = ndtr(standardized)
     pit_ks = float(kstest(pit, "uniform").statistic)
-    levels = np.arange(0.05, 1.0, 0.05)
-    quantiles = location[None, :] + total_std[None, :] * norm.ppf(levels[:, None])
+    quantiles = location[None, :] + total_std[None, :] * _QUANTILE_Z
     calibration_rmse = float(
-        np.sqrt(np.mean((np.mean(target[None, :] <= quantiles, axis=1) - levels) ** 2))
+        np.sqrt(
+            np.mean((np.mean(target[None, :] <= quantiles, axis=1) - _QUANTILE_LEVELS) ** 2)
+        )
     )
 
-    interval_data: dict[int, tuple[float, float]] = {}
-    for level in (50, 80, 95):
-        half_width = norm.ppf(0.5 + level / 200.0) * total_std
-        interval_data[level] = (
-            float(np.mean(absolute_error <= half_width)),
-            float(np.mean(2.0 * half_width)),
-        )
+    interval_metrics: dict[str, float] = {}
+    for level, z_mult in _INTERVAL_HALF_Z.items():
+        half_width = z_mult * total_std
+        coverage = float(np.mean(absolute_error <= half_width))
+        interval_metrics[f"coverage_{level}"] = coverage
+        interval_metrics[f"coverage_error_{level}"] = coverage - level / 100.0
+        interval_metrics[f"mean_interval_width_{level}"] = float(2.0 * np.mean(half_width))
 
     correlation = 0.0
     if np.std(location) > 1e-12 and np.std(target) > 1e-12:
@@ -196,14 +204,15 @@ def evaluate_predictions(
 
     final_nll = predictive_nll(predictions)
     final_crps = predictive_crps(predictions, target_scale)
+    mse = float(np.mean(error * error))
     metrics: dict[str, Any] = {
         "sample_count": int(len(target)),
         "predictive_nll_normalized": final_nll,
         "gaussian_nll_normalized": final_nll,
         "crps_raw_return": final_crps,
         "gaussian_crps_raw_return": final_crps,
-        "mse_raw_return": float(np.mean(error**2)),
-        "rmse_raw_return": float(np.sqrt(np.mean(error**2))),
+        "mse_raw_return": mse,
+        "rmse_raw_return": math.sqrt(mse),
         "mae_raw_return": float(np.mean(absolute_error)),
         "correlation": correlation,
         "target_positive_rate": target_positive_rate,
@@ -231,30 +240,14 @@ def evaluate_predictions(
             )
         ),
         "mean_total_std_raw": float(np.mean(total_std)),
-        **{
-            f"coverage_{level}": coverage
-            for level, (coverage, _width) in interval_data.items()
-        },
-        **{
-            f"coverage_error_{level}": coverage - level / 100.0
-            for level, (coverage, _width) in interval_data.items()
-        },
-        **{
-            f"mean_interval_width_{level}": width
-            for level, (_coverage, width) in interval_data.items()
-        },
+        **interval_metrics,
     }
     if target_sign_degenerate:
         metrics["directional_accuracy_note"] = "undefined: target has a single sign"
         metrics["strategy_metrics_note"] = "undefined: target has a single sign"
     else:
         metrics.update(
-            _strategy_metrics(
-                location,
-                target,
-                config.trade_threshold,
-                config.fee_bps,
-            )
+            _strategy_metrics(location, target, config.trade_threshold, config.fee_bps)
         )
     if baseline is not None:
         baseline_nll = baseline.nll(predictions.target)

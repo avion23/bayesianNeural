@@ -1,4 +1,4 @@
-"""Analytical Gaussian scores and diagonal moment propagation helpers."""
+"""Analytical Gaussian scores and diagonal moment propagation primitives."""
 
 from __future__ import annotations
 
@@ -6,8 +6,12 @@ import math
 
 import numpy as np
 import torch
+from scipy.special import erf, ndtri
 
 _PI_OVER_8 = math.pi / 8.0
+_INV_SQRT_2 = 1.0 / math.sqrt(2.0)
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
 
 
 def inverse_softplus(value: float) -> float:
@@ -20,45 +24,36 @@ def spiegelhalter_sigmoid_moment(
     mean: torch.Tensor,
     variance: torch.Tensor,
 ) -> torch.Tensor:
-    """Analytical probit-approximated E[sigmoid(X)] for X ~ N(mean, variance).
-
-    Uses the Spiegelhalter-Lauritzen (1990) probit scaling
-    ``sigmoid(mean / sqrt(1 + (pi / 8) * variance))``, preserving strict
-    monotonicity in ``mean`` while propagating epistemic variance cleanly.
-    """
+    """Analytical probit-approximated E[sigmoid(X)] for X ~ N(mean, variance)."""
     clamped_var = variance.clamp_min(0.0)
-    scale = torch.rsqrt(1.0 + _PI_OVER_8 * clamped_var)
-    return torch.sigmoid(mean * scale)
+    return torch.sigmoid(mean * torch.rsqrt(1.0 + _PI_OVER_8 * clamped_var))
 
 
-def _npn_moments_fused(
+def _npn_core(
     mean: torch.Tensor,
     variance: torch.Tensor,
     r: float,
     q: float,
     log_q_sq: float,
     tau: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     stable_mean = mean.clamp(-1.0e10, 1.0e10)
     tau_mean_square = tau * stable_mean.square()
     tau_variance = tau * variance.clamp_min(0.0)
-    denominator_one = 1.0 + tau_variance
+    inv_one = (1.0 + tau_variance).reciprocal()
     denominator_two = 1.0 + 2.0 * tau_variance
-    inv_one = denominator_one.reciprocal()
     inv_two = denominator_two.reciprocal()
 
     expected_exp = q * torch.sqrt(inv_one) * torch.exp(-0.5 * tau_mean_square * inv_one)
     output_mean = r - expected_exp
 
-    log_second = (
-        log_q_sq - 0.5 * torch.log(denominator_two) - tau_mean_square * inv_two
-    )
+    log_second = log_q_sq - 0.5 * torch.log(denominator_two) - tau_mean_square * inv_two
     log_ratio = (
         0.5 * torch.log1p(tau_variance.square() * inv_two)
         + tau_mean_square * inv_one * tau_variance * inv_two
     )
-    output_variance = torch.exp(log_second) * (-torch.expm1(-log_ratio))
-    return output_mean, output_variance.clamp_min(0.0)
+    output_variance = (torch.exp(log_second) * (-torch.expm1(-log_ratio))).clamp_min(0.0)
+    return output_mean, output_variance, log_ratio
 
 
 def npn_moments(
@@ -69,14 +64,16 @@ def npn_moments(
     q: float = 2.0,
     tau: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Propagate diagonal Gaussian moments through the NPN activation."""
+    """Propagate diagonal Gaussian moments through v(x) = r - q * exp(-tau * x^2 / 2)."""
     if q <= 0.0 or tau <= 0.0:
         raise ValueError("q and tau must be positive")
     if variance is None:
         stable_mean = mean.clamp(-1.0e10, 1.0e10)
-        expected_exp = q * torch.exp(-0.5 * tau * stable_mean.square())
-        return r - expected_exp, torch.zeros_like(mean)
-    return _npn_moments_fused(mean, variance, float(r), float(q), 2.0 * math.log(q), float(tau))
+        return r - q * torch.exp(-0.5 * tau * stable_mean.square()), torch.zeros_like(mean)
+    out_mean, out_var, _ = _npn_core(
+        mean, variance, float(r), float(q), 2.0 * math.log(q), float(tau)
+    )
+    return out_mean, out_var
 
 
 def npn_moments_diagnostic(
@@ -87,27 +84,19 @@ def npn_moments_diagnostic(
     q: float = 2.0,
     tau: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
-    """Recompute :func:`npn_moments` and count how often its guards bound."""
+    """Compute :func:`npn_moments` and count numerical guard activations."""
     if q <= 0.0 or tau <= 0.0:
         raise ValueError("q and tau must be positive")
-    output_mean, output_variance = npn_moments(mean, variance, r=r, q=q, tau=tau)
+    out_mean, out_var, log_ratio = _npn_core(
+        mean, variance, float(r), float(q), 2.0 * math.log(q), float(tau)
+    )
     with torch.no_grad():
-        clamped_variance = variance.clamp_min(0.0)
-        tau_variance = tau * clamped_variance
-        denominator_one = 1.0 + tau_variance
-        denominator_two = 1.0 + 2.0 * tau_variance
-        stable_mean = mean.clamp(-1.0e10, 1.0e10)
-        tau_mean_square = tau * stable_mean.square()
-        unclamped_log_ratio = (
-            0.5 * torch.log1p(tau_variance.square() / denominator_two)
-            + (tau_mean_square / denominator_one) * (tau_variance / denominator_two)
-        )
         stats = {
             "mean_outside_guard": int((mean.abs() > 1.0e10).sum()),
             "variance_clamped_from_below": int((variance < 0.0).sum()),
-            "log_ratio_clamped": int((unclamped_log_ratio < 0.0).sum()),
+            "log_ratio_clamped": int((log_ratio < 0.0).sum()),
         }
-    return output_mean, output_variance, stats
+    return out_mean, out_var, stats
 
 
 def gaussian_log_prob(
@@ -115,7 +104,7 @@ def gaussian_log_prob(
     variance: torch.Tensor,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    """Elementwise log density for a Gaussian with variance parameterization."""
+    """Elementwise log density for N(mean, variance)."""
     mean, variance, target = torch.broadcast_tensors(mean, variance, target)
     variance = variance.clamp_min(torch.finfo(variance.dtype).tiny)
     return -0.5 * (
@@ -138,15 +127,7 @@ def elbo_gaussian_nll(
     epistemic_variance: torch.Tensor,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    """Analytical expected Gaussian NLL under posterior predictive mean variance.
-
-    For ``y | x, w ~ N(mu_w(x), sigma_ale^2(x))`` with ``E_q[mu_w] = mean`` and
-    ``Var_q[mu_w] = epistemic_variance``, the exact variational expected NLL is
-    ``NLL(target; mean, aleatoric_variance) + 0.5 * epistemic_variance / aleatoric_variance``.
-    Unlike plugging ``aleatoric + epistemic`` into ``gaussian_nll`` during
-    training, this penalizes epistemic variance on observed training points and
-    prevents epistemic variance from substituting for aleatoric noise.
-    """
+    """Exact variational expected Gaussian NLL: E_q[-log N(y; mu_w, sigma_ale^2)]."""
     mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
         mean, aleatoric_variance, epistemic_variance, target
     )
@@ -155,8 +136,7 @@ def elbo_gaussian_nll(
     )
     safe_epistemic = epistemic_variance.clamp_min(0.0)
     base_nll = -gaussian_log_prob(mean, safe_aleatoric, target)
-    trace_penalty = 0.5 * safe_epistemic / safe_aleatoric
-    return (base_nll + trace_penalty).mean()
+    return (base_nll + 0.5 * safe_epistemic / safe_aleatoric).mean()
 
 
 def gaussian_crps(
@@ -164,7 +144,7 @@ def gaussian_crps(
     standard_deviation: torch.Tensor,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    """Elementwise analytical CRPS for a Gaussian predictive distribution."""
+    """Elementwise analytical CRPS for N(mean, standard_deviation^2)."""
     mean, standard_deviation, target = torch.broadcast_tensors(
         mean, standard_deviation, target
     )
@@ -172,10 +152,10 @@ def gaussian_crps(
         torch.finfo(standard_deviation.dtype).tiny
     )
     z = (target - mean) / standard_deviation
-    normal_pdf = torch.exp(-0.5 * z.square()) / math.sqrt(2.0 * math.pi)
-    normal_cdf = 0.5 * (1.0 + torch.erf(z / math.sqrt(2.0)))
+    normal_pdf = torch.exp(-0.5 * z.square()) * _INV_SQRT_2PI
+    normal_cdf = 0.5 * (1.0 + torch.erf(z * _INV_SQRT_2))
     return standard_deviation * (
-        z * (2.0 * normal_cdf - 1.0) + 2.0 * normal_pdf - 1.0 / math.sqrt(math.pi)
+        z * (2.0 * normal_cdf - 1.0) + 2.0 * normal_pdf - _INV_SQRT_PI
     )
 
 
@@ -184,29 +164,25 @@ def gaussian_crps_numpy(
     standard_deviation: np.ndarray,
     target: np.ndarray,
 ) -> np.ndarray:
-    """Gaussian CRPS as a NumPy array for report generation."""
-    mean = np.asarray(mean, dtype=np.float64)
-    standard_deviation = np.maximum(
-        np.asarray(standard_deviation, dtype=np.float64), np.finfo(float).tiny
+    """Elementwise Gaussian CRPS as a contiguous float64 NumPy array."""
+    mean_arr = np.asarray(mean, dtype=np.float64)
+    std_arr = np.maximum(
+        np.asarray(standard_deviation, dtype=np.float64), np.finfo(np.float64).tiny
     )
-    target = np.asarray(target, dtype=np.float64)
-    z = (target - mean) / standard_deviation
-    normal_pdf = np.exp(-0.5 * z**2) / math.sqrt(2.0 * math.pi)
-    from scipy.special import erf
-
-    normal_cdf = 0.5 * (1.0 + erf(z / math.sqrt(2.0)))
-    return standard_deviation * (
-        z * (2.0 * normal_cdf - 1.0) + 2.0 * normal_pdf - 1.0 / math.sqrt(math.pi)
+    target_arr = np.asarray(target, dtype=np.float64)
+    z = (target_arr - mean_arr) / std_arr
+    normal_pdf = np.exp(-0.5 * z * z) * _INV_SQRT_2PI
+    normal_cdf = 0.5 * (1.0 + erf(z * _INV_SQRT_2))
+    return std_arr * (
+        z * (2.0 * normal_cdf - 1.0) + 2.0 * normal_pdf - _INV_SQRT_PI
     )
 
 
 def normal_quantile(probability: float) -> float:
-    """Return a standard-normal quantile for an inference/report interval."""
+    """Standard-normal inverse CDF via C-level Cephes ndtri."""
     if not 0.0 < probability < 1.0:
         raise ValueError("probability must be strictly between zero and one")
-    from scipy.stats import norm
-
-    return float(norm.ppf(probability))
+    return float(ndtri(probability))
 
 
 __all__ = [

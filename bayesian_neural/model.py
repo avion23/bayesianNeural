@@ -483,10 +483,27 @@ class BayesianReturnModel(nn.Module):
 
     @staticmethod
     def _summary_features(bounded_inputs: torch.Tensor) -> torch.Tensor:
-        """Deterministic causal window summary: mean, log-RMS, and latest bar."""
+        """Deterministic causal window summary: mean, log-RMS, and latest bar.
+
+        Avoids scanning static broadcast channels across the 61-bar window when
+        bar 0 and bar -1 match, keeping bit-compatible feature layout in O(1).
+        """
+        latest_bar = bounded_inputs[:, -1, :]
+        num_feat = bounded_inputs.shape[-1]
+        if num_feat > 6 and torch.equal(bounded_inputs[:, 0, 6:], latest_bar[:, 6:]):
+            dyn = bounded_inputs[:, :, :6]
+            static = latest_bar[:, 6:]
+            window_mean = torch.cat((dyn.mean(dim=1), static), dim=-1)
+            window_log_rms = torch.cat(
+                (
+                    0.5 * torch.log(dyn.square().mean(dim=1) + 1e-4),
+                    0.5 * torch.log(static.square() + 1e-4),
+                ),
+                dim=-1,
+            )
+            return torch.cat((window_mean, window_log_rms, latest_bar), dim=-1)
         window_mean = bounded_inputs.mean(dim=1)
         window_log_rms = 0.5 * torch.log(bounded_inputs.square().mean(dim=1) + 1e-4)
-        latest_bar = bounded_inputs[:, -1, :]
         return torch.cat((window_mean, window_log_rms, latest_bar), dim=-1)
 
     def _vov_features(self, bounded_inputs: torch.Tensor) -> torch.Tensor:
@@ -560,28 +577,22 @@ class BayesianReturnModel(nn.Module):
             value = value + skip_mean
             variance = variance + skip_var
 
+        mean_col, var_col = value[:, 0], value[:, 1]
+        epi_col, vvar_col = variance[:, 0], variance[:, 1]
+
         if self.vov_head is not None:
             vov_x = self._vov_features(bounded_inputs)
             vov_mean, vov_var = self.vov_head.forward_moments(vov_x, None)
-            value = torch.stack(
-                (value[..., 0], value[..., 1] + vov_mean.squeeze(-1)),
-                dim=-1,
-            )
-            variance = torch.stack(
-                (variance[..., 0], variance[..., 1] + vov_var.squeeze(-1)),
-                dim=-1,
-            )
+            var_col = var_col + vov_mean.squeeze(-1)
+            vvar_col = vvar_col + vov_var.squeeze(-1)
 
         if self._variance_skip_index:
             skip_values = typed_inputs[:, -1, self._variance_skip_index]
-            value = torch.stack(
-                (
-                    value[..., 0],
-                    value[..., 1] + skip_values @ self.variance_skip_weight,
-                ),
-                dim=-1,
-            )
-        return value, variance
+            var_col = var_col + skip_values @ self.variance_skip_weight
+
+        return torch.stack((mean_col, var_col), dim=-1), torch.stack(
+            (epi_col, vvar_col), dim=-1
+        )
 
     def forward(self, inputs: torch.Tensor) -> ModelOutput:
         output_mean, output_variance = self._moments(inputs)
@@ -663,39 +674,33 @@ class BayesianReturnModel(nn.Module):
         finally:
             self.train(was_training)
 
-    def kl_divergence(self) -> torch.Tensor:
-        terms = [cast(BayesianLinear, layer).kl_divergence() for layer in self.bnn_layers]
+    def _all_bayesian_layers(self) -> list[BayesianLinear]:
+        layers = [cast(BayesianLinear, layer) for layer in self.bnn_layers]
         if self.summary_skip is not None:
-            terms.append(self.summary_skip.kl_divergence())
+            layers.append(self.summary_skip)
         if self.vov_head is not None:
-            terms.append(self.vov_head.kl_divergence())
-        return torch.stack(terms).sum()
+            layers.append(self.vov_head)
+        return layers
+
+    def kl_divergence(self) -> torch.Tensor:
+        return torch.stack(
+            [layer.kl_divergence() for layer in self._all_bayesian_layers()]
+        ).sum()
 
     @torch.no_grad()
     def eb_update(self, beta: float = 1.0) -> list[float]:
         """Update per-layer prior scales via damped Empirical Bayes."""
-        updated = [
-            cast(BayesianLinear, layer).eb_update(beta) for layer in self.bnn_layers
-        ]
-        if self.summary_skip is not None:
-            updated.append(self.summary_skip.eb_update(beta))
-        if self.vov_head is not None:
-            updated.append(self.vov_head.eb_update(beta))
-        return updated
+        return [layer.eb_update(beta) for layer in self._all_bayesian_layers()]
 
     def count_parameters(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())
 
     def diagnostics(self) -> dict[str, float | int | str]:
         with torch.no_grad():
-            layers = [cast(BayesianLinear, m) for m in self.bnn_layers]
-            if self.summary_skip is not None:
-                layers.append(self.summary_skip)
-            if self.vov_head is not None:
-                layers.append(self.vov_head)
+            layers = self._all_bayesian_layers()
+            stds = [layer.posterior_std() for layer in layers]
             posterior_scales = torch.cat(
-                [layer.posterior_std()[0].reshape(-1) for layer in layers]
-                + [layer.posterior_std()[1].reshape(-1) for layer in layers]
+                [w.reshape(-1) for w, _ in stds] + [b.reshape(-1) for _, b in stds]
             )
             clamp = self.clamp_stats
             result: dict[str, float | int | str] = {
@@ -735,14 +740,12 @@ class BayesianReturnModel(nn.Module):
         )
         if actual != expected:
             raise ValueError(f"model architecture is {actual}, expected {expected}")
-        for module in self.bnn_layers:
-            cast(BayesianLinear, module).validate()
-        if self.summary_skip is not None:
-            self.summary_skip.validate()
-            if not torch.isfinite(self.summary_whiten).all():
-                raise ValueError("non-finite summary_whiten buffer")
-        if self.vov_head is not None:
-            self.vov_head.validate()
+        for layer in self._all_bayesian_layers():
+            layer.validate()
+        if self.summary_skip is not None and not torch.isfinite(
+            self.summary_whiten
+        ).all():
+            raise ValueError("non-finite summary_whiten buffer")
         if self._variance_skip_index and not torch.isfinite(
             self.variance_skip_weight
         ).all():

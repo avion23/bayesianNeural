@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ import numpy as np
 import torch
 
 from .config import RunConfig
-from .data import FEATURE_NAMES, ExampleSplit, PreparedData
+from .data import ExampleSplit, PreparedData, feature_names_for_config
 
 PROGRESS_FORMAT_VERSION = 1
 STATE_FILENAME = "progress_state.pt"
@@ -154,12 +155,12 @@ def prepared_data_fingerprint(data: PreparedData) -> str:
     return digest.hexdigest()
 
 
-def _source_identity(cwd: str | Path | None = None) -> dict[str, str] | None:
-    repo_cwd = Path(__file__).resolve().parents[1] if cwd is None else cwd
+@functools.lru_cache(maxsize=8)
+def _cached_git_head(repo_dir: str) -> str | None:
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            cwd=repo_cwd,
+            cwd=repo_dir,
             check=True,
             capture_output=True,
             text=True,
@@ -168,11 +169,13 @@ def _source_identity(cwd: str | Path | None = None) -> dict[str, str] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     commit = result.stdout.strip()
-    return {"git_commit": commit} if commit else None
+    return commit or None
 
 
 def source_identity(cwd: str | Path | None = None) -> dict[str, str] | None:
-    return _source_identity(cwd)
+    repo_cwd = str(Path(__file__).resolve().parents[1] if cwd is None else Path(cwd))
+    commit = _cached_git_head(repo_cwd)
+    return {"git_commit": commit} if commit else None
 
 
 def build_run_identity(
@@ -182,17 +185,21 @@ def build_run_identity(
     exchange: str | None = None,
     symbol: str | None = None,
     raw_data_sha256: str | None = None,
-    source_identity: Mapping[str, Any] | None = None,
+    source_identity_override: Mapping[str, Any] | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
+    explicit_source = kwargs.pop("source_identity", source_identity_override)
+    if kwargs:
+        raise TypeError(f"unexpected keyword arguments: {sorted(kwargs)}")
     source = (
-        dict(source_identity) if source_identity is not None else _source_identity()
+        dict(explicit_source) if explicit_source is not None else source_identity()
     )
     data_identity: dict[str, Any] = {
         "raw_data_sha256": raw_data_sha256,
         "prepared_data_sha256": prepared_data_fingerprint(data),
         "exchange": exchange,
         "symbol": symbol,
-        "feature_names": list(FEATURE_NAMES),
+        "feature_names": feature_names_for_config(config),
         "interval_ns": int(data.expected_interval_ns),
         "split_counts": {
             "train": len(data.train),
@@ -343,8 +350,6 @@ class ProgressStore:
         )
         self._pending_created = True
 
-    initialize = initialize_pending
-
     def prepare(
         self,
         identity: Mapping[str, Any],
@@ -419,8 +424,6 @@ class ProgressStore:
             raise ProgressError("progress identity does not match this run")
         return payload
 
-    load = load_state
-
     def save_state(
         self,
         state: Mapping[str, Any],
@@ -456,9 +459,6 @@ class ProgressStore:
             },
         )
         self.state_path = state_path
-
-    commit = save_state
-    save = save_state
 
     def mark_complete(self, *, summary: Mapping[str, Any] | None = None) -> None:
         manifest = self.read_manifest()
