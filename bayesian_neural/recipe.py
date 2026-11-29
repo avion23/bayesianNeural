@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -10,7 +11,7 @@ import torch
 from .baseline import RvOls, fit_rv_ols, multi_scale_log_rv_features
 from .calibration import CalibratedIntervals, calibrate_intervals
 from .config import RunConfig
-from .data import MarketSeries, Normalizer, PreparedData, prepare_data
+from .data import ExampleSplit, MarketSeries, Normalizer, PreparedData, prepare_data
 from .evaluation import PredictionArrays
 from .model import BayesianReturnModel
 from .training import TrainingResult, _normalized_tensors, predict_split, train_model
@@ -109,6 +110,17 @@ def make_residual_data(
     ), ols
 
 
+def _slice_split(split: ExampleSplit, sl: slice) -> ExampleSplit:
+    return ExampleSplit(
+        inputs=np.ascontiguousarray(split.inputs[sl]),
+        targets=np.ascontiguousarray(split.targets[sl]),
+        start_bar=np.ascontiguousarray(split.start_bar[sl]),
+        end_bar=np.ascontiguousarray(split.end_bar[sl]),
+        target_end_bar=np.ascontiguousarray(split.target_end_bar[sl]),
+        end_time_ns=np.ascontiguousarray(split.end_time_ns[sl]),
+    )
+
+
 def train_residual_recipe(
     config: RunConfig,
     close: np.ndarray | MarketSeries,
@@ -117,9 +129,18 @@ def train_residual_recipe(
     calibrate_tail_fraction: float | None = 0.5,
     conformal_levels: tuple[float, ...] = (0.5, 0.8, 0.95),
 ) -> ResidualRecipeResult:
-    """Train the residual-RV6 BNN and optionally calibrate test intervals."""
+    """Train the residual-RV6 BNN and optionally calibrate test intervals.
+
+    When ``calibrate_tail_fraction`` is in ``(0, 1)``, the validation split is
+    partitioned chronologically into a disjoint prefix for checkpoint selection
+    and a strictly held-out suffix for split-conformal calibration.
+    """
     if config.resolved_input_features != 10:
         raise ValueError("residual recipe requires input_features=10 (f10)")
+    if calibrate_tail_fraction is not None and not (
+        0.0 < calibrate_tail_fraction <= 1.0
+    ):
+        raise ValueError("calibrate_tail_fraction must be in (0, 1]")
     if isinstance(close, MarketSeries):
         if data is None:
             base_cfg = replace(
@@ -161,8 +182,24 @@ def train_residual_recipe(
         ),
     )
     residual, ols = make_residual_data(original, config, close)
-    trained = train_model(config, residual, close=close)
-    result = ResidualRecipeResult(trained.model, config, original, ols, trained, None)
+    n_val = len(residual.validation)
+    cal_start = 0
+    train_data = residual
+    if (
+        calibrate_tail_fraction is not None
+        and calibrate_tail_fraction < 1.0
+        and n_val >= 2
+    ):
+        cal_count = max(1, min(n_val - 1, int(math.ceil(calibrate_tail_fraction * n_val))))
+        cal_start = n_val - cal_count
+        train_data = replace(
+            residual, validation=_slice_split(residual.validation, slice(0, cal_start))
+        )
+    trained = train_model(config, train_data, close=close)
+    trained_full = replace(trained, data=residual)
+    result = ResidualRecipeResult(
+        trained_full.model, config, original, ols, trained_full, None
+    )
     if calibrate_tail_fraction is not None:
         validation, test = result.predict(close, "validation"), result.predict(close)
         z = (validation.target - validation.location) / np.sqrt(
@@ -173,8 +210,8 @@ def train_residual_recipe(
             calibration=calibrate_intervals(
                 test.location,
                 np.sqrt(test.total_variance),
-                z,
-                tail_fraction=calibrate_tail_fraction,
+                z[cal_start:],
+                tail_fraction=1.0,
                 levels=conformal_levels,
             ),
         )

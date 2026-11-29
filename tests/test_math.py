@@ -1,0 +1,166 @@
+"""Core analytical BNN math: Stein-Weierstrass moments, GH11 variance head, ELBOs, EB, fair value."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from bayesian_neural.fair_value import prob_up
+from bayesian_neural.model import BayesianLinear, BayesianReturnModel
+from bayesian_neural.probability import (
+    elbo_gaussian_crps,
+    elbo_gaussian_nll,
+    elbo_student_t_nll,
+    gaussian_crps,
+    gaussian_nll,
+    lognormal_aleatoric_moments,
+    npn_moments,
+    npn_offdiag_covariance,
+)
+
+
+def test_bayesian_linear_moments_kl_and_eb_bias_consistency():
+    layer = BayesianLinear(
+        4, 2, prior_std=0.2, rho_init=-4.0, std_floor=1e-4, bias_prior_std=None
+    )
+    explicit = BayesianLinear(
+        4, 2, prior_std=0.2, rho_init=-4.0, std_floor=1e-4, bias_prior_std=1.0
+    )
+    with torch.no_grad():
+        for mod in (layer, explicit):
+            mod.weight_mu.fill_(0.05)
+            mod.weight_rho.fill_(-4.0)
+            mod.bias_mu.fill_(2.5)
+            mod.bias_rho.fill_(-4.0)
+
+    x = torch.randn(16, 4)
+    mean, var = layer.forward_moments(x, torch.full_like(x, 0.25))
+    assert mean.shape == (16, 2) and var.shape == (16, 2)
+    assert torch.all(var > 0.0)
+    assert float(layer.kl_divergence().detach()) > 0.0
+
+    # Shared-prior EB includes bias moments; explicit-bias EB leaves bias_prior_std fixed.
+    std_shared = layer.eb_update(beta=1.0)
+    std_explicit = explicit.eb_update(beta=1.0)
+    assert std_shared > std_explicit
+    assert layer.bias_prior_std == pytest.approx(std_shared)
+    assert explicit.bias_prior_std == pytest.approx(1.0)
+
+    # Non-zero concept prior mean shifts KL minimum to prior_mean.
+    prior_mean = torch.full((2, 4), 0.3)
+    prior_std_map = torch.full((2, 4), 0.25)
+    concept = BayesianLinear(
+        4,
+        2,
+        prior_std=0.2,
+        rho_init=-4.0,
+        std_floor=1e-4,
+        prior_mean=prior_mean,
+        prior_std_map=prior_std_map,
+    )
+    with torch.no_grad():
+        concept.weight_mu.copy_(prior_mean)
+    kl_at_prior = float(concept.kl_divergence().detach())
+    with torch.no_grad():
+        concept.weight_mu.zero_()
+    assert float(concept.kl_divergence().detach()) > kl_at_prior
+
+
+def test_stein_weierstrass_unary_and_bivariate_match_mc():
+    gen = torch.Generator().manual_seed(11)
+    alpha, r, q, tau = 0.15, 1.0, 2.0, 1.0
+    mu = torch.tensor([-2.5, -0.4, 0.0, 1.2, 4.0])
+    var = torch.tensor([0.05, 0.4, 1.2, 2.5, 0.8])
+    z = mu.unsqueeze(0) + var.sqrt().unsqueeze(0) * torch.randn(
+        (80_000, len(mu)), generator=gen
+    )
+    f_z = alpha * z + r - q * torch.exp(-0.5 * tau * z.square())
+    m_hat, v_hat = npn_moments(mu, var, r=r, q=q, tau=tau, alpha=alpha)
+    torch.testing.assert_close(m_hat, f_z.mean(0), rtol=0.02, atol=0.015)
+    torch.testing.assert_close(v_hat, f_z.var(0, unbiased=False), rtol=0.03, atol=0.02)
+
+    # Bivariate covariance via Stein's lemma + Weierstrass bivariate Gaussian integral.
+    d = 5
+    a = torch.randn((d, d), generator=gen) * 0.45
+    cov = a @ a.T + 0.25 * torch.eye(d)
+    mu_b = torch.randn((1, d), generator=gen)
+    var_b = cov.diag().unsqueeze(0)
+    samples = torch.distributions.MultivariateNormal(
+        mu_b.squeeze(0), covariance_matrix=cov
+    ).sample((100_000,))
+    f_s = alpha * samples + r - q * torch.exp(-0.5 * tau * samples.square())
+    mc_cov = ((f_s - f_s.mean(0)).T @ (f_s - f_s.mean(0))) / len(f_s)
+    diag_idx = torch.arange(d)
+    mc_cov[diag_idx, diag_idx] = 0.0
+
+    offdiag = npn_offdiag_covariance(
+        mu_b, var_b, cov.unsqueeze(0), q=q, tau=tau, alpha=alpha
+    ).squeeze(0)
+    torch.testing.assert_close(offdiag, mc_cov, rtol=0.05, atol=0.02)
+
+
+def test_gh11_aleatoric_moments_monotone_and_bounded():
+    upper = 1e-6 + math.exp(4.0)
+    raw_means = torch.linspace(-10.0, 10.0, 41)
+    for raw_var in (0.0, 0.25, 2.0, 8.0, 25.0):
+        ale, var_log = lognormal_aleatoric_moments(
+            raw_means,
+            torch.full_like(raw_means, raw_var),
+            log_min=-6.0,
+            log_range=10.0,
+            variance_floor=1e-6,
+        )
+        assert torch.all(ale >= 1e-6) and torch.all(ale <= upper + 1e-5)
+        assert torch.all(ale[1:] >= ale[:-1] - 1e-6)
+        assert torch.all(var_log >= 0.0)
+
+
+def test_elbo_losses_match_mc_and_exact_formulas():
+    gen = torch.Generator().manual_seed(19)
+    mean = torch.tensor([0.3, -0.8, 1.2])
+    ale = torch.tensor([0.25, 0.64, 1.10])
+    epi = torch.tensor([0.16, 0.36, 0.49])
+    target = torch.tensor([0.0, -1.5, 2.4])
+
+    # Gaussian ELBO = base NLL + 0.5 * epi / ale.
+    expected_gnll = (gaussian_nll(mean, ale, target) + (0.5 * epi / ale).mean())
+    torch.testing.assert_close(elbo_gaussian_nll(mean, ale, epi, target), expected_gnll)
+
+    # CRPS ELBO matches MC expectation over q(mu_W).
+    mu_draws = mean.unsqueeze(0) + epi.sqrt().unsqueeze(0) * torch.randn(
+        (80_000, 3), generator=gen
+    )
+    mc_crps = gaussian_crps(
+        mu_draws, ale.sqrt().unsqueeze(0).expand_as(mu_draws), target.unsqueeze(0)
+    ).mean()
+    torch.testing.assert_close(
+        elbo_gaussian_crps(mean, ale, epi, target), mc_crps, rtol=0.01, atol=0.005
+    )
+
+    # Student-t ELBO finite & rejects df <= 2.
+    assert torch.isfinite(elbo_student_t_nll(mean, ale, epi, target, df=4.5))
+    with pytest.raises(ValueError, match="greater than 2"):
+        elbo_student_t_nll(mean, ale, epi, target, df=2.0)
+
+
+def test_fair_value_prob_up_limits_and_uncertainty_pull():
+    assert prob_up(0.0, 0.01) == pytest.approx(0.5)
+    p_hi = prob_up(0.02, 0.01)
+    assert 0.5 < p_hi < 1.0
+    assert prob_up(-0.02, 0.01) == pytest.approx(1.0 - p_hi)
+    # Epistemic log-sigma uncertainty pulls extreme probabilities toward 0.5.
+    p_uncertain = prob_up(0.02, 0.01, log_sigma_std=0.6)
+    assert 0.5 < p_uncertain < p_hi
+
+
+def test_single_layer_input_variance_propagates_offdiag_covariance():
+    torch.manual_seed(7)
+    model = BayesianReturnModel(
+        window_size=2, num_features=3, hidden_sizes=(8,), use_summary_skip=False
+    )
+    x = torch.randn(4, 2, 3)
+    out_det = model.predict(x)
+    out_unc = model.predict(x, input_variance=torch.full_like(x, 0.5))
+    assert torch.all(out_unc.epistemic_variance > out_det.epistemic_variance)

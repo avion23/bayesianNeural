@@ -74,6 +74,36 @@ def predictive_nll(predictions: PredictionArrays) -> float:
     )
 
 
+def predictive_student_t_nll(
+    predictions: PredictionArrays,
+    *,
+    df: float = 4.5,
+) -> float:
+    """Variance-matched Student-t predictive NLL using total predictive variance."""
+    if not np.isfinite(df) or df <= 2.0:
+        raise ValueError("Student-t df must be finite and strictly greater than 2")
+    variance = np.maximum(
+        np.asarray(predictions.total_variance, dtype=np.float64),
+        np.finfo(np.float64).tiny,
+    )
+    scale_sq = ((df - 2.0) / df) * variance
+    diff_sq = (
+        np.asarray(predictions.target, dtype=np.float64)
+        - np.asarray(predictions.location, dtype=np.float64)
+    ) ** 2
+    log_norm = (
+        math.lgamma(0.5 * (df + 1.0))
+        - math.lgamma(0.5 * df)
+        - 0.5 * math.log(math.pi * df)
+    )
+    nll = (
+        -log_norm
+        + 0.5 * np.log(scale_sq)
+        + 0.5 * (df + 1.0) * np.log1p(diff_sq / (df * scale_sq))
+    )
+    return float(np.mean(nll))
+
+
 def predictive_crps(predictions: PredictionArrays, target_scale: float = 1.0) -> float:
     if not np.isfinite(target_scale) or target_scale <= 0.0:
         raise ValueError("target_scale must be positive and finite")

@@ -237,10 +237,10 @@ class BayesianLinear(nn.Module):
 
     @torch.no_grad()
     def eb_update(self, beta: float = 1.0) -> float:
-        """Closed-form damped Empirical-Bayes update of per-layer weight prior_std."""
+        """Closed-form damped Empirical-Bayes update of per-layer prior_std."""
         if self.weight_prior_std_map is not None:
             return float(self.prior_std.item())
-        weight_std, _ = self.posterior_std()
+        weight_std, bias_std = self.posterior_std()
         weight_diff = (
             self.weight_mu - self.weight_prior_mean
             if self.weight_prior_mean is not None
@@ -250,6 +250,11 @@ class BayesianLinear(nn.Module):
             (weight_diff.square() + weight_std.square()).sum().item()
         )
         count = float(self.weight_mu.numel())
+        if not self._explicit_bias_prior:
+            second_moment_sum += float(
+                (self.bias_mu.square() + bias_std.square()).sum().item()
+            )
+            count += float(self.bias_mu.numel())
         half_beta = 0.5 * max(float(beta), 0.0)
         lambda_hat = (self._eb_b0 + half_beta * second_moment_sum) / (
             self._eb_a0 + half_beta * count + 1.0

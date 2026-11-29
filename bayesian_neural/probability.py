@@ -290,7 +290,12 @@ def elbo_gaussian_nll(
     epistemic_variance: torch.Tensor,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    """Exact variational expected Gaussian NLL: E_q[-log N(y; mu_w, sigma_ale^2)]."""
+    """Moment-matched variational expected Gaussian NLL using E_q[sigma_ale^2].
+
+    Evaluates E_{mu_w}[ -log N(y; mu_w, E_q[sigma_ale^2]) ] in closed form.
+    Using E_q[sigma_ale^2] directly (rather than E_q[1/sigma_ale^2]) keeps the
+    training objective aligned with moment-matched predictive NLL at inference.
+    """
     mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
         mean, aleatoric_variance, epistemic_variance, target
     )

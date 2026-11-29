@@ -26,7 +26,9 @@ from .evaluation import (
     EvaluationResult,
     PredictionArrays,
     evaluate_predictions,
+    predictive_crps,
     predictive_nll,
+    predictive_student_t_nll,
 )
 from .model import BayesianReturnModel, PrecomputedInputs
 from .probability import (
@@ -227,6 +229,33 @@ def _ranges(count: int, size: int) -> Iterable[tuple[int, int]]:
         yield start, min(count, start + size)
 
 
+def _train_ranges(count: int, size: int) -> Iterable[tuple[int, int]]:
+    """Mini-batch ranges merging any tiny trailing remainder (< size // 2) into the prior batch."""
+    if count <= size or size <= 1:
+        yield 0, count
+        return
+    min_tail = size // 2
+    start = 0
+    while start < count:
+        end = min(count, start + size)
+        if 0 < count - end < min_tail:
+            yield start, count
+            return
+        yield start, end
+        start = end
+
+
+def _selection_metric(predictions: PredictionArrays, config: RunConfig) -> float:
+    """Validation selection score aligned with ``config.loss_mode``."""
+    if config.loss_mode == "elbo_gaussian":
+        return predictive_nll(predictions)
+    if config.loss_mode == "elbo_student_t":
+        return predictive_student_t_nll(predictions, df=config.student_t_df)
+    if config.loss_mode == "elbo_crps":
+        return predictive_crps(predictions)
+    raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
+
+
 def kl_weight_for_epoch(config: RunConfig, epoch: int) -> float:
     if config.kl_warmup_epochs == 0:
         return config.kl_weight
@@ -401,7 +430,7 @@ def train_epoch(
     kl_accum = torch.zeros((), dtype=torch.float64, device=device)
     obj_accum = torch.zeros((), dtype=torch.float64, device=device)
 
-    for start, end in _ranges(total_examples, config.batch_size):
+    for start, end in _train_ranges(total_examples, config.batch_size):
         optimizer.zero_grad(set_to_none=True)
         index: slice | torch.Tensor = (
             slice(start, end) if permutation is None else permutation[start:end]
@@ -444,9 +473,9 @@ def train_epoch(
         _clip_gradients(model, config.gradient_clip)
         optimizer.step()
 
-        nll_accum = nll_accum + likelihood_weight * batch_nll.detach().to(torch.float64)
-        kl_accum = kl_accum + likelihood_weight * kl.detach().to(torch.float64)
-        obj_accum = obj_accum + likelihood_weight * loss.detach().to(torch.float64)
+        nll_accum.add_(batch_nll.detach().to(torch.float64), alpha=likelihood_weight)
+        kl_accum.add_(kl.detach().to(torch.float64), alpha=likelihood_weight)
+        obj_accum.add_(loss.detach().to(torch.float64), alpha=likelihood_weight)
 
     metrics_cpu = torch.stack((nll_accum, kl_accum, obj_accum)).cpu()
     if not torch.isfinite(metrics_cpu).all():
@@ -589,16 +618,8 @@ def train_model(
         dev_train_inputs = train_inputs.to(device)
         dev_train_target = train_target.to(device)
         dev_selection_inputs = selection_inputs.to(device)
-        precomputed_train = (
-            model.precompute_inputs(dev_train_inputs)
-            if not model._variance_skip_index
-            else None
-        )
-        precomputed_selection = (
-            model.precompute_inputs(dev_selection_inputs)
-            if not model._variance_skip_index
-            else None
-        )
+        precomputed_train = model.precompute_inputs(dev_train_inputs)
+        precomputed_selection = model.precompute_inputs(dev_selection_inputs)
 
         if phase != "final" and (
             stale < config.patience or start_epoch - 1 < config.min_epochs
@@ -634,6 +655,11 @@ def train_model(
                 )
                 clamp = model.clamp_stats
                 selection_nll = predictive_nll(selection_predictions)
+                selection_score = (
+                    selection_nll
+                    if config.loss_mode == "elbo_gaussian"
+                    else _selection_metric(selection_predictions, config)
+                )
                 history.append(
                     {
                         "stage": "training",
@@ -643,6 +669,7 @@ def train_model(
                         "kl": kl_value,
                         "kl_weight": beta,
                         "validation_nll": selection_nll,
+                        "selection_metric": selection_score,
                         "learning_rate": float(epoch_lr),
                         "log_variance_clamp_fraction": (
                             clamp.log_variance_max_clamp_fraction
@@ -650,13 +677,14 @@ def train_model(
                         "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
                     }
                 )
-                if selection_nll < best_metric:
-                    best_metric = selection_nll
-                    best_epoch = epoch
-                    stale = 0
-                    best_state = clone_state_dict(model.state_dict())
-                else:
-                    stale += 1
+                if epoch >= config.min_epochs:
+                    if selection_score < best_metric:
+                        best_metric = selection_score
+                        best_epoch = epoch
+                        stale = 0
+                        best_state = clone_state_dict(model.state_dict())
+                    else:
+                        stale += 1
                 if reporter is not None:
                     reporter.commit(
                         model,
@@ -679,7 +707,16 @@ def train_model(
                 best_epoch = max(0, min(config.epochs, start_epoch - 1))
         model.load_state_dict(best_state, strict=True)
         validation_predictions = predict_split(
-            model, validation_inputs, validation_target, config.batch_size, device
+            model,
+            validation_inputs,
+            validation_target,
+            config.batch_size,
+            device,
+            precomputed=(
+                precomputed_selection
+                if config.selection_val_tail_fraction >= 1.0
+                else None
+            ),
         )
         test_predictions = predict_split(
             model, test_inputs, test_target, config.batch_size, device
