@@ -44,50 +44,50 @@
 
 /* Exact 11-node Gauss-Hermite standard-normal rule: z = sqrt(2)*x_i, w = w_i/sqrt(pi) */
 static const float NPFP_GH11_Z[11] = {
-    -5.387480890011233f,
-    -4.100353618681906f,
-    -2.931067608532775f,
-    -1.855977760072909f,
-    -0.8805518881167554f,
+    -5.188001224374871f,
+    -3.936166607129977f,
+    -2.865123160643646f,
+    -1.876035020154846f,
+    -0.9288689973810639f,
     0.0f,
-    0.8805518881167554f,
-    1.855977760072909f,
-    2.931067608532775f,
-    4.100353618681906f,
-    5.387480890011233f,
+    0.9288689973810639f,
+    1.876035020154846f,
+    2.865123160643646f,
+    3.936166607129977f,
+    5.188001224374871f,
 };
 static const float NPFP_GH11_W[11] = {
-    1.240225817695817e-10f,
-    4.455780876430189e-07f,
-    1.452695354032837e-04f,
-    1.031528408643107e-02f,
-    2.020636491324071e-01f,
-    5.749315621761907e-01f,
-    2.020636491324071e-01f,
-    1.031528408643107e-02f,
-    1.452695354032837e-04f,
-    4.455780876430189e-07f,
-    1.240225817695817e-10f,
+    8.121849790214923e-07f,
+    0.0001956719302712229f,
+    0.00672028523553728f,
+    0.06613874607105782f,
+    0.2422402998739699f,
+    0.3694083694083694f,
+    0.2422402998739699f,
+    0.06613874607105782f,
+    0.00672028523553728f,
+    0.0001956719302712229f,
+    8.121849790214923e-07f,
 };
 
 /* Exact 7-node Gauss-Hermite standard-normal rule for Student-t ELBO */
 static const float NPFP_GH7_Z[7] = {
     -3.750439717725742f,
-    -2.366759410734541f,
+    -2.366759410734542f,
     -1.154405394739968f,
     0.0f,
     1.154405394739968f,
-    2.366759410734541f,
+    2.366759410734542f,
     3.750439717725742f,
 };
 static const float NPFP_GH7_W[7] = {
-    5.482688559727481e-04f,
-    3.075712396758594e-02f,
-    2.401231786050129e-01f,
-    4.571428571428571e-01f,
-    2.401231786050129e-01f,
-    3.075712396758594e-02f,
-    5.482688559727481e-04f,
+    0.0005482688559722184f,
+    0.03075712396758652f,
+    0.2401231786050126f,
+    0.4571428571428572f,
+    0.2401231786050126f,
+    0.03075712396758652f,
+    0.0005482688559722184f,
 };
 
 static inline void *aligned_alloc64(size_t bytes) {
@@ -920,7 +920,7 @@ static void preprocess_inputs_tiled(
     const int32_t in_w = e->in_width;
     const float leak = e->input_leak;
     const float inv_w = 1.0f / (float)W;
-    const int has_var = (win_var != NULL);
+    const int has_var = (win_var != NULL || stat_var != NULL);
     const float inv_s = (S > 0) ? (1.0f / (float)S) : 0.0f;
 
     for (int32_t b0 = 0; b0 < B; b0 += NPFP_TILE_B) {
@@ -939,7 +939,7 @@ static void preprocess_inputs_tiled(
             vec_asinhf(wc, wa, n_win);
         }
 
-        if (has_var) {
+        if (has_var && win_var != NULL) {
             const float *wv_src = win_var + (size_t)b0 * (size_t)WD;
             float *wvar_buf = e->tile_wvar;
             for (int i = 0; i < n_win; ++i) {
@@ -953,6 +953,14 @@ static void preprocess_inputs_tiled(
                 memcpy(
                     e->flat_var_in + (size_t)(b0 + r) * (size_t)in_w,
                     wvar_buf + (size_t)r * (size_t)WD,
+                    (size_t)WD * sizeof(float)
+                );
+            }
+        } else if (has_var) {
+            for (int32_t r = 0; r < nb; ++r) {
+                memset(
+                    e->flat_var_in + (size_t)(b0 + r) * (size_t)in_w,
+                    0,
                     (size_t)WD * sizeof(float)
                 );
             }
@@ -1043,7 +1051,7 @@ static void preprocess_inputs_tiled(
                     }
                 }
 
-                if (has_var) {
+                if (has_var && win_var != NULL) {
                     const float *wv_r = win_var + (size_t)b * (size_t)WD;
                     float *svr = e->summary_var_raw + (size_t)b * (size_t)e->summary_dim;
                     for (int32_t d = 0; d < D; ++d) {
@@ -1065,6 +1073,9 @@ static void preprocess_inputs_tiled(
                         svr[D + d]     = inv_w * (ssq_cv_sum * inv_w) / (msq * msq);
                         svr[2 * D + d] = cv_last;
                     }
+                } else if (has_var) {
+                    float *svr = e->summary_var_raw + (size_t)b * (size_t)e->summary_dim;
+                    memset(svr, 0, (size_t)(3 * D) * sizeof(float));
                 }
             }
         }
@@ -2089,8 +2100,11 @@ int npfp_train_step(
     const float *vx,
     const float *targets,
     int32_t loss_mode,
+    float student_t_df,
     float kl_scale,
     float lr,
+    float skip_mu_lr_scale,
+    float rho_lr_scale,
     float grad_clip,
     int32_t apply_step,
     double *out_total_loss,
@@ -2098,6 +2112,9 @@ int npfp_train_step(
     double *out_kl_loss
 ) {
     if (t == NULL || B <= 0 || B > t->max_batch || flat_b == NULL || targets == NULL) {
+        return -1;
+    }
+    if (loss_mode == 2 && (!isfinite(student_t_df) || student_t_df <= 2.0f)) {
         return -1;
     }
     npfp_engine_t *e = t->eng;
@@ -2361,8 +2378,8 @@ int npfp_train_step(
             d_epi = d_tot;
             d_ale = d_tot - inv_B * inv_sqrt_pi * (0.5f / ale_std);
         } else {
-            /* elbo_student_t_nll (df=4.5) */
-            const float df = 4.5f;
+            /* elbo_student_t_nll */
+            const float df = student_t_df;
             const float scale_sq = ((df - 2.0f) / df) * ale;
             const float epi_std = safe_sqrtf(epi);
             const float log_norm = lgammaf(0.5f * (df + 1.0f)) - lgammaf(0.5f * df) - 0.5f * logf(3.141592653589793f * df);
@@ -2727,16 +2744,23 @@ int npfp_train_step(
     if (apply_step) {
         double norm_sq = 0.0;
         npfp_param_t *plist[2 * (NPFP_MAX_LAYERS + 2)];
+        float mu_scales[2 * (NPFP_MAX_LAYERS + 2)];
         int np = 0;
         for (int l = 0; l < t->num_layers; ++l) {
-            plist[np++] = &t->layers[l].w;
-            plist[np++] = &t->layers[l].b;
+            plist[np] = &t->layers[l].w;
+            mu_scales[np++] = 1.0f;
+            plist[np] = &t->layers[l].b;
+            mu_scales[np++] = 1.0f;
         }
         if (e->use_summary_skip) {
-            plist[np++] = &t->summary_skip.w;
-            plist[np++] = &t->summary_skip.b;
-            plist[np++] = &t->vov_head.w;
-            plist[np++] = &t->vov_head.b;
+            plist[np] = &t->summary_skip.w;
+            mu_scales[np++] = skip_mu_lr_scale;
+            plist[np] = &t->summary_skip.b;
+            mu_scales[np++] = skip_mu_lr_scale;
+            plist[np] = &t->vov_head.w;
+            mu_scales[np++] = 1.0f;
+            plist[np] = &t->vov_head.b;
+            mu_scales[np++] = 1.0f;
         }
         for (int p = 0; p < np; ++p) {
             const npfp_param_t *pr = plist[p];
@@ -2759,24 +2783,27 @@ int npfp_train_step(
         const float eps = 1.0e-8f;
         const float bc1 = 1.0f - powf(beta1, (float)t->adam_step);
         const float bc2 = 1.0f - powf(beta2, (float)t->adam_step);
-        const float step_size = lr * sqrtf(bc2) / bc1;
+        const float inv_sqrt_bc2 = 1.0f / sqrtf(bc2);
+        const float step_size = lr / bc1;
 
         for (int p = 0; p < np; ++p) {
             npfp_param_t *pr = plist[p];
+            const float step_mu = step_size * mu_scales[p];
+            const float step_rho = step_size * rho_lr_scale;
             for (int32_t i = 0; i < pr->size; ++i) {
                 float gm = pr->grad_mu[i] * clip_scale;
                 float m1 = beta1 * pr->m_mu[i] + (1.0f - beta1) * gm;
                 float v1 = beta2 * pr->v_mu[i] + (1.0f - beta2) * gm * gm;
                 pr->m_mu[i] = m1;
                 pr->v_mu[i] = v1;
-                pr->mu[i] -= step_size * m1 / (sqrtf(v1) + eps);
+                pr->mu[i] -= step_mu * m1 / (sqrtf(v1) * inv_sqrt_bc2 + eps);
 
                 float gr = pr->grad_rho[i] * clip_scale;
                 float m2 = beta1 * pr->m_rho[i] + (1.0f - beta1) * gr;
                 float v2 = beta2 * pr->v_rho[i] + (1.0f - beta2) * gr * gr;
                 pr->m_rho[i] = m2;
                 pr->v_rho[i] = v2;
-                pr->rho[i] -= step_size * m2 / (sqrtf(v2) + eps);
+                pr->rho[i] -= step_rho * m2 / (sqrtf(v2) * inv_sqrt_bc2 + eps);
             }
         }
     }

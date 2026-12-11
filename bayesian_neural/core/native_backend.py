@@ -254,6 +254,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_f32,
         c_f32,
         c_f32,
+        c_f32,
+        c_f32,
+        c_f32,
         c_i32,
         c_f64_p,
         c_f64_p,
@@ -603,8 +606,20 @@ class NativePfpEngine:
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
         """Precompute contiguous flat_bounded, whitened summary_x, and vov_x arrays."""
         win = _as_f32_c(window_inputs)
+        if win.ndim != 3 or win.shape[1:] != (self.window_size, self.num_features):
+            raise ValueError(
+                f"expected window_inputs [B, {self.window_size}, {self.num_features}], got {win.shape}"
+            )
         batch = int(win.shape[0])
-        stat = None if self.num_static == 0 else _as_f32_c(static_inputs)
+        stat = None
+        if self.num_static > 0:
+            if static_inputs is None:
+                raise ValueError(f"static_inputs required (num_static={self.num_static})")
+            stat = _as_f32_c(static_inputs)
+            if stat.shape != (batch, self.num_static):
+                raise ValueError(
+                    f"expected static_inputs [{batch}, {self.num_static}], got {stat.shape}"
+                )
         flat_b = np.empty((batch, self.in_width), dtype=np.float32)
         sum_x = (
             np.empty((batch, self.summary_dim), dtype=np.float32)
@@ -843,8 +858,11 @@ class NativePfpTrainer:
         targets: np.ndarray,
         *,
         loss_mode: str = "elbo_gaussian",
+        student_t_df: float = 4.5,
         kl_scale: float = 0.0,
         lr: float = 1e-3,
+        skip_mu_lr_scale: float = 1.0,
+        rho_lr_scale: float = 1.0,
         grad_clip: float = 10.0,
         apply_step: bool = True,
     ) -> tuple[float, float, float]:
@@ -872,8 +890,11 @@ class NativePfpTrainer:
             _f32_ptr(vx),
             _f32_ptr(tgt),
             mode_map[loss_mode],
+            float(student_t_df),
             float(kl_scale),
             float(lr),
+            float(skip_mu_lr_scale),
+            float(rho_lr_scale),
             float(grad_clip),
             1 if apply_step else 0,
             ctypes.byref(tot_l),
