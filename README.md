@@ -1,63 +1,57 @@
 # bayesianNeural (`v6.0.0`)
 
-Sampling-free analytical diagonal-Gaussian Bayesian neural network (`bayesian-neural 6.0.0`) for financial volatility forecasting, binary contract valuation, and uncertainty-aware position assessment. Propagates exact closed-form Gaussian moments through Stein–Weierstrass (`NPN`) activations, exact bivariate Weierstrass + Stein off-diagonal covariance at the final hidden layer, centered ZCA Johnson-`asinh` `summary_skip`, heteroskedastic `vov_head`, and an 11-node Gauss–Hermite variance head — **zero `nn.Dropout`, zero Monte Carlo sampling**.
+Sampling-free analytical Gaussian Bayesian neural network for financial volatility forecasting, binary contract valuation, and position assessment. Exact input-to-output moment propagation replaces dropout and Monte Carlo sampling with closed-form forward passes ([derivations](docs/mathematics.md)).
 
-```text
-OHLCV or irregular tick stream (+ optional Layer-0 input_variance)
-  -> market/data.py: causal 6-channel OHLCV log-returns + dt_bars-normalized RV / GK / semivariance static_inputs
-  -> purged chronological 70/15/15 splits + gap_start mask + train-only Normalizer
-  -> core/model.py: BayesianLinear(64) -> Stein-Weierstrass -> BayesianLinear(32) -> Exact 32x32 Weierstrass+Stein -> BayesianLinear(2)
-     + centered ZCA Johnson-asinh summary_skip + heteroskedastic vov_head
-  -> 11-node Gauss-Hermite stochastic-dominance variance head
-  -> ModelOutput(mean, aleatoric_variance, epistemic_variance, total_variance)
-  -> core/paired.py & pricing/: PairedReturnVolatilityModel / fair_value / assess_position
+```mermaid
+flowchart LR
+  D["OHLCV / tick stream"] --> F["Causal features & purged splits"]
+  F --> T["Diagonal BNN trunk"]
+  F --> S["Whitened linear skip"]
+  T --> H["11-node GH variance head"]
+  S --> H
+  H --> P["Paired return-vol & pricing"]
 ```
 
-## Core Architecture (v6 Inverted L2)
+## Core Architecture
 
-- **Inverted L2 Package Layout**: `core/` (config, backends, analytical PFP model, Stein–Weierstrass math, paired return–volatility composition, weight-space programming), `market/` (causal OHLCV ingestion, multi-scale features, linear/ridge volatility baselines), `engine/` (training, schema-8 atomic checkpoints, calibration, evaluation, PnL evaluation, residual recipe), `pricing/` (Gauss–Hermite binary option fair value and position profitability engine), and `cli/` (`train`, `inspect`, `predict`, `position`, `fair-value`).
-- **Analytical Probabilistic Forward Pass (`PFP`)**:
-  - Zero `nn.Dropout` and zero Monte Carlo sampling in both training and inference.
-  - Exact Layer-0 variance propagation under arbitrary input correlations, with Layer-0 prior std scaled by `effective_width0 = W * (D + S)`.
-  - Closed-form Stein–Weierstrass moments (`f(x) = alpha*x + 1 - 2*exp(-x^2 / 2)`, `stein_alpha=0.10`) plus exact `D×D` bivariate Weierstrass + Stein off-diagonal covariance at the penultimate hidden layer.
-  - Unbounded centered ZCA Johnson-`asinh` `summary_skip` and heteroskedastic `vov_head` so epistemic uncertainty widens monotonically under OOD shocks.
-- **Data Causality & Schema-8 Hardening**:
-  - `market/data.py` decouples anchor-level `static_inputs` from tiled 61-bar windows, enforces `assume_ns` timestamp coercion, normalizes trailing RV/Garman–Klass/semivariance variance rates by `dt_bars`, and guards `gap_start = max(start_bar - 1, 0)` to cover `lag1_close_log_return` and `horizon_return_targets`.
-  - `engine/checkpoint.py` enforces atomic schema-8 (`diagonal_pfp_gaussian_bnn`) checkpoint validation and `BayesianPredictor`.
-- **Multi-Backend Acceleration (`backend="auto"|"torch"|"mlx"|"native"`)**:
-  - Native C11 + Apple Accelerate + GCD + vForce + NEON (`_native_pfp.c`) and Apple Silicon MLX `mx.compile` GPU (`mlx_backend.py`) run with `<= 9.2e-6` numerical parity against PyTorch.
-- **Weight-Space Programming (`core/weight_space.py`)**:
-  - `audit_model_weights` (`WSP-Audit`), `compile_domain_prior_weights` (`WSP-0`), closed-form Bayesian Ridge + Fisher-scoring `compile_analytical_weights` (`WSP-1`), and surgical validation-only `patch_model_weights` (`WSP-Patch`).
+- **Analytical Probabilistic Forward Pass**: Propagates closed-form diagonal Gaussian moments and penultimate off-diagonal covariance through Stein–Weierstrass activations, a centered ZCA `asinh` linear skip, and a heteroskedastic variance head (`nn.Dropout`-free and sampling-free).
+- **Causal Market Features & Checkpoints**: `market/data.py` builds anchor-level rates normalized by bar spacing (`dt_bars`) alongside purged chronological splits; `engine/checkpoint.py` enforces atomic schema-8 checkpoints.
+- **Native C11 & MLX Backends**: `backend="auto"` dispatches between Apple Accelerate + NEON C11 (`_native_pfp.c`), Apple Silicon MLX `mx.compile`, and PyTorch within `<= 9.2e-6` relative error.
+- **Weight-Space Programming**: `core/weight_space.py` provides SNR audits (`WSP-Audit`), domain priors (`WSP-0`), closed-form Bayesian Ridge initialization (`WSP-1`), and validation-only post-training patching (`WSP-Patch`).
 
 ## Install & Test
 
+Requires Python `>= 3.11` (macOS environments with duplicate OpenMP runtimes may need `KMP_DUPLICATE_LIB_OK=TRUE`).
+
 ```bash
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m pip install -e '.[test]'
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m pytest -q
+python -m pip install -e '.[test]'
+python -m pytest -q
 ```
 
 For Apple Silicon GPU acceleration, install the optional MLX extra:
 
 ```bash
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m pip install -e '.[mlx,test]'
+python -m pip install -e '.[mlx,test]'
 ```
+
+**Data**: Market Parquet inputs under `data/processed/` are local and not tracked in git. `benchmarks/speed.py` and the test suite run without proprietary data files.
 
 ## CLI & Python API
 
 ```bash
 # Train 15-minute (default) or 9-hour (H=549) BTC volatility model
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m bayesian_neural train \
+python -m bayesian_neural train \
   --data data/processed/btc_training.parquet \
   --config config.canonical_vol_15m.json \
   --exchange binance --symbol BTC_USDT --output results/btc_15m
 
 # Inspect checkpoint summary, run latest-window inference, price 15m binary contracts, or assess a position
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m bayesian_neural inspect results/btc_15m/checkpoint.pt
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m bayesian_neural predict results/btc_15m/checkpoint.pt \
+python -m bayesian_neural inspect results/btc_15m/checkpoint.pt
+python -m bayesian_neural predict results/btc_15m/checkpoint.pt \
   --data data/processed/btc_training.parquet --exchange binance --symbol BTC_USDT --device auto
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m bayesian_neural fair-value \
+python -m bayesian_neural fair-value \
   --strike 100000 --current 100050 --minutes-left 7 --sigma15 0.0022 --log-sigma-std 0.35 --market-yes 0.55
-KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m bayesian_neural position \
+python -m bayesian_neural position \
   --vol-checkpoint results/btc_15m/checkpoint.pt --data data/processed/btc_training.parquet \
   --exchange binance --symbol BTC_USDT --side long --size 1.0 --mean 0.0005 --fee-bps 4.0
 ```
@@ -157,12 +151,6 @@ Weight-space audit reveals that SGD-trained `Learned` checkpoints carry **`94.25
 
 All **84/84** cross-backend parity checks (PyTorch vs Native-C vs MLX GPU across `WSP-0`, `WSP-1`, and `WSP-Patch` on test splits and extreme `10x`/`20x`/`std=100` OOD inputs) pass within `<= 3.62e-5` unit-scale relative error.
 
-## Package Layout
+## Further Documentation
 
-- `bayesian_neural/core/` — `config.py`, `backend.py`, `probability.py`, `model.py`, `paired.py`, `weight_space.py`, `_native_pfp.c`, `native_backend.py`, `mlx_backend.py`.
-- `bayesian_neural/market/` — `data.py` (`MarketSeries`, `O(N)` targets, causal `dt_bars`-normalized RV/GK/semivariance ladders, purged splits, `Normalizer`), `baseline.py` (`HarRvOls`, `RvOls`, `MultiscaleVolLinear`, Ridge/OLS controls).
-- `bayesian_neural/engine/` — `training.py`, `checkpoint.py` (schema-8), `calibration.py`, `evaluation.py`, `pnl_evaluation.py`, `paired_training.py`, `progress.py`, `recipe.py`.
-- `bayesian_neural/pricing/` — `fair_value.py` (16-node GH binary option pricer), `position.py` (`assess_position`, Kelly sizing, GH16 profitability).
-- `bayesian_neural/cli/` — `commands.py` (`train`, `inspect`, `predict`, `position`, `fair-value`).
-
-See [docs/mathematics.md](docs/mathematics.md), [docs/research.md](docs/research.md), and [docs/research_log.md](docs/research_log.md) for full derivations and experimental records.
+See [docs/mathematics.md](docs/mathematics.md), [docs/research.md](docs/research.md), and [docs/research_log.md](docs/research_log.md) for derivations and experiment logs.
