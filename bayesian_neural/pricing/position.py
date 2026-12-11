@@ -124,9 +124,7 @@ class ReturnForecast:
             "epistemic_variance",
             _require_non_negative(self.epistemic_variance, "epistemic_variance"),
         )
-        object.__setattr__(
-            self, "horizon", _require_positive_int(self.horizon, "horizon")
-        )
+        object.__setattr__(self, "horizon", _require_positive_int(self.horizon, "horizon"))
         object.__setattr__(
             self,
             "log_sigma_std",
@@ -147,12 +145,8 @@ class DecisionPolicy:
     def __post_init__(self) -> None:
         min_edge_prob = _require_finite(self.min_edge_prob, "min_edge_prob")
         if not 0.0 <= min_edge_prob <= 1.0:
-            raise ValueError(
-                f"min_edge_prob must be in [0, 1], got {self.min_edge_prob!r}"
-            )
-        max_epistemic_share = _require_finite(
-            self.max_epistemic_share, "max_epistemic_share"
-        )
+            raise ValueError(f"min_edge_prob must be in [0, 1], got {self.min_edge_prob!r}")
+        max_epistemic_share = _require_finite(self.max_epistemic_share, "max_epistemic_share")
         if not 0.0 <= max_epistemic_share <= 1.0:
             raise ValueError(
                 f"max_epistemic_share must be in [0, 1], got {self.max_epistemic_share!r}"
@@ -220,9 +214,7 @@ def _gh_sigma_nodes(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return quadrature weights and node-wise aleatoric variances."""
     if log_sigma_std == 0.0 or aleatoric_variance == 0.0:
-        return np.array([1.0], dtype=np.float64), np.array(
-            [aleatoric_variance], dtype=np.float64
-        )
+        return np.array([1.0], dtype=np.float64), np.array([aleatoric_variance], dtype=np.float64)
     ale_var_nodes = aleatoric_variance * np.exp(2.0 * log_sigma_std * _GH_Z_NODES)
     return _GH_WEIGHTS, ale_var_nodes
 
@@ -249,20 +241,12 @@ def _exp_return_moments(
     mean_y = float(np.dot(weights, exp_mu_nodes))
 
     # Aleatoric: E_{M, S_a}[Var(Y | M, S_a)]
-    ale_terms = (
-        np.exp(2.0 * mean + 2.0 * epistemic_variance + ale_nodes)
-        * np.expm1(ale_nodes)
-    )
+    ale_terms = np.exp(2.0 * mean + 2.0 * epistemic_variance + ale_nodes) * np.expm1(ale_nodes)
     ale_var_y = float(np.dot(weights, ale_terms))
 
     # Epistemic: E_{S_a}[Var_M(E[Y | M, S_a])] + Var_{S_a}(E_M[E[Y | M, S_a]])
-    epi_m_terms = (
-        np.exp(2.0 * mean + ale_nodes + epistemic_variance)
-        * np.expm1(epistemic_variance)
-    )
-    epi_var_y = float(
-        np.dot(weights, epi_m_terms) + np.dot(weights, (exp_mu_nodes - mean_y) ** 2)
-    )
+    epi_m_terms = np.exp(2.0 * mean + ale_nodes + epistemic_variance) * np.expm1(epistemic_variance)
+    epi_var_y = float(np.dot(weights, epi_m_terms) + np.dot(weights, (exp_mu_nodes - mean_y) ** 2))
     total_var_y = ale_var_y + epi_var_y
     if not (
         math.isfinite(mean_y)
@@ -349,9 +333,7 @@ def assess_position(
     notional_now = position.size * position.current_price
     notional_entry = position.size * position.entry_price
 
-    weights, ale_nodes = _gh_sigma_nodes(
-        forecast.aleatoric_variance, forecast.log_sigma_std
-    )
+    weights, ale_nodes = _gh_sigma_nodes(forecast.aleatoric_variance, forecast.log_sigma_std)
     total_std_nodes = np.sqrt(ale_nodes + forecast.epistemic_variance)
     mean_y, ale_var_y, epi_var_y, total_var_y = _exp_return_moments(
         forecast.mean,
@@ -379,9 +361,7 @@ def assess_position(
             else 0.0
         )
         prob_hold_beats_exit = (
-            _prob_exceeds(forecast.mean, 0.0, weights, total_std_nodes)
-            if scale > 0.0
-            else 0.0
+            _prob_exceeds(forecast.mean, 0.0, weights, total_std_nodes) if scale > 0.0 else 0.0
         )
         increasing_in_r = True
     elif position.side is PositionSide.SHORT:
@@ -397,9 +377,7 @@ def assess_position(
             prob_hold_beats_exit = 0.0
         elif fixed_offset <= 0.0:
             prob_profitable = 0.0
-            prob_hold_beats_exit = _prob_below(
-                forecast.mean, 0.0, weights, total_std_nodes
-            )
+            prob_hold_beats_exit = _prob_below(forecast.mean, 0.0, weights, total_std_nodes)
         else:
             prob_profitable = _prob_below(
                 forecast.mean,
@@ -407,9 +385,7 @@ def assess_position(
                 weights,
                 total_std_nodes,
             )
-            prob_hold_beats_exit = _prob_below(
-                forecast.mean, 0.0, weights, total_std_nodes
-            )
+            prob_hold_beats_exit = _prob_below(forecast.mean, 0.0, weights, total_std_nodes)
         increasing_in_r = False
     else:
         # FLAT: evaluate entering a candidate position at current_price.
@@ -437,9 +413,7 @@ def assess_position(
             pnl_fn = lambda r: entry_proceeds - scale * math.exp(r)  # noqa: E731
             hurdle = math.log((1.0 - fee_rate) / (1.0 + fee_rate))
             prob_profitable = (
-                _prob_below(forecast.mean, hurdle, weights, total_std_nodes)
-                if scale > 0.0
-                else 0.0
+                _prob_below(forecast.mean, hurdle, weights, total_std_nodes) if scale > 0.0 else 0.0
             )
             prob_hold_beats_exit = prob_profitable
             increasing_in_r = False
@@ -452,9 +426,7 @@ def assess_position(
             pnl_fn = lambda r: scale * math.expm1(r) - 2.0 * fee_rate * notional_now  # noqa: E731
             hurdle = math.log((1.0 + fee_rate) / (1.0 - fee_rate))
             prob_profitable = (
-                _prob_exceeds(0.0, hurdle, weights, total_std_nodes)
-                if scale > 0.0
-                else 0.0
+                _prob_exceeds(0.0, hurdle, weights, total_std_nodes) if scale > 0.0 else 0.0
             )
             prob_hold_beats_exit = prob_profitable
             increasing_in_r = True
@@ -472,9 +444,7 @@ def assess_position(
     for key, coverage in _INTERVAL_LEVELS:
         alpha = 1.0 - coverage
         q_lo = _return_quantile(0.5 * alpha, forecast.mean, weights, total_std_nodes)
-        q_hi = _return_quantile(
-            1.0 - 0.5 * alpha, forecast.mean, weights, total_std_nodes
-        )
+        q_hi = _return_quantile(1.0 - 0.5 * alpha, forecast.mean, weights, total_std_nodes)
         v_lo = pnl_fn(q_lo)
         v_hi = pnl_fn(q_hi)
         intervals[key] = (v_lo, v_hi) if increasing_in_r else (v_hi, v_lo)
@@ -499,15 +469,10 @@ def assess_position(
         elif prob_profitable < policy.min_edge_prob:
             signal = PositionSignal.ABSTAIN
             reason = (
-                f"edge probability {prob_profitable:.3f} < "
-                f"min_edge_prob {policy.min_edge_prob:.3f}"
+                f"edge probability {prob_profitable:.3f} < min_edge_prob {policy.min_edge_prob:.3f}"
             )
         else:
-            signal = (
-                PositionSignal.TRADE_LONG
-                if direction > 0
-                else PositionSignal.TRADE_SHORT
-            )
+            signal = PositionSignal.TRADE_LONG if direction > 0 else PositionSignal.TRADE_SHORT
             reason = "positive net edge and acceptable epistemic uncertainty"
     else:
         if (
@@ -526,15 +491,15 @@ def assess_position(
                 f"{prob_hold_beats_exit:.3f} below threshold"
             )
 
-    if signal in (PositionSignal.ABSTAIN, PositionSignal.EXIT) or direction == 0:
-        kelly_fraction = 0.0
-    elif notional_now <= 0.0:
+    if (
+        signal in (PositionSignal.ABSTAIN, PositionSignal.EXIT)
+        or direction == 0
+        or notional_now <= 0.0
+    ):
         kelly_fraction = 0.0
     elif total_pnl_variance == 0.0:
         kelly_fraction = (
-            float(direction) * policy.max_kelly_fraction
-            if expected_incremental_pnl > 0.0
-            else 0.0
+            float(direction) * policy.max_kelly_fraction if expected_incremental_pnl > 0.0 else 0.0
         )
     else:
         exp_net_ret = expected_incremental_pnl / notional_now

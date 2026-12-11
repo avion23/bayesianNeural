@@ -77,7 +77,7 @@ def test_ood_shock_widens_epistemic_variance_monotonically():
         float(model.predict(anchor + s * direction).epistemic_variance.item())
         for s in (0.0, 2.0, 6.0, 15.0, 40.0)
     ]
-    assert all(b > a for a, b in zip(epis, epis[1:]))
+    assert all(b > a for a, b in zip(epis, epis[1:], strict=False))
 
     # Even without summary_skip, Stein linear slope prevents trunk epistemic collapse at OOD tails.
     trunk = BayesianReturnModel(
@@ -91,10 +91,9 @@ def test_ood_shock_widens_epistemic_variance_monotonically():
     trunk.eval()
     unit = torch.ones_like(anchor)
     trunk_epis = [
-        float(trunk.predict(s * unit).epistemic_variance.item())
-        for s in (10.0, 20.0, 50.0, 100.0)
+        float(trunk.predict(s * unit).epistemic_variance.item()) for s in (10.0, 20.0, 50.0, 100.0)
     ]
-    assert all(b > a for a, b in zip(trunk_epis, trunk_epis[1:]))
+    assert all(b > a for a, b in zip(trunk_epis, trunk_epis[1:], strict=False))
 
 
 def test_separated_static_precomputed_parity_and_kl_sharing():

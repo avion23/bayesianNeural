@@ -75,9 +75,7 @@ class TrainingResult:
             "best_epoch": self.best_epoch,
             "duration_seconds": self.duration_seconds,
             "unconditional_baseline": self.baseline.to_dict(),
-            "har_baseline": (
-                None if self.har_baseline is None else self.har_baseline.metrics
-            ),
+            "har_baseline": (None if self.har_baseline is None else self.har_baseline.metrics),
             "model_parameters": self.model.count_parameters(),
             "model": self.model.diagnostics(),
             "validation": self.validation.metrics,
@@ -119,9 +117,7 @@ def build_model(
         stein_alpha=config.stein_alpha,
         input_leak=config.input_leak,
         concept_priors=None if concept_priors is None else dict(concept_priors),
-        concept_prior_stds=(
-            None if concept_prior_stds is None else dict(concept_prior_stds)
-        ),
+        concept_prior_stds=(None if concept_prior_stds is None else dict(concept_prior_stds)),
     )
 
 
@@ -184,9 +180,7 @@ def lr_for_epoch(config: RunConfig, epoch: int) -> float:
         return config.learning_rate
     progress = min(max(epoch - 1, 0), config.epochs - 1) / float(config.epochs - 1)
     min_lr = 0.05 * config.learning_rate
-    return min_lr + 0.5 * (config.learning_rate - min_lr) * (
-        1.0 + math.cos(math.pi * progress)
-    )
+    return min_lr + 0.5 * (config.learning_rate - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
 @torch.inference_mode()
@@ -212,14 +206,10 @@ def predict_split(
     try:
         for start, end in _ranges(count, batch_size):
             if precomputed is not None:
-                output = model.forward_precomputed(
-                    precomputed.slice_batch(slice(start, end))
-                )
+                output = model.forward_precomputed(precomputed.slice_batch(slice(start, end)))
             else:
                 batch_x = (
-                    inputs[start:end]
-                    if inputs.device == device
-                    else inputs[start:end].to(device)
+                    inputs[start:end] if inputs.device == device else inputs[start:end].to(device)
                 )
                 batch_static = (
                     None
@@ -262,21 +252,15 @@ def _score_selection_on_device(
     model.eval()
     df = float(config.student_t_df)
     t_log_norm = (
-        math.lgamma(0.5 * (df + 1.0))
-        - math.lgamma(0.5 * df)
-        - 0.5 * math.log(math.pi * df)
+        math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
     )
     try:
         for start, end in _ranges(count, batch_size):
             if precomputed is not None:
-                output = model.forward_precomputed(
-                    precomputed.slice_batch(slice(start, end))
-                )
+                output = model.forward_precomputed(precomputed.slice_batch(slice(start, end)))
             else:
                 batch_x = (
-                    inputs[start:end]
-                    if inputs.device == device
-                    else inputs[start:end].to(device)
+                    inputs[start:end] if inputs.device == device else inputs[start:end].to(device)
                 )
                 batch_static = (
                     None
@@ -293,9 +277,7 @@ def _score_selection_on_device(
                 torch.finfo(output.total_variance.dtype).tiny
             )
             diff_sq = (batch_y - output.mean).square()
-            batch_nll_vec = 0.5 * (
-                _LOG_TWO_PI + torch.log(safe_var) + diff_sq / safe_var
-            )
+            batch_nll_vec = 0.5 * (_LOG_TWO_PI + torch.log(safe_var) + diff_sq / safe_var)
             nll_sum.add_(batch_nll_vec.sum(dtype=accum_dtype))
             if config.loss_mode == "elbo_gaussian":
                 sel_sum.add_(batch_nll_vec.sum(dtype=accum_dtype))
@@ -308,9 +290,7 @@ def _score_selection_on_device(
                 )
                 sel_sum.add_(batch_t_vec.sum(dtype=accum_dtype))
             elif config.loss_mode == "elbo_crps":
-                batch_crps_vec = gaussian_crps(
-                    output.mean, torch.sqrt(safe_var), batch_y
-                )
+                batch_crps_vec = gaussian_crps(output.mean, torch.sqrt(safe_var), batch_y)
                 sel_sum.add_(batch_crps_vec.sum(dtype=accum_dtype))
             else:
                 raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
@@ -387,9 +367,7 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
 
 def _clip_gradients(model: torch.nn.Module, clip: float) -> None:
     if clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(), clip, error_if_nonfinite=True
-        )
+        torch.nn.utils.clip_grad_norm_(model.parameters(), clip, error_if_nonfinite=True)
         return
     invalid = [
         name
@@ -424,11 +402,7 @@ def train_epoch(
         else max(1.0, total_examples * stride_ratio)
     )
 
-    dev_inputs = (
-        inputs
-        if precomputed is not None or inputs.device == device
-        else inputs.to(device)
-    )
+    dev_inputs = inputs if precomputed is not None or inputs.device == device else inputs.to(device)
     dev_static = (
         None
         if precomputed is not None or static_inputs is None
@@ -449,9 +423,7 @@ def train_epoch(
             epoch_precomputed = None
             epoch_inputs = dev_inputs.index_select(0, permutation).contiguous()
             epoch_static = (
-                None
-                if dev_static is None
-                else dev_static.index_select(0, permutation).contiguous()
+                None if dev_static is None else dev_static.index_select(0, permutation).contiguous()
             )
     else:
         epoch_target = dev_target
@@ -469,9 +441,7 @@ def train_epoch(
         batch_slice = slice(start, end)
         batch_target = epoch_target[batch_slice]
         if epoch_precomputed is not None:
-            output = model.forward_precomputed(
-                epoch_precomputed.slice_batch(batch_slice)
-            )
+            output = model.forward_precomputed(epoch_precomputed.slice_batch(batch_slice))
         else:
             batch_static = None if epoch_static is None else epoch_static[batch_slice]
             output = model(epoch_inputs[batch_slice], batch_static)
@@ -479,9 +449,7 @@ def train_epoch(
         epistemic = getattr(output, "epistemic_variance", None)
         if aleatoric is not None and epistemic is not None:
             if config.loss_mode == "elbo_gaussian":
-                batch_nll = elbo_gaussian_nll(
-                    output.mean, aleatoric, epistemic, batch_target
-                )
+                batch_nll = elbo_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
             elif config.loss_mode == "elbo_student_t":
                 batch_nll = elbo_student_t_nll(
                     output.mean,
@@ -491,15 +459,11 @@ def train_epoch(
                     df=config.student_t_df,
                 )
             elif config.loss_mode == "elbo_crps":
-                batch_nll = elbo_gaussian_crps(
-                    output.mean, aleatoric, epistemic, batch_target
-                )
+                batch_nll = elbo_gaussian_crps(output.mean, aleatoric, epistemic, batch_target)
             else:
                 raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
         else:
-            batch_nll = gaussian_nll(
-                output.mean, output.total_variance, batch_target
-            )
+            batch_nll = gaussian_nll(output.mean, output.total_variance, batch_target)
 
         likelihood_weight = (end - start) / total_examples
         if beta > 0.0:
@@ -551,8 +515,7 @@ def train_model(
         raise ValueError("resume requires a progress store")
     if config.target_mode == "log_realized_volatility" and close is None:
         raise ValueError(
-            "log_realized_volatility requires the raw close series "
-            "for the HAR-RV baseline"
+            "log_realized_volatility requires the raw close series for the HAR-RV baseline"
         )
     device = resolve_device(config.device)
     random.seed(config.seed)
@@ -564,11 +527,7 @@ def train_model(
     previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     previous_threads = torch.get_num_threads()
     torch.use_deterministic_algorithms(True, warn_only=(device.type == "mps"))
-    target_threads = (
-        config.num_threads
-        if config.num_threads > 0
-        else min(4, os.cpu_count() or 1)
-    )
+    target_threads = config.num_threads if config.num_threads > 0 else min(4, os.cpu_count() or 1)
     if previous_threads != target_threads:
         torch.set_num_threads(target_threads)
 
@@ -591,9 +550,7 @@ def train_model(
         elapsed_offset = 0.0
         if store is not None:
             identity = (
-                dict(run_identity)
-                if run_identity is not None
-                else build_run_identity(config, data)
+                dict(run_identity) if run_identity is not None else build_run_identity(config, data)
             )
             resume_snapshot = store.prepare(identity, resume=resume)
             if resume_snapshot is not None:
@@ -676,9 +633,7 @@ def train_model(
         precomputed_sel = model.precompute_inputs(dev_sel_win, dev_sel_static)
 
         last_epoch = start_epoch - 1
-        if phase != "final" and (
-            stale < config.patience or last_epoch < config.min_epochs
-        ):
+        if phase != "final" and (stale < config.patience or last_epoch < config.min_epochs):
             for epoch in range(start_epoch, config.epochs + 1):
                 step_started = time.perf_counter()
                 epoch_lr = lr_for_epoch(config, epoch)
@@ -723,9 +678,7 @@ def train_model(
                     "validation_nll": selection_nll,
                     "selection_metric": selection_score,
                     "learning_rate": float(epoch_lr),
-                    "log_variance_clamp_fraction": (
-                        clamp.log_variance_max_clamp_fraction
-                    ),
+                    "log_variance_clamp_fraction": (clamp.log_variance_max_clamp_fraction),
                     "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
                 }
                 history.append(row)
@@ -748,9 +701,7 @@ def train_model(
                         RecordEpoch(
                             epoch=epoch,
                             best_epoch=best_epoch,
-                            best_metric=(
-                                None if not math.isfinite(best_metric) else best_metric
-                            ),
+                            best_metric=(None if not math.isfinite(best_metric) else best_metric),
                             stale_count=stale,
                             step_seconds=step_seconds,
                             examples=len(train_target),
@@ -759,19 +710,13 @@ def train_model(
                         identity=identity,
                         model_state_dict=clone_state_dict(model.state_dict()),
                         optimizer_state_dict=cpu_tree(optimizer.state_dict()),
-                        best_state=(
-                            None if best_state is None else clone_state_dict(best_state)
-                        ),
+                        best_state=(None if best_state is None else clone_state_dict(best_state)),
                     )
                     if progress_callback is not None:
                         progress_callback(dict(event_payload))
                 elif progress_callback is not None:
                     elapsed_now = elapsed_offset + max(0.0, time.perf_counter() - started)
-                    rate = (
-                        float(len(train_target)) / step_seconds
-                        if step_seconds > 0.0
-                        else 0.0
-                    )
+                    rate = float(len(train_target)) / step_seconds if step_seconds > 0.0 else 0.0
                     progress_callback(
                         {
                             "status": "running",
@@ -800,9 +745,7 @@ def train_model(
             config.batch_size,
             device,
             static_inputs=val_static,
-            precomputed=(
-                precomputed_sel if config.selection_val_tail_fraction >= 1.0 else None
-            ),
+            precomputed=(precomputed_sel if config.selection_val_tail_fraction >= 1.0 else None),
         )
         test_predictions = predict_split(
             model,
@@ -845,9 +788,7 @@ def train_model(
             event_payload = store.apply(
                 FinalizeRun(
                     best_epoch=best_epoch,
-                    best_metric=(
-                        None if not math.isfinite(best_metric) else best_metric
-                    ),
+                    best_metric=(None if not math.isfinite(best_metric) else best_metric),
                     stale_count=stale,
                     step_seconds=final_step_seconds,
                     examples=total_eval_examples,
@@ -878,9 +819,7 @@ def train_model(
     finally:
         if torch.get_num_threads() != previous_threads:
             torch.set_num_threads(previous_threads)
-        torch.use_deterministic_algorithms(
-            previous_determinism, warn_only=previous_warn_only
-        )
+        torch.use_deterministic_algorithms(previous_determinism, warn_only=previous_warn_only)
 
 
 __all__ = [

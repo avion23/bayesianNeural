@@ -29,6 +29,8 @@ from bayesian_neural.pricing.position import (
     PositionSpec,
     ReturnForecast,
     assess_position,
+)
+from bayesian_neural.pricing.position import (
     main as position_main,
 )
 
@@ -183,23 +185,31 @@ def test_fee_monotonicity_and_sunk_entry_fee_separation() -> None:
     fc = ReturnForecast(mean=0.004, aleatoric_variance=1e-4, epistemic_variance=1e-5, horizon=15)
     fees = (0.0, 5.0, 20.0, 50.0)
     for side in (PositionSide.LONG, PositionSide.SHORT, PositionSide.FLAT):
-        fc_dir = fc if side is not PositionSide.SHORT else ReturnForecast(
-            mean=-0.004, aleatoric_variance=1e-4, epistemic_variance=1e-5, horizon=15
+        fc_dir = (
+            fc
+            if side is not PositionSide.SHORT
+            else ReturnForecast(
+                mean=-0.004, aleatoric_variance=1e-4, epistemic_variance=1e-5, horizon=15
+            )
         )
         assessments = [
             assess_position(
-                PositionSpec(side=side, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=f),
+                PositionSpec(
+                    side=side, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=f
+                ),
                 fc_dir,
             )
             for f in fees
         ]
-        for a, b in zip(assessments, assessments[1:]):
+        for a, b in zip(assessments, assessments[1:], strict=False):
             assert a.expected_net_pnl > b.expected_net_pnl
             assert a.probability_profitable > b.probability_profitable
 
     # Sunk entry_fee_paid shifts expected_net_pnl 1-for-1, not incremental PnL or variance.
     base = assess_position(
-        PositionSpec(PositionSide.LONG, size=2.0, entry_price=100.0, current_price=102.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.LONG, size=2.0, entry_price=100.0, current_price=102.0, fee_bps=5.0
+        ),
         fc,
     )
     paid = assess_position(
@@ -242,15 +252,23 @@ def test_flat_at_zero_mean_and_positive_fee_is_negative_pnl_and_abstain(ale_var:
 
 def test_size_scaling_epistemic_abstain_and_direction_signals() -> None:
     """PnL scales as k, variance as k^2; epistemic gate forces ABSTAIN; Kelly has signed direction."""
-    fc_long = ReturnForecast(mean=0.02, aleatoric_variance=1e-4, epistemic_variance=1e-5, horizon=15)
-    fc_short = ReturnForecast(mean=-0.02, aleatoric_variance=1e-4, epistemic_variance=1e-5, horizon=15)
+    fc_long = ReturnForecast(
+        mean=0.02, aleatoric_variance=1e-4, epistemic_variance=1e-5, horizon=15
+    )
+    fc_short = ReturnForecast(
+        mean=-0.02, aleatoric_variance=1e-4, epistemic_variance=1e-5, horizon=15
+    )
 
     p1 = assess_position(
-        PositionSpec(PositionSide.LONG, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.LONG, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0
+        ),
         fc_long,
     )
     p3 = assess_position(
-        PositionSpec(PositionSide.LONG, size=3.0, entry_price=100.0, current_price=100.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.LONG, size=3.0, entry_price=100.0, current_price=100.0, fee_bps=5.0
+        ),
         fc_long,
     )
     assert p3.expected_net_pnl == pytest.approx(3.0 * p1.expected_net_pnl)
@@ -261,23 +279,31 @@ def test_size_scaling_epistemic_abstain_and_direction_signals() -> None:
 
     # Short HOLD has negative Kelly weight; LONG with bearish forecast triggers EXIT.
     s_hold = assess_position(
-        PositionSpec(PositionSide.SHORT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.SHORT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0
+        ),
         fc_short,
     )
     assert s_hold.signal is PositionSignal.HOLD and s_hold.kelly_fraction < 0.0
     l_exit = assess_position(
-        PositionSpec(PositionSide.LONG, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.LONG, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0
+        ),
         fc_short,
     )
     assert l_exit.signal is PositionSignal.EXIT and l_exit.kelly_fraction == 0.0
 
     # FLAT directional entries.
     f_long = assess_position(
-        PositionSpec(PositionSide.FLAT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.FLAT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0
+        ),
         fc_long,
     )
     f_short = assess_position(
-        PositionSpec(PositionSide.FLAT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.FLAT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0
+        ),
         fc_short,
     )
     assert f_long.signal is PositionSignal.TRADE_LONG and f_long.kelly_fraction > 0.0
@@ -288,7 +314,9 @@ def test_size_scaling_epistemic_abstain_and_direction_signals() -> None:
         mean=0.05, aleatoric_variance=1e-4, epistemic_variance=5e-4, horizon=15
     )
     abstained = assess_position(
-        PositionSpec(PositionSide.FLAT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0),
+        PositionSpec(
+            PositionSide.FLAT, size=1.0, entry_price=100.0, current_price=100.0, fee_bps=5.0
+        ),
         fc_high_epi,
         DecisionPolicy(max_epistemic_share=0.50),
     )
@@ -299,7 +327,9 @@ def test_size_scaling_epistemic_abstain_and_direction_signals() -> None:
 
 def test_zero_volatility_limit_and_cli(capsys: pytest.CaptureFixture[str]) -> None:
     """Zero-vol collapses intervals and variances cleanly; standalone CLI outputs valid JSON."""
-    pos = PositionSpec(PositionSide.FLAT, size=2.0, entry_price=100.0, current_price=100.0, fee_bps=10.0)
+    pos = PositionSpec(
+        PositionSide.FLAT, size=2.0, entry_price=100.0, current_price=100.0, fee_bps=10.0
+    )
     fc = ReturnForecast(mean=0.01, aleatoric_variance=0.0, epistemic_variance=0.0, horizon=15)
     res = assess_position(pos, fc, DecisionPolicy(max_kelly_fraction=0.75))
     assert res.total_pnl_variance == 0.0
@@ -437,9 +467,7 @@ def test_conformal_finite_sample_coverage_and_var_lcb_miss_rate() -> None:
     cal_preds = _make_preds(n_cal)
     test_preds = _make_preds(n_test)
 
-    conf = evaluate_conformal_pnl_intervals(
-        test_preds, cal_preds, levels=(0.5, 0.8, 0.9, 0.95)
-    )
+    conf = evaluate_conformal_pnl_intervals(test_preds, cal_preds, levels=(0.5, 0.8, 0.9, 0.95))
     for lvl in (0.5, 0.8, 0.9, 0.95):
         entry = conf["levels"][lvl]
         assert entry["sym_coverage"] >= lvl - 0.03

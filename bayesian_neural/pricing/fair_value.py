@@ -71,9 +71,7 @@ def fair_value(
     """Price complementary unit-payout claims; positive edge means above market."""
     if any(not math.isfinite(p) or p <= 0.0 for p in (strike, current_price)):
         raise ValueError("strike and current_price must be positive and finite")
-    if market_yes is not None and (
-        not math.isfinite(market_yes) or not 0.0 <= market_yes <= 1.0
-    ):
+    if market_yes is not None and (not math.isfinite(market_yes) or not 0.0 <= market_yes <= 1.0):
         raise ValueError("market_yes must be finite and in [0, 1]")
     rem_sigma = sigma_remaining(sigma_15m, minutes_remaining, window_minutes)
     p = prob_up(

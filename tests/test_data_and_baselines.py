@@ -48,17 +48,11 @@ def test_features_and_multiscale_rv_are_strictly_causal():
         market.volume,
     )
     assert len(FEATURE_NAMES) == 6
-    np.testing.assert_allclose(
-        compute_features(market)[:199], compute_features(mutated)[:199]
-    )
+    np.testing.assert_allclose(compute_features(market)[:199], compute_features(mutated)[:199])
     anchors = np.arange(50, 199)
     np.testing.assert_allclose(
-        multi_scale_log_rv_features(
-            market.close, horizons_bars=(5, 20, 45), anchors=anchors
-        ),
-        multi_scale_log_rv_features(
-            mutated.close, horizons_bars=(5, 20, 45), anchors=anchors
-        ),
+        multi_scale_log_rv_features(market.close, horizons_bars=(5, 20, 45), anchors=anchors),
+        multi_scale_log_rv_features(mutated.close, horizons_bars=(5, 20, 45), anchors=anchors),
     )
     ms = multiscale_volatility_features(
         market,
@@ -76,9 +70,7 @@ def test_purged_splits_gap_rejection_and_train_only_normalizer():
     # Inject a timestamp gap in the middle of train.
     ts = market.timestamp_ns.copy()
     ts[150:] += 600_000_000_000
-    gapped = MarketSeries(
-        ts, market.open, market.high, market.low, market.close, market.volume
-    )
+    gapped = MarketSeries(ts, market.open, market.high, market.low, market.close, market.volume)
     cfg = RunConfig(
         window_size=8,
         horizon=5,
@@ -111,12 +103,8 @@ def test_purged_splits_gap_rejection_and_train_only_normalizer():
         gapped.volume,
     )
     data2 = prepare_data(shifted, cfg)
-    np.testing.assert_array_equal(
-        data.normalizer.feature_center, data2.normalizer.feature_center
-    )
-    np.testing.assert_array_equal(
-        data.normalizer.static_center, data2.normalizer.static_center
-    )
+    np.testing.assert_array_equal(data.normalizer.feature_center, data2.normalizer.feature_center)
+    np.testing.assert_array_equal(data.normalizer.static_center, data2.normalizer.static_center)
     assert data.normalizer.target_scale == data2.normalizer.target_scale
 
     win = latest_window(market, cfg, data.expected_interval_ns)
@@ -134,18 +122,10 @@ def test_data_bug_fixes_interval_from_train_gap_start_and_assume_ns():
     ts = np.empty(360, dtype=np.int64)
     ts[0] = 0
     for idx in range(1, 360):
-        step_ns = (
-            60_000_000_000
-            if (idx <= 129 or 260 <= idx <= 289)
-            else 120_000_000_000
-        )
+        step_ns = 60_000_000_000 if (idx <= 129 or 260 <= idx <= 289) else 120_000_000_000
         ts[idx] = ts[idx - 1] + step_ns
-    cfg = RunConfig(
-        window_size=6, horizon=4, train_fraction=0.28, validation_fraction=0.42
-    )
-    m_bad_val = MarketSeries(
-        ts, market.open, market.high, market.low, market.close, market.volume
-    )
+    cfg = RunConfig(window_size=6, horizon=4, train_fraction=0.28, validation_fraction=0.42)
+    m_bad_val = MarketSeries(ts, market.open, market.high, market.low, market.close, market.volume)
     prepared = prepare_data(m_bad_val, cfg)
     assert prepared.expected_interval_ns == 60_000_000_000
 
@@ -188,15 +168,11 @@ def test_targets_and_ols_baselines():
 
     market = _synthetic_market(600, seed=5)
     hr = horizon_return_targets(market.close, horizon=5)
-    np.testing.assert_allclose(
-        hr, np.log(market.close[5:] / market.close[:-5]), rtol=1e-6
-    )
+    np.testing.assert_allclose(hr, np.log(market.close[5:] / market.close[:-5]), rtol=1e-6)
 
     anchors = np.arange(100, 500, 5)
     horizons = (5, 20, 60)
-    feats = multi_scale_log_rv_features(
-        market.close, horizons_bars=horizons, anchors=anchors
-    )
+    feats = multi_scale_log_rv_features(market.close, horizons_bars=horizons, anchors=anchors)
     true_w = np.array([0.4, 0.35, 0.2])
     y = 0.25 + feats @ true_w
     ols = fit_rv_ols(market.close, horizons_bars=horizons, anchors=anchors, targets=y)

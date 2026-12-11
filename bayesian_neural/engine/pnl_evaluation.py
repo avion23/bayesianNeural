@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 import numpy as np
 from scipy.special import ndtr, stdtr
@@ -60,9 +61,7 @@ class PositionPredictions:
             ("realized_gross", realized),
         ):
             if arr.size != n:
-                raise ValueError(
-                    f"{name} length {arr.size} does not match mean_gross length {n}"
-                )
+                raise ValueError(f"{name} length {arr.size} does not match mean_gross length {n}")
 
         if np.ndim(self.round_trip_cost) == 0:
             cost_val = float(self.round_trip_cost)
@@ -124,9 +123,7 @@ class EvalDecisionPolicy:
 
     def __post_init__(self) -> None:
         if self.mode not in _ALLOWED_MODES:
-            raise ValueError(
-                f"mode must be one of {sorted(_ALLOWED_MODES)}, got {self.mode!r}"
-            )
+            raise ValueError(f"mode must be one of {sorted(_ALLOWED_MODES)}, got {self.mode!r}")
         for name in (
             "kelly_fraction",
             "max_weight",
@@ -161,9 +158,7 @@ class EvalDecisionPolicy:
         if self.conformal_lower_multiplier is not None:
             lcb = float(self.conformal_lower_multiplier)
             if not math.isfinite(lcb) or lcb < 0.0:
-                raise ValueError(
-                    "conformal_lower_multiplier must be finite and >= 0"
-                )
+                raise ValueError("conformal_lower_multiplier must be finite and >= 0")
             object.__setattr__(self, "conformal_lower_multiplier", lcb)
 
 
@@ -218,9 +213,7 @@ def decide_weights(
     """Apply abstention gates and position sizing rule to predictions."""
     mean_net = preds.mean_net
     total_std = preds.total_std
-    prob_prof = np.asarray(
-        probability_profitable(mean_net, total_std, df=df), dtype=np.float64
-    )
+    prob_prof = np.asarray(probability_profitable(mean_net, total_std, df=df), dtype=np.float64)
     epistemic_share = preds.epistemic_variance / preds.total_variance
     snr = mean_net / np.maximum(total_std, math.sqrt(policy.variance_floor))
 
@@ -311,10 +304,11 @@ def evaluate_variance_calibration(
     v_var = float(np.var(var))
     if not _is_constant(var) and mu.size >= 2:
         cov = float(np.mean((var - v_mean) * (err_sq - e2_mean)))
-        mz_slope: float | None = cov / v_var
-        mz_intercept = e2_mean - mz_slope * v_mean
+        slope = cov / v_var
+        mz_slope: float | None = slope
+        mz_intercept = e2_mean - slope * v_mean
         ss_tot = float(np.sum((err_sq - e2_mean) ** 2))
-        ss_res = float(np.sum((err_sq - (mz_intercept + mz_slope * var)) ** 2))
+        ss_res = float(np.sum((err_sq - (mz_intercept + slope * var)) ** 2))
         mz_r2: float | None = (1.0 - ss_res / ss_tot) if ss_tot > 1e-24 else 0.0
     else:
         mz_intercept = e2_mean
@@ -466,9 +460,7 @@ def evaluate_conformal_pnl_intervals(
 
         rank_sym = int(math.ceil((n_cal + 1) * level))
         if rank_sym > n_cal:
-            raise ValueError(
-                f"level {level!r} requires rank {rank_sym} > cal_count={n_cal}"
-            )
+            raise ValueError(f"level {level!r} requires rank {rank_sym} > cal_count={n_cal}")
         q_sym = float(abs_sorted[rank_sym - 1])
         q_lcb = float(lower_sorted[rank_sym - 1])
 
@@ -482,9 +474,7 @@ def evaluate_conformal_pnl_intervals(
 
         pct_float = 100.0 * level
         pct_tag = (
-            str(int(round(pct_float)))
-            if abs(pct_float - round(pct_float)) < 1e-6
-            else f"{level:g}"
+            str(int(round(pct_float))) if abs(pct_float - round(pct_float)) < 1e-6 else f"{level:g}"
         )
 
         if active_count == 0:
@@ -517,14 +507,11 @@ def evaluate_conformal_pnl_intervals(
             if q_asym_lo is not None and q_asym_hi is not None:
                 asym_lo = test_mu - q_asym_lo * test_std
                 asym_hi = test_mu + q_asym_hi * test_std
-                asym_cov: float | None = float(
-                    np.mean((test_y >= asym_lo) & (test_y <= asym_hi))
-                )
-                asym_cov_err: float | None = asym_cov - level
+                cov_val = float(np.mean((test_y >= asym_lo) & (test_y <= asym_hi)))
+                asym_cov: float | None = cov_val
+                asym_cov_err: float | None = cov_val - level
                 asym_width: float | None = float(np.mean(asym_hi - asym_lo))
-                asym_winkler: float | None = _winkler_score(
-                    asym_lo, asym_hi, test_y, alpha
-                )
+                asym_winkler: float | None = _winkler_score(asym_lo, asym_hi, test_y, alpha)
             else:
                 asym_cov = None
                 asym_cov_err = None
@@ -597,9 +584,7 @@ def evaluate_position_forecaster(
     """Evaluate trading PnL, risk-adjusted ratios, calibration, PIT, and conformal intervals."""
     ppy = float(periods_per_year)
     if not math.isfinite(ppy) or ppy <= 0.0:
-        raise ValueError(
-            f"periods_per_year must be positive and finite, got {periods_per_year!r}"
-        )
+        raise ValueError(f"periods_per_year must be positive and finite, got {periods_per_year!r}")
 
     prob_prof = np.asarray(
         probability_profitable(preds.mean_net, preds.total_std, df=df),
@@ -616,10 +601,7 @@ def evaluate_position_forecaster(
     mean_fee_drag = float(np.mean(fee_drag))
     mean_net_pnl = float(np.mean(net_returns))
 
-    if net_returns.size > 1:
-        std_net = float(np.std(net_returns, ddof=1))
-    else:
-        std_net = 0.0
+    std_net = float(np.std(net_returns, ddof=1)) if net_returns.size > 1 else 0.0
     sharpe_step = (mean_net_pnl / std_net) if std_net > 1e-12 else 0.0
     sharpe_annualized = sharpe_step * math.sqrt(ppy)
 
@@ -646,9 +628,7 @@ def evaluate_position_forecaster(
     drawdowns = np.where(peaks > 0.0, (peaks - equity) / peaks, 0.0)
     max_drawdown = float(np.max(drawdowns))
 
-    kelly_realized_growth = (
-        float("-inf") if ruin else float(np.mean(np.log1p(net_returns)))
-    )
+    kelly_realized_growth = float("-inf") if ruin else float(np.mean(np.log1p(net_returns)))
     kelly_predicted_growth = float(
         np.mean(
             weights * preds.mean_net
@@ -671,12 +651,8 @@ def evaluate_position_forecaster(
         aleatoric_variance=preds.aleatoric_variance,
         epistemic_variance=preds.epistemic_variance,
     )
-    pit_arr = _compute_pit_array(
-        preds.mean_net, preds.total_std, preds.realized_net, df=df
-    )
-    pit_metrics = evaluate_pit(
-        preds.mean_net, preds.total_std, preds.realized_net, df=df
-    )
+    pit_arr = _compute_pit_array(preds.mean_net, preds.total_std, preds.realized_net, df=df)
+    pit_metrics = evaluate_pit(preds.mean_net, preds.total_std, preds.realized_net, df=df)
 
     metrics: dict[str, Any] = {
         "sample_count": int(net_returns.size),
@@ -701,9 +677,7 @@ def evaluate_position_forecaster(
         **pit_metrics,
     }
     if cal_preds is not None:
-        metrics["conformal"] = evaluate_conformal_pnl_intervals(
-            preds, cal_preds, levels=levels
-        )
+        metrics["conformal"] = evaluate_conformal_pnl_intervals(preds, cal_preds, levels=levels)
         if np.any(active):
             metrics["conformal_active"] = evaluate_conformal_pnl_intervals(
                 preds, cal_preds, levels=levels, active_mask=active

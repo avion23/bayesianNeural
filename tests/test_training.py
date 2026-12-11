@@ -11,6 +11,7 @@ import torch
 from bayesian_neural.cli import main as cli_main
 from bayesian_neural.core import RunConfig
 from bayesian_neural.engine import (
+    SCHEMA_VERSION,
     Completed,
     CompleteRun,
     Finalized,
@@ -20,7 +21,6 @@ from bayesian_neural.engine import (
     ProgressStore,
     RecordEpoch,
     Running,
-    SCHEMA_VERSION,
     StartRun,
     evaluate_predictions,
     kl_weight_for_epoch,

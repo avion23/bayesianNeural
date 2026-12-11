@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -11,6 +12,7 @@ import torch.nn.functional as F
 from bayesian_neural.core import (
     BayesianLinear,
     BayesianReturnModel,
+    RunConfig,
     elbo_gaussian_crps,
     elbo_gaussian_nll,
     elbo_student_t_nll,
@@ -21,13 +23,14 @@ from bayesian_neural.core import (
     npn_moments_and_offdiag_utri,
     npn_offdiag_covariance,
 )
+from bayesian_neural.core.probability import _GH7_CACHE, _GH11_CACHE
+from bayesian_neural.engine import train_model
+from bayesian_neural.market import MarketSeries, prepare_data
 from bayesian_neural.pricing import prob_up
 
 
 def test_bayesian_linear_moments_kl_and_eb_bias_consistency():
-    layer = BayesianLinear(
-        4, 2, prior_std=0.2, rho_init=-4.0, std_floor=1e-4, bias_prior_std=None
-    )
+    layer = BayesianLinear(4, 2, prior_std=0.2, rho_init=-4.0, std_floor=1e-4, bias_prior_std=None)
     explicit = BayesianLinear(
         4, 2, prior_std=0.2, rho_init=-4.0, std_floor=1e-4, bias_prior_std=1.0
     )
@@ -76,9 +79,7 @@ def test_stein_weierstrass_unary_and_bivariate_match_mc():
     alpha, r, q, tau = 0.15, 1.0, 2.0, 1.0
     mu = torch.tensor([-2.5, -0.4, 0.0, 1.2, 4.0])
     var = torch.tensor([0.05, 0.4, 1.2, 2.5, 0.8])
-    z = mu.unsqueeze(0) + var.sqrt().unsqueeze(0) * torch.randn(
-        (80_000, len(mu)), generator=gen
-    )
+    z = mu.unsqueeze(0) + var.sqrt().unsqueeze(0) * torch.randn((80_000, len(mu)), generator=gen)
     f_z = alpha * z + r - q * torch.exp(-0.5 * tau * z.square())
     m_hat, v_hat = npn_moments(mu, var, r=r, q=q, tau=tau, alpha=alpha)
     torch.testing.assert_close(m_hat, f_z.mean(0), rtol=0.02, atol=0.015)
@@ -90,9 +91,9 @@ def test_stein_weierstrass_unary_and_bivariate_match_mc():
     cov = a @ a.T + 0.25 * torch.eye(d)
     mu_b = torch.randn((1, d), generator=gen)
     var_b = cov.diag().unsqueeze(0)
-    samples = torch.distributions.MultivariateNormal(
-        mu_b.squeeze(0), covariance_matrix=cov
-    ).sample((100_000,))
+    samples = torch.distributions.MultivariateNormal(mu_b.squeeze(0), covariance_matrix=cov).sample(
+        (100_000,)
+    )
     f_s = alpha * samples + r - q * torch.exp(-0.5 * tau * samples.square())
     mc_cov = ((f_s - f_s.mean(0)).T @ (f_s - f_s.mean(0))) / len(f_s)
     diag_idx = torch.arange(d)
@@ -117,9 +118,7 @@ def test_upper_triangular_hadamard_matches_dense_formula():
     scaled_v = prev_var.unsqueeze(1) * w_mu.unsqueeze(0)
     cov_z_dense = torch.matmul(scaled_v, w_mu.T)
     dense_m, dense_v = npn_moments(z_mean, z_var, r=1.0, q=2.0, tau=1.0, alpha=0.10)
-    dense_offdiag = npn_offdiag_covariance(
-        z_mean, z_var, cov_z_dense, q=2.0, tau=1.0, alpha=0.10
-    )
+    dense_offdiag = npn_offdiag_covariance(z_mean, z_var, cov_z_dense, q=2.0, tau=1.0, alpha=0.10)
     cw = torch.matmul(dense_offdiag, w_out.T)
     dense_proj = (cw * w_out.T.unsqueeze(0)).sum(dim=1)
 
@@ -177,9 +176,7 @@ def test_elbo_losses_match_mc_and_exact_formulas():
     torch.testing.assert_close(elbo_gaussian_nll(mean, ale, epi, target), expected_gnll)
 
     # CRPS ELBO matches MC expectation over q(mu_W).
-    mu_draws = mean.unsqueeze(0) + epi.sqrt().unsqueeze(0) * torch.randn(
-        (80_000, 3), generator=gen
-    )
+    mu_draws = mean.unsqueeze(0) + epi.sqrt().unsqueeze(0) * torch.randn((80_000, 3), generator=gen)
     mc_crps = gaussian_crps(
         mu_draws, ale.sqrt().unsqueeze(0).expand_as(mu_draws), target.unsqueeze(0)
     ).mean()
@@ -212,3 +209,60 @@ def test_single_layer_input_variance_propagates_offdiag_covariance():
     out_det = model.predict(x)
     out_unc = model.predict(x, input_variance=torch.full_like(x, 0.5))
     assert torch.all(out_unc.epistemic_variance > out_det.epistemic_variance)
+
+
+def test_predict_before_train_does_not_poison_gh_cache_with_inference_tensors():
+    # Clear module caches so this test always exercises cold cache population inside inference_mode.
+    _GH11_CACHE.clear()
+    _GH7_CACHE.clear()
+
+    rng = np.random.default_rng(17)
+    count = 300
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.003, size=count)))
+    open_ = np.concatenate(([close[0]], close[:-1]))
+    market = MarketSeries(
+        np.arange(count, dtype=np.int64) * 60_000_000_000,
+        open_,
+        np.maximum(open_, close) * 1.001,
+        np.minimum(open_, close) * 0.999,
+        close,
+        np.full(count, 100.0),
+    )
+
+    cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8,),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        loss_mode="elbo_student_t",
+    )
+    data = prepare_data(market, cfg)
+    n_feat = data.train.inputs.shape[-1]
+    n_stat = data.train.static_inputs.shape[-1]
+
+    probe_model = BayesianReturnModel(
+        window_size=cfg.window_size,
+        num_features=n_feat,
+        num_static_features=n_stat,
+        hidden_sizes=cfg.hidden_sizes,
+    )
+    # Populate GH11 via model.predict() (@torch.inference_mode()) and GH7 inside inference_mode.
+    out = probe_model.predict(
+        torch.zeros(2, cfg.window_size, n_feat),
+        torch.zeros(2, n_stat) if n_stat > 0 else None,
+    )
+    with torch.inference_mode():
+        _ = elbo_student_t_nll(
+            out.mean, out.aleatoric_variance, out.epistemic_variance, torch.zeros_like(out.mean)
+        )
+
+    for pair in (*_GH11_CACHE.values(), *_GH7_CACHE.values()):
+        assert not pair[0].is_inference()
+        assert not pair[1].is_inference()
+
+    result = train_model(cfg, data)
+    assert math.isfinite(result.test.metrics["predictive_nll_normalized"])

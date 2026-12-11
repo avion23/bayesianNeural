@@ -159,10 +159,9 @@ class PersistCompleted:
 ProgressEffect = PersistSnapshot | PersistCompleted
 
 
-def step(
-    state: ProgressState, event: ProgressEvent
-) -> tuple[ProgressState, ProgressEffect]:
+def step(state: ProgressState, event: ProgressEvent) -> tuple[ProgressState, ProgressEffect]:
     """Exhaustive deterministic transition function for the progress FSM."""
+    next_state: ProgressState
     match (state, event):
         case (Idle(), StartRun()):
             next_state = Running(
@@ -179,16 +178,10 @@ def step(
             return next_state, PersistSnapshot(phase="training", slot=0)
         case (Running() as current, RecordEpoch() as ev):
             if ev.epoch <= current.epoch:
-                raise ProgressError(
-                    f"epoch must advance strictly: {ev.epoch} <= {current.epoch}"
-                )
+                raise ProgressError(f"epoch must advance strictly: {ev.epoch} <= {current.epoch}")
             next_slot = 1 - current.slot
             step_sec = max(0.0, float(ev.step_seconds))
-            rate = (
-                float(ev.examples) / step_sec
-                if ev.examples > 0 and step_sec > 0.0
-                else 0.0
-            )
+            rate = float(ev.examples) / step_sec if ev.examples > 0 and step_sec > 0.0 else 0.0
             next_history = (
                 current.history + (dict(ev.history_row),)
                 if ev.history_row is not None
@@ -209,11 +202,7 @@ def step(
         case (Running() as current, FinalizeRun() as ev):
             next_slot = 1 - current.slot
             step_sec = max(0.0, float(ev.step_seconds))
-            rate = (
-                float(ev.examples) / step_sec
-                if ev.examples > 0 and step_sec > 0.0
-                else 0.0
-            )
+            rate = float(ev.examples) / step_sec if ev.examples > 0 and step_sec > 0.0 else 0.0
             next_state = Finalized(
                 epoch=int(ev.best_epoch),
                 best_epoch=int(ev.best_epoch),
@@ -238,8 +227,7 @@ def step(
             return next_state, PersistCompleted(slot=current.slot, summary=summary)
         case _:
             raise ProgressError(
-                f"invalid progress transition from {type(state).__name__} "
-                f"on {type(event).__name__}"
+                f"invalid progress transition from {type(state).__name__} on {type(event).__name__}"
             )
 
 
@@ -276,16 +264,14 @@ class TrainingSnapshot:
             "examples_per_second": self.examples_per_second,
             "model_state_dict": dict(self.model_state_dict),
             "optimizer_state_dict": (
-                None
-                if self.optimizer_state_dict is None
-                else dict(self.optimizer_state_dict)
+                None if self.optimizer_state_dict is None else dict(self.optimizer_state_dict)
             ),
             "best_state": None if self.best_state is None else dict(self.best_state),
             "history": [dict(row) for row in self.history],
         }
 
     @classmethod
-    def from_payload(cls, value: Any) -> "TrainingSnapshot":
+    def from_payload(cls, value: Any) -> TrainingSnapshot:
         if not isinstance(value, Mapping) or frozenset(value.keys()) != _SNAPSHOT_KEYS:
             raise ProgressError("progress state keys are invalid")
         version = value["progress_format_version"]
@@ -328,9 +314,7 @@ class TrainingSnapshot:
             value["optimizer_state_dict"], Mapping
         ):
             raise ProgressError("progress optimizer state is invalid")
-        if value["best_state"] is not None and not isinstance(
-            value["best_state"], Mapping
-        ):
+        if value["best_state"] is not None and not isinstance(value["best_state"], Mapping):
             raise ProgressError("progress best state is invalid")
         if not isinstance(value["history"], (list, tuple)):
             raise ProgressError("progress history is invalid")
@@ -506,9 +490,7 @@ def build_run_identity(
     explicit_source = kwargs.pop("source_identity", source_identity_override)
     if kwargs:
         raise TypeError(f"unexpected keyword arguments: {sorted(kwargs)}")
-    source = (
-        dict(explicit_source) if explicit_source is not None else source_identity()
-    )
+    source = dict(explicit_source) if explicit_source is not None else source_identity()
     data_identity: dict[str, Any] = {
         "raw_data_sha256": raw_data_sha256,
         "prepared_data_sha256": prepared_data_fingerprint(data),
@@ -629,9 +611,7 @@ class ProgressStore:
     ) -> TrainingSnapshot | None:
         if resume:
             if not self.manifest_path.exists():
-                raise ProgressError(
-                    f"--resume requires progress.json in {self.root}"
-                )
+                raise ProgressError(f"--resume requires progress.json in {self.root}")
             manifest = self.read_manifest()
             status = manifest.get("status")
             if status == "complete":
@@ -705,8 +685,7 @@ class ProgressStore:
         snapshot = TrainingSnapshot.from_payload(payload)
         state_identity = snapshot.identity
         compatible = _canonical(manifest_identity) == _canonical(state_identity) and (
-            expected_identity is None
-            or _canonical(state_identity) == _canonical(expected_identity)
+            expected_identity is None or _canonical(state_identity) == _canonical(expected_identity)
         )
         if not compatible:
             raise ProgressError("progress identity does not match this run")
@@ -806,9 +785,7 @@ class ProgressStore:
         state_path = self.root / state_name
         try:
             if state_path.resolve().parent != self.root.resolve():
-                raise ProgressError(
-                    "progress state path is outside the output directory"
-                )
+                raise ProgressError("progress state path is outside the output directory")
         except (OSError, RuntimeError) as error:
             raise ProgressError("progress state path is invalid") from error
         self.state_path = state_path

@@ -98,14 +98,11 @@ def test_residual_recipe_addback_and_disjoint_validation_calibration():
     ratio = residual.normalizer.target_scale / fitted.data.normalizer.target_scale
     np.testing.assert_array_equal(
         test.location,
-        fitted.rv_ols.predict(market.close, fitted.data.test.end_bar)
-        + raw_pred.location * ratio,
+        fitted.rv_ols.predict(market.close, fitted.data.test.end_bar) + raw_pred.location * ratio,
     )
 
     # Uncalibrated recipe matches direct train_model bitwise.
-    uncal = train_residual_recipe(
-        config, market.close, data=data, calibrate_tail_fraction=None
-    )
+    uncal = train_residual_recipe(config, market.close, data=data, calibrate_tail_fraction=None)
     direct = train_model(config, uncal.train_result.data, close=market.close)
     assert uncal.calibration is None
     assert direct.best_epoch == uncal.train_result.best_epoch

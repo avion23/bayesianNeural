@@ -69,11 +69,7 @@ class DataConfig:
 
     @property
     def resolved_static_features(self) -> int:
-        return (
-            len(self.rv_horizons)
-            + len(self.gk_horizons)
-            + len(self.semivariance_horizons)
-        )
+        return len(self.rv_horizons) + len(self.gk_horizons) + len(self.semivariance_horizons)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,9 +187,7 @@ class RunConfig:
             "seed",
             "num_threads",
         ):
-            object.__setattr__(
-                self, int_field, _require_int(getattr(self, int_field), int_field)
-            )
+            object.__setattr__(self, int_field, _require_int(getattr(self, int_field), int_field))
 
         if self.window_size <= 0 or self.horizon <= 0:
             raise ValueError("window_size and horizon must be positive")
@@ -256,10 +250,7 @@ class RunConfig:
             raise ValueError("stein_alpha must be non-negative")
         if not math.isfinite(self.input_leak) or not 0.0 <= self.input_leak < 1.0:
             raise ValueError("input_leak must be in [0, 1)")
-        if (
-            not math.isfinite(self.effective_sample_size)
-            or self.effective_sample_size < 0.0
-        ):
+        if not math.isfinite(self.effective_sample_size) or self.effective_sample_size < 0.0:
             raise ValueError("effective_sample_size must be non-negative")
         for name, value in (
             ("prior_std", self.prior_std),
@@ -271,15 +262,9 @@ class RunConfig:
                 raise ValueError(f"{name} must be positive")
         if not math.isfinite(self.rho_init):
             raise ValueError("rho_init must be finite")
-        if (
-            not math.isfinite(self.train_fraction)
-            or not 0.0 < self.train_fraction < 1.0
-        ):
+        if not math.isfinite(self.train_fraction) or not 0.0 < self.train_fraction < 1.0:
             raise ValueError("train_fraction must be between zero and one")
-        if (
-            not math.isfinite(self.validation_fraction)
-            or not 0.0 < self.validation_fraction < 1.0
-        ):
+        if not math.isfinite(self.validation_fraction) or not 0.0 < self.validation_fraction < 1.0:
             raise ValueError("validation_fraction must be between zero and one")
         if self.train_fraction + self.validation_fraction >= 1.0:
             raise ValueError("train_fraction + validation_fraction must be below one")
@@ -334,11 +319,7 @@ class RunConfig:
 
     @property
     def resolved_static_features(self) -> int:
-        return (
-            len(self.rv_horizons)
-            + len(self.gk_horizons)
-            + len(self.semivariance_horizons)
-        )
+        return len(self.rv_horizons) + len(self.gk_horizons) + len(self.semivariance_horizons)
 
     @property
     def resolved_input_features(self) -> int:
@@ -413,7 +394,7 @@ class RunConfig:
         return value
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "RunConfig":
+    def from_dict(cls, value: dict[str, Any]) -> RunConfig:
         if not isinstance(value, dict):
             raise ValueError("configuration must be an object")
         allowed = {item.name for item in fields(cls)}

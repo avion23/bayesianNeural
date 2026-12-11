@@ -44,9 +44,7 @@ class ResidualRecipeResult:
             raise ValueError("split must be train, validation or test")
         residual = self.train_result.data
         original = getattr(self.data, split)
-        inputs, static_inputs, _ = _normalized_tensors(
-            getattr(residual, split), residual
-        )
+        inputs, static_inputs, _ = _normalized_tensors(getattr(residual, split), residual)
         target = self.data.normalizer.normalize_targets(original.targets)
         prediction = predict_split(
             self.model,
@@ -104,9 +102,7 @@ def make_residual_data(
     splits = {}
     for name in ("train", "validation", "test"):
         original = getattr(data, name)
-        ols_raw = data.normalizer.denormalize_targets(
-            ols.predict(close, original.end_bar)
-        )
+        ols_raw = data.normalizer.denormalize_targets(ols.predict(close, original.end_bar))
         targets = original.targets - ols_raw
         splits[name] = replace(original, targets=targets.astype(np.float32))
     return replace(
@@ -130,9 +126,7 @@ def _slice_split(split: ExampleSplit, sl: slice) -> ExampleSplit:
         target_end_bar=np.ascontiguousarray(split.target_end_bar[sl]),
         end_time_ns=np.ascontiguousarray(split.end_time_ns[sl]),
         static_inputs=(
-            None
-            if split.static_inputs is None
-            else np.ascontiguousarray(split.static_inputs[sl])
+            None if split.static_inputs is None else np.ascontiguousarray(split.static_inputs[sl])
         ),
     )
 
@@ -153,9 +147,7 @@ def train_residual_recipe(
     """
     if config.resolved_input_features != 10:
         raise ValueError("residual recipe requires input_features=10 (f10)")
-    if calibrate_tail_fraction is not None and not (
-        0.0 < calibrate_tail_fraction <= 1.0
-    ):
+    if calibrate_tail_fraction is not None and not (0.0 < calibrate_tail_fraction <= 1.0):
         raise ValueError("calibrate_tail_fraction must be in (0, 1]")
     if isinstance(close, MarketSeries):
         if data is None:
@@ -202,11 +194,7 @@ def train_residual_recipe(
     n_val = len(residual.validation)
     cal_start = 0
     train_data = residual
-    if (
-        calibrate_tail_fraction is not None
-        and calibrate_tail_fraction < 1.0
-        and n_val >= 2
-    ):
+    if calibrate_tail_fraction is not None and calibrate_tail_fraction < 1.0 and n_val >= 2:
         cal_count = max(1, min(n_val - 1, int(math.ceil(calibrate_tail_fraction * n_val))))
         cal_start = n_val - cal_count
         train_data = replace(
@@ -214,14 +202,10 @@ def train_residual_recipe(
         )
     trained = train_model(config, train_data, close=close)
     trained_full = replace(trained, data=residual)
-    result = ResidualRecipeResult(
-        trained_full.model, config, original, ols, trained_full, None
-    )
+    result = ResidualRecipeResult(trained_full.model, config, original, ols, trained_full, None)
     if calibrate_tail_fraction is not None:
         validation, test = result.predict(close, "validation"), result.predict(close)
-        z = (validation.target - validation.location) / np.sqrt(
-            validation.total_variance
-        )
+        z = (validation.target - validation.location) / np.sqrt(validation.total_variance)
         result = replace(
             result,
             calibration=calibrate_intervals(

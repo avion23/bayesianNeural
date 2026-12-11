@@ -38,10 +38,13 @@ def _gh_standard_normal_rule(
         return cached
     z_src = _GH11_Z_TUPLE if nodes == 11 else _GH7_Z_TUPLE
     w_src = _GH11_PROB_TUPLE if nodes == 11 else _GH7_PROB_TUPLE
-    pair = (
-        torch.tensor(z_src, device=device, dtype=dtype),
-        torch.tensor(w_src, device=device, dtype=dtype),
-    )
+    # Construct cached quadrature nodes outside inference_mode so autograd training
+    # never inherits inference tensors when model.predict() runs first.
+    with torch.inference_mode(False):
+        pair = (
+            torch.tensor(z_src, device=device, dtype=dtype),
+            torch.tensor(w_src, device=device, dtype=dtype),
+        )
     cache[key] = pair
     return pair
 
@@ -49,9 +52,7 @@ def _gh_standard_normal_rule(
 def _safe_sqrt(variance: torch.Tensor) -> torch.Tensor:
     """Zero-preserving square root with finite zero derivative at variance == 0."""
     clamped = variance.clamp_min(0.0)
-    return torch.where(
-        clamped > 0.0, clamped.clamp_min(1.0e-24).sqrt(), torch.zeros_like(clamped)
-    )
+    return torch.where(clamped > 0.0, clamped.clamp_min(1.0e-24).sqrt(), torch.zeros_like(clamped))
 
 
 def inverse_softplus(value: float) -> float:
@@ -123,15 +124,12 @@ def lognormal_aleatoric_moments(
     std = _safe_sqrt(raw_variance).unsqueeze(-1)
     sig = torch.sigmoid(raw_mean.unsqueeze(-1) + std * z_nodes)
     aleatoric = (
-        torch.matmul(torch.exp(log_range * sig), w_nodes) * math.exp(log_min)
-        + variance_floor
+        torch.matmul(torch.exp(log_range * sig), w_nodes) * math.exp(log_min) + variance_floor
     )
     if not return_var_log_var:
         return aleatoric, None
     mean_sig = torch.matmul(sig, w_nodes).unsqueeze(-1)
-    var_log_var = (log_range * log_range) * torch.matmul(
-        (sig - mean_sig).square(), w_nodes
-    )
+    var_log_var = (log_range * log_range) * torch.matmul((sig - mean_sig).square(), w_nodes)
     return aleatoric, var_log_var.clamp_min(0.0)
 
 
@@ -177,20 +175,14 @@ def _npn_core(
         + (tau_mean_sq * inv_one) * tau_variance * inv_two
     )
     # Overflow-free second moment factor: (q^2 / sqrt(d2)) * exp(-tau * mu^2 / d2) <= q^2.
-    second_factor = (
-        (q * q) * torch.rsqrt(denominator_two) * torch.exp(-tau_mean_sq * inv_two)
-    )
+    second_factor = (q * q) * torch.rsqrt(denominator_two) * torch.exp(-tau_mean_sq * inv_two)
     output_variance = (second_factor * (-torch.expm1(-log_ratio))).clamp_min(0.0)
     if alpha != 0.0:
         # Exact Stein's Lemma cross-covariance: Cov(Z, v(Z)) = Var(Z) * E[v'(Z)].
-        e_vprime = (
-            (tau * stable_mean if tau != 1.0 else stable_mean) * inv_one * expected_exp
-        )
+        e_vprime = (tau * stable_mean if tau != 1.0 else stable_mean) * inv_one * expected_exp
         output_mean = output_mean + alpha * stable_mean
         output_variance = (
-            output_variance
-            + (alpha * alpha) * clamped_var
-            + (2.0 * alpha) * clamped_var * e_vprime
+            output_variance + (alpha * alpha) * clamped_var + (2.0 * alpha) * clamped_var * e_vprime
         ).clamp_min(0.0)
     return (
         output_mean,
@@ -382,9 +374,7 @@ def gaussian_log_prob(
     """Elementwise log density for N(mean, variance)."""
     mean, variance, target = torch.broadcast_tensors(mean, variance, target)
     variance = variance.clamp_min(torch.finfo(variance.dtype).tiny)
-    return -0.5 * (
-        _LOG_2PI + torch.log(variance) + (target - mean).square() / variance
-    )
+    return -0.5 * (_LOG_2PI + torch.log(variance) + (target - mean).square() / variance)
 
 
 def gaussian_nll(
@@ -406,15 +396,16 @@ def elbo_gaussian_nll(
     mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
         mean, aleatoric_variance, epistemic_variance, target
     )
-    safe_aleatoric = aleatoric_variance.clamp_min(
-        torch.finfo(aleatoric_variance.dtype).tiny
-    )
+    safe_aleatoric = aleatoric_variance.clamp_min(torch.finfo(aleatoric_variance.dtype).tiny)
     safe_epistemic = epistemic_variance.clamp_min(0.0)
-    return 0.5 * (
-        _LOG_2PI
-        + torch.log(safe_aleatoric)
-        + ((target - mean).square() + safe_epistemic) / safe_aleatoric
-    ).mean()
+    return (
+        0.5
+        * (
+            _LOG_2PI
+            + torch.log(safe_aleatoric)
+            + ((target - mean).square() + safe_epistemic) / safe_aleatoric
+        ).mean()
+    )
 
 
 def elbo_gaussian_crps(
@@ -461,14 +452,8 @@ def elbo_student_t_nll(
     epi_std = _safe_sqrt(epistemic_variance).unsqueeze(-1)
     mu_nodes = mean.unsqueeze(-1) + epi_std * z_nodes
     diff_sq = (target.unsqueeze(-1) - mu_nodes).square()
-    log_norm = (
-        math.lgamma(0.5 * (df + 1.0))
-        - math.lgamma(0.5 * df)
-        - 0.5 * math.log(math.pi * df)
-    )
-    gh_term = torch.matmul(
-        torch.log1p(diff_sq / (df * scale_sq).unsqueeze(-1)), w_nodes
-    )
+    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
+    gh_term = torch.matmul(torch.log1p(diff_sq / (df * scale_sq).unsqueeze(-1)), w_nodes)
     return (-log_norm + 0.5 * torch.log(scale_sq) + 0.5 * (df + 1.0) * gh_term).mean()
 
 
@@ -478,12 +463,8 @@ def gaussian_crps(
     target: torch.Tensor,
 ) -> torch.Tensor:
     """Elementwise analytical CRPS for N(mean, standard_deviation^2)."""
-    mean, standard_deviation, target = torch.broadcast_tensors(
-        mean, standard_deviation, target
-    )
-    standard_deviation = standard_deviation.clamp_min(
-        torch.finfo(standard_deviation.dtype).tiny
-    )
+    mean, standard_deviation, target = torch.broadcast_tensors(mean, standard_deviation, target)
+    standard_deviation = standard_deviation.clamp_min(torch.finfo(standard_deviation.dtype).tiny)
     z = (target - mean) / standard_deviation
     return standard_deviation * (
         z * torch.erf(z * _INV_SQRT_2)
@@ -505,9 +486,7 @@ def gaussian_crps_numpy(
     target_arr = np.asarray(target, dtype=np.float64)
     z = (target_arr - mean_arr) / std_arr
     return std_arr * (
-        z * erf(z * _INV_SQRT_2)
-        + _TWO_INV_SQRT_2PI * np.exp(-0.5 * z * z)
-        - _INV_SQRT_PI
+        z * erf(z * _INV_SQRT_2) + _TWO_INV_SQRT_2PI * np.exp(-0.5 * z * z) - _INV_SQRT_PI
     )
 
 

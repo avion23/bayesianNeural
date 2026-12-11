@@ -65,8 +65,7 @@ def save_checkpoint(path: str | Path, result: TrainingResult) -> None:
         "normalizer": result.data.normalizer.to_dict(),
         "expected_interval_ns": int(result.data.expected_interval_ns),
         "model_state_dict": {
-            key: value.detach().cpu()
-            for key, value in result.model.state_dict().items()
+            key: value.detach().cpu() for key, value in result.model.state_dict().items()
         },
         "summary": result.summary(),
         "history": list(result.history),
@@ -108,9 +107,7 @@ def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
 
     raw_win_names = payload["window_feature_names"]
     raw_static_names = payload["static_feature_names"]
-    if not isinstance(raw_win_names, list) or not all(
-        type(item) is str for item in raw_win_names
-    ):
+    if not isinstance(raw_win_names, list) or not all(type(item) is str for item in raw_win_names):
         raise ValueError("checkpoint window_feature_names must be a list of strings")
     if not isinstance(raw_static_names, list) or not all(
         type(item) is str for item in raw_static_names
@@ -145,9 +142,7 @@ def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
         ):
             raise ValueError(f"checkpoint tensor {key} contains non-finite values")
 
-    if not isinstance(payload["history"], list) or not isinstance(
-        payload["summary"], dict
-    ):
+    if not isinstance(payload["history"], list) or not isinstance(payload["summary"], dict):
         raise ValueError("checkpoint report fields are invalid")
     return payload
 
@@ -181,7 +176,7 @@ class BayesianPredictor:
     device: torch.device
 
     @classmethod
-    def load(cls, path: str | Path, device: str = "cpu") -> "BayesianPredictor":
+    def load(cls, path: str | Path, device: str = "cpu") -> BayesianPredictor:
         payload = load_checkpoint_payload(path)
         config = RunConfig.from_dict(payload["config"])
         state_dict = dict(payload["model_state_dict"])
@@ -214,9 +209,7 @@ class BayesianPredictor:
             self.config.resolved_dynamic_features,
         )
         if win.shape != expected_win:
-            raise ValueError(
-                f"expected normalized window {expected_win}, got {win.shape}"
-            )
+            raise ValueError(f"expected normalized window {expected_win}, got {win.shape}")
         win_t = torch.from_numpy(win).unsqueeze(0).to(self.device)
         expected_static = self.config.resolved_static_features
         if expected_static == 0:
@@ -224,14 +217,10 @@ class BayesianPredictor:
                 raise ValueError("unexpected non-empty normalized_static")
             return win_t, None
         if normalized_static is None:
-            raise ValueError(
-                f"normalized_static of length {expected_static} is required"
-            )
+            raise ValueError(f"normalized_static of length {expected_static} is required")
         static = np.asarray(normalized_static, dtype=np.float32)
         if static.shape != (expected_static,):
-            raise ValueError(
-                f"expected normalized static ({expected_static},), got {static.shape}"
-            )
+            raise ValueError(f"expected normalized static ({expected_static},), got {static.shape}")
         static_t = torch.from_numpy(static).unsqueeze(0).to(self.device)
         return win_t, static_t
 
@@ -255,7 +244,11 @@ class BayesianPredictor:
         )
         output = self.predict_normalized(norm_win, norm_static)
         scale = self.normalizer.target_scale
-        mean = float(self.normalizer.denormalize_targets(float(output.mean[0])))
+        mean = float(
+            self.normalizer.denormalize_targets(
+                np.asarray([float(output.mean[0])], dtype=np.float64)
+            )[0]
+        )
         aleatoric = float(output.aleatoric_variance[0]) * scale**2
         epistemic = float(output.epistemic_variance[0]) * scale**2
         total = float(output.total_variance[0]) * scale**2
@@ -288,11 +281,7 @@ class BayesianPredictor:
             result["probability_down"] = None
         else:
             probability_up = float(
-                0.5
-                * (
-                    1.0
-                    + math.erf(mean / max(standard_deviation, 1e-12) / math.sqrt(2.0))
-                )
+                0.5 * (1.0 + math.erf(mean / max(standard_deviation, 1e-12) / math.sqrt(2.0)))
             )
             result["probability_up"] = probability_up
             result["probability_down"] = 1.0 - probability_up
