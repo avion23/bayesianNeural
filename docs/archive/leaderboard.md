@@ -1,3 +1,6 @@
+> [!NOTE]
+> Historical pre-v5.2 pure-NPN record. Superseded by the Stein–Weierstrass PFP, 11-node Gauss–Hermite variance head, and `summary_skip` design in [README.md](../../README.md) and [mathematics.md](../mathematics.md).
+
 # Leaderboard (FROZEN pre-registration)
 
 This file is the project's pre-registered decision record. The rule below was frozen before the first bootstrap intervals were computed (phase 15); later phases append rows and never re-read grid tests into the decision.

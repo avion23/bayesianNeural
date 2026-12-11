@@ -22,7 +22,10 @@ var_j  = sum_k [s_jk^2 m_k^2 + (mu_jk^2 + s_jk^2) v_k] + s_bj^2
 ```
 
 At Layer 0 with deterministic inputs ($v_k = 0$), `var_j` is **100% exact** even when
-input features are arbitrarily correlated. Optional Layer-0 `input_variance` ($v_k > 0$,
+input features are arbitrarily correlated. Before Layer 0, trunk `_bound_inputs` applies
+$10 \tanh(x / 10) + \text{input\_leak} \cdot \operatorname{clamp}(x, -10^4, 10^4)$
+(`input_leak=0.05` default, scaling `input_variance` by $(\operatorname{sech}^2(x/10) + \text{input\_leak})^2$).
+Optional Layer-0 `input_variance` ($v_k > 0$,
 e.g. continuous-time state variance on irregular ticks) propagates analytically through
 both the trunk and the centered ZCA Mahalanobis `summary_skip` head.
 

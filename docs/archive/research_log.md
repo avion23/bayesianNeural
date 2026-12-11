@@ -1,3 +1,6 @@
+> [!NOTE]
+> Historical pre-v5.2 pure-NPN record. Superseded by the Stein–Weierstrass PFP, 11-node Gauss–Hermite variance head, and `summary_skip` design in [README.md](../../README.md) and [mathematics.md](../mathematics.md).
+
 # Research log
 
 Phase-by-phase record of the 2026-10 research push.  Every number below is
@@ -550,14 +553,14 @@ Question: every headline delta so far carried only seed-noise error bars over
 pre-registered paired block-bootstrap?
 
 Method: `scripts/phase15_decision_rule.py`; rule frozen in
-`docs/leaderboard.md` BEFORE the intervals were computed: adopt iff the pooled
+`docs/archive/leaderboard.md` BEFORE the intervals were computed: adopt iff the pooled
 10-anchor-block bootstrap (B=2000) 95% CI on delta-NLL excludes zero in the
 candidate's favor AND the delta-corr CI lower bound is above -0.01 on every
 asset. Arms: residual-RV6, raw f10, raw f6, RV6 OLS, HAR3 OLS, climatology;
 4 assets x 3 seeds; per-example test predictions saved
 (`results/phase15/predictions/`).
 
-Result (`results/phase15/bootstrap.json`, rows in `docs/leaderboard.md`):
+Result (`results/phase15/bootstrap.json`, rows in `docs/archive/leaderboard.md`):
 
 - The "BNN ties the linear model on points" claim DIES: residual-RV6 vs RV6
   OLS pooled delta-NLL CI [+0.0358, +0.0593] (OLS better), and the corr gate
@@ -569,7 +572,7 @@ Result (`results/phase15/bootstrap.json`, rows in `docs/leaderboard.md`):
 - Raw f6 vs RV6 OLS: [+0.3052, +0.3799] - the raw framing's point deficit,
   now with a CI.
 
-Artifacts: `results/phase15/`, `docs/leaderboard.md`.
+Artifacts: `results/phase15/`, `docs/archive/leaderboard.md`.
 
 ## Phase 16 — DOGE conditional variance: causal walk-forward, sub-noise
 
@@ -635,7 +638,7 @@ near-deterministic mean machine that buys correlation with the density.
 The last live candidate is dead; RV6 OLS remains the point incumbent, raw
 f10 the uncertainty incumbent.
 
-Artifacts: `results/phase17/`, `docs/leaderboard.md`.
+Artifacts: `results/phase17/`, `docs/archive/leaderboard.md`.
 
 ## Phase 18 — conditional variance in closed form, and a rule quirk that changes a title
 
@@ -671,7 +674,7 @@ for points — FAILS both gates, bitwise the phase-15 values (mean untouched).
 (ii) vs raw f10 for the uncertainty seat — PASSES both gates (pooled deltaNLL
 CI [-0.4615, -0.3704]; dcorr lower bounds +0.31..+0.47): per the rule as
 frozen, residual-RV6(+val-tail c) REPLACES raw f10 as the uncertainty
-incumbent, and the row is appended to `docs/leaderboard.md`.
+incumbent, and the row is appended to `docs/archive/leaderboard.md`.
 
 Honesty caveat, recorded with the row: the pass is driven by the residual
 MEAN (phase-15 already showed residual NLL < raw f10 NLL everywhere); the
@@ -683,7 +686,7 @@ rule as written; any future amendment (e.g. a variance-quality gate for the
 uncertainty seat) must be pre-registered prospectively and cannot
 retroactively un-apply this row.
 
-Artifacts: `results/phase18/`, `docs/leaderboard.md`.
+Artifacts: `results/phase18/`, `docs/archive/leaderboard.md`.
 
 ## Phase 19 — in-training Student-t: the tail question closes in-training too
 
@@ -734,7 +737,7 @@ local optimum, disclosed. Champion ladder: **30/100/250/400/800/1000/1600/
 1647 from the original. Rule application (A) PASSES both gates: pooled
 delta-NLL CI [-0.0226, -0.0135], per-asset delta-corr lower bounds all above
 the -0.01 floor; BTC corr 0.690 -> 0.711, NLL 0.973 -> 0.940 (full rows in
-`docs/leaderboard.md`). **The point seat reseats to champion-ladder OLS.**
+`docs/archive/leaderboard.md`). **The point seat reseats to champion-ladder OLS.**
 Rule application (B) FAILS (pooled delta-NLL CI [-0.0175, +0.0008] includes
 zero; ETH corr gate fails) — the uncertainty seat remains residual_rv6_cv,
 and no combined-title claim is made. Package note: recipe.RV6_HORIZONS stays
@@ -742,7 +745,7 @@ as published (it certifies the phase-15 residual artifact); the champion
 ladder is an OLS-arm row, and the champion-ladder residual BNN did not earn
 a seat.
 
-Artifacts: `results/phase20/`, `docs/leaderboard.md`.
+Artifacts: `results/phase20/`, `docs/archive/leaderboard.md`.
 
 ## Phase 21 — deeper hillclimb with pair moves: both seats reseat on one ladder
 
@@ -777,7 +780,7 @@ arm); the leaderboard notes explicitly this is not a one-arm-both-titles
 claim and the variance-head defect is not fixed. The frozen gates also do
 not isolate uncertainty quality from mean improvements.
 
-Artifacts: `results/phase21/`, `docs/leaderboard.md`.
+Artifacts: `results/phase21/`, `docs/archive/leaderboard.md`.
 
 ## Phase 22 — the 15-minute reconfiguration: volatility strongly YES, direction economically null
 
@@ -966,10 +969,9 @@ Artifacts: `bayesian_neural/fair_value.py`, `tests/test_fair_value.py`,
   that no learnable variance signal exists. Any further attempt must change
   the TARGET or the recipe itself, not merely the head. Process infrastructure
   now exists: the frozen leaderboard rule
-  (`docs/leaderboard.md`, phase 15; challenges applied, phases 17-18; note
+  (`docs/archive/leaderboard.md`, phase 15; challenges applied, phases 17-18; note
   the rule's NLL+corr gates cannot see variance quality — the uncertainty
-  seat changed hands on the mean, recorded with the row), the requirements
-  table (`docs/requirements.md`), the certified canonical config
+  seat changed hands on the mean, recorded with the row), the certified canonical config
   (`config.canonical_vol.json`), and the calibration layer and RV6 OLS
   incumbent in the package (`bayesian_neural/calibration.py`,
   `baseline.RvOls`).

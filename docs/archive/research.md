@@ -1,3 +1,6 @@
+> [!NOTE]
+> Historical pre-v5.2 pure-NPN record. Superseded by the Stein–Weierstrass PFP, 11-node Gauss–Hermite variance head, and `summary_skip` design in [README.md](../../README.md) and [mathematics.md](../mathematics.md).
+
 # Research position
 
 This project implements the historical delayed-reward objective with a
@@ -22,7 +25,7 @@ over the same horizon.  Feature normalization is train-only and target
 intervals are purged and non-overlapping.
 
 The experimental record — including the negative results that bound
-what this repo can claim — is in `docs/research_log.md`.  In short: the
+what this repo can claim — is in [research_log.md](research_log.md).  In short: the
 delayed-return target is a martingale null at the canonical horizon (a matched
 ridge control gets test correlation -0.008 with a bootstrap CI spanning
 zero), and the current evidence base is the `log_realized_volatility` target,
@@ -30,7 +33,7 @@ where the HAR-residual BNN recipe matches or narrowly beats a HAR-RV OLS
 baseline on BTC and closes the gap on three further assets without
 replicating the BTC-sized win.
 
-Current points and uncertainty incumbents, with their caveats, are tracked in `docs/leaderboard.md`; the HAR comparison above is historical context.
+Current points and uncertainty incumbents, with their caveats, are tracked in [leaderboard.md](leaderboard.md); the HAR comparison above is historical context.
 
 Results should be compared prospectively across untouched chronological
 periods and markets.  Report Gaussian NLL, Gaussian CRPS, interval coverage,
