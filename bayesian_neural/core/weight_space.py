@@ -1333,12 +1333,12 @@ def _program_wsp2_hidden_layer(
     n_act = max(int(active_mask.sum().item()), 1)
     eb_std = math.sqrt(float(active_slice.square().sum().item()) / float(n_act))
     in_sqrt = math.sqrt(float(max(layer.in_features, 1)))
-    p_cap = 0.38 / in_sqrt
+    p_cap = 0.34 / in_sqrt
     p_std = max(min(eb_std, p_cap), 0.015)
     layer.prior_std.fill_(p_std)
     layer._sync_prior_buffers()
 
-    inact_std = min(p_std, 0.16 / in_sqrt)
+    inact_std = min(p_std, 0.24 / in_sqrt)
     active_std = (active_slice.abs() / snr_target).clamp(
         min=layer.std_floor + 5e-4,
         max=min(inact_std, 0.020),
@@ -1443,7 +1443,7 @@ def _compile_wsp2_hidden_layers(
                 cap_l,
                 weights,
                 alpha=model.stein_alpha,
-                max_row_norm=0.45 if n_stat == 0 else 0.25,
+                max_row_norm=0.45 if (n_stat == 0 or not model.use_summary_skip) else 0.20,
                 use_swim=use_swim,
                 k_sparse=k_pls,
             )
@@ -1522,6 +1522,496 @@ def _align_head_eb_priors(model: BayesianReturnModel) -> None:
         head.prior_std.fill_(max(math.sqrt(eb_var), 0.05))
 
 
+def _overlap_factor_from_config(config: RunConfig | ModelConfig | None) -> float:
+    if isinstance(config, RunConfig):
+        stride = max(int(config.resolved_train_stride), 1)
+        return max(1.0, float(config.horizon) / float(stride))
+    return 1.0
+
+
+def _purged_block_cv_ridge_oof(
+    design: torch.Tensor,
+    target: torch.Tensor,
+    weights: torch.Tensor,
+    candidates: Sequence[float],
+    *,
+    horizon_purge: int = 1,
+    n_folds: int = 4,
+    bias_pen: float = 1e-4,
+) -> tuple[float, torch.Tensor]:
+    """Select weighted ridge penalty by purged chronological blocked CV and return OOF predictions."""
+    n_rows, n_cols = design.shape
+    if n_rows < 32:
+        lam = float(candidates[len(candidates) // 2])
+        pen = torch.full((n_cols,), lam, dtype=torch.float64, device=design.device)
+        pen[-1] = bias_pen
+        sqrt_w = torch.sqrt(weights)
+        xw = design * sqrt_w.unsqueeze(1)
+        yw = target * sqrt_w
+        th = torch.linalg.solve(xw.T @ xw + torch.diag(pen), xw.T @ yw)
+        return lam, design @ th
+
+    sqrt_w = torch.sqrt(weights)
+    xw = design * sqrt_w.unsqueeze(1)
+    yw = target * sqrt_w
+    bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
+    purge = min(max(int(horizon_purge), 0), max(n_rows // (n_folds * 3), 0))
+    g_folds = [xw[bounds[k] : bounds[k + 1]].T @ xw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+    r_folds = [xw[bounds[k] : bounds[k + 1]].T @ yw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+    g_tot = sum(g_folds[1:], g_folds[0].clone())
+    r_tot = sum(r_folds[1:], r_folds[0].clone())
+
+    best_lam = float(candidates[0])
+    best_mse = float("inf")
+    best_oof: torch.Tensor | None = None
+    for lam in candidates:
+        pen = torch.full((n_cols,), float(lam), dtype=torch.float64, device=design.device)
+        pen[-1] = bias_pen
+        diag_pen = torch.diag(pen)
+        oof = torch.empty(n_rows, dtype=torch.float64, device=design.device)
+        tot_se = 0.0
+        tot_w = 0.0
+        for k in range(n_folds):
+            a, b = bounds[k], bounds[k + 1]
+            g_tr = g_tot - g_folds[k]
+            r_tr = r_tot - r_folds[k]
+            if purge > 0:
+                la = max(0, a - purge)
+                if la < a:
+                    xp, yp = xw[la:a], yw[la:a]
+                    g_tr = g_tr - xp.T @ xp
+                    r_tr = r_tr - xp.T @ yp
+                rb = min(n_rows, b + purge)
+                if b < rb:
+                    xp, yp = xw[b:rb], yw[b:rb]
+                    g_tr = g_tr - xp.T @ xp
+                    r_tr = r_tr - xp.T @ yp
+            chol = torch.linalg.cholesky(g_tr + diag_pen)
+            th = torch.cholesky_solve(r_tr.unsqueeze(-1), chol).squeeze(-1)
+            pred = design[a:b] @ th
+            oof[a:b] = pred
+            err = target[a:b] - pred
+            tot_se += float((weights[a:b] * err.square()).sum().item())
+            tot_w += float(weights[a:b].sum().item())
+        mse = tot_se / max(tot_w, 1e-12)
+        if mse < best_mse:
+            best_mse = mse
+            best_lam = float(lam)
+            best_oof = oof
+    assert best_oof is not None
+    return best_lam, best_oof
+
+
+def _select_var_ridge_oof_nll(
+    des_v: torch.Tensor,
+    e2_oof: torch.Tensor,
+    eta_target: torch.Tensor,
+    candidates: Sequence[float],
+    *,
+    variance_floor: float,
+    horizon_purge: int = 1,
+    n_folds: int = 4,
+    max_cv_rows: int = 16384,
+) -> float:
+    """Select variance head ridge via purged chronological CV on out-of-fold Gaussian NLL."""
+    n_rows, n_cols = des_v.shape
+    if n_rows < 32:
+        return float(candidates[len(candidates) // 2])
+    if n_rows > max_cv_rows:
+        step = max(1, n_rows // max_cv_rows)
+        idx = torch.arange(0, n_rows, step, dtype=torch.long)[:max_cv_rows]
+        dv_sub = des_v[idx]
+        e2_sub = e2_oof[idx]
+        eta_sub = eta_target[idx]
+        scale_fac = float(n_rows) / float(dv_sub.shape[0])
+        purge = min(max(int(math.ceil(horizon_purge / float(step))), 0), max(dv_sub.shape[0] // (n_folds * 3), 0))
+    else:
+        dv_sub = des_v
+        e2_sub = e2_oof
+        eta_sub = eta_target
+        scale_fac = 1.0
+        purge = min(max(int(horizon_purge), 0), max(n_rows // (n_folds * 3), 0))
+
+    m_rows = dv_sub.shape[0]
+    bounds = [int(round(i * m_rows / n_folds)) for i in range(n_folds + 1)]
+    g0_f = [dv_sub[bounds[k] : bounds[k + 1]].T @ dv_sub[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+    r0_f = [dv_sub[bounds[k] : bounds[k + 1]].T @ eta_sub[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+    g0_tot = sum(g0_f[1:], g0_f[0].clone())
+    r0_tot = sum(r0_f[1:], r0_f[0].clone())
+    zeros_sub = torch.zeros(m_rows, dtype=torch.float64, device=des_v.device)
+
+    best_lam = float(candidates[0])
+    best_nll = float("inf")
+    for lam in candidates:
+        lam_sub = float(lam) / scale_fac
+        pen = torch.full((n_cols,), lam_sub, dtype=torch.float64, device=des_v.device)
+        pen[-1] = 1e-3
+        diag_pen = torch.diag(pen)
+        tot_nll = 0.0
+        for k in range(n_folds):
+            a, b = bounds[k], bounds[k + 1]
+            la = max(0, a - purge)
+            rb = min(m_rows, b + purge)
+            mask = torch.ones(m_rows, dtype=torch.bool, device=des_v.device)
+            mask[la:rb] = False
+            dv_tr, e2_tr, z_tr = dv_sub[mask], e2_sub[mask], zeros_sub[mask]
+            g_tr = dv_tr.T @ dv_tr + diag_pen
+            r_tr = dv_tr.T @ eta_sub[mask]
+            chol0 = torch.linalg.cholesky(g_tr)
+            th = torch.cholesky_solve(r_tr.unsqueeze(-1), chol0).squeeze(-1)
+            for _ in range(3):
+                eta = (dv_tr @ th).clamp(-15.0, 15.0)
+                ale, d_ale = _lognormal_aleatoric_and_deriv(
+                    eta, z_tr, variance_floor=variance_floor
+                )
+                ri = d_ale / ale
+                grad = 0.5 * (dv_tr.T @ (ri * (1.0 - e2_tr / ale))) + pen * th
+                fw = (0.5 * ri.square()).clamp_min(1e-6)
+                h_mat = (dv_tr * fw.unsqueeze(1)).T @ dv_tr + diag_pen
+                chol = torch.linalg.cholesky(h_mat)
+                delta = torch.cholesky_solve(grad.unsqueeze(-1), chol).squeeze(-1)
+                th = th - 0.75 * delta
+            eta_val = (dv_sub[a:b] @ th).clamp(-15.0, 15.0)
+            ale_val, _ = _lognormal_aleatoric_and_deriv(
+                eta_val, zeros_sub[a:b], variance_floor=variance_floor
+            )
+            tot_nll += float(0.5 * (torch.log(ale_val) + e2_sub[a:b] / ale_val).sum().item())
+        if tot_nll < best_nll:
+            best_nll = tot_nll
+            best_lam = float(lam)
+    return best_lam
+
+
+def _compile_wsp2_joint_heads_irls(
+    model: BayesianReturnModel,
+    pre: object,
+    y64: torch.Tensor,
+    *,
+    config: RunConfig | ModelConfig | None,
+    ret_idx: int,
+    high_idx: int | None,
+    low_idx: int | None,
+    max_active_neurons: int | None,
+    mean_ridge: float | None,
+    mlp_ridge: float | None,
+    vov_ridge: float,
+    use_swim: bool,
+) -> None:
+    """Round 3 + Round 4: Precision-weighted supervised hidden circuits + alternating IRLS joint heads."""
+    from .model import PrecomputedInputs
+
+    pre_in = cast(PrecomputedInputs, pre)
+    n_rows = int(y64.shape[0])
+    overlap = _overlap_factor_from_config(config)
+    eff_h = max(1, int(math.ceil(overlap)))
+    vfloor = float(model.variance_floor)
+
+    has_skip = model.summary_skip is not None and pre_in.summary_x is not None
+    has_vov = model.vov_head is not None and pre_in.vov_x is not None
+    s_x = pre_in.summary_x.to(dtype=torch.float64) if has_skip and pre_in.summary_x is not None else None
+    v_x = pre_in.vov_x.to(dtype=torch.float64) if has_vov and pre_in.vov_x is not None else None
+    ds = int(s_x.shape[1]) if s_x is not None else 0
+    dv = int(v_x.shape[1]) if v_x is not None else 0
+
+    ones = torch.ones((n_rows, 1), dtype=torch.float64, device=y64.device)
+    unit_w = torch.ones(n_rows, dtype=torch.float64, device=y64.device)
+
+    # 1. Initial skip mean + variance pass for precision weighting BEFORE hidden circuit compilation.
+    ov_s = min(overlap, 20.0)
+    ov_v = min(overlap, 50.0)
+    lam_grid_s = [max(1.0, c * ov_s * n_rows) for c in (0.001, 0.004, 0.015)]
+    lam_grid_v = [max(2.0, c * ov_v * n_rows) for c in (0.004, 0.015, 0.04, 0.12)]
+
+    if s_x is not None:
+        des_s = torch.cat((s_x, ones), dim=1)
+        lam_s = (
+            float(mean_ridge)
+            if mean_ridge is not None
+            else _purged_block_cv_ridge_oof(des_s, y64, unit_w, lam_grid_s, horizon_purge=eff_h)[0]
+        )
+        _, oof_s0 = _purged_block_cv_ridge_oof(
+            des_s, y64, unit_w, (lam_s,), horizon_purge=eff_h
+        )
+        r_oof0 = y64 - oof_s0
+        z_var0 = torch.log(r_oof0.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
+    else:
+        des_s = None
+        lam_s = max(2.0, 0.01 * ov_s * n_rows)
+        r_oof0 = y64
+        z_var0 = torch.log(y64.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
+
+    v0_blocks: list[torch.Tensor] = []
+    if s_x is not None:
+        v0_blocks.append(s_x)
+    if v_x is not None:
+        v0_blocks.append(v_x)
+    v0_blocks.append(ones)
+    des_v0 = torch.cat(v0_blocks, dim=1)
+
+    p_t0 = ((z_var0 - LOG_VARIANCE_MIN) / LOG_VARIANCE_RANGE).clamp(1e-3, 1.0 - 1e-3)
+    eta_t0 = torch.log(p_t0 / (1.0 - p_t0))
+    lam_v = (
+        float(vov_ridge)
+        if vov_ridge != 5.0
+        else _select_var_ridge_oof_nll(
+            des_v0,
+            r_oof0.square(),
+            eta_t0,
+            lam_grid_v,
+            variance_floor=vfloor,
+            horizon_purge=eff_h,
+        )
+    )
+    pen_v0 = torch.full((des_v0.shape[1],), lam_v, dtype=torch.float64, device=y64.device)
+    pen_v0[-1] = 1e-3
+    chol_v0 = torch.linalg.cholesky(des_v0.T @ des_v0 + torch.diag(pen_v0))
+    th_v0 = torch.cholesky_solve((des_v0.T @ eta_t0).unsqueeze(-1), chol_v0).squeeze(-1)
+    s2_0 = (
+        torch.exp(
+            LOG_VARIANCE_MIN
+            + LOG_VARIANCE_RANGE * torch.sigmoid((des_v0 @ th_v0).clamp(-15.0, 15.0))
+        )
+        + vfloor
+    )
+    w_prec = (1.0 / s2_0).clamp(max=25.0)
+    w_prec = w_prec / w_prec.mean().clamp_min(1e-12)
+
+    if des_s is not None:
+        lam_s, oof_s1 = _purged_block_cv_ridge_oof(
+            des_s,
+            y64,
+            w_prec,
+            (float(mean_ridge),) if mean_ridge is not None else lam_grid_s,
+            horizon_purge=eff_h,
+        )
+        pen_s = torch.full((ds + 1,), lam_s, dtype=torch.float64, device=y64.device)
+        pen_s[-1] = 1e-4
+        sqw = torch.sqrt(w_prec)
+        des_sw = des_s * sqw.unsqueeze(1)
+        chol_s = torch.linalg.cholesky(des_sw.T @ des_sw + torch.diag(pen_s))
+        th_s = torch.cholesky_solve((des_sw.T @ (y64 * sqw)).unsqueeze(-1), chol_s).squeeze(-1)
+        mu_skip = des_s @ th_s
+        r_skip = y64 - mu_skip
+        r_oof = y64 - oof_s1
+        z_var = torch.log(r_oof.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
+    else:
+        th_s = None
+        mu_skip = torch.zeros_like(y64)
+        r_skip = y64
+        r_oof = y64
+        z_var = z_var0
+
+    # 2. Supervised PLS + domain + Deterministic-SWIM + Gram-OMP hidden layers (precision-weighted).
+    h_pen_cur = _compile_wsp2_hidden_layers(
+        model,
+        pre_in.flat_bounded,
+        pre_in.flat_bounded_sq,
+        y64,
+        r_skip,
+        z_var,
+        w_prec,
+        ret_idx=ret_idx,
+        high_idx=high_idx,
+        low_idx=low_idx,
+        max_active_neurons=max_active_neurons,
+        use_swim=use_swim,
+    )
+    # Re-extract moments through compiled hidden layers.
+    num_bnn = len(model.bnn_layers)
+    h_val = pre_in.flat_bounded
+    h_var: torch.Tensor | None = None
+    for idx in range(num_bnn - 1):
+        layer_m = cast(BayesianLinear, model.bnn_layers[idx])
+        h_val, h_var = layer_m.forward_moments(
+            h_val,
+            h_var,
+            input_sq=pre_in.flat_bounded_sq if idx == 0 else None,
+        )
+        h_val, h_var = model.activation.forward_moments(h_val, h_var)
+    del h_pen_cur
+    h_pen = h_val.to(dtype=torch.float64)
+    dh = int(h_pen.shape[1])
+
+    # 3. Alternating Heteroscedastic IRLS / Damped Gauss-Newton Joint Head Compilation (4 rounds).
+    lam_mlp_m = (
+        float(mlp_ridge)
+        if mlp_ridge is not None
+        else max(lam_s * 5.0, max(5.0, 0.02 * ov_s * n_rows))
+    )
+    m_blocks: list[torch.Tensor] = []
+    pen_m_parts: list[torch.Tensor] = []
+    if s_x is not None:
+        m_blocks.append(s_x)
+        pen_m_parts.append(torch.full((ds,), lam_s, dtype=torch.float64, device=y64.device))
+    m_blocks.append(h_pen)
+    pen_m_parts.append(torch.full((dh,), lam_mlp_m, dtype=torch.float64, device=y64.device))
+    m_blocks.append(ones)
+    pen_m_parts.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
+    des_m = torch.cat(m_blocks, dim=1)
+    pen_jm = torch.cat(pen_m_parts)
+    diag_pjm = torch.diag(pen_jm)
+
+    v_blocks: list[torch.Tensor] = []
+    pen_v_parts: list[torch.Tensor] = []
+    if s_x is not None:
+        v_blocks.append(s_x)
+        pen_v_parts.append(torch.full((ds,), lam_v, dtype=torch.float64, device=y64.device))
+    if v_x is not None:
+        v_blocks.append(v_x)
+        pen_v_parts.append(torch.full((dv,), lam_v, dtype=torch.float64, device=y64.device))
+    v_blocks.append(h_pen)
+    pen_v_parts.append(
+        torch.full((dh,), 10.0 * lam_v if (has_skip or has_vov) else lam_v, dtype=torch.float64, device=y64.device)
+    )
+    v_blocks.append(ones)
+    pen_v_parts.append(torch.tensor([1e-3], dtype=torch.float64, device=y64.device))
+    des_v = torch.cat(v_blocks, dim=1)
+    pen_jv = torch.cat(pen_v_parts)
+    diag_pjv = torch.diag(pen_jv)
+
+    n_folds = 4 if n_rows >= 32 else 1
+    bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
+
+    def _solve_joint_mean_oof(wp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        sqp = torch.sqrt(wp)
+        dmw = des_m * sqp.unsqueeze(1)
+        ymw = y64 * sqp
+        if n_folds == 1:
+            chol = torch.linalg.cholesky(dmw.T @ dmw + diag_pjm)
+            th_full = torch.cholesky_solve((dmw.T @ ymw).unsqueeze(-1), chol).squeeze(-1)
+            return th_full, (y64 - des_m @ th_full).square(), dmw
+        g_f = [dmw[bounds[k] : bounds[k + 1]].T @ dmw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+        r_f = [dmw[bounds[k] : bounds[k + 1]].T @ ymw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+        g_t = sum(g_f[1:], g_f[0].clone())
+        r_t = sum(r_f[1:], r_f[0].clone())
+        oof = torch.empty(n_rows, dtype=torch.float64, device=y64.device)
+        for k in range(n_folds):
+            a, b = bounds[k], bounds[k + 1]
+            ch_k = torch.linalg.cholesky(g_t - g_f[k] + diag_pjm)
+            th_k = torch.cholesky_solve((r_t - r_f[k]).unsqueeze(-1), ch_k).squeeze(-1)
+            oof[a:b] = des_m[a:b] @ th_k
+        ch_full = torch.linalg.cholesky(g_t + diag_pjm)
+        th_full = torch.cholesky_solve(r_t.unsqueeze(-1), ch_full).squeeze(-1)
+        return th_full, (y64 - oof).square(), dmw
+
+    th_m, e2_oof, dmw_cur = _solve_joint_mean_oof(w_prec)
+    th_v = torch.zeros(des_v.shape[1], dtype=torch.float64, device=y64.device)
+    th_v[: ds + dv] = th_v0[:-1]
+    th_v[-1] = th_v0[-1]
+    epi_est = torch.zeros(n_rows, dtype=torch.float64, device=y64.device)
+    rvv_est = torch.zeros(n_rows, dtype=torch.float64, device=y64.device)
+    h_var_64 = h_var.to(dtype=torch.float64) if h_var is not None else None
+
+    for irls_it in range(4):
+        # Student-t robustness (nu=20) on extreme residual spikes in early iterations, exact Gaussian in final iterations.
+        def _var_obj(tv: torch.Tensor) -> tuple[float, torch.Tensor, torch.Tensor]:
+            eta = (des_v @ tv).clamp(-15.0, 15.0)
+            ale, d_ale = _lognormal_aleatoric_and_deriv(eta, rvv_est, variance_floor=vfloor)
+            tot = (ale + epi_est).clamp_min(1e-12)
+            loss = 0.5 * (torch.log(tot) + e2_oof / tot).sum() + 0.5 * (pen_jv * tv.square()).sum()
+            return float(loss.item()), d_ale, tot
+
+        cur_loss, d_ale, tot = _var_obj(th_v)
+        for _ in range(5):
+            r_i = d_ale / tot
+            ratio = e2_oof / tot
+            if irls_it < 2:
+                # Damped Student-t influence on extreme train jump spikes
+                ratio = 21.0 * ratio / (20.0 + ratio)
+            grad = 0.5 * (des_v.T @ (r_i * (1.0 - ratio))) + pen_jv * th_v
+            fw = (0.5 * r_i.square()).clamp_min(1e-6)
+            h_gn = (des_v * fw.unsqueeze(1)).T @ des_v + diag_pjv
+            chol = torch.linalg.cholesky(h_gn)
+            delta = torch.cholesky_solve(grad.unsqueeze(-1), chol).squeeze(-1)
+            step = 1.0
+            accepted = False
+            for _ in range(6):
+                cand = th_v - step * delta
+                cand_loss, cand_da, cand_tot = _var_obj(cand)
+                if cand_loss < cur_loss - 1e-9:
+                    th_v, cur_loss, d_ale, tot = cand, cand_loss, cand_da, cand_tot
+                    accepted = True
+                    break
+                step *= 0.5
+            if not accepted or float(delta.norm().item()) < 1e-4:
+                break
+
+        prec_next = (1.0 / tot).clamp(max=50.0)
+        th_m, e2_oof, dmw_cur = _solve_joint_mean_oof(prec_next)
+
+        # Estimate epistemic variance + log-var posterior variance for exact GH alignment in final IRLS rounds
+        if irls_it == 1 and h_var_64 is not None:
+            std_m_est = torch.rsqrt((dmw_cur.square().sum(dim=0) + pen_jm).clamp_min(1e-8))
+            w_out_m = th_m[ds : ds + dh]
+            std_out_m = std_m_est[ds : ds + dh]
+            epi_est = (
+                (h_var_64 @ (w_out_m.square() + std_out_m.square()))
+                + (des_m.square() @ std_m_est.square())
+            ).clamp_min(0.0)
+            ri_e = d_ale / tot
+            fw_e = (0.5 * ri_e.square()).clamp_min(1e-6)
+            std_v_est = torch.rsqrt(((des_v.square() * fw_e.unsqueeze(1)).sum(dim=0) + pen_jv).clamp_min(1e-8))
+            w_out_v = th_v[ds + dv : ds + dv + dh]
+            std_out_v = std_v_est[ds + dv : ds + dv + dh]
+            rvv_est = (
+                (h_var_64 @ (w_out_v.square() + std_out_v.square()))
+                + (des_v.square() @ std_v_est.square())
+            ).clamp_min(0.0)
+
+    # 4. Final Laplace / Fisher posterior stds and write-back into head modules.
+    std_m = torch.rsqrt((dmw_cur.square().sum(dim=0) + pen_jm).clamp_min(1e-8))
+    ri_f = d_ale / tot
+    fw_f = (0.5 * ri_f.square()).clamp_min(1e-6)
+    std_v = torch.rsqrt(((des_v.square() * fw_f.unsqueeze(1)).sum(dim=0) + pen_jv).clamp_min(1e-8))
+
+    out_layer = cast(BayesianLinear, model.bnn_layers[-1])
+    if s_x is not None and model.summary_skip is not None:
+        skip = model.summary_skip
+        skip.weight_mu[0].copy_(th_m[:ds].to(dtype=skip.weight_mu.dtype))
+        skip.bias_mu[0] = float(th_m[-1].item())
+        skip.weight_mu[1].copy_(th_v[:ds].to(dtype=skip.weight_mu.dtype))
+        skip.bias_mu[1] = 0.0
+        skip.weight_rho[0].copy_(_std_to_rho(std_m[:ds], skip.std_floor).to(dtype=skip.weight_rho.dtype))
+        skip.bias_rho[0] = _scalar_std_to_rho(float(std_m[-1].item()), skip.std_floor)
+        skip.weight_rho[1].copy_(_std_to_rho(std_v[:ds], skip.std_floor).to(dtype=skip.weight_rho.dtype))
+        skip.bias_rho[1] = _scalar_std_to_rho(0.02, skip.std_floor)
+
+    if v_x is not None and model.vov_head is not None:
+        vov_head = model.vov_head
+        vov_head.weight_mu[0].copy_(th_v[ds : ds + dv].to(dtype=vov_head.weight_mu.dtype))
+        vov_head.bias_mu[0] = float(th_v[-1].item())
+        vov_head.weight_rho[0].copy_(
+            _std_to_rho(std_v[ds : ds + dv], vov_head.std_floor).to(dtype=vov_head.weight_rho.dtype)
+        )
+        vov_head.bias_rho[0] = _scalar_std_to_rho(float(std_v[-1].item()), vov_head.std_floor)
+
+    out_layer.weight_mu[0].copy_(th_m[ds : ds + dh].to(dtype=out_layer.weight_mu.dtype))
+    out_layer.weight_mu[1].copy_(th_v[ds + dv : ds + dv + dh].to(dtype=out_layer.weight_mu.dtype))
+    out_layer.weight_rho[0].copy_(
+        _std_to_rho(std_m[ds : ds + dh], out_layer.std_floor).to(dtype=out_layer.weight_rho.dtype)
+    )
+    out_layer.weight_rho[1].copy_(
+        _std_to_rho(std_v[ds + dv : ds + dv + dh], out_layer.std_floor).to(
+            dtype=out_layer.weight_rho.dtype
+        )
+    )
+    if s_x is not None:
+        out_layer.bias_mu[0] = 0.0
+        out_layer.bias_rho[0] = _scalar_std_to_rho(0.02, out_layer.std_floor)
+    else:
+        out_layer.bias_mu[0] = float(th_m[-1].item())
+        out_layer.bias_rho[0] = _scalar_std_to_rho(float(std_m[-1].item()), out_layer.std_floor)
+
+    if model.vov_head is not None:
+        out_layer.bias_mu[1] = 0.0
+        out_layer.bias_rho[1] = _scalar_std_to_rho(0.02, out_layer.std_floor)
+    else:
+        out_layer.bias_mu[1] = float(th_v[-1].item())
+        out_layer.bias_rho[1] = _scalar_std_to_rho(float(std_v[-1].item()), out_layer.std_floor)
+
+    _align_head_eb_priors(model)
+
+
 @torch.no_grad()
 def compile_analytical_weights(
     window_x: torch.Tensor | np.ndarray,
@@ -1587,7 +2077,28 @@ def compile_analytical_weights(
     model.fit_summary_whitening(win_t, static_t)
     pre = model.precompute_inputs(win_t, static_t)
 
-    # 1. Exact closed-form Bayesian Ridge posterior for summary_skip row 0.
+    num_bnn = len(model.bnn_layers)
+
+    if method == "wsp2":
+        _compile_wsp2_joint_heads_irls(
+            model,
+            pre,
+            y64,
+            config=config,
+            ret_idx=ret_idx,
+            high_idx=high_idx,
+            low_idx=low_idx,
+            max_active_neurons=max_active_neurons,
+            mean_ridge=mean_ridge,
+            mlp_ridge=mlp_ridge,
+            vov_ridge=vov_ridge,
+            use_swim=use_swim,
+        )
+        _sync_model(model)
+        model.validate()
+        return model
+
+    # 1. WSP-1: Exact closed-form Bayesian Ridge posterior for summary_skip row 0.
     #    Solve in standardized raw-summary coordinates so ZCA whitening does not
     #    amplify low-variance collinear directions, then map into whitened weights.
     if model.summary_skip is not None and pre.summary_x is not None:
@@ -1625,233 +2136,214 @@ def compile_analytical_weights(
         mu_skip = torch.zeros_like(y64)
 
     r_skip = y64 - mu_skip
-    num_bnn = len(model.bnn_layers)
 
-    if method == "wsp2":
-        z_var_init = torch.log(r_skip.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
-        unit_weights = torch.ones_like(y64)
-        h_pen = _compile_wsp2_hidden_layers(
-            model,
-            pre.flat_bounded,
-            pre.flat_bounded_sq,
-            y64,
-            r_skip,
-            z_var_init,
-            unit_weights,
-            ret_idx=ret_idx,
-            high_idx=high_idx,
-            low_idx=low_idx,
-            max_active_neurons=max_active_neurons,
-            use_swim=use_swim,
-        )
-    else:
-        # 2. WSP-1: Deterministic domain-structured + orthogonalized basis circuits.
-        D = mcfg.dynamic_features
-        S = mcfg.static_features
-        W = mcfg.window_size
-        flat_b = pre.flat_bounded.to(dtype=torch.float64)
-        n_samples, in_dim = flat_b.shape
+    # 2. WSP-1: Deterministic domain-structured + orthogonalized basis circuits in bnn_layers[0..L-2].
+    D = mcfg.dynamic_features
+    S = mcfg.static_features
+    W = mcfg.window_size
+    flat_b = pre.flat_bounded.to(dtype=torch.float64)
+    n_samples, in_dim = flat_b.shape
 
-        x_mean = flat_b.mean(dim=0, keepdim=True)
-        x_std_vec = flat_b.std(dim=0, unbiased=False).clamp_min(1e-2)
-        x_normed = (flat_b - x_mean) / x_std_vec
+    x_mean = flat_b.mean(dim=0, keepdim=True)
+    x_std_vec = flat_b.std(dim=0, unbiased=False).clamp_min(1e-2)
+    x_normed = (flat_b - x_mean) / x_std_vec
 
-        raw_candidates: list[tuple[torch.Tensor, float, float]] = []
+    raw_candidates: list[tuple[torch.Tensor, float, float]] = []
 
-        def _add_basis(raw_w: torch.Tensor, shift: float, scale: float) -> None:
-            raw_candidates.append((raw_w.to(dtype=torch.float64), float(shift), float(scale)))
+    def _add_basis(raw_w: torch.Tensor, shift: float, scale: float) -> None:
+        raw_candidates.append((raw_w.to(dtype=torch.float64), float(shift), float(scale)))
 
-        w_short = max(2, W // 6)
-        w_mid = max(w_short + 1, W // 2)
-        short_w = torch.zeros(in_dim, dtype=torch.float64)
-        mid_w = torch.zeros(in_dim, dtype=torch.float64)
-        full_w = torch.zeros(in_dim, dtype=torch.float64)
-        for t in range(W):
-            full_w[t * D + ret_idx] = 1.0 / float(W)
-            if t >= W - w_mid:
-                mid_w[t * D + ret_idx] = 1.0 / float(w_mid)
-            if t >= W - w_short:
-                short_w[t * D + ret_idx] = 1.0 / float(w_short)
+    w_short = max(2, W // 6)
+    w_mid = max(w_short + 1, W // 2)
+    short_w = torch.zeros(in_dim, dtype=torch.float64)
+    mid_w = torch.zeros(in_dim, dtype=torch.float64)
+    full_w = torch.zeros(in_dim, dtype=torch.float64)
+    for t in range(W):
+        full_w[t * D + ret_idx] = 1.0 / float(W)
+        if t >= W - w_mid:
+            mid_w[t * D + ret_idx] = 1.0 / float(w_mid)
+        if t >= W - w_short:
+            short_w[t * D + ret_idx] = 1.0 / float(w_short)
 
-        for shift in (0.0, 1.25, -1.25):
-            _add_basis(short_w, shift, 1.4)
-        _add_basis(short_w - mid_w, 0.0, 1.5)
-        _add_basis(short_w - full_w, 1.2, 1.5)
-        _add_basis(-short_w, 1.4, 1.5)
+    for shift in (0.0, 1.25, -1.25):
+        _add_basis(short_w, shift, 1.4)
+    _add_basis(short_w - mid_w, 0.0, 1.5)
+    _add_basis(short_w - full_w, 1.2, 1.5)
+    _add_basis(-short_w, 1.4, 1.5)
 
-        for lag in range(min(4, W)):
-            t = W - 1 - lag
-            bar_w = torch.zeros(in_dim, dtype=torch.float64)
-            bar_w[t * D + ret_idx] = 1.0
-            _add_basis(bar_w, 0.0, 1.5)
-            if lag == 0:
-                _add_basis(bar_w, 1.1, 1.4)
-        for t_early in range(min(2, max(0, W - 4))):
-            eb_w = torch.zeros(in_dim, dtype=torch.float64)
-            eb_w[t_early * D + ret_idx] = 1.0
-            _add_basis(eb_w, 0.0, 1.5)
+    for lag in range(min(4, W)):
+        t = W - 1 - lag
+        bar_w = torch.zeros(in_dim, dtype=torch.float64)
+        bar_w[t * D + ret_idx] = 1.0
+        _add_basis(bar_w, 0.0, 1.5)
+        if lag == 0:
+            _add_basis(bar_w, 1.1, 1.4)
+    for t_early in range(min(2, max(0, W - 4))):
+        eb_w = torch.zeros(in_dim, dtype=torch.float64)
+        eb_w[t_early * D + ret_idx] = 1.0
+        _add_basis(eb_w, 0.0, 1.5)
 
-        if high_idx is not None and low_idx is not None:
-            rng_w = torch.zeros(in_dim, dtype=torch.float64)
+    if high_idx is not None and low_idx is not None:
+        rng_w = torch.zeros(in_dim, dtype=torch.float64)
+        for t in range(W - w_short, W):
+            rng_w[t * D + high_idx] = 1.0 / float(w_short)
+            rng_w[t * D + low_idx] = -1.0 / float(w_short)
+        _add_basis(rng_w, 0.0, 1.5)
+        _add_basis(rng_w, 1.2, 1.5)
+
+    if S > 0:
+        s_off = W * D
+        for i in range(S):
+            sw = torch.zeros(in_dim, dtype=torch.float64)
+            sw[s_off + i] = 1.0
+            _add_basis(sw, 0.0, 1.2)
+            _add_basis(sw, 1.2, 1.3)
+        for i in range(S):
+            for j in range(i + 1, S):
+                cw = torch.zeros(in_dim, dtype=torch.float64)
+                cw[s_off + i] = 1.0
+                cw[s_off + j] = -1.0
+                _add_basis(cw, 0.0, 1.5)
+                _add_basis(cw, 1.25, 1.4)
+
+    channel_dirs_normed: list[torch.Tensor] = []
+    for d in range(D):
+        if d != ret_idx:
+            dw = torch.zeros(in_dim, dtype=torch.float64)
             for t in range(W - w_short, W):
-                rng_w[t * D + high_idx] = 1.0 / float(w_short)
-                rng_w[t * D + low_idx] = -1.0 / float(w_short)
-            _add_basis(rng_w, 0.0, 1.5)
-            _add_basis(rng_w, 1.2, 1.5)
+                dw[t * D + d] = 1.0 / float(w_short)
+            channel_dirs_normed.append(dw * x_std_vec)
 
-        if S > 0:
-            s_off = W * D
-            for i in range(S):
-                sw = torch.zeros(in_dim, dtype=torch.float64)
-                sw[s_off + i] = 1.0
-                _add_basis(sw, 0.0, 1.2)
-                _add_basis(sw, 1.2, 1.3)
-            for i in range(S):
-                for j in range(i + 1, S):
-                    cw = torch.zeros(in_dim, dtype=torch.float64)
-                    cw[s_off + i] = 1.0
-                    cw[s_off + j] = -1.0
-                    _add_basis(cw, 0.0, 1.5)
-                    _add_basis(cw, 1.25, 1.4)
+    layer0 = cast(BayesianLinear, model.bnn_layers[0])
+    h0 = layer0.out_features
+    cap0 = h0 if max_active_neurons is None else min(h0, max_active_neurons)
 
-        channel_dirs_normed: list[torch.Tensor] = []
-        for d in range(D):
-            if d != ret_idx:
-                dw = torch.zeros(in_dim, dtype=torch.float64)
-                for t in range(W - w_short, W):
-                    dw[t * D + d] = 1.0 / float(w_short)
-                channel_dirs_normed.append(dw * x_std_vec)
+    svd_dirs = _canonical_svd_directions(x_normed, max_dirs=max(cap0, 8))
+    all_ortho_normed = _gram_schmidt_directions(
+        channel_dirs_normed + [svd_dirs[i] for i in range(svd_dirs.shape[0])]
+    )
+    for idx_o, u_norm in enumerate(all_ortho_normed):
+        w_raw = u_norm / x_std_vec
+        shift = 0.0 if idx_o % 3 == 0 else (1.1 if idx_o % 3 == 1 else -1.1)
+        scale = 1.5 if idx_o < 4 else 1.25
+        _add_basis(w_raw, shift, scale)
+        if idx_o < 6:
+            _add_basis(w_raw, 0.8 if idx_o % 2 == 0 else -0.8, 1.8)
 
-        layer0 = cast(BayesianLinear, model.bnn_layers[0])
-        h0 = layer0.out_features
-        cap0 = h0 if max_active_neurons is None else min(h0, max_active_neurons)
+    n_used0 = min(cap0, len(raw_candidates))
+    layer0.weight_mu.zero_()
+    layer0.bias_mu.zero_()
+    active_mask0 = torch.zeros_like(layer0.weight_mu, dtype=torch.bool)
+    for row in range(n_used0):
+        raw_w, shift, scale = raw_candidates[row]
+        proj = flat_b @ raw_w
+        p_mean = float(proj.mean().item())
+        p_std = max(float(proj.std(unbiased=False).item()), 1e-2)
+        gain = scale / p_std
+        w_scaled = (gain * raw_w).to(dtype=layer0.weight_mu.dtype)
+        layer0.weight_mu[row].copy_(w_scaled)
+        layer0.bias_mu[row] = float(-gain * p_mean + shift)
+        active_mask0[row] = w_scaled.abs() > 0.0
 
-        svd_dirs = _canonical_svd_directions(x_normed, max_dirs=max(cap0, 8))
-        all_ortho_normed = _gram_schmidt_directions(
-            channel_dirs_normed + [svd_dirs[i] for i in range(svd_dirs.shape[0])]
-        )
-        for idx_o, u_norm in enumerate(all_ortho_normed):
-            w_raw = u_norm / x_std_vec
-            shift = 0.0 if idx_o % 3 == 0 else (1.1 if idx_o % 3 == 1 else -1.1)
-            scale = 1.5 if idx_o < 4 else 1.25
-            _add_basis(w_raw, shift, scale)
-            if idx_o < 6:
-                _add_basis(w_raw, 0.8 if idx_o % 2 == 0 else -0.8, 1.8)
+    active_std0 = min(0.015, 0.15 / math.sqrt(float(max(in_dim, 1) * max(n_samples, 1))))
+    _set_layer_rho_from_active_mask(
+        layer0,
+        active_mask0,
+        active_std=max(active_std0, 5e-4),
+        inactive_std=2e-4,
+        bias_std=max(active_std0, 5e-4),
+    )
+    _program_zero_unused_rows(layer0, n_used0, tight_std=2e-4)
 
-        n_used0 = min(cap0, len(raw_candidates))
-        layer0.weight_mu.zero_()
-        layer0.bias_mu.zero_()
-        active_mask0 = torch.zeros_like(layer0.weight_mu, dtype=torch.bool)
-        for row in range(n_used0):
-            raw_w, shift, scale = raw_candidates[row]
-            proj = flat_b @ raw_w
+    cur_in_used = n_used0
+    cur_act = pre.flat_bounded
+    cur_var: torch.Tensor | None = None
+    for l_idx in range(num_bnn - 1):
+        layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
+        if l_idx == 0:
+            z_mean, z_var = layer_l.forward_moments(
+                cur_act, None, input_sq=pre.flat_bounded_sq
+            )
+            cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
+            continue
+
+        h_prev = cur_act[:, :cur_in_used].to(dtype=torch.float64)
+        h_l = layer_l.out_features
+        cap_l = h_l if max_active_neurons is None else min(h_l, max_active_neurons)
+
+        h_mean_vec = h_prev.mean(dim=0, keepdim=True)
+        h_std_vec = h_prev.std(dim=0, unbiased=False).clamp_min(1e-2)
+        h_normed = (h_prev - h_mean_vec) / h_std_vec
+
+        cands_l: list[tuple[torch.Tensor, float, float]] = []
+        col_spread = h_prev.std(dim=0, unbiased=False)
+        top_order = torch.argsort(col_spread, descending=True).tolist()
+        for k in top_order[: max(1, cap_l // 3)]:
+            ew = torch.zeros(cur_in_used, dtype=torch.float64)
+            ew[k] = 1.0
+            cands_l.append((ew, 0.0, 1.25))
+
+        n_pair_src = min(len(top_order), 6)
+        for a_i in range(n_pair_src):
+            for b_i in range(a_i + 1, n_pair_src):
+                ia, ib = top_order[a_i], top_order[b_i]
+                plus_w = torch.zeros(cur_in_used, dtype=torch.float64)
+                plus_w[ia] = 1.0 / math.sqrt(2.0)
+                plus_w[ib] = 1.0 / math.sqrt(2.0)
+                minus_w = torch.zeros(cur_in_used, dtype=torch.float64)
+                minus_w[ia] = 1.0 / math.sqrt(2.0)
+                minus_w[ib] = -1.0 / math.sqrt(2.0)
+                cands_l.append((plus_w, 0.5, 1.3))
+                cands_l.append((minus_w, -0.5, 1.3))
+
+        svd_l = _canonical_svd_directions(h_normed, max_dirs=cap_l)
+        ortho_l = _gram_schmidt_directions([svd_l[i] for i in range(svd_l.shape[0])])
+        for idx_o, u_norm in enumerate(ortho_l):
+            w_raw = u_norm / h_std_vec.squeeze(0)
+            shift = 0.0 if idx_o % 2 == 0 else (1.0 if idx_o % 4 == 1 else -1.0)
+            cands_l.append((w_raw, shift, 1.35))
+
+        n_used_l = min(cap_l, len(cands_l))
+        layer_l.weight_mu.zero_()
+        layer_l.bias_mu.zero_()
+        mask_l = torch.zeros_like(layer_l.weight_mu, dtype=torch.bool)
+        for row in range(n_used_l):
+            raw_w, shift, scale = cands_l[row]
+            proj = h_prev @ raw_w
             p_mean = float(proj.mean().item())
             p_std = max(float(proj.std(unbiased=False).item()), 1e-2)
             gain = scale / p_std
-            w_scaled = (gain * raw_w).to(dtype=layer0.weight_mu.dtype)
-            layer0.weight_mu[row].copy_(w_scaled)
-            layer0.bias_mu[row] = float(-gain * p_mean + shift)
-            active_mask0[row] = w_scaled.abs() > 0.0
+            w_scaled = (gain * raw_w).to(dtype=layer_l.weight_mu.dtype)
+            layer_l.weight_mu[row, :cur_in_used].copy_(w_scaled)
+            layer_l.bias_mu[row] = float(-gain * p_mean + shift)
+            mask_l[row, :cur_in_used] = w_scaled.abs() > 0.0
 
-        active_std0 = min(0.015, 0.15 / math.sqrt(float(max(in_dim, 1) * max(n_samples, 1))))
-        _set_layer_rho_from_active_mask(
-            layer0,
-            active_mask0,
-            active_std=max(active_std0, 5e-4),
-            inactive_std=2e-4,
-            bias_std=max(active_std0, 5e-4),
+        active_std_l = min(
+            0.015, 0.15 / math.sqrt(float(max(cur_in_used, 1) * max(n_samples, 1)))
         )
-        _program_zero_unused_rows(layer0, n_used0, tight_std=2e-4)
+        _set_layer_rho_from_active_mask(
+            layer_l,
+            mask_l,
+            active_std=max(active_std_l, 5e-4),
+            inactive_std=2e-4,
+            bias_std=max(active_std_l, 5e-4),
+        )
+        _program_zero_unused_rows(layer_l, n_used_l, tight_std=2e-4)
+        cur_in_used = n_used_l
+        z_mean, z_var = layer_l.forward_moments(cur_act, cur_var)
+        cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
 
-        cur_in_used = n_used0
-        cur_act = pre.flat_bounded
-        cur_var: torch.Tensor | None = None
-        for l_idx in range(num_bnn - 1):
-            layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
-            if l_idx == 0:
-                z_mean, z_var = layer_l.forward_moments(
-                    cur_act, None, input_sq=pre.flat_bounded_sq
-                )
-                cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
-                continue
-
-            h_prev = cur_act[:, :cur_in_used].to(dtype=torch.float64)
-            h_l = layer_l.out_features
-            cap_l = h_l if max_active_neurons is None else min(h_l, max_active_neurons)
-
-            h_mean_vec = h_prev.mean(dim=0, keepdim=True)
-            h_std_vec = h_prev.std(dim=0, unbiased=False).clamp_min(1e-2)
-            h_normed = (h_prev - h_mean_vec) / h_std_vec
-
-            cands_l: list[tuple[torch.Tensor, float, float]] = []
-            col_spread = h_prev.std(dim=0, unbiased=False)
-            top_order = torch.argsort(col_spread, descending=True).tolist()
-            for k in top_order[: max(1, cap_l // 3)]:
-                ew = torch.zeros(cur_in_used, dtype=torch.float64)
-                ew[k] = 1.0
-                cands_l.append((ew, 0.0, 1.25))
-
-            n_pair_src = min(len(top_order), 6)
-            for a_i in range(n_pair_src):
-                for b_i in range(a_i + 1, n_pair_src):
-                    ia, ib = top_order[a_i], top_order[b_i]
-                    plus_w = torch.zeros(cur_in_used, dtype=torch.float64)
-                    plus_w[ia] = 1.0 / math.sqrt(2.0)
-                    plus_w[ib] = 1.0 / math.sqrt(2.0)
-                    minus_w = torch.zeros(cur_in_used, dtype=torch.float64)
-                    minus_w[ia] = 1.0 / math.sqrt(2.0)
-                    minus_w[ib] = -1.0 / math.sqrt(2.0)
-                    cands_l.append((plus_w, 0.5, 1.3))
-                    cands_l.append((minus_w, -0.5, 1.3))
-
-            svd_l = _canonical_svd_directions(h_normed, max_dirs=cap_l)
-            ortho_l = _gram_schmidt_directions([svd_l[i] for i in range(svd_l.shape[0])])
-            for idx_o, u_norm in enumerate(ortho_l):
-                w_raw = u_norm / h_std_vec.squeeze(0)
-                shift = 0.0 if idx_o % 2 == 0 else (1.0 if idx_o % 4 == 1 else -1.0)
-                cands_l.append((w_raw, shift, 1.35))
-
-            n_used_l = min(cap_l, len(cands_l))
-            layer_l.weight_mu.zero_()
-            layer_l.bias_mu.zero_()
-            mask_l = torch.zeros_like(layer_l.weight_mu, dtype=torch.bool)
-            for row in range(n_used_l):
-                raw_w, shift, scale = cands_l[row]
-                proj = h_prev @ raw_w
-                p_mean = float(proj.mean().item())
-                p_std = max(float(proj.std(unbiased=False).item()), 1e-2)
-                gain = scale / p_std
-                w_scaled = (gain * raw_w).to(dtype=layer_l.weight_mu.dtype)
-                layer_l.weight_mu[row, :cur_in_used].copy_(w_scaled)
-                layer_l.bias_mu[row] = float(-gain * p_mean + shift)
-                mask_l[row, :cur_in_used] = w_scaled.abs() > 0.0
-
-            active_std_l = min(
-                0.015, 0.15 / math.sqrt(float(max(cur_in_used, 1) * max(n_samples, 1)))
-            )
-            _set_layer_rho_from_active_mask(
-                layer_l,
-                mask_l,
-                active_std=max(active_std_l, 5e-4),
-                inactive_std=2e-4,
-                bias_std=max(active_std_l, 5e-4),
-            )
-            _program_zero_unused_rows(layer_l, n_used_l, tight_std=2e-4)
-            cur_in_used = n_used_l
-            z_mean, z_var = layer_l.forward_moments(cur_act, cur_var)
-            cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
-
-        h_val = pre.flat_bounded
-        h_var: torch.Tensor | None = None
-        for idx in range(num_bnn - 1):
-            layer_m = cast(BayesianLinear, model.bnn_layers[idx])
-            h_val, h_var = layer_m.forward_moments(
-                h_val,
-                h_var,
-                input_sq=pre.flat_bounded_sq if idx == 0 else None,
-            )
-            h_val, h_var = model.activation.forward_moments(h_val, h_var)
-        h_pen = h_val.to(dtype=torch.float64)
+    h_val = pre.flat_bounded
+    h_var: torch.Tensor | None = None
+    for idx in range(num_bnn - 1):
+        layer_m = cast(BayesianLinear, model.bnn_layers[idx])
+        h_val, h_var = layer_m.forward_moments(
+            h_val,
+            h_var,
+            input_sq=pre.flat_bounded_sq if idx == 0 else None,
+        )
+        h_val, h_var = model.activation.forward_moments(h_val, h_var)
+    h_pen = h_val.to(dtype=torch.float64)
 
     # 4. Solve closed-form Bayesian Ridge for bnn_layers[-1] row 0 on skip residuals r_skip.
     out_layer = cast(BayesianLinear, model.bnn_layers[-1])
