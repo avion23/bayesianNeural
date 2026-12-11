@@ -76,18 +76,34 @@ result = bnn.train_model(config, data, close=market.close, backend="auto")
 
 # Weight-space inspection & surgical post-training patch
 audit = bnn.audit_model_weights(result.model)
-patched_model, patch_report = bnn.patch_model_weights(result.model, data.validation, data.normalizer)
+patched_model, patch_report = bnn.patch_model_weights(
+    result.model, data.validation, data.normalizer
+)
 
 # Paired return + volatility composition and position assessment
 paired = bnn.PairedReturnVolatilityModel(return_model, result.model, horizon=15)
 assessment = bnn.assess_position(
     bnn.PositionSpec(
-        side=bnn.PositionSide.LONG, size=1.0, entry_price=100_000.0, current_price=100_050.0, fee_bps=4.0
+        side=bnn.PositionSide.LONG,
+        size=1.0,
+        entry_price=100_000.0,
+        current_price=100_050.0,
+        fee_bps=4.0,
     ),
-    bnn.ReturnForecast(mean=0.0005, aleatoric_variance=0.0022**2, epistemic_variance=1e-7, horizon=15, log_sigma_std=0.30),
+    bnn.ReturnForecast(
+        mean=0.0005,
+        aleatoric_variance=0.0022**2,
+        epistemic_variance=1e-7,
+        horizon=15,
+        log_sigma_std=0.30,
+    ),
 )
 quote = bnn.fair_value(
-    strike=100_000.0, current_price=100_050.0, minutes_remaining=7.0, sigma_15m=0.0022, log_sigma_std=0.30
+    strike=100_000.0,
+    current_price=100_050.0,
+    minutes_remaining=7.0,
+    sigma_15m=0.0022,
+    log_sigma_std=0.30,
 )
 ```
 
