@@ -24,11 +24,15 @@ from bayesian_neural.engine.pnl_evaluation import (
 )
 from bayesian_neural.pricing.position import (
     DecisionPolicy,
+    PositionAssessment,
+    PositionBatchAssessment,
     PositionSide,
     PositionSignal,
+    PositionSignalCode,
     PositionSpec,
     ReturnForecast,
     assess_position,
+    assess_positions_batch,
 )
 from bayesian_neural.pricing.position import (
     main as position_main,
@@ -513,3 +517,273 @@ def test_validation_guards_fail_loudly() -> None:
             EvalDecisionPolicy(min_prob_profitable=0.5),
             df=1.5,
         )
+
+
+def _assert_batch_matches_scalar(
+    batch: PositionBatchAssessment,
+    scalars: list[PositionAssessment],
+    *,
+    atol: float = 1e-11,
+    rtol: float = 0.0,
+) -> None:
+    """Assert exact SoA contiguity, dtypes, LTV identity, and parity with scalar results."""
+    n = len(scalars)
+    assert len(batch) == n
+    float_arrays = (
+        batch.expected_net_pnl,
+        batch.expected_incremental_pnl,
+        batch.aleatoric_pnl_variance,
+        batch.epistemic_pnl_variance,
+        batch.total_pnl_variance,
+        batch.epistemic_variance_share,
+        batch.probability_profitable,
+        batch.probability_hold_beats_exit,
+        batch.pnl_interval_50,
+        batch.pnl_interval_80,
+        batch.pnl_interval_95,
+        batch.kelly_fraction,
+    )
+    for arr in float_arrays:
+        assert arr.dtype == np.float64
+        assert arr.flags.c_contiguous
+    assert batch.signal_codes.dtype == np.int8
+    assert batch.signal_codes.flags.c_contiguous
+
+    # LTV identity across the entire batch.
+    assert np.all(batch.aleatoric_pnl_variance >= 0.0)
+    assert np.all(batch.epistemic_pnl_variance >= 0.0)
+    np.testing.assert_allclose(
+        batch.aleatoric_pnl_variance + batch.epistemic_pnl_variance,
+        batch.total_pnl_variance,
+        rtol=1e-13,
+        atol=1e-12,
+    )
+
+    decoded = batch.signals
+    for i, sc in enumerate(scalars):
+        assert batch.signal_at(i) is sc.signal
+        assert decoded[i] is sc.signal
+        assert abs(float(batch.expected_net_pnl[i]) - sc.expected_net_pnl) <= atol + rtol * abs(
+            sc.expected_net_pnl
+        )
+        assert abs(
+            float(batch.expected_incremental_pnl[i]) - sc.expected_incremental_pnl
+        ) <= atol + rtol * abs(sc.expected_incremental_pnl)
+        assert abs(
+            float(batch.aleatoric_pnl_variance[i]) - sc.aleatoric_pnl_variance
+        ) <= atol + rtol * abs(sc.aleatoric_pnl_variance)
+        assert abs(
+            float(batch.epistemic_pnl_variance[i]) - sc.epistemic_pnl_variance
+        ) <= atol + rtol * abs(sc.epistemic_pnl_variance)
+        assert abs(float(batch.total_pnl_variance[i]) - sc.total_pnl_variance) <= atol + rtol * abs(
+            sc.total_pnl_variance
+        )
+        assert abs(float(batch.epistemic_variance_share[i]) - sc.epistemic_variance_share) <= atol
+        assert abs(float(batch.probability_profitable[i]) - sc.probability_profitable) <= atol
+        assert (
+            abs(float(batch.probability_hold_beats_exit[i]) - sc.probability_hold_beats_exit)
+            <= atol
+        )
+        assert abs(float(batch.kelly_fraction[i]) - sc.kelly_fraction) <= atol
+        np.testing.assert_allclose(
+            batch.pnl_interval_50[i], sc.pnl_interval_50, rtol=rtol, atol=atol
+        )
+        np.testing.assert_allclose(
+            batch.pnl_interval_80[i], sc.pnl_interval_80, rtol=rtol, atol=atol
+        )
+        np.testing.assert_allclose(
+            batch.pnl_interval_95[i], sc.pnl_interval_95, rtol=rtol, atol=atol
+        )
+
+
+@pytest.mark.parametrize("use_lss", [False, True, "mixed"])
+def test_batch_parity_against_scalar_across_all_regimes(use_lss: bool | str) -> None:
+    """SoA batch matches scalar assess_position within 1e-11 and 100% signal parity."""
+    rng = np.random.default_rng(909)
+    cases: list[tuple[PositionSpec, ReturnForecast]] = []
+
+    # Hand-crafted edge cases covering all sides, fees, zero-vol, zero-size, gates.
+    edge_specs = [
+        (PositionSide.LONG, 1.0, 100.0, 102.0, 0.0, 0.0, 0.005, 1e-4, 2e-5),
+        (PositionSide.LONG, 2.5, 100.0, 99.0, 8.0, 1.2, -0.004, 2e-4, 3e-5),
+        (PositionSide.LONG, 0.0, 100.0, 100.0, 5.0, 0.0, 0.01, 1e-4, 1e-5),
+        (PositionSide.SHORT, 1.5, 100.0, 97.0, 0.0, 0.0, -0.006, 1.5e-4, 3e-5),
+        (PositionSide.SHORT, 1.5, 100.0, 103.0, 12.0, 2.0, 0.004, 1.5e-4, 2e-4),
+        (PositionSide.SHORT, 1.0, 10.0, 10.0, 5.0, 15.0, -0.01, 1e-4, 1e-5),
+        (PositionSide.SHORT, 0.0, 10.0, 10.0, 5.0, 2.0, -0.01, 1e-4, 1e-5),
+        (PositionSide.FLAT, 1.0, 100.0, 100.0, 0.0, 0.0, 0.008, 1e-4, 1e-5),
+        (PositionSide.FLAT, 1.0, 100.0, 100.0, 10.0, 0.0, -0.008, 1e-4, 1e-5),
+        (PositionSide.FLAT, 1.0, 100.0, 100.0, 10.0, 0.0, 0.0, 1e-4, 1e-5),
+        (PositionSide.FLAT, 2.0, 100.0, 100.0, 5.0, 0.0, 0.01, 0.0, 0.0),
+        (PositionSide.FLAT, 2.0, 100.0, 100.0, 5.0, 0.0, 0.01, 0.0, 1e-4),
+        (PositionSide.LONG, 1.0, 100.0, 100.0, 4.0, 0.0, 0.05, 1e-4, 5e-4),
+    ]
+    for idx, (s, sz, ep, cp, fb, efp, mu, ale, epi) in enumerate(edge_specs):
+        if use_lss is False:
+            lss = 0.0
+        elif use_lss is True:
+            lss = 0.25
+        else:
+            lss = 0.25 if idx % 2 == 0 else 0.0
+        cases.append(
+            (
+                PositionSpec(s, sz, ep, cp, fee_bps=fb, horizon=15, entry_fee_paid=efp),
+                ReturnForecast(mu, ale, epi, horizon=15, log_sigma_std=lss),
+            )
+        )
+
+    # Random heterogeneous cases.
+    sides_pool = (PositionSide.LONG, PositionSide.SHORT, PositionSide.FLAT)
+    for idx in range(90):
+        s = sides_pool[idx % 3]
+        sz = float(rng.uniform(0.1, 5.0))
+        ep = float(rng.uniform(50.0, 200.0))
+        cp = ep * float(np.exp(rng.normal(0.0, 0.03)))
+        fb = 0.0 if idx % 5 == 0 else float(rng.uniform(0.5, 25.0))
+        efp = 0.0 if s is PositionSide.FLAT else float(rng.uniform(0.0, 5.0))
+        mu = 0.0 if (s is PositionSide.FLAT and idx % 9 == 0) else float(rng.normal(0.0, 0.012))
+        ale = float(rng.uniform(1e-5, 2e-3))
+        epi = float(rng.uniform(0.0, 1.5e-3))
+        if use_lss is False:
+            lss = 0.0
+        elif use_lss is True:
+            lss = float(rng.uniform(0.05, 0.6))
+        else:
+            lss = float(rng.uniform(0.05, 0.6)) if idx % 2 == 0 else 0.0
+        cases.append(
+            (
+                PositionSpec(s, sz, ep, cp, fee_bps=fb, horizon=15, entry_fee_paid=efp),
+                ReturnForecast(mu, ale, epi, horizon=15, log_sigma_std=lss),
+            )
+        )
+
+    policy = DecisionPolicy(
+        min_edge_prob=0.55,
+        max_epistemic_share=0.50,
+        min_expected_net_pnl=0.0,
+        kelly_multiplier=0.25,
+        max_kelly_fraction=1.0,
+    )
+    scalars = [assess_position(pos, fc, policy) for pos, fc in cases]
+
+    batch = assess_positions_batch(
+        mean=[fc.mean for _, fc in cases],
+        aleatoric_variance=[fc.aleatoric_variance for _, fc in cases],
+        epistemic_variance=[fc.epistemic_variance for _, fc in cases],
+        log_sigma_std=[fc.log_sigma_std for _, fc in cases],
+        side=[pos.side for pos, _ in cases],
+        size=[pos.size for pos, _ in cases],
+        entry_price=[pos.entry_price for pos, _ in cases],
+        current_price=[pos.current_price for pos, _ in cases],
+        fee_bps=[pos.fee_bps for pos, _ in cases],
+        entry_fee_paid=[pos.entry_fee_paid for pos, _ in cases],
+        horizon=[pos.horizon for pos, _ in cases],
+        forecast_horizon=[fc.horizon for _, fc in cases],
+        policy=policy,
+    )
+    _assert_batch_matches_scalar(batch, scalars, atol=1e-11, rtol=1e-13)
+
+
+def test_batch_homogeneous_position_broadcast_and_signal_codes() -> None:
+    """Broadcasted PositionSpec matches scalar assess_position and PositionSignalCode enum."""
+    rng = np.random.default_rng(42)
+    n = 64
+    mu = rng.normal(0.0, 0.01, size=n)
+    ale = rng.uniform(1e-5, 5e-4, size=n)
+    epi = rng.uniform(0.0, 4e-4, size=n)
+    pos = PositionSpec(
+        PositionSide.LONG,
+        size=1.0,
+        entry_price=100_000.0,
+        current_price=100_000.0,
+        fee_bps=4.0,
+        horizon=15,
+    )
+    policy = DecisionPolicy()
+    scalars = [
+        assess_position(
+            pos,
+            ReturnForecast(float(mu[i]), float(ale[i]), float(epi[i]), horizon=15),
+            policy,
+        )
+        for i in range(n)
+    ]
+    batch = assess_positions_batch(
+        mu,
+        ale,
+        epi,
+        position=pos,
+        forecast_horizon=15,
+        policy=policy,
+    )
+    _assert_batch_matches_scalar(batch, scalars, atol=1e-11, rtol=1e-13)
+    assert set(np.unique(batch.signal_codes)).issubset(
+        {
+            int(PositionSignalCode.HOLD),
+            int(PositionSignalCode.EXIT),
+            int(PositionSignalCode.ABSTAIN),
+        }
+    )
+
+
+def test_batch_validation_guards() -> None:
+    """SoA batch validation rejects invalid shapes, non-finite inputs, and mismatches."""
+    with pytest.raises(ValueError, match="non-empty"):
+        assess_positions_batch([], [], [])
+    with pytest.raises(ValueError, match="1-D"):
+        assess_positions_batch(np.zeros((2, 2)), np.zeros((2, 2)), np.zeros((2, 2)))
+    with pytest.raises(ValueError, match="finite"):
+        assess_positions_batch([np.nan], [1e-4], [1e-5])
+    with pytest.raises(ValueError, match="non-negative"):
+        assess_positions_batch([0.01], [-1e-4], [1e-5])
+    with pytest.raises(ValueError, match="horizon mismatch"):
+        assess_positions_batch([0.01], [1e-4], [1e-5], horizon=15, forecast_horizon=60)
+    with pytest.raises(ValueError, match="entry_fee_paid"):
+        assess_positions_batch([0.01], [1e-4], [1e-5], side=PositionSide.FLAT, entry_fee_paid=1.0)
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        assess_positions_batch(
+            [0.01],
+            [1e-4],
+            [1e-5],
+            position=PositionSpec(PositionSide.FLAT, 1.0, 100.0, 100.0),
+            side=PositionSide.LONG,
+        )
+    with pytest.raises(ValueError, match="side"):
+        assess_positions_batch([0.01], [1e-4], [1e-5], side=[2])
+
+
+@pytest.mark.parametrize("log_sigma_std", [0.0, 0.25])
+def test_batch_vectorized_speedup_over_scalar(log_sigma_std: float) -> None:
+    """Vectorized SoA batch pricing achieves large speedup over scalar assess_position."""
+    import time
+
+    rng = np.random.default_rng(123)
+    n = 2_000
+    mu = rng.normal(0.0, 0.005, size=n)
+    ale = rng.uniform(1e-5, 5e-4, size=n)
+    epi = rng.uniform(1e-6, 2e-4, size=n)
+    pos = PositionSpec(PositionSide.LONG, 1.0, 100_000.0, 100_000.0, fee_bps=4.0, horizon=15)
+
+    # Warmup call.
+    assess_positions_batch(mu[:16], ale[:16], epi[:16], log_sigma_std=log_sigma_std, position=pos)
+
+    t0 = time.perf_counter()
+    for i in range(n):
+        assess_position(
+            pos,
+            ReturnForecast(
+                float(mu[i]),
+                float(ale[i]),
+                float(epi[i]),
+                horizon=15,
+                log_sigma_std=log_sigma_std,
+            ),
+        )
+    scalar_s = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    batch = assess_positions_batch(mu, ale, epi, log_sigma_std=log_sigma_std, position=pos)
+    batch_s = time.perf_counter() - t1
+
+    assert len(batch) == n
+    assert scalar_s / max(batch_s, 1e-9) >= 10.0
