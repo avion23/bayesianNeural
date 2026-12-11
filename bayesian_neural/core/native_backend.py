@@ -109,7 +109,7 @@ def build_native_library(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        cmd = [compiler, "-std=c11", "-O3"]
+        cmd = [compiler, "-std=c11", "-O3", "-fno-math-errno", "-ffp-contract=fast"]
         if sys.platform == "darwin":
             cmd.extend(["-mcpu=native", "-shared", "-fPIC", "-framework", "Accelerate"])
         else:
@@ -156,25 +156,25 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.npfp_engine_set_layer_weights.argtypes = [
         c_void_p,
         c_i32,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
     ]
     lib.npfp_engine_set_layer_weights.restype = None
 
     lib.npfp_engine_set_summary_weights.argtypes = [
         c_void_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
     ]
     lib.npfp_engine_set_summary_weights.restype = None
 
@@ -184,38 +184,38 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.npfp_forward.argtypes = [
         c_void_p,
         c_i32,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
     ]
     lib.npfp_forward.restype = c_i32
 
     lib.npfp_forward_precomputed.argtypes = [
         c_void_p,
         c_i32,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
     ]
     lib.npfp_forward_precomputed.restype = c_i32
 
     lib.npfp_precompute_inputs.argtypes = [
         c_void_p,
         c_i32,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
     ]
     lib.npfp_precompute_inputs.restype = c_i32
 
@@ -228,34 +228,34 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.npfp_trainer_set_layer_params.argtypes = [
         c_void_p,
         c_i32,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
     ]
     lib.npfp_trainer_set_layer_params.restype = None
 
     lib.npfp_trainer_get_layer_params.argtypes = [
         c_void_p,
         c_i32,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
     ]
     lib.npfp_trainer_get_layer_params.restype = None
 
     lib.npfp_train_step.argtypes = [
         c_void_p,
         c_i32,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
         c_i32,
         c_f32,
         c_f32,
@@ -274,11 +274,11 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_void_p,
         c_i32,
         c_i32,
-        c_i32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
-        c_f32_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
         c_i32,
         c_f32,
         c_f32,
@@ -345,21 +345,25 @@ def last_load_error() -> str | None:
     return _LAST_LOAD_ERROR
 
 
+_F32_DTYPE = np.dtype(np.float32)
+
+
 def _as_f32_c(arr: Any) -> np.ndarray:
     """Return a C-contiguous float32 NumPy view (zero-copy when already matching)."""
-    if not isinstance(arr, np.ndarray):
-        # Accept torch.Tensor without importing torch unconditionally at module import time.
-        if hasattr(arr, "detach"):
-            arr = arr.detach().cpu().numpy()
-        else:
-            arr = np.asarray(arr, dtype=np.float32)
-    return np.ascontiguousarray(arr, dtype=np.float32)
+    if isinstance(arr, np.ndarray):
+        if arr.dtype == _F32_DTYPE and arr.flags.c_contiguous:
+            return arr
+        return np.ascontiguousarray(arr, dtype=_F32_DTYPE)
+    # Accept torch.Tensor without importing torch unconditionally at module import time.
+    if hasattr(arr, "detach"):
+        arr = arr.detach().cpu().numpy()
+    return np.ascontiguousarray(arr, dtype=_F32_DTYPE)
 
 
-def _f32_ptr(arr: np.ndarray | None) -> Any:
+def _f32_ptr(arr: np.ndarray | None) -> int:
     if arr is None:
-        return ctypes.POINTER(ctypes.c_float)()
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        return 0
+    return int(arr.ctypes.data)
 
 
 class NativePfpEngine:
@@ -418,14 +422,19 @@ class NativePfpEngine:
         if not ptr:
             raise MemoryError("Failed to allocate native PFP engine")
         self._ptr: int | None = int(ptr)
+        self._handle = ctypes.c_void_p(self._ptr)
         self._c_void_p = ctypes.c_void_p
         self._destroy_fn = self._lib.npfp_engine_destroy
+        self._fn_forward = self._lib.npfp_forward
+        self._fn_forward_precomputed = self._lib.npfp_forward_precomputed
+        self._fn_precompute = self._lib.npfp_precompute_inputs
 
     def close(self) -> None:
         ptr = getattr(self, "_ptr", None)
         if ptr:
             self._destroy_fn(self._c_void_p(ptr))
             self._ptr = None
+            self._handle = ctypes.c_void_p(0)
 
     def __del__(self) -> None:
         self.close()
@@ -544,6 +553,8 @@ class NativePfpEngine:
         static_variance: np.ndarray | None = None,
     ) -> None:
         """Zero-allocation forward pass writing directly into caller-owned arrays."""
+        if not self._ptr:
+            raise RuntimeError("NativePfpEngine has been closed")
         win = _as_f32_c(window_inputs)
         if win.ndim != 3 or win.shape[1:] != (self.window_size, self.num_features):
             raise ValueError(
@@ -562,17 +573,17 @@ class NativePfpEngine:
         wvar = None if window_variance is None else _as_f32_c(window_variance)
         svar = None if static_variance is None else _as_f32_c(static_variance)
 
-        rc = self._lib.npfp_forward(
-            self.handle,
+        rc = self._fn_forward(
+            self._handle,
             batch,
-            _f32_ptr(win),
-            _f32_ptr(stat),
-            _f32_ptr(wvar),
-            _f32_ptr(svar),
-            _f32_ptr(out_mean),
-            _f32_ptr(out_aleatoric),
-            _f32_ptr(out_epistemic),
-            _f32_ptr(out_total),
+            win.ctypes.data,
+            0 if stat is None else stat.ctypes.data,
+            0 if wvar is None else wvar.ctypes.data,
+            0 if svar is None else svar.ctypes.data,
+            out_mean.ctypes.data,
+            out_aleatoric.ctypes.data,
+            out_epistemic.ctypes.data,
+            out_total.ctypes.data,
         )
         if rc != 0:
             raise RuntimeError(f"npfp_forward failed with code {rc}")
@@ -616,22 +627,24 @@ class NativePfpEngine:
         out_total: np.ndarray,
     ) -> None:
         """Zero-allocation forward pass on precomputed input features."""
+        if not self._ptr:
+            raise RuntimeError("NativePfpEngine has been closed")
         fb = _as_f32_c(flat_bounded)
         if fb.ndim != 2 or fb.shape[1] != self.in_width:
             raise ValueError(f"expected flat_bounded [B, {self.in_width}], got {fb.shape}")
         batch = int(fb.shape[0])
         sx = None if summary_x is None else _as_f32_c(summary_x)
         vx = None if vov_x is None else _as_f32_c(vov_x)
-        rc = self._lib.npfp_forward_precomputed(
-            self.handle,
+        rc = self._fn_forward_precomputed(
+            self._handle,
             batch,
-            _f32_ptr(fb),
-            _f32_ptr(sx),
-            _f32_ptr(vx),
-            _f32_ptr(out_mean),
-            _f32_ptr(out_aleatoric),
-            _f32_ptr(out_epistemic),
-            _f32_ptr(out_total),
+            fb.ctypes.data,
+            0 if sx is None else sx.ctypes.data,
+            0 if vx is None else vx.ctypes.data,
+            out_mean.ctypes.data,
+            out_aleatoric.ctypes.data,
+            out_epistemic.ctypes.data,
+            out_total.ctypes.data,
         )
         if rc != 0:
             raise RuntimeError(f"npfp_forward_precomputed failed with code {rc}")
@@ -825,7 +838,7 @@ class NativePfpTrainer:
         gw_rho = np.empty((out_features, in_features), dtype=np.float32)
         gb_mu = np.empty(out_features, dtype=np.float32)
         gb_rho = np.empty(out_features, dtype=np.float32)
-        null_p = ctypes.POINTER(ctypes.c_float)()
+        null_p = 0
         self._lib.npfp_trainer_get_layer_params(
             self.handle,
             int(layer_idx),
@@ -854,7 +867,7 @@ class NativePfpTrainer:
             w_rho = np.empty((outf, inf), dtype=np.float32)
             b_mu = np.empty(outf, dtype=np.float32)
             b_rho = np.empty(outf, dtype=np.float32)
-            null_p = ctypes.POINTER(ctypes.c_float)()
+            null_p = 0
             self._lib.npfp_trainer_get_layer_params(
                 self.handle,
                 idx,
@@ -874,7 +887,7 @@ class NativePfpTrainer:
             sw_rho = np.empty((2, sd), dtype=np.float32)
             sb_mu = np.empty(2, dtype=np.float32)
             sb_rho = np.empty(2, dtype=np.float32)
-            null_p = ctypes.POINTER(ctypes.c_float)()
+            null_p = 0
             self._lib.npfp_trainer_get_layer_params(
                 self.handle,
                 -1,
@@ -972,6 +985,8 @@ class NativePfpTrainer:
         )
         if rc != 0:
             raise FloatingPointError(f"npfp_train_step failed with code {rc}")
+        if batch > self.max_batch:
+            self.max_batch = batch
         return float(tot_l.value), float(dat_l.value), float(kl_l.value)
 
     def eb_update(self, beta: float = 1.0) -> None:
@@ -1011,9 +1026,10 @@ class NativePfpTrainer:
             perm_arr = np.ascontiguousarray(permutation, dtype=np.int32).reshape(-1)
             if perm_arr.shape[0] != n_rows:
                 raise ValueError(f"permutation length {perm_arr.shape[0]} != {n_rows}")
-            perm_ptr = perm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            perm_ptr = int(perm_arr.ctypes.data)
         else:
-            perm_ptr = ctypes.POINTER(ctypes.c_int32)()
+            perm_arr = None
+            perm_ptr = 0
 
         tot_l = ctypes.c_double(0.0)
         dat_l = ctypes.c_double(0.0)
@@ -1040,12 +1056,20 @@ class NativePfpTrainer:
         )
         if rc != 0:
             raise FloatingPointError(f"npfp_trainer_train_epoch failed with code {rc}")
+        min_tail = batch_size // 2
+        needed_batch = n_rows if n_rows < batch_size else batch_size
+        if n_rows > batch_size > 1:
+            rem = n_rows % batch_size
+            if 0 < rem < min_tail:
+                needed_batch = batch_size + rem
+        if needed_batch > self.max_batch:
+            self.max_batch = needed_batch
         return float(tot_l.value), float(dat_l.value), float(kl_l.value)
 
     def snapshot_weights(self) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
         """Capture current trainable weights from C arena."""
         snap: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-        null_p = ctypes.POINTER(ctypes.c_float)()
+        null_p = 0
         specs: list[tuple[int, int, int]] = [
             (idx, outf, inf)
             for idx, (inf, outf) in enumerate(
