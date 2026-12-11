@@ -36,7 +36,7 @@ Var[f_a(Z)]  = Var[v(Z)] + alpha^2 * v + 2 * alpha * v * E[v'(Z)]
 ```
 
 ### Exact Last-Hidden-Layer Bivariate Weierstrass + Stein Covariance
-At the penultimate hidden layer ($D \le 128$, including depth-1 networks when `input_variance` is supplied), pre-activations carry off-diagonal covariance $C_{ij} = \sum_k \mu_{ik} v_k \mu_{jk}$ ($i \ne j$). Combining the bivariate Weierstrass integral ($\det_{ij} = d_i d_j - \tau^2 C_{ij}^2 \ge 1$) with **Bivariate Stein's Lemma** ($\operatorname{Cov}(Z_i, v(Z_j)) = C_{ij}\,\mathbb{E}[v'(Z_j)]$) yields exact off-diagonal activation covariance:
+At the penultimate hidden layer ($H_{\text{pen}} \le 128$, including depth-1 networks when `input_variance` is supplied), pre-activations carry off-diagonal covariance $C_{ij} = \sum_k \mu_{ik} v_k \mu_{jk}$ ($i \ne j$). Combining the bivariate Weierstrass integral ($\det_{ij} = d_i d_j - \tau^2 C_{ij}^2 \ge 1$) with **Bivariate Stein's Lemma** ($\operatorname{Cov}(Z_i, v(Z_j)) = C_{ij}\,\mathbb{E}[v'(Z_j)]$) yields exact off-diagonal activation covariance:
 
 ```text
 Cov(v(Z_i), v(Z_j))     = q^2 * e_i * e_j * expm1(Delta_ij)
@@ -48,11 +48,11 @@ propagated into output coordinate $o \in \{0, 1\}$ via $\sum_{i \ne j} W_{\text{
 ### Unbounded Centered ZCA Mahalanobis Skip & Heteroscedastic `vov_head`
 `summary_skip` transforms window and static features through Johnson's globally monotone, odd, unbounded map $c \operatorname{arsinh}(x / c)$ ($c=10$), extracts `[win_mean, win_log_rms, win_latest, static_val, static_log_rms]` (dimension $3D + 2S$), centers by the training centroid $\bar{s}$, and whitens by $\Sigma_s^{-1/2}$, so skip epistemic variance scales directly with squared Mahalanobis OOD distance $(s(x) - \bar{s})^\top \Sigma_s^{-1} (s(x) - \bar{s})$.
 
-`vov_head` routes causal vol-of-vol, jump, and cross-scale RV dispersion features (dimension $2D + 3$ when $S > 0$, else $2D$) directly into the log-variance coordinate $m_a$.
+`vov_head` routes causal vol-of-vol, jump, and cross-scale RV dispersion features (dimension $2D + 3$ when $S > 0$, else $2D$) through a `BayesianLinear` layer into both the log-variance mean coordinate $m_a$ and variance coordinate $v_a$ of $Z_a \sim \mathcal{N}(m_a, v_a)$.
 
 ## 3. Stochastic-Dominance Variance Head & Tail-Robust Variational Objectives
 
-For output variance pre-activation $Z_a \sim \mathcal{N}(m_a, v_a)$ mapped onto $[L_{\min}, L_{\max}] = [-6, 4]$ via $\ell(z) = L_{\min} + (L_{\max} - L_{\min})\operatorname{sigmoid}(z)$, `lognormal_aleatoric_moments` evaluates $\mathbb{E}[e^{\ell(Z_a)}]$ via **11-node Gauss–Hermite quadrature** (strictly monotone in $m_a$ by first-order stochastic dominance, and strictly bounded in $[e^{L_{\min}}, e^{L_{\max}}]$).
+For output variance pre-activation $Z_a \sim \mathcal{N}(m_a, v_a)$ mapped onto $[L_{\min}, L_{\max}] = [-6, 4]$ via $\ell(z) = L_{\min} + (L_{\max} - L_{\min})\operatorname{sigmoid}(z)$, `lognormal_aleatoric_moments` evaluates $\mathbb{E}[e^{\ell(Z_a)}] + \text{variance\_floor}$ via **11-node Gauss–Hermite quadrature** (strictly monotone in $m_a$ by first-order stochastic dominance, and strictly bounded in $[e^{L_{\min}} + \text{variance\_floor},\; e^{L_{\max}} + \text{variance\_floor}]$).
 
 Seven training objectives are supported (`RunConfig.loss_mode`), paired with warmed analytical KL (optional per-neuron `free_bits_per_neuron`), optional `qlike_weight`, and delayed Empirical Bayes (`eb_burnin_epochs`, `eb_prior_floor`):
 

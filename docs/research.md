@@ -4,17 +4,17 @@ This project implements sampling-free analytical diagonal-Gaussian Bayesian neur
 
 ## Core Modeling Contract
 
-- **Analytical Moment Propagation**: Factorized Gaussian weights provide per-parameter posterior means and scales; closed-form linear, Stein–Weierstrass NPN, and `D×D` bivariate off-diagonal covariance propagation yields deterministic predictive means, aleatoric variances, and epistemic variances in a single pass.
-- **Diagonal Assumed-Density Filtering Approximation**: Hidden off-diagonal covariance is exact at the final hidden layer (`D <= 128`) and discarded between intermediate hidden layers; Gaussian NLL, CRPS, Mincer–Zarnowitz variance regressions, ENCE, PIT calibration, and split-conformal coverage remain the primary honesty checks.
-- **Chronological & Causal Discipline**: Feature normalization (`Normalizer`), `summary_whiten`, and conformal quantiles fit strictly on training or validation partitions; target intervals in evaluation are purged and non-overlapping; windows crossing timestamp gaps are dropped (`gap_start = max(start_bar - 1, 0)`).
+- **Analytical Moment Propagation**: Factorized Gaussian weights provide deterministic predictive means, aleatoric variances, and epistemic variances in a single pass via Stein–Weierstrass moments and exact last-layer covariance.
+- **Diagonal Assumed-Density Filtering Approximation**: Hidden off-diagonal covariance is exact only at the final hidden layer (`H_pen <= 128`) and discarded between intermediate layers ([derivations](mathematics.md)); proper scoring rules and calibration metrics (see [Reporting Standard](#reporting-standard)) guard accuracy.
+- **Chronological & Causal Discipline**: Feature/whitening normalization and conformal quantiles fit strictly on training or validation splits; target intervals in evaluation are purged and non-overlapping, and windows crossing timestamp gaps are dropped.
 
 ## Empirical Findings & Claims Bounded by Controls
 
-The experimental record — including negative results that strictly bound all claims — is documented in [docs/research_log.md](research_log.md) (Phases 0–28) and [docs/leaderboard.md](leaderboard.md) (frozen Phases 15–21 9h bootstrap record):
+The experimental record — including negative results that strictly bound all claims — is documented in [docs/research_log.md](research_log.md) (Phases 0–28) and [docs/archive/leaderboard.md](archive/leaderboard.md) (frozen Phases 15–21 9h bootstrap record):
 
 1. **Return predictability is economically null across horizons (`H ∈ {5, 15, 60, 240, 1440}` min)**:
    - On the canonical `549`-minute `delayed_return` target (Phase 0), matched ridge gets test correlation `-0.0078` (bootstrap CI `[-0.0834, +0.0711]`).
-   - On the v6 pre-registered 5-horizon BTC `horizon_return` probe (`scripts/btc_return_signal_probe.py`, `open[t+1]` execution delay, joint 5-horizon Holm–Bonferroni, 4 bps and 10 bps fees), `BNN_Return_Vol` yields strictly negative $R^2_{\text{OOS}} < 0$ at every horizon, Pearson `r` in `[-0.0081, +0.0054]` (`p_holm >= 0.309`), and negative net Sharpe under realistic fees. Trading profitability is a downstream diagnostic, never a selection objective.
+   - On the v6 pre-registered 5-horizon BTC `horizon_return` probe (`scripts/btc_return_signal_probe.py`, `open[t+1]` execution delay, joint 5-horizon Holm–Bonferroni, 4 bps and 10 bps fees), `BNN_Return_Vol` yields strictly negative $R^2_{\text{OOS}} < 0$ at every horizon, Pearson `r` in `[-0.0081, +0.0054]` (`p_holm >= 0.309`), uniformly negative `unit_always` net Sharpe under both fee tiers, and no Holm-significant positive `kelly_gated` Sharpe anywhere (`p_holm >= 0.445`). Trading profitability is a downstream diagnostic, never a selection objective.
 2. **Volatility forecasting splits sharply between `9h` and `15m` against matched-feature linear controls**:
    - On **`9h` (`H=549`)**, matched-feature OLS/Ridge (`39` features matching the BNN's `21` static + `18` window summary inputs) beats the BNN on test NLL and Pearson `r` across all 4 assets (BTC, ETH, BNB, DOGE).
    - On **`15m` (`H=15`)**, the BNN beats matched-feature OLS/Ridge (`32` features) across all 4 assets (BTC, ETH, BNB, DOGE), delivering lower NLL, higher correlation, and substantial heteroskedastic NLL gains on regime-shifting assets like DOGE.
