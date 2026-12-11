@@ -658,9 +658,7 @@ def _build_multiscale_prefixes(
         sq_ret = _sq_close_returns if _sq_close_returns is not None else (returns * returns)
         sq_rate = sq_ret / dt_bars
         p_rv = _cumsum_with_zero(sq_rate) if need_rv else None
-        p_neg = (
-            _cumsum_with_zero(np.where(returns < 0.0, sq_rate, 0.0)) if need_sv else None
-        )
+        p_neg = _cumsum_with_zero(np.where(returns < 0.0, sq_rate, 0.0)) if need_sv else None
         return p_rv, p_neg
 
     def _build_gk() -> np.ndarray | None:

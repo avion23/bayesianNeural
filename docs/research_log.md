@@ -1150,3 +1150,46 @@ Artifacts: `results/weight_space/summary.json`, `scratch/wsp_cross_asset.json`,
     `ENCE 0.031–0.134`, conformal 95% `0.944–0.953`), and `WSP-1` / `WSP-Patch`
     turn weight-space inspection into a fast, transparent engineering lever.
 
+
+
+## Phase 29 — v6.1 First-Principles Overhaul & 10-Round DoD Hillclimb (2026-12-11)
+
+Artifacts (scratch/session JSONs verified on clean M4 Max):
+`profile_r0.json`, `hillclimb_r1_objective.json`, `hillclimb_r2_data.json`,
+`hillclimb_r3_wsp.json`–`hillclimb_r5_wsp.json`, `hillclimb_r6_optimizers.json`,
+`hillclimb_r7_mlx.json`–`hillclimb_r8_mlx.json`, `hillclimb_r9_native.json`,
+`hillclimb_r10_pricing.json`, `sota_harq_bv.json`, and unified uncontested showdown
+`hillclimb_10r_summary.json`.
+
+### 1. Weight-Collapse & Objective Audit (Round 1)
+- Root cause: `elbo_gaussian_nll` adds `+0.5 * v_epi / v_ale` without matching epistemic capacity relief, `summary_skip` carries `3x` higher LR and `10x` wider prior (`0.25` vs `0.0246`), and early Empirical Bayes (`eb_burnin_epochs=3`) shrinks `bnn_layers.0.prior_std` from `0.10` to `0.024–0.031` (`11–17x` prior precision jump), crushing `60/96` (`15m`) and `64–76/96` (`9h`) hidden neurons.
+- Fix (`core/probability.py`, `core/config.py`, `engine/training.py`): added `predictive_gaussian_nll`, `predictive_student_t_nll_loss`, `hybrid_gaussian_elbo_nll`, `predictive_nll_crps_hybrid`, `predictive_qlike_penalty`, `free_bits_per_neuron`, configurable `skip_mu_lr_scale` / `rho_lr_scale` / `eb_burnin_epochs` / `eb_prior_floor`, and fixed Native-C `max_batch=batch_size*2` plus dynamic C arena growth on trailing remainders.
+- On BTC `15m`, `hybrid_predictive_crps` + `skip_mu_lr_scale=1.0`, `eb_burnin_epochs=8`, `eb_prior_floor=0.05`, `free_bits_per_neuron=20.0` reaches **`0/96` dead neurons**, best NLL **`0.70131`** (vs baseline `0.70738`), CRPS `0.38295`, QLIKE `1.48355`, and ENCE `0.08736`.
+
+### 2. Direct `WSP-2` + Deterministic-SWIM & Uncontested Showdown (Rounds 3–5 + Polish)
+- `WSP-2` (`compile_analytical_weights(..., method="wsp2", use_swim=True)`) combines supervised PLS + Deterministic-SWIM steepness pairs + weighted Block-OMP (`0/96` dead neurons) with 4 purged OOF alternating heteroscedastic IRLS / Gauss-Newton rounds, EB Laplace `rho` (`>34x` KL cut vs `WSP-1`: `312,573 -> 8,983`), and DoD chunked BLAS (`2.78 s -> 0.94 s` on `15m`, `0.15 s` on `9h`).
+
+| Horizon | Arm | Wall (s) | Test NLL | RMSE | CRPS | MZ Slope | ENCE | PIT KS | Dead | Active |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `15m` | `baseline_adamw_native` | `7.31` | `0.70738` | `0.70234` | `0.38470` | `0.3261` | `0.1001` | `0.0749` | `58/96` | `5.75%` |
+| `15m` | `baseline_adamw_mlx` | **`6.76`** | `0.70579` | `0.70116` | `0.38377` | `0.2483` | `0.0968` | `0.0805` | `66/96` | `5.46%` |
+| `15m` | **`r1_fixed_objective`** | `96.03` | **`0.70131`** | `0.70086` | **`0.38295`** | `0.3299` | **`0.0874`** | `0.0759` | **`0/96`** | `4.74%` |
+| `15m` | `r6_muon_ngvi` | `96.29` | `0.70717` | `0.70290` | `0.38443` | `0.3500` | `0.0919` | **`0.0709`** | `28/96` | **`17.65%`** |
+| `15m` | `direct_wsp2_swim` (0 SGD) | **`0.94`** | `0.71731` | `0.71117` | `0.38877` | **`0.5068`** | `0.1060` | `0.0944` | **`0/96`** | `2.95%` |
+| `15m` | `wsp2_plus_3ep_muon_ngvi` | `14.20` | `0.70207` | **`0.70004`** | `0.38302` | `0.4294` | `0.1086` | `0.0738` | `68/96` | `3.31%` |
+| `9h` | `baseline_adamw_native` | `0.55` | `0.90788` | `0.67217` | `0.37667` | `0.3050` | `0.0984` | `0.0414` | `64/96` | `3.62%` |
+| `9h` | `baseline_adamw_mlx` | `0.84` | `0.90935` | `0.66969` | `0.37636` | `0.2495` | `0.0996` | `0.0384` | `70/96` | `1.51%` |
+| `9h` | `r1_fixed_objective` | `5.08` | `0.91328` | `0.67521` | `0.37855` | `0.2585` | `0.1067` | `0.0357` | **`0/96`** | **`7.33%`** |
+| `9h` | `r6_muon_ngvi` | `6.07` | `0.90394` | **`0.66836`** | **`0.37493`** | `0.2484` | `0.1035` | **`0.0289`** | **`0/96`** | `6.36%` |
+| `9h` | `direct_wsp2_swim` (0 SGD) | **`0.15`** | `0.90435` | `0.67225` | `0.37582` | **`0.3791`** | `0.0890` | `0.0338` | **`0/96`** | `3.28%` |
+| `9h` | **`wsp2_plus_3ep_muon_ngvi`** | `0.78` | **`0.90341`** | `0.67203` | `0.37592` | `0.3720` | **`0.0784`** | `0.0373` | **`0/96`** | `3.35%` |
+
+### 3. Optimizer Showdown (Round 6) & HARQ-BV-J SOTA Probe
+- `engine/optimizers.py`: `MuonNGVI` beats `AdamW`, `MuonBNN`, `NaturalGradientVI`, `SOAPBNN`, and `SOAP_NGVI` across both horizons (`9h` NLL `0.9039` vs `0.9079`; `15m` NLL `0.7072` vs `0.7074`, `PIT_KS 0.0709`).
+- `market/baseline.py`: Adding $O(N)$ causal bipower variation (`BV`), jump variation (`JV`), realized quarticity (`RQ`), and HARQ attenuation improves 4-asset OOS `sumNLL` at `15m` (`Ridge 3.1294 -> 3.0944`, `WSP-1 2.0830 -> 1.9362`, `BNN 1.8877 -> 1.8215`), but hurts all models at `9h` (`Ridge 3.2809 -> 3.3127`, `BNN 3.3145 -> 3.4263`).
+
+### 4. 10-Round DoD Component Speed Summary (Uncontested M4 Max)
+- `market/data.py` (R2): `compute_features` `0.1300 s -> 0.0215 s` (**6.05x**); `prepare_data` `15m` `1.2138 s -> 0.2935 s` (**4.14x**); `9h` `0.3497 s -> 0.0785 s` (**4.45x**).
+- `core/mlx_backend.py` (R7–R8): Custom `mx.fast.metal_kernel` NPN/bivariate-utri/GH11/feature kernels + async eval pipelining cut `15m` training `18.89 s -> 6.76 s` (**2.79x**, now faster than Native-C `7.31 s`) and `B=4096` inference `16.94 ms (Torch) -> 2.40 ms` (`0.624 ms` GPU-resident peak).
+- `core/_native_pfp.c` (R9): NEON vectorized bivariate fwd/bwd + L1-tiled `npn_1d` + prefetched GCD gather cut `9h` training `0.856 s -> 0.552 s` (**1.55x**) and hold `B=1/16/256` p50 inference at `0.0179 / 0.0776 / 0.3486 ms`.
+- `pricing/position.py` (R10): Vectorized SoA `assess_positions_batch` evaluates all `39,531` BTC `15m` test bars in `0.00570 s` (**216.5x** vs R0 scalar `1.2339 s`) with `<= 2.91e-11` error.

@@ -54,13 +54,23 @@ propagated into output coordinate $o \in \{0, 1\}$ via $\sum_{i \ne j} W_{\text{
 
 For output variance pre-activation $Z_a \sim \mathcal{N}(m_a, v_a)$ mapped onto $[L_{\min}, L_{\max}] = [-6, 4]$ via $\ell(z) = L_{\min} + (L_{\max} - L_{\min})\operatorname{sigmoid}(z)$, `lognormal_aleatoric_moments` evaluates $\mathbb{E}[e^{\ell(Z_a)}]$ via **11-node Gauss–Hermite quadrature** (strictly monotone in $m_a$ by first-order stochastic dominance, and strictly bounded in $[e^{L_{\min}}, e^{L_{\max}}]$).
 
-Three variational objectives are supported (`RunConfig.loss_mode`), paired with warmed analytical KL scaled by effective sample size $N_{\text{eff}}$ (`effective_sample_size` or `N * min(1, train_stride / horizon)`) and damped Empirical Bayes (`eb_update`):
+Seven training objectives are supported (`RunConfig.loss_mode`), paired with warmed analytical KL (optional per-neuron `free_bits_per_neuron`), optional `qlike_weight`, and delayed Empirical Bayes (`eb_burnin_epochs`, `eb_prior_floor`):
 
 ```text
-elbo_gaussian:   0.5 * [log(2 pi * ale) + ((y - mean)^2 + epi) / ale]
-elbo_crps:       CRPS(N(mean, ale + epi), y) + (sqrt(ale + epi) - sqrt(ale)) / sqrt(pi)
-elbo_student_t:  E_{mu_w ~ N(mean, epi)}[-log t_df(y; mu_w, ((df - 2)/df) * ale)]   (7-node GH)
+elbo_gaussian:          0.5 * [log(2 pi * ale) + ((y - mean)^2 + epi) / ale]
+predictive_gaussian:    0.5 * [log(2 pi * (ale + epi)) + (y - mean)^2 / (ale + epi)]
+hybrid_gaussian_elbo:   w * elbo_gaussian + (1 - w) * predictive_gaussian
+elbo_crps:              CRPS(N(mean, ale + epi), y) + (sqrt(ale + epi) - sqrt(ale)) / sqrt(pi)
+hybrid_predictive_crps: (1 - w_c) * predictive_gaussian + w_c * CRPS(N(mean, ale + epi), y)
+elbo_student_t:         E_{mu_w ~ N(mean, epi)}[-log t_df(y; mu_w, ((df - 2)/df) * ale)]   (7-node GH)
+predictive_student_t:   -log t_df(y; mean, ((df - 2)/df) * (ale + epi))
 ```
+
+Why the default `elbo_gaussian` + early `eb_burnin_epochs=3` collapsed 60–76/96 hidden neurons: `elbo_gaussian` adds an explicit `+0.5 * epi / ale` penalty without the matching `log(ale + epi)` epistemic capacity term, and early EB shrinks `bnn_layers.0.prior_std` by ~4x (raising prior precision `11–17x`) while `summary_skip` holds `3x` LR and `10x` wider prior. Raising `eb_burnin_epochs`, adding `eb_prior_floor`, and free-bits KL keeps `0/96` dead hidden neurons.
+
+### Optimizers (`engine/optimizers.py`, `RunConfig.optimizer`)
+
+Six deterministic optimizers are dispatched via `RunConfig.optimizer`: `"adamw"`, `"muon"` (`MuonBNN`: Nesterov + 5-step Newton-Schulz orthogonalization on 2-D hidden `weight_mu`), `"ngvi"` (`NaturalGradientVI`: closed-form Fisher precision updates `S = prior_var^{-1} + (1/kl_scale) * s_t` on `*_rho` + Fisher-damped `*_mu`), `"muon_ngvi"` (`MuonNGVI`), `"soap"` (`SOAPBNN`, Kronecker-eigenbasis preconditioning from Vyas et al. 2024), and `"soap_ngvi"`.
 
 ## 4. Analytical Paired Return–Volatility Composition (`core/paired.py`)
 
@@ -75,14 +85,16 @@ log_sigma_std = 0.5 * sqrt(vol_log_var_var)
 ## 5. Gauss–Hermite Binary Option Pricing & Position Engine (`pricing/`)
 
 - **`pricing/fair_value.py`**: Integrates $\Phi(\Delta \log S / \sigma_{\text{rem}})$ over $\log \sigma \sim \mathcal{N}(\log \sigma_{\text{rem}}, s_{\log\sigma}^2)$ using 16-node deterministic Gauss–Hermite quadrature (zero Monte Carlo sampling).
-- **`pricing/position.py`**: `assess_position` evaluates log-normal volatility mixtures via 16-node Gauss–Hermite quadrature to compute `expected_net_pnl`, `expected_incremental_pnl`, `probability_profitable`, `probability_hold_beats_exit`, epistemic variance share, fractional Kelly sizing, and predictive PnL intervals (`50%`, `80%`, `95%`), emitting `PositionSignal` (`TRADE_LONG`, `TRADE_SHORT`, `HOLD`, `EXIT`, `ABSTAIN`).
+- **`pricing/position.py`**: `assess_position` and vectorized SoA `assess_positions_batch` evaluate log-normal volatility mixtures via 16-node Gauss–Hermite quadrature to compute `expected_net_pnl`, `expected_incremental_pnl`, `probability_profitable`, `probability_hold_beats_exit`, epistemic variance share, fractional Kelly sizing, and predictive PnL intervals (`50%`, `80%`, `95%`), emitting `PositionSignal` / `PositionSignalCode` (`TRADE_LONG`, `TRADE_SHORT`, `HOLD`, `EXIT`, `ABSTAIN`).
 
-## 6. Weight-Space Programming (`core/weight_space.py`)
+## 6. Weight-Space Programming (`core/weight_space.py`) & HARQ-BV-J (`market/baseline.py`)
 
 - **`audit_model_weights` (`WSP-Audit`)**: Computes per-weight signal-to-noise ratios $\text{SNR}_{ij} = |\mu_{ij}| / \sigma_{ij}$, sub-unit SNR fraction ($\text{SNR} < 1$), dead neuron counts, effective SVD rank, module KL divergences, and input/summary attributions.
 - **`compile_domain_prior_weights` (`WSP-0`)**: Zero-target, zero-SGD analytical circuit compilation wiring HAR-RV, Garman–Klass, downside leverage, and Stein–Weierstrass regime detectors directly into `BayesianLinear` and `summary_skip` weights.
-- **`compile_analytical_weights` (`WSP-1`)**: Closed-form GCV Bayesian Ridge on `summary_skip`, SVD Stein–Weierstrass hidden directions, and heteroscedastic Fisher scoring on $\log(e^2) + \gamma + \log 2$ using the exact $\chi_1^2$ de-biasing offset $+\!1.2703628454614782$.
+- **`compile_analytical_weights(..., method="wsp1")` (`WSP-1`)**: Closed-form GCV Bayesian Ridge on `summary_skip`, SVD Stein–Weierstrass hidden directions, and heteroscedastic Fisher scoring on $\log(e^2) + \gamma + \log 2$ using the exact $\chi_1^2$ de-biasing offset $+\!1.2703628454614782$.
+- **`compile_analytical_weights(..., method="wsp2", use_swim=True)` (`WSP-2`)**: Dual-target supervised PLS + Deterministic-SWIM steepness-pair candidates (`w = s (x_j - x_i) / ||x_j - x_i||^2` with zero RNG/MC) + weighted Block-OMP orthogonal selection (`0` dead hidden neurons), followed by 4 rounds of chronological purged OOF heteroscedastic IRLS / Gauss-Newton jointly solving `(summary_skip, vov_head, hidden_head)` + EB Laplace `rho` calibration (`>34x` KL reduction vs `WSP-1`).
 - **`patch_model_weights` (`WSP-Patch`)**: Validation-only surgical pruning of low-SNR hidden neurons, exact residual mean bias correction, and damped Gauss–Newton recalibration of `vov_head` and output variance bias.
+- **`harq_bv_jump_features` / `patton_qlike` (`market/baseline.py`)**: Causal $O(N)$ Barndorff-Nielsen–Shephard bipower variation $BV_h = \frac{\pi}{2}\frac{h}{h-1}\sum |r_t||r_{t-1}|$, jump variation $JV_h = \max(RV_h - BV_h, 0)$, realized quarticity $RQ_h$, and Corsi–Bollerslev HARQ attenuation, plus homogeneous Patton (2011) QLIKE loss.
 
 ## 7. Causality & Normalization Invariants (`market/data.py`)
 

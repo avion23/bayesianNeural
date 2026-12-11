@@ -17,21 +17,16 @@ flowchart LR
 - **Analytical Probabilistic Forward Pass**: Propagates closed-form diagonal Gaussian moments and penultimate off-diagonal covariance through Stein–Weierstrass activations, a centered ZCA `asinh` linear skip, and a heteroskedastic variance head (`nn.Dropout`-free and sampling-free).
 - **Causal Market Features & Checkpoints**: `market/data.py` builds anchor-level rates normalized by bar spacing (`dt_bars`) alongside purged chronological splits; `engine/checkpoint.py` enforces atomic schema-8 checkpoints.
 - **Native C11 & MLX Backends**: `backend="auto"` dispatches between Apple Accelerate + NEON C11 (`_native_pfp.c`), Apple Silicon MLX `mx.compile`, and PyTorch within `<= 9.2e-6` relative error.
-- **Weight-Space Programming**: `core/weight_space.py` provides SNR audits (`WSP-Audit`), domain priors (`WSP-0`), closed-form Bayesian Ridge initialization (`WSP-1`), and validation-only post-training patching (`WSP-Patch`).
+- **Weight-Space Programming (`WSP-2`) & First-Principles Objectives**: `core/weight_space.py` pairs `WSP-Audit`/`WSP-0`/`WSP-1`/`WSP-Patch` with **`WSP-2`** (`method="wsp2"`, supervised PLS + Block-OMP + **Deterministic-SWIM** steepness pairs + alternating heteroscedastic IRLS + EB Laplace `rho`, zero SGD). `core/probability.py` and `engine/training.py` add `predictive_gaussian`, `hybrid_predictive_crps`, `hybrid_gaussian_elbo`, `predictive_qlike_penalty`, and free-bits KL (`0/96` dead hidden neurons).
+- **Optimizers & Econometric Controls**: `engine/optimizers.py` adds `MuonBNN`, `NaturalGradientVI`, **`MuonNGVI`**, and `SOAPBNN`; `market/baseline.py` adds causal $O(N)$ `harq_bv_jump_features` ($BV$, $JV$, $RQ$, HARQ) and `patton_qlike`.
+- **Vectorized SoA Pricing (`pricing/position.py`)**: `assess_positions_batch` evaluates `39,531` BTC test bars in `0.0057 s` (`log_sigma_std=0`) or `0.129 s` (full GH16 + safeguarded Newton-bisection at `log_sigma_std=0.25`) — **216x** faster than the scalar loop.
 
-## Install & Test
+## Local Execution & Testing (No Global Install)
 
-Requires Python `>= 3.11` (macOS environments with duplicate OpenMP runtimes may need `KMP_DUPLICATE_LIB_OK=TRUE`).
-
-```bash
-python -m pip install -e '.[test]'
-python -m pytest -q
-```
-
-For Apple Silicon GPU acceleration, install the optional MLX extra:
+Requires Python `>= 3.11` (macOS environments with duplicate OpenMP runtimes need `KMP_DUPLICATE_LIB_OK=TRUE`). Run directly from the repository root without installing into system Python:
 
 ```bash
-python -m pip install -e '.[mlx,test]'
+KMP_DUPLICATE_LIB_OK=TRUE PYTHONPATH=. python3 -m pytest -q
 ```
 
 **Data**: Market Parquet inputs under `data/processed/` are local and not tracked in git. `benchmarks/speed.py` and the test suite run without proprietary data files.
@@ -149,7 +144,19 @@ Weight-space audit reveals that SGD-trained `Learned` checkpoints carry **`94.25
 | **`WSP-1 + 5-ep FT`** | `88.45 s` | `0.7087` | **`0.8343`** | `0.3749` | `3.28 s` | `0.9273` | **`0.7315`** |
 | **`Learned + WSP-Patch`** | **`2.99 s`** | **`0.6992`** | `0.8337` | `0.5579` | **`0.12 s`** | `0.9093` | `0.7279` |
 
-All **84/84** cross-backend parity checks (PyTorch vs Native-C vs MLX GPU across `WSP-0`, `WSP-1`, and `WSP-Patch` on test splits and extreme `10x`/`20x`/`std=100` OOD inputs) pass within `<= 3.62e-5` unit-scale relative error.
+- All **84/84** cross-backend parity checks (PyTorch vs Native-C vs MLX GPU across `WSP-0`, `WSP-1`, and `WSP-Patch`) plus post-R8 MLX parity (`<= 3.37e-6` forward, `<= 1.21e-6` grad) and post-R9 Native-C parity (`<= 1.14e-5`) pass cleanly.
+
+### 5. 10-Round v6.1 Overhaul (Clean Uncontested M4 Max Showdown)
+
+- **10-Round DoD Speedup (`btc_training.parquet`, 3,953,512 bars)**:
+  - `compute_features`: `0.1300 s` -> **`0.0215 s`** (`6.05x`, Round 2 O(N) partition + reused arrays)
+  - `prepare_data` (`15m` / `9h`): `1.2138 s` -> **`0.2935 s`** (`4.14x`) / `0.3497 s` -> **`0.0785 s`** (`4.45x`)
+  - Training (`15m` 20 ep / `9h` 46 ep): **MLX R8 (`mx.fast.metal_kernel` + async)** cuts `15m` `18.89 s` -> **`6.76 s`** (`2.79x`, beating Native-C `7.31 s`); **Native-C R9 (NEON/Accelerate)** leads `9h` at **`0.552 s`** (`1.55x` vs R0 `0.856 s`) and `B=1..256` inference (`0.0179 ms` `B=1`, `0.0776 ms` `B=16`, `0.3486 ms` `B=256`); MLX leads `B=4096` batch inference (`2.398 ms` host wrapper, `0.624 ms` GPU-resident).
+  - Vectorized `assess_positions_batch` (`39,531` bars): `1.2339 s` -> **`0.00570 s`** (`216.5x`, `<= 2.91e-11` diff).
+- **Root-Cause Weight Health, Optimizers, & Direct `WSP-2`**:
+  - On `15m` BTC, **Round 1 Fixed-Objective AdamW** (`hybrid_predictive_crps` + `skip_mu_lr_scale=1.0, eb_burnin_epochs=8, eb_prior_floor=0.05, free_bits_per_neuron=20.0`) achieves `0/96` dead hidden neurons and best NLL (`0.7013` vs baseline `0.7074`), CRPS (`0.3830`), QLIKE (`1.4835`), and ENCE (`0.0874`). **`MuonNGVI`** cuts baseline dead neurons (`58 -> 28` on `15m`, `64 -> 0` on `9h`) and lifts active weights to `17.65%` on `15m`.
+  - On `9h` BTC, **Direct `WSP-2` + Deterministic-SWIM** (`0.149 s`, 0 backprop) beats R0 Learned AdamW (`0.9043` vs `0.9079` NLL, `0/96` dead vs `64/96`, `MZ 0.3791`), and **`WSP-2` + 3-ep `MuonNGVI` polish** wins overall (`0.776 s`, `0.9034` NLL, `0.0784` ENCE, `0/96` dead).
+- **External SOTA Econometrics (`market/baseline.py`, HARQ-BV-J)**: Adding bipower/jump/quarticity features improves 4-asset OOS pooled `sumNLL` at `15m` across all families (`Ridge` `3.1294 -> 3.0944`, `WSP-1` `2.0830 -> 1.9362`, `BNN` `1.8877 -> 1.8215`), but hurts all families at `9h` (`Ridge` `3.2809 -> 3.3127`) due to jump mean-reversion and 70 collinear features over ~4–5k rows.
 
 ## Further Documentation
 

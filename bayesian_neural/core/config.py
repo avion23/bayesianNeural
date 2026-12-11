@@ -27,6 +27,7 @@ LossMode = Literal[
     "hybrid_predictive_crps",
 ]
 DeviceName = Literal["auto", "cpu", "cuda", "mps"]
+OptimizerName = Literal["adamw", "muon", "ngvi", "muon_ngvi", "soap", "soap_ngvi"]
 
 _TARGET_MODES: tuple[str, ...] = ("log_realized_volatility", "horizon_return")
 _LOSS_MODES: tuple[str, ...] = (
@@ -39,6 +40,7 @@ _LOSS_MODES: tuple[str, ...] = (
     "hybrid_predictive_crps",
 )
 _DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "mps")
+_OPTIMIZERS: tuple[str, ...] = ("adamw", "muon", "ngvi", "muon_ngvi", "soap", "soap_ngvi")
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -130,6 +132,8 @@ class TrainConfig:
     qlike_weight: float = 0.0
     hybrid_elbo_weight: float = 0.5
     hybrid_crps_weight: float = 0.5
+    optimizer: OptimizerName = "adamw"
+    muon_lr_scale: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +206,8 @@ class RunConfig:
     qlike_weight: float = 0.0
     hybrid_elbo_weight: float = 0.5
     hybrid_crps_weight: float = 0.5
+    optimizer: OptimizerName = "adamw"
+    muon_lr_scale: float = 1.0
 
     def __post_init__(self) -> None:
         for int_field in (
@@ -255,6 +261,8 @@ class RunConfig:
             raise ValueError("loss_mode must be one of: " + ", ".join(_LOSS_MODES))
         if self.device not in _DEVICES:
             raise ValueError(f"device must be one of: {', '.join(_DEVICES)}")
+        if self.optimizer not in _OPTIMIZERS:
+            raise ValueError(f"optimizer must be one of: {', '.join(_OPTIMIZERS)}")
 
         for float_field in (
             "stein_alpha",
@@ -279,6 +287,7 @@ class RunConfig:
             "qlike_weight",
             "hybrid_elbo_weight",
             "hybrid_crps_weight",
+            "muon_lr_scale",
         ):
             object.__setattr__(
                 self, float_field, _require_float(getattr(self, float_field), float_field)
@@ -340,6 +349,7 @@ class RunConfig:
         for name, value in (
             ("skip_mu_lr_scale", self.skip_mu_lr_scale),
             ("rho_lr_scale", self.rho_lr_scale),
+            ("muon_lr_scale", self.muon_lr_scale),
         ):
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be positive")
@@ -444,6 +454,8 @@ class RunConfig:
             qlike_weight=self.qlike_weight,
             hybrid_elbo_weight=self.hybrid_elbo_weight,
             hybrid_crps_weight=self.hybrid_crps_weight,
+            optimizer=self.optimizer,
+            muon_lr_scale=self.muon_lr_scale,
         )
 
     @property
@@ -499,6 +511,7 @@ __all__ = [
     "FEATURE_NAMES",
     "LossMode",
     "ModelConfig",
+    "OptimizerName",
     "RunConfig",
     "RuntimeConfig",
     "TargetMode",

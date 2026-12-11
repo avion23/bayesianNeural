@@ -325,3 +325,29 @@ def test_round1_new_loss_modes_free_bits_eb_floor_and_native_max_batch():
         assert res_nat.test.metrics["predictive_nll_normalized"] == pytest.approx(
             res_pt.test.metrics["predictive_nll_normalized"], abs=2e-3
         )
+
+
+def test_train_model_dispatches_muon_ngvi_and_validates_optimizer() -> None:
+    with pytest.raises(ValueError):
+        RunConfig(optimizer="invalid_opt")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        RunConfig(muon_lr_scale=0.0)
+
+    market = _market(360, seed=33)
+    cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=3,
+        min_epochs=2,
+        patience=3,
+        batch_size=32,
+        optimizer="muon_ngvi",
+        muon_lr_scale=1.0,
+    )
+    data = prepare_data(market, cfg)
+    res = train_model(cfg, data, close=market.close, backend="auto")
+    assert res.best_epoch >= 2
+    assert math.isfinite(res.test.metrics["predictive_nll_normalized"])

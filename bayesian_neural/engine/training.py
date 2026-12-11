@@ -50,6 +50,7 @@ from .evaluation import (
     predictive_nll,
     predictive_student_t_nll,
 )
+from .optimizers import SOAPBNN, MuonBNN, MuonNGVI, NaturalGradientVI
 from .progress import (
     FinalizeRun,
     ProgressStore,
@@ -326,7 +327,57 @@ def _score_selection_on_device(
 
 
 def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Optimizer:
-    """Create AdamW with variational parameters exempted from decoupled L2 decay."""
+    """Create configured optimizer (AdamW, Muon, NGVI, Muon+NGVI, or SOAP)."""
+    if config.optimizer == "muon":
+        return MuonBNN(
+            model,
+            lr=config.learning_rate,
+            muon_lr=config.learning_rate * config.muon_lr_scale,
+            weight_decay=0.0,
+            skip_mu_lr_scale=config.skip_mu_lr_scale,
+            rho_lr_scale=config.rho_lr_scale,
+        )
+    if config.optimizer == "ngvi":
+        return NaturalGradientVI(
+            model,
+            lr=config.learning_rate,
+            curvature_batch_scale=float(config.batch_size),
+            weight_decay=0.0,
+            skip_mu_lr_scale=config.skip_mu_lr_scale,
+        )
+    if config.optimizer == "muon_ngvi":
+        return MuonNGVI(
+            model,
+            lr=config.learning_rate,
+            muon_lr=config.learning_rate * config.muon_lr_scale,
+            curvature_batch_scale=float(config.batch_size),
+            weight_decay=0.0,
+            skip_mu_lr_scale=config.skip_mu_lr_scale,
+        )
+    if config.optimizer == "soap":
+        return SOAPBNN(
+            model,
+            lr=config.learning_rate,
+            soap_lr=config.learning_rate * config.muon_lr_scale,
+            weight_decay=0.0,
+            skip_mu_lr_scale=config.skip_mu_lr_scale,
+            rho_lr_scale=config.rho_lr_scale,
+            rho_mode="adamw",
+        )
+    if config.optimizer == "soap_ngvi":
+        return SOAPBNN(
+            model,
+            lr=config.learning_rate,
+            soap_lr=config.learning_rate * config.muon_lr_scale,
+            curvature_batch_scale=float(config.batch_size),
+            weight_decay=0.0,
+            skip_mu_lr_scale=config.skip_mu_lr_scale,
+            rho_lr_scale=config.rho_lr_scale,
+            rho_mode="ngvi",
+        )
+    if config.optimizer != "adamw":
+        raise ValueError(f"unsupported optimizer: {config.optimizer!r}")
+
     base_mu: list[torch.nn.Parameter] = []
     skip_mu: list[torch.nn.Parameter] = []
     rho_params: list[torch.nn.Parameter] = []
@@ -513,6 +564,9 @@ def train_epoch(
         if config.effective_sample_size > 0.0
         else max(1.0, total_examples * stride_ratio)
     )
+    set_kl_scale = getattr(optimizer, "set_kl_scale", None)
+    if callable(set_kl_scale):
+        set_kl_scale(float(beta) / effective_examples)
 
     dev_inputs = inputs if precomputed is not None or inputs.device == device else inputs.to(device)
     dev_static = (
@@ -650,6 +704,7 @@ def _native_training_supported(
         and progress_callback is None
         and concept_priors is None
         and concept_prior_stds is None
+        and config.optimizer == "adamw"
         and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
         and config.eb_prior_floor == 0.0
         and config.free_bits_per_neuron == 0.0
@@ -785,6 +840,7 @@ def _mlx_training_supported(
         and progress_callback is None
         and concept_priors is None
         and concept_prior_stds is None
+        and config.optimizer == "adamw"
         and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
         and config.skip_mu_lr_scale == 3.0
         and config.rho_lr_scale == 2.0
