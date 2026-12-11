@@ -35,18 +35,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import numpy as np  # noqa: E402
-import polars as pl  # noqa: E402
-import torch  # noqa: E402
-from scipy.stats import spearmanr  # noqa: E402
+import numpy as np
+import polars as pl
+import torch
+from scipy.stats import spearmanr
 
-from bayesian_neural.core import (  # noqa: E402
+from bayesian_neural.core import (
     BayesianLinear,
     BayesianReturnModel,
     RunConfig,
     override_config,
 )
-from bayesian_neural.engine import (  # noqa: E402
+from bayesian_neural.engine import (
+    BayesianPredictor,
     EvaluationResult,
     PredictionArrays,
     TrainingResult,
@@ -54,6 +55,7 @@ from bayesian_neural.engine import (  # noqa: E402
     evaluate_predictions,
     evaluate_variance_calibration,
     kl_weight_for_epoch,
+    load_checkpoint_payload,
     lr_for_epoch,
     predict_split,
     resolve_device,
@@ -61,12 +63,12 @@ from bayesian_neural.engine import (  # noqa: E402
     train_epoch,
     train_model,
 )
-from bayesian_neural.engine.training import (  # noqa: E402
+from bayesian_neural.engine.training import (
     _EB_BURNIN_EPOCHS,
     _optimizer,
     _score_selection_on_device,
 )
-from bayesian_neural.market import (  # noqa: E402
+from bayesian_neural.market import (
     MarketSeries,
     PreparedData,
     fit_har_rv,
@@ -737,6 +739,22 @@ def _compute_audit_diff(
             sub = _compute_audit_diff(arm_val, ref_val)
             if sub:
                 diff[key] = sub
+        elif (
+            isinstance(arm_val, list)
+            and isinstance(ref_val, list)
+            and all(isinstance(x, Mapping) and "name" in x for x in arm_val)
+            and all(isinstance(x, Mapping) and "name" in x for x in ref_val)
+        ):
+            ref_by_name = {str(x["name"]): x for x in ref_val}
+            layer_diffs: dict[str, Any] = {}
+            for item in arm_val:
+                lname = str(item["name"])
+                if lname in ref_by_name:
+                    sub = _compute_audit_diff(item, ref_by_name[lname])
+                    if sub:
+                        layer_diffs[lname] = sub
+            if layer_diffs:
+                diff[key] = layer_diffs
     return diff
 
 
@@ -964,8 +982,8 @@ def finetune_from_compiled(
 
         tail_count = len(val_target)
         if ft_config.selection_val_tail_fraction < 1.0:
-            tail_count = int(
-                math.ceil(ft_config.selection_val_tail_fraction * tail_count)
+            tail_count = math.ceil(
+                ft_config.selection_val_tail_fraction * tail_count
             )
         sel_offset = len(val_win) - tail_count
         sel_win = val_win[sel_offset:]
@@ -1111,6 +1129,41 @@ def finetune_from_compiled(
         )
 
 
+def _load_learned_from_checkpoint(
+    checkpoint_path: Path,
+    config: RunConfig,
+    data: PreparedData,
+) -> tuple[BayesianReturnModel, float, dict[str, Any]]:
+    """Load a verified schema-8 Learned checkpoint matching ``config`` and ``data``."""
+    payload = load_checkpoint_payload(checkpoint_path)
+    ckpt_cfg = RunConfig.from_dict(payload["config"]).to_dict()
+    cur_cfg = config.to_dict()
+    mismatches = {
+        k: (ckpt_cfg[k], cur_cfg[k])
+        for k in cur_cfg
+        if k != "device" and ckpt_cfg.get(k) != cur_cfg.get(k)
+    }
+    if mismatches:
+        raise ValueError(
+            f"Loaded checkpoint {checkpoint_path} config differs from target config: {mismatches}"
+        )
+    if payload["normalizer"] != data.normalizer.to_dict():
+        raise ValueError(
+            f"Loaded checkpoint {checkpoint_path} normalizer does not match prepared data"
+        )
+    predictor = BayesianPredictor.load(checkpoint_path, device="cpu")
+    summary = payload["summary"]
+    duration = float(summary.get("duration_seconds", 0.0))
+    extra = {
+        "best_epoch": summary.get("best_epoch"),
+        "epochs_run": len(payload["history"]),
+        "train_duration_seconds": duration,
+        "har_baseline": summary.get("har_baseline"),
+        "loaded_from_checkpoint": str(checkpoint_path),
+    }
+    return predictor.model.cpu(), duration, extra
+
+
 def run_benchmark(
     config_path: Path,
     data_path: Path,
@@ -1121,6 +1174,7 @@ def run_benchmark(
     device_override: str | None = None,
     finetune_epochs: int = _DEFAULT_FINETUNE_EPOCHS,
     learned_checkpoint_path: Path | None = None,
+    load_learned_checkpoint_path: Path | None = None,
     audit_out_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the 5-way Weight-Space Compilation benchmark on one config + dataset."""
@@ -1138,14 +1192,28 @@ def run_benchmark(
     wsp_mod = _load_weight_space_module()
     arms: dict[str, Any] = {}
 
-    # 1. Learned (Adam VI) — always run first so other arms can diff against it.
-    t0 = time.perf_counter()
-    learned_res = train_model(config, data, close=market.close)
-    learned_elapsed = time.perf_counter() - t0
-    learned_model = copy.deepcopy(learned_res.model).cpu()
-
-    if learned_checkpoint_path is not None:
-        save_checkpoint(learned_checkpoint_path, learned_res)
+    # 1. Learned (Adam VI) — run or load first so other arms can diff against it.
+    if load_learned_checkpoint_path is not None:
+        learned_model, learned_elapsed, learned_extra = _load_learned_from_checkpoint(
+            load_learned_checkpoint_path, config, data
+        )
+    else:
+        t0 = time.perf_counter()
+        learned_res = train_model(config, data, close=market.close)
+        learned_elapsed = time.perf_counter() - t0
+        learned_model = copy.deepcopy(learned_res.model).cpu()
+        if learned_checkpoint_path is not None:
+            save_checkpoint(learned_checkpoint_path, learned_res)
+        learned_extra = {
+            "best_epoch": learned_res.best_epoch,
+            "epochs_run": len(learned_res.history),
+            "train_duration_seconds": learned_res.duration_seconds,
+            "har_baseline": (
+                None
+                if learned_res.har_baseline is None
+                else learned_res.har_baseline.metrics
+            ),
+        }
 
     learned_raw_audit = forensic_weight_audit(learned_model, config, data=data)
     if audit_out_path is not None:
@@ -1191,16 +1259,7 @@ def run_benchmark(
         weight_space_mod=wsp_mod,
         learned_wsp_audit=learned_wsp_audit,
         learned_raw_audit=learned_raw_summary,
-        extra={
-            "best_epoch": learned_res.best_epoch,
-            "epochs_run": len(learned_res.history),
-            "train_duration_seconds": learned_res.duration_seconds,
-            "har_baseline": (
-                None
-                if learned_res.har_baseline is None
-                else learned_res.har_baseline.metrics
-            ),
-        },
+        extra=learned_extra,
     )
 
     if wsp_mod is None:
@@ -1368,9 +1427,9 @@ def run_benchmark(
         "weight_space_available": wsp_mod is not None,
         "device": str(device),
         "splits": {
-            "train_examples": int(len(data.train)),
-            "validation_examples": int(len(data.validation)),
-            "test_examples": int(len(data.test)),
+            "train_examples": len(data.train),
+            "validation_examples": len(data.validation),
+            "test_examples": len(data.test),
             "target_scale": float(data.normalizer.target_scale),
             "target_center": float(data.normalizer.target_center),
         },
@@ -1466,6 +1525,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to save the trained Learned schema-8 .pt checkpoint.",
     )
     parser.add_argument(
+        "--load-learned-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional path to load a pre-trained Learned schema-8 .pt checkpoint.",
+    )
+    parser.add_argument(
         "--audit-out",
         type=Path,
         default=None,
@@ -1486,6 +1551,7 @@ def main(argv: list[str] | None = None) -> int:
         device_override=args.device,
         finetune_epochs=args.finetune_epochs,
         learned_checkpoint_path=args.learned_checkpoint,
+        load_learned_checkpoint_path=args.load_learned_checkpoint,
         audit_out_path=args.audit_out,
     )
     print(_format_summary_table(payload))
