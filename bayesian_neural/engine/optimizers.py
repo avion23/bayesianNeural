@@ -317,6 +317,43 @@ def _muon_update_param(
     param.add_(ortho, alpha=-lr * aspect)
 
 
+def _validate_ngvi_hyperparams(
+    *,
+    kl_scale: float,
+    curvature_batch_scale: float,
+    ngvi_beta2: float,
+    precision_ema: float,
+    damping: float,
+    eps: float,
+    min_prior_std_ratio: float,
+    max_precision_ratio: float | None,
+) -> None:
+    if kl_scale < 0.0 or not math.isfinite(kl_scale):
+        raise ValueError(f"kl_scale must be non-negative and finite, got {kl_scale!r}")
+    if curvature_batch_scale <= 0.0 or not math.isfinite(curvature_batch_scale):
+        raise ValueError(
+            f"curvature_batch_scale must be positive and finite, got {curvature_batch_scale!r}"
+        )
+    if not 0.0 < ngvi_beta2 < 1.0:
+        raise ValueError(f"ngvi_beta2 must be in (0, 1), got {ngvi_beta2!r}")
+    if not 0.0 < precision_ema <= 1.0:
+        raise ValueError(f"precision_ema must be in (0, 1], got {precision_ema!r}")
+    if damping <= 0.0 or not math.isfinite(damping):
+        raise ValueError(f"damping must be positive and finite, got {damping!r}")
+    if eps <= 0.0 or not math.isfinite(eps):
+        raise ValueError(f"eps must be positive and finite, got {eps!r}")
+    if not math.isfinite(min_prior_std_ratio) or not 0.0 <= min_prior_std_ratio <= 1.0:
+        raise ValueError(
+            f"min_prior_std_ratio must be in [0, 1] and finite, got {min_prior_std_ratio!r}"
+        )
+    if max_precision_ratio is not None and (
+        not math.isfinite(max_precision_ratio) or max_precision_ratio < 1.0
+    ):
+        raise ValueError(
+            f"max_precision_ratio must be >= 1.0 and finite, got {max_precision_ratio!r}"
+        )
+
+
 def _ngvi_update_precision(
     pair: _VariationalPair,
     grad_mu: torch.Tensor,
@@ -326,8 +363,10 @@ def _ngvi_update_precision(
     curvature_batch_scale: float,
     ngvi_beta2: float,
     precision_ema: float,
+    min_prior_std_ratio: float = 0.05,
+    max_precision_ratio: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Update Fisher curvature EMA and posterior precision ``S = prior_var^{-1} + gamma * s``."""
+    """Update Fisher curvature EMA and bounded posterior precision ``S = prior_var^{-1} + gamma * s``."""
     step_idx = int(state["step"])
     if "curvature_ema" not in state:
         state["curvature_ema"] = torch.zeros_like(pair.mu)
@@ -349,13 +388,36 @@ def _ngvi_update_precision(
     eff_kl = max(kl_scale, 1e-8)
     gamma = 1.0 / eff_kl
     inv_pv = pair.inv_prior_var.to(device=pair.mu.device, dtype=pair.mu.dtype)
-    precision_target = inv_pv + gamma * s_hat
+
+    floor_max_prec = 1.0 / (float(pair.std_floor) * float(pair.std_floor))
+    max_precision = torch.full_like(inv_pv, floor_max_prec)
+    ratio_cap: float | None = None
+    if min_prior_std_ratio > 0.0:
+        ratio_from_std = 1.0 / max(min_prior_std_ratio * min_prior_std_ratio, 1e-30)
+        ratio_cap = (
+            ratio_from_std
+            if max_precision_ratio is None
+            else min(ratio_from_std, float(max_precision_ratio))
+        )
+    elif max_precision_ratio is not None:
+        ratio_cap = float(max_precision_ratio)
+    if ratio_cap is not None:
+        max_precision = torch.minimum(inv_pv * ratio_cap, max_precision)
+
+    precision_target = torch.minimum(inv_pv + gamma * s_hat, max_precision)
 
     precision = cast(torch.Tensor, state["precision"])
     precision.lerp_(precision_target, precision_ema)
     precision.clamp_min_(1e-6)
+    precision.copy_(torch.minimum(precision, max_precision))
 
     new_std = precision.rsqrt()
+    if min_prior_std_ratio > 0.0:
+        min_std = torch.maximum(
+            torch.full_like(inv_pv, float(pair.std_floor)),
+            float(min_prior_std_ratio) * inv_pv.rsqrt(),
+        )
+        new_std = torch.maximum(new_std, min_std)
     pair.rho.copy_(_std_to_rho(new_std, pair.std_floor))
     return precision, inv_pv
 
@@ -598,21 +660,21 @@ class NaturalGradientVI(torch.optim.Optimizer):
         weight_decay: float = 0.0,
         skip_mu_lr_scale: float = 3.0,
         step_mode: NgviStepMode = "fisher_rms",
+        min_prior_std_ratio: float = 0.05,
+        max_precision_ratio: float | None = None,
     ) -> None:
         if lr <= 0.0 or not math.isfinite(lr):
             raise ValueError(f"lr must be positive and finite, got {lr!r}")
-        if kl_scale < 0.0 or not math.isfinite(kl_scale):
-            raise ValueError(f"kl_scale must be non-negative and finite, got {kl_scale!r}")
-        if curvature_batch_scale <= 0.0 or not math.isfinite(curvature_batch_scale):
-            raise ValueError(
-                f"curvature_batch_scale must be positive and finite, got {curvature_batch_scale!r}"
-            )
-        if not 0.0 < ngvi_beta2 < 1.0:
-            raise ValueError(f"ngvi_beta2 must be in (0, 1), got {ngvi_beta2!r}")
-        if not 0.0 < precision_ema <= 1.0:
-            raise ValueError(f"precision_ema must be in (0, 1], got {precision_ema!r}")
-        if damping <= 0.0 or not math.isfinite(damping):
-            raise ValueError(f"damping must be positive and finite, got {damping!r}")
+        _validate_ngvi_hyperparams(
+            kl_scale=kl_scale,
+            curvature_batch_scale=curvature_batch_scale,
+            ngvi_beta2=ngvi_beta2,
+            precision_ema=precision_ema,
+            damping=damping,
+            eps=eps,
+            min_prior_std_ratio=min_prior_std_ratio,
+            max_precision_ratio=max_precision_ratio,
+        )
 
         groups, pairs = _build_bnn_param_groups(
             params_or_model,
@@ -635,6 +697,10 @@ class NaturalGradientVI(torch.optim.Optimizer):
             "eps": float(eps),
             "weight_decay": float(weight_decay),
             "step_mode": step_mode,
+            "min_prior_std_ratio": float(min_prior_std_ratio),
+            "max_precision_ratio": None
+            if max_precision_ratio is None
+            else float(max_precision_ratio),
         }
         super().__init__(groups, defaults)
 
@@ -665,6 +731,9 @@ class NaturalGradientVI(torch.optim.Optimizer):
             damping = float(group.get("damping", 1e-2))
             eps = float(group.get("eps", 1e-8))
             step_mode = cast(NgviStepMode, group.get("step_mode", "fisher_rms"))
+            min_prior_std_ratio = float(group.get("min_prior_std_ratio", 0.05))
+            raw_max_prec = group.get("max_precision_ratio", None)
+            max_precision_ratio = None if raw_max_prec is None else float(raw_max_prec)
 
             for param in group["params"]:
                 grad = param.grad
@@ -685,6 +754,8 @@ class NaturalGradientVI(torch.optim.Optimizer):
                         curvature_batch_scale=curv_scale,
                         ngvi_beta2=ngvi_beta2,
                         precision_ema=precision_ema,
+                        min_prior_std_ratio=min_prior_std_ratio,
+                        max_precision_ratio=max_precision_ratio,
                     )
                     _ngvi_update_mu(
                         pair,
@@ -737,13 +808,27 @@ class MuonNGVI(torch.optim.Optimizer):
         weight_decay: float = 0.0,
         skip_mu_lr_scale: float = 3.0,
         step_mode: NgviStepMode = "fisher_rms",
+        min_prior_std_ratio: float = 0.05,
+        max_precision_ratio: float | None = None,
     ) -> None:
         if lr <= 0.0 or not math.isfinite(lr):
             raise ValueError(f"lr must be positive and finite, got {lr!r}")
         if muon_lr is not None and (muon_lr <= 0.0 or not math.isfinite(muon_lr)):
             raise ValueError(f"muon_lr must be positive and finite, got {muon_lr!r}")
-        if kl_scale < 0.0 or not math.isfinite(kl_scale):
-            raise ValueError(f"kl_scale must be non-negative and finite, got {kl_scale!r}")
+        if not 0.0 <= momentum < 1.0:
+            raise ValueError(f"momentum must be in [0, 1), got {momentum!r}")
+        if ns_steps < 1:
+            raise ValueError(f"ns_steps must be positive, got {ns_steps}")
+        _validate_ngvi_hyperparams(
+            kl_scale=kl_scale,
+            curvature_batch_scale=curvature_batch_scale,
+            ngvi_beta2=ngvi_beta2,
+            precision_ema=precision_ema,
+            damping=damping,
+            eps=eps,
+            min_prior_std_ratio=min_prior_std_ratio,
+            max_precision_ratio=max_precision_ratio,
+        )
 
         groups, pairs = _build_bnn_param_groups(
             params_or_model,
@@ -770,6 +855,10 @@ class MuonNGVI(torch.optim.Optimizer):
             "eps": float(eps),
             "weight_decay": float(weight_decay),
             "step_mode": step_mode,
+            "min_prior_std_ratio": float(min_prior_std_ratio),
+            "max_precision_ratio": None
+            if max_precision_ratio is None
+            else float(max_precision_ratio),
         }
         super().__init__(groups, defaults)
 
@@ -804,6 +893,9 @@ class MuonNGVI(torch.optim.Optimizer):
             damping = float(group.get("damping", 1e-2))
             eps = float(group.get("eps", 1e-8))
             step_mode = cast(NgviStepMode, group.get("step_mode", "fisher_rms"))
+            min_prior_std_ratio = float(group.get("min_prior_std_ratio", 0.05))
+            raw_max_prec = group.get("max_precision_ratio", None)
+            max_precision_ratio = None if raw_max_prec is None else float(raw_max_prec)
 
             for param in group["params"]:
                 grad = param.grad
@@ -836,6 +928,8 @@ class MuonNGVI(torch.optim.Optimizer):
                             curvature_batch_scale=curv_scale,
                             ngvi_beta2=ngvi_beta2,
                             precision_ema=precision_ema,
+                            min_prior_std_ratio=min_prior_std_ratio,
+                            max_precision_ratio=max_precision_ratio,
                         )
                 elif pair is not None:
                     precision, inv_pv = _ngvi_update_precision(
@@ -846,6 +940,8 @@ class MuonNGVI(torch.optim.Optimizer):
                         curvature_batch_scale=curv_scale,
                         ngvi_beta2=ngvi_beta2,
                         precision_ema=precision_ema,
+                        min_prior_std_ratio=min_prior_std_ratio,
+                        max_precision_ratio=max_precision_ratio,
                     )
                     _ngvi_update_mu(
                         pair,
@@ -899,6 +995,8 @@ class SOAPBNN(torch.optim.Optimizer):
         precision_ema: float = 0.02,
         damping: float = 1e-2,
         include_all_2d_in_matrix: bool = False,
+        min_prior_std_ratio: float = 0.05,
+        max_precision_ratio: float | None = None,
     ) -> None:
         if lr <= 0.0 or not math.isfinite(lr):
             raise ValueError(f"lr must be positive and finite, got {lr!r}")
@@ -914,6 +1012,16 @@ class SOAPBNN(torch.optim.Optimizer):
             raise ValueError(f"max_precond_dim must be positive, got {max_precond_dim}")
         if rho_mode not in ("adamw", "ngvi"):
             raise ValueError(f"rho_mode must be 'adamw' or 'ngvi', got {rho_mode!r}")
+        _validate_ngvi_hyperparams(
+            kl_scale=kl_scale,
+            curvature_batch_scale=curvature_batch_scale,
+            ngvi_beta2=ngvi_beta2,
+            precision_ema=precision_ema,
+            damping=damping,
+            eps=eps,
+            min_prior_std_ratio=min_prior_std_ratio,
+            max_precision_ratio=max_precision_ratio,
+        )
 
         eff_rho_scale = 1.0 if rho_mode == "ngvi" else float(rho_lr_scale)
         groups, pairs = _build_bnn_param_groups(
@@ -941,6 +1049,10 @@ class SOAPBNN(torch.optim.Optimizer):
             "ngvi_beta2": float(ngvi_beta2),
             "precision_ema": float(precision_ema),
             "damping": float(damping),
+            "min_prior_std_ratio": float(min_prior_std_ratio),
+            "max_precision_ratio": None
+            if max_precision_ratio is None
+            else float(max_precision_ratio),
         }
         super().__init__(groups, defaults)
 
@@ -974,6 +1086,9 @@ class SOAPBNN(torch.optim.Optimizer):
             curv_scale = float(group.get("curvature_batch_scale", 256.0))
             precision_ema = float(group.get("precision_ema", 0.02))
             damping = float(group.get("damping", 1e-2))
+            min_prior_std_ratio = float(group.get("min_prior_std_ratio", 0.05))
+            raw_max_prec = group.get("max_precision_ratio", None)
+            max_precision_ratio = None if raw_max_prec is None else float(raw_max_prec)
 
             for param in group["params"]:
                 grad = param.grad
@@ -1007,6 +1122,8 @@ class SOAPBNN(torch.optim.Optimizer):
                             curvature_batch_scale=curv_scale,
                             ngvi_beta2=ngvi_beta2,
                             precision_ema=precision_ema,
+                            min_prior_std_ratio=min_prior_std_ratio,
+                            max_precision_ratio=max_precision_ratio,
                         )
                 elif use_ngvi_rho and pair is not None:
                     precision, inv_pv = _ngvi_update_precision(
@@ -1017,6 +1134,8 @@ class SOAPBNN(torch.optim.Optimizer):
                         curvature_batch_scale=curv_scale,
                         ngvi_beta2=ngvi_beta2,
                         precision_ema=precision_ema,
+                        min_prior_std_ratio=min_prior_std_ratio,
+                        max_precision_ratio=max_precision_ratio,
                     )
                     _ngvi_update_mu(
                         pair,
