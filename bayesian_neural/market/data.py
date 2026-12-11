@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,30 @@ from ..core import DYNAMIC_FEATURES, FEATURE_NAMES, RunConfig
 _VOLUME_FLOOR = 1e-12
 _NORMAL_IQR_FACTOR = 1.3489795003921634
 _GK_CLOSE_OPEN_COEFF = 2.0 * math.log(2.0) - 1.0
+_PARALLEL_BARS_THRESHOLD = 100_000
+_PARALLEL_ELEMS_THRESHOLD = 250_000
+_MAX_POOL_WORKERS = min(6, os.cpu_count() or 4)
 RV_VARIANCE_FLOOR = 1e-24
+
+_SHARED_POOL: ThreadPoolExecutor | None = None
+
+
+def _reset_shared_pool_after_fork() -> None:
+    global _SHARED_POOL
+    _SHARED_POOL = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_shared_pool_after_fork)
+
+
+def _get_shared_pool() -> ThreadPoolExecutor:
+    global _SHARED_POOL
+    if _SHARED_POOL is None:
+        _SHARED_POOL = ThreadPoolExecutor(
+            max_workers=_MAX_POOL_WORKERS, thread_name_prefix="bnn-data"
+        )
+    return _SHARED_POOL
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,11 +187,64 @@ class InferenceWindow:
         object.__setattr__(self, "static_inputs", np.ascontiguousarray(static))
 
 
+def _quantiles_from_buffer(buf: np.ndarray, probs: tuple[float, ...]) -> tuple[float, ...]:
+    """Compute exact linear-interpolated quantiles in-place on a contiguous 1D buffer."""
+    n = len(buf)
+    if n == 0:
+        raise ValueError("cannot compute quantiles of an empty array")
+    kths: set[int] = set()
+    specs: list[tuple[int, int, float]] = []
+    for prob in probs:
+        virtual_idx = prob * (n - 1)
+        lo = math.floor(virtual_idx)
+        hi = math.ceil(virtual_idx)
+        kths.add(lo)
+        kths.add(hi)
+        specs.append((lo, hi, virtual_idx - lo))
+    buf.partition(sorted(kths))
+    return tuple(
+        float(buf[lo]) if lo == hi else float(buf[lo]) + gamma * (float(buf[hi]) - float(buf[lo]))
+        for lo, hi, gamma in specs
+    )
+
+
 def _fit_column_stats(sample_1d: np.ndarray) -> tuple[float, float]:
-    q25, med, q75 = np.quantile(sample_1d, (0.25, 0.50, 0.75))
-    std_val = float(np.std(sample_1d, dtype=np.float64))
-    iqr_val = float(q75 - q25)
-    return float(med), max(iqr_val / _NORMAL_IQR_FACTOR, std_val, 1e-6)
+    buf = np.array(sample_1d, copy=True)
+    std_val = float(np.std(buf, dtype=np.float64))
+    if np.isnan(std_val):
+        return float("nan"), float("nan")
+    q25, med, q75 = _quantiles_from_buffer(buf, (0.25, 0.50, 0.75))
+    iqr_val = q75 - q25
+    return med, max(iqr_val / _NORMAL_IQR_FACTOR, std_val, 1e-6)
+
+
+def _apply_affine_norm(
+    arr: np.ndarray,
+    center: np.ndarray,
+    scale_inv: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """Apply ``(arr - center) * scale_inv`` into ``out``, parallelizing large 2D+ arrays."""
+    if arr.size >= _PARALLEL_ELEMS_THRESHOLD and arr.ndim >= 2 and len(arr) >= 8:
+        workers = min(8, os.cpu_count() or 4, len(arr))
+        chunk = (len(arr) + workers - 1) // workers
+
+        def _norm_chunk(start: int, end: int) -> None:
+            np.subtract(arr[start:end], center, out=out[start:end])
+            np.multiply(out[start:end], scale_inv, out=out[start:end])
+
+        pool = _get_shared_pool()
+        futures = [
+            pool.submit(_norm_chunk, idx * chunk, min((idx + 1) * chunk, len(arr)))
+            for idx in range(workers)
+            if idx * chunk < len(arr)
+        ]
+        for fut in futures:
+            fut.result()
+        return
+
+    np.subtract(arr, center, out=out)
+    np.multiply(out, scale_inv, out=out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,20 +305,34 @@ class Normalizer:
             raise ValueError("cannot fit normalization on empty data")
         arr = np.asarray(inputs, dtype=np.float32)
         num_features = arr.shape[-1]
-        centers = np.empty(num_features, dtype=np.float64)
-        scales = np.empty(num_features, dtype=np.float64)
-        for col_idx in range(num_features):
-            centers[col_idx], scales[col_idx] = _fit_column_stats(arr[..., col_idx].reshape(-1))
+        dyn_views = [arr[..., col_idx].reshape(-1) for col_idx in range(num_features)]
 
         if static_inputs is not None:
             s_arr = np.asarray(static_inputs, dtype=np.float32)
             if s_arr.ndim != 2 or len(s_arr) != len(arr):
                 raise ValueError("static_inputs must be 2D with the same example count as inputs")
             num_static = s_arr.shape[1]
-            s_centers = np.empty(num_static, dtype=np.float64)
-            s_scales = np.empty(num_static, dtype=np.float64)
-            for col_idx in range(num_static):
-                s_centers[col_idx], s_scales[col_idx] = _fit_column_stats(s_arr[:, col_idx])
+            static_views = [s_arr[:, col_idx] for col_idx in range(num_static)]
+        else:
+            num_static = 0
+            static_views = []
+
+        total_cols = num_features + num_static
+        if arr.size >= _PARALLEL_ELEMS_THRESHOLD and total_cols > 1:
+            pool = _get_shared_pool()
+            dyn_futures = [pool.submit(_fit_column_stats, view) for view in dyn_views]
+            static_futures = [pool.submit(_fit_column_stats, view) for view in static_views]
+            dyn_stats = [fut.result() for fut in dyn_futures]
+            static_stats = [fut.result() for fut in static_futures]
+        else:
+            dyn_stats = [_fit_column_stats(view) for view in dyn_views]
+            static_stats = [_fit_column_stats(view) for view in static_views]
+
+        centers = np.array([item[0] for item in dyn_stats], dtype=np.float64)
+        scales = np.array([item[1] for item in dyn_stats], dtype=np.float64)
+        if static_inputs is not None:
+            s_centers = np.array([item[0] for item in static_stats], dtype=np.float64)
+            s_scales = np.array([item[1] for item in static_stats], dtype=np.float64)
         else:
             s_centers = np.empty(0, dtype=np.float32)
             s_scales = np.empty(0, dtype=np.float32)
@@ -250,10 +342,12 @@ class Normalizer:
             center_targets = bool(np.all(target < 0.0) or np.all(target > 0.0))
         target_center = float(np.mean(target)) if center_targets else 0.0
         centered_target = target - target_center
-        tq25, tq75 = np.quantile(centered_target, (0.25, 0.75))
-        target_iqr = float(tq75 - tq25)
         target_sigma = float(np.std(centered_target))
-        target_scale = max(target_iqr / _NORMAL_IQR_FACTOR, target_sigma, 1e-8)
+        if np.isnan(target_sigma):
+            target_scale = float("nan")
+        else:
+            tq25, tq75 = _quantiles_from_buffer(centered_target, (0.25, 0.75))
+            target_scale = max((tq75 - tq25) / _NORMAL_IQR_FACTOR, target_sigma, 1e-8)
         return cls(
             centers,
             scales,
@@ -266,8 +360,8 @@ class Normalizer:
     def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
         arr = np.asarray(inputs, dtype=np.float32)
         out = np.empty_like(arr, dtype=np.float32)
-        np.subtract(arr, self.feature_center, out=out)
-        np.divide(out, self.feature_scale, out=out)
+        scale_inv = (1.0 / self.feature_scale.astype(np.float64)).astype(np.float32)
+        _apply_affine_norm(arr, self.feature_center, scale_inv, out)
         return out
 
     def normalize_static(self, static_inputs: np.ndarray) -> np.ndarray:
@@ -288,8 +382,8 @@ class Normalizer:
         if len(self.static_center) == 0:
             return np.ascontiguousarray(arr, dtype=np.float32)
         out = np.empty_like(arr, dtype=np.float32)
-        np.subtract(arr, self.static_center, out=out)
-        np.divide(out, self.static_scale, out=out)
+        scale_inv = (1.0 / self.static_scale.astype(np.float64)).astype(np.float32)
+        _apply_affine_norm(arr, self.static_center, scale_inv, out)
         return out
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
@@ -469,19 +563,57 @@ def infer_interval_ns(timestamp_ns: np.ndarray) -> int:
     return interval
 
 
+def _compute_features_with_logs(
+    market: MarketSeries,
+    *,
+    keep_logs: bool = False,
+    _extra_task: Any | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, Any]:
+    """Compute six causal OHLCV-return features using a contiguous float64 log buffer."""
+    n = market.bars
+    log_buf = np.empty((5, n), dtype=np.float64)
+    out = np.empty((n - 1, 6), dtype=np.float32)
+
+    def _compute_col(col_idx: int, diff_scratch: np.ndarray | None) -> None:
+        src = (market.open, market.high, market.low, market.close, market.volume)[col_idx]
+        with np.errstate(divide="raise", invalid="raise", over="raise"):
+            if col_idx == 4:
+                np.maximum(src, _VOLUME_FLOOR, out=log_buf[4])
+                np.log(log_buf[4], out=log_buf[4])
+            else:
+                np.log(src, out=log_buf[col_idx])
+            if diff_scratch is None:
+                out[:, col_idx] = np.subtract(log_buf[col_idx, 1:], log_buf[col_idx, :-1])
+            else:
+                np.subtract(log_buf[col_idx, 1:], log_buf[col_idx, :-1], out=diff_scratch)
+                out[:, col_idx] = diff_scratch
+
+    extra_result = None
+    if n >= _PARALLEL_BARS_THRESHOLD:
+        pool = _get_shared_pool()
+        extra_fut = pool.submit(_extra_task) if _extra_task is not None else None
+        futures = [pool.submit(_compute_col, col_idx, None) for col_idx in range(5)]
+        for fut in futures:
+            fut.result()
+        if extra_fut is not None:
+            extra_result = extra_fut.result()
+    else:
+        if _extra_task is not None:
+            extra_result = _extra_task()
+        diff_scratch = np.empty(n - 1, dtype=np.float64)
+        for col_idx in range(5):
+            _compute_col(col_idx, diff_scratch)
+
+    out[0, 5] = 0.0
+    out[1:, 5] = out[:-1, 3]
+    if not np.isfinite(out).all():
+        raise ValueError("feature construction produced non-finite values")
+    return out, (log_buf[:4] if keep_logs else None), extra_result
+
+
 def compute_features(market: MarketSeries) -> np.ndarray:
     """Compute the six causal OHLCV-return features."""
-    ohlc = np.column_stack((market.open, market.high, market.low, market.close))
-    log_values = np.column_stack((ohlc, np.maximum(market.volume, _VOLUME_FLOOR)))
-    with np.errstate(divide="raise", invalid="raise", over="raise"):
-        returns = np.diff(np.log(log_values), axis=0).astype(np.float32)
-    close_return = returns[:, 3]
-    lag1 = np.zeros_like(close_return)
-    lag1[1:] = close_return[:-1]
-    features = np.column_stack((returns, lag1))
-    if not np.isfinite(features).all():
-        raise ValueError("feature construction produced non-finite values")
-    return np.ascontiguousarray(features.astype(np.float32, copy=False))
+    return _compute_features_with_logs(market, keep_logs=False)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +623,13 @@ class _MultiscalePrefixes:
     prefix_neg: np.ndarray | None
 
 
+def _cumsum_with_zero(values: np.ndarray) -> np.ndarray:
+    prefix = np.empty(len(values) + 1, dtype=np.float64)
+    prefix[0] = 0.0
+    np.cumsum(values, out=prefix[1:])
+    return prefix
+
+
 def _build_multiscale_prefixes(
     market: MarketSeries,
     *,
@@ -498,26 +637,45 @@ def _build_multiscale_prefixes(
     need_rv: bool,
     need_gk: bool,
     need_sv: bool,
+    _log_ohlc: np.ndarray | None = None,
+    _timestamp_diffs: np.ndarray | None = None,
+    _close_returns: np.ndarray | None = None,
+    _sq_close_returns: np.ndarray | None = None,
 ) -> _MultiscalePrefixes:
-    dt_bars = np.maximum(np.diff(market.timestamp_ns) / float(max(interval_ns, 1)), 1.0)
-    returns: np.ndarray | None = None
-    sq_rate: np.ndarray | None = None
-    if need_rv or need_sv:
-        with np.errstate(divide="raise", invalid="raise"):
-            returns = np.diff(np.log(market.close))
-        sq_rate = (returns * returns) / dt_bars
+    diffs = _timestamp_diffs if _timestamp_diffs is not None else np.diff(market.timestamp_ns)
+    dt_bars = np.maximum(diffs / float(max(interval_ns, 1)), 1.0)
 
-    prefix_rv = (
-        np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(sq_rate)))
-        if need_rv and sq_rate is not None
-        else None
-    )
-    prefix_gk: np.ndarray | None = None
-    if need_gk:
-        with np.errstate(divide="raise", invalid="raise"):
-            log_hl = np.log(market.high[1:] / market.low[1:])
-            log_co = np.log(market.close[1:] / market.open[1:])
-            log_oc = np.log(market.open[1:] / market.close[:-1])
+    def _build_rv_and_sv() -> tuple[np.ndarray | None, np.ndarray | None]:
+        if not (need_rv or need_sv):
+            return None, None
+        if _close_returns is not None:
+            returns = _close_returns
+        elif _log_ohlc is not None:
+            returns = np.subtract(_log_ohlc[3, 1:], _log_ohlc[3, :-1])
+        else:
+            with np.errstate(divide="raise", invalid="raise"):
+                returns = np.diff(np.log(market.close))
+        sq_ret = _sq_close_returns if _sq_close_returns is not None else (returns * returns)
+        sq_rate = sq_ret / dt_bars
+        p_rv = _cumsum_with_zero(sq_rate) if need_rv else None
+        p_neg = (
+            _cumsum_with_zero(np.where(returns < 0.0, sq_rate, 0.0)) if need_sv else None
+        )
+        return p_rv, p_neg
+
+    def _build_gk() -> np.ndarray | None:
+        if not need_gk:
+            return None
+        if _log_ohlc is not None:
+            log_o, log_h, log_l, log_c = _log_ohlc
+            log_hl = log_h[1:] - log_l[1:]
+            log_co = log_c[1:] - log_o[1:]
+            log_oc = log_o[1:] - log_c[:-1]
+        else:
+            with np.errstate(divide="raise", invalid="raise"):
+                log_hl = np.log(market.high[1:] / market.low[1:])
+                log_co = np.log(market.close[1:] / market.open[1:])
+                log_oc = np.log(market.open[1:] / market.close[:-1])
         gk_var = (
             np.maximum(
                 log_oc * log_oc + 0.5 * log_hl * log_hl - _GK_CLOSE_OPEN_COEFF * log_co * log_co,
@@ -525,17 +683,18 @@ def _build_multiscale_prefixes(
             )
             / dt_bars
         )
-        prefix_gk = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(gk_var)))
-    prefix_neg = (
-        np.concatenate(
-            (
-                np.zeros(1, dtype=np.float64),
-                np.cumsum(np.where(returns < 0.0, sq_rate, 0.0)),
-            )
-        )
-        if need_sv and returns is not None and sq_rate is not None
-        else None
-    )
+        return _cumsum_with_zero(gk_var)
+
+    if market.bars >= _PARALLEL_BARS_THRESHOLD and (need_rv or need_sv) and need_gk:
+        pool = _get_shared_pool()
+        f_rv = pool.submit(_build_rv_and_sv)
+        f_gk = pool.submit(_build_gk)
+        prefix_rv, prefix_neg = f_rv.result()
+        prefix_gk = f_gk.result()
+    else:
+        prefix_rv, prefix_neg = _build_rv_and_sv()
+        prefix_gk = _build_gk()
+
     return _MultiscalePrefixes(prefix_rv=prefix_rv, prefix_gk=prefix_gk, prefix_neg=prefix_neg)
 
 
@@ -543,13 +702,20 @@ def _gather_horizon_columns(
     prefix: np.ndarray,
     rows: np.ndarray,
     horizons: Sequence[int],
-    columns: list[np.ndarray],
-) -> None:
+    out: np.ndarray,
+    start_col: int,
+) -> int:
+    p_end = prefix[rows]
+    col = start_col
     for horizon in horizons:
         start = np.maximum(rows - int(horizon), 0)
         counts = np.maximum(rows - start, 1)
-        mean_var = (prefix[rows] - prefix[start]) / counts
-        columns.append(np.log(np.maximum(mean_var, RV_VARIANCE_FLOOR)))
+        mean_var = (p_end - prefix[start]) / counts
+        np.maximum(mean_var, RV_VARIANCE_FLOOR, out=mean_var)
+        np.log(mean_var, out=mean_var)
+        out[:, col] = mean_var
+        col += 1
+    return col
 
 
 def multiscale_volatility_features(
@@ -561,11 +727,13 @@ def multiscale_volatility_features(
     anchors: np.ndarray,
     interval_ns: int,
     _prefixes: _MultiscalePrefixes | None = None,
+    _dtype: type[np.floating[Any]] = np.float64,
 ) -> np.ndarray:
     """Causal dt_bars-normalized close RV, Garman-Klass range RV, and downside semivariance."""
     rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
-    if not (rv_horizons or gk_horizons or semivariance_horizons):
-        return np.empty((len(rows), 0), dtype=np.float64)
+    total_cols = len(rv_horizons) + len(gk_horizons) + len(semivariance_horizons)
+    if total_cols == 0:
+        return np.empty((len(rows), 0), dtype=_dtype)
     prefixes = _prefixes or _build_multiscale_prefixes(
         market,
         interval_ns=interval_ns,
@@ -573,17 +741,18 @@ def multiscale_volatility_features(
         need_gk=bool(gk_horizons),
         need_sv=bool(semivariance_horizons),
     )
-    columns: list[np.ndarray] = []
+    out = np.empty((len(rows), total_cols), dtype=_dtype)
+    col = 0
     if rv_horizons:
         assert prefixes.prefix_rv is not None
-        _gather_horizon_columns(prefixes.prefix_rv, rows, rv_horizons, columns)
+        col = _gather_horizon_columns(prefixes.prefix_rv, rows, rv_horizons, out, col)
     if gk_horizons:
         assert prefixes.prefix_gk is not None
-        _gather_horizon_columns(prefixes.prefix_gk, rows, gk_horizons, columns)
+        col = _gather_horizon_columns(prefixes.prefix_gk, rows, gk_horizons, out, col)
     if semivariance_horizons:
         assert prefixes.prefix_neg is not None
-        _gather_horizon_columns(prefixes.prefix_neg, rows, semivariance_horizons, columns)
-    return np.column_stack(columns).astype(np.float64, copy=False)
+        col = _gather_horizon_columns(prefixes.prefix_neg, rows, semivariance_horizons, out, col)
+    return out
 
 
 def window_feature_names_for_config(config: RunConfig) -> list[str]:
@@ -622,6 +791,15 @@ def horizon_return_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
     return np.asarray(log_prices[horizon:] - log_prices[:-horizon], dtype=np.float32)
 
 
+def _realized_vol_targets_from_sq(sq_returns: np.ndarray, *, horizon: int) -> np.ndarray:
+    prefix = _cumsum_with_zero(sq_returns)
+    window_sums = prefix[horizon:] - prefix[:-horizon]
+    np.divide(window_sums, float(horizon), out=window_sums)
+    np.maximum(window_sums, RV_VARIANCE_FLOOR, out=window_sums)
+    np.log(window_sums, out=window_sums)
+    return window_sums.astype(np.float32)
+
+
 def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
     """Return log realized variance over the next ``horizon`` close returns in O(N)."""
     if horizon <= 0:
@@ -631,10 +809,7 @@ def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
         raise ValueError("close prices must be finite, positive, and span the horizon")
     with np.errstate(divide="raise", invalid="raise"):
         returns = np.diff(np.log(prices))
-    prefix = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(returns * returns)))
-    window_sums = prefix[horizon:] - prefix[:-horizon]
-    mean_variance = np.maximum(window_sums / float(horizon), RV_VARIANCE_FLOOR)
-    return np.asarray(np.log(mean_variance), dtype=np.float32)
+    return _realized_vol_targets_from_sq(returns * returns, horizon=horizon)
 
 
 def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
@@ -652,54 +827,97 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         market.timestamp_ns[:train_boundary]
     )
 
-    differences = np.diff(market.timestamp_ns)
-    contiguous = np.abs(differences - interval) / float(interval) <= config.gap_tolerance
-    gap_prefix = np.concatenate(
-        (np.zeros(1, dtype=np.int64), np.cumsum(~contiguous, dtype=np.int64))
+    def _compute_gaps() -> tuple[np.ndarray, np.ndarray]:
+        diffs = np.diff(market.timestamp_ns)
+        contiguous = np.abs(diffs - interval) / float(interval) <= config.gap_tolerance
+        g_prefix = _cumsum_with_zero((~contiguous).astype(np.int64))
+        return diffs, g_prefix
+
+    features, log_ohlc, (differences, gap_prefix) = _compute_features_with_logs(
+        market, keep_logs=True, _extra_task=_compute_gaps
     )
 
-    features = compute_features(market)
-    count = market.bars - config.window_size - config.horizon
-    windows = np.lib.stride_tricks.sliding_window_view(
-        features, config.window_size, axis=0
-    ).transpose(0, 2, 1)[:count]
-    anchors = np.arange(config.window_size, market.bars - config.horizon, dtype=np.int64)
-    start_bar = anchors - config.window_size
-    gap_start = np.maximum(start_bar - 1, 0)
-    target_end_bar = anchors + config.horizon
-    end_time_ns = market.timestamp_ns[anchors]
-
-    valid = (gap_prefix[target_end_bar] - gap_prefix[gap_start]) == 0
+    assert log_ohlc is not None
+    wh = config.window_size + config.horizon
+    count = market.bars - wh
+    valid = np.empty(count, dtype=bool)
+    valid[0] = gap_prefix[wh] == gap_prefix[0]
+    if count > 1:
+        np.equal(gap_prefix[wh + 1 : wh + count], gap_prefix[: count - 1], out=valid[1:])
     if not np.any(valid):
         raise ValueError("no gap-free examples remain")
 
+    tr_end = max(0, min(count, train_boundary - wh))
+    va_start = max(0, min(count, train_boundary))
+    va_end = max(va_start, min(count, validation_boundary - wh))
+    te_start = max(0, min(count, validation_boundary))
+
     gap_dropped_examples = {
-        "train": int(np.sum(~valid & (target_end_bar < train_boundary))),
-        "validation": int(
-            np.sum(~valid & (start_bar >= train_boundary) & (target_end_bar < validation_boundary))
-        ),
-        "test": int(np.sum(~valid & (start_bar >= validation_boundary))),
+        "train": int(tr_end - np.count_nonzero(valid[:tr_end])),
+        "validation": int((va_end - va_start) - np.count_nonzero(valid[va_start:va_end])),
+        "test": int((count - te_start) - np.count_nonzero(valid[te_start:])),
     }
+
+    train_rows = np.flatnonzero(valid[:tr_end])[:: config.resolved_train_stride]
+    validation_rows = (
+        np.flatnonzero(valid[va_start:va_end])[:: config.resolved_evaluation_stride] + va_start
+    )
+    test_rows = np.flatnonzero(valid[te_start:])[:: config.resolved_evaluation_stride] + te_start
+    for name, rows in (
+        ("training", train_rows),
+        ("validation", validation_rows),
+        ("test", test_rows),
+    ):
+        if len(rows) == 0:
+            raise ValueError(f"{name} split has no examples")
+
     has_multiscale = bool(config.rv_horizons or config.gk_horizons or config.semivariance_horizons)
-    prefixes = (
-        _build_multiscale_prefixes(
+    need_rv_or_sv = bool(config.rv_horizons or config.semivariance_horizons)
+    log_close = log_ohlc[3]
+    close_returns: np.ndarray | None = None
+    sq_close_returns: np.ndarray | None = None
+    if need_rv_or_sv or config.target_mode == "log_realized_volatility":
+        close_returns = np.subtract(log_close[1:], log_close[:-1])
+        sq_close_returns = close_returns * close_returns
+
+    def _build_targets() -> np.ndarray:
+        if config.target_mode == "log_realized_volatility":
+            assert sq_close_returns is not None
+            return _realized_vol_targets_from_sq(sq_close_returns, horizon=config.horizon)
+        return np.asarray(
+            log_close[config.horizon :] - log_close[: -config.horizon], dtype=np.float32
+        )
+
+    def _build_prefixes() -> _MultiscalePrefixes | None:
+        if not has_multiscale:
+            return None
+        return _build_multiscale_prefixes(
             market,
             interval_ns=int(interval),
             need_rv=bool(config.rv_horizons),
             need_gk=bool(config.gk_horizons),
             need_sv=bool(config.semivariance_horizons),
+            _log_ohlc=log_ohlc,
+            _timestamp_diffs=differences,
+            _close_returns=close_returns,
+            _sq_close_returns=sq_close_returns,
         )
-        if has_multiscale
-        else None
-    )
-    all_targets = (
-        realized_vol_targets(market.close, horizon=config.horizon)
-        if config.target_mode == "log_realized_volatility"
-        else horizon_return_targets(market.close, horizon=config.horizon)
-    )
+
+    if market.bars >= _PARALLEL_BARS_THRESHOLD and has_multiscale:
+        pool = _get_shared_pool()
+        f_targets = pool.submit(_build_targets)
+        prefixes = _build_prefixes()
+        all_targets = f_targets.result()
+    else:
+        prefixes = _build_prefixes()
+        all_targets = _build_targets()
+
+    windows = np.lib.stride_tricks.sliding_window_view(
+        features, config.window_size, axis=0
+    ).transpose(0, 2, 1)[:count]
 
     def gather(rows: np.ndarray) -> ExampleSplit:
-        row_anchors = anchors[rows]
+        row_anchors = rows + config.window_size
         split_targets = all_targets[row_anchors]
         split_inputs = np.ascontiguousarray(windows[rows], dtype=np.float32)
         if has_multiscale:
@@ -711,37 +929,27 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
                 anchors=row_anchors,
                 interval_ns=int(interval),
                 _prefixes=prefixes,
-            ).astype(np.float32, copy=False)
+                _dtype=np.float32,
+            )
         else:
             split_static = np.empty((len(rows), 0), dtype=np.float32)
         return ExampleSplit(
             split_inputs,
             split_targets,
-            start_bar[rows],
+            rows,
             row_anchors,
-            target_end_bar[rows],
-            end_time_ns[rows],
+            rows + wh,
+            market.timestamp_ns[row_anchors],
             static_inputs=split_static,
         )
 
-    train_rows = np.flatnonzero(valid & (target_end_bar < train_boundary))[
-        :: config.resolved_train_stride
-    ]
-    validation_rows = np.flatnonzero(
-        valid & (start_bar >= train_boundary) & (target_end_bar < validation_boundary)
-    )[:: config.resolved_evaluation_stride]
-    test_rows = np.flatnonzero(valid & (start_bar >= validation_boundary))[
-        :: config.resolved_evaluation_stride
-    ]
-    for name, rows in (
-        ("training", train_rows),
-        ("validation", validation_rows),
-        ("test", test_rows),
-    ):
-        if len(rows) == 0:
-            raise ValueError(f"{name} split has no examples")
+    if market.bars >= _PARALLEL_BARS_THRESHOLD:
+        pool = _get_shared_pool()
+        f_splits = [pool.submit(gather, rows) for rows in (train_rows, validation_rows, test_rows)]
+        splits = (f_splits[0].result(), f_splits[1].result(), f_splits[2].result())
+    else:
+        splits = (gather(train_rows), gather(validation_rows), gather(test_rows))
 
-    splits = (gather(train_rows), gather(validation_rows), gather(test_rows))
     eval_splits = (
         splits if config.resolved_train_stride >= config.horizon else (splits[1], splits[2])
     )
