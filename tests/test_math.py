@@ -17,11 +17,17 @@ from bayesian_neural.core import (
     elbo_gaussian_nll,
     elbo_student_t_nll,
     gaussian_crps,
+    gaussian_kl_divergence,
     gaussian_nll,
+    hybrid_gaussian_elbo_nll,
     lognormal_aleatoric_moments,
     npn_moments,
     npn_moments_and_offdiag_utri,
     npn_offdiag_covariance,
+    predictive_gaussian_nll,
+    predictive_nll_crps_hybrid,
+    predictive_qlike_penalty,
+    predictive_student_t_nll_loss,
 )
 from bayesian_neural.core.probability import _GH7_CACHE, _GH11_CACHE
 from bayesian_neural.engine import train_model
@@ -266,3 +272,92 @@ def test_predict_before_train_does_not_poison_gh_cache_with_inference_tensors():
 
     result = train_model(cfg, data)
     assert math.isfinite(result.test.metrics["predictive_nll_normalized"])
+
+
+def test_round1_predictive_hybrid_qlike_and_free_bits_kl_laws():
+    mean = torch.tensor([0.2, -0.5, 1.0], requires_grad=True)
+    ale = torch.tensor([0.25, 0.36, 0.49])
+    epi = torch.tensor([0.09, 0.16, 0.25], requires_grad=True)
+    target = torch.tensor([2.0, -0.5, -1.0])
+
+    # Predictive Gaussian NLL matches gaussian_nll(mean, ale + epi, target) and allows negative dL/depi.
+    pred_loss = predictive_gaussian_nll(mean, ale, epi, target)
+    torch.testing.assert_close(pred_loss, gaussian_nll(mean, ale + epi, target))
+    (epi_grad_pred,) = torch.autograd.grad(pred_loss, epi, retain_graph=True)
+    assert float(epi_grad_pred[0]) < 0.0
+    (epi_grad_elbo,) = torch.autograd.grad(elbo_gaussian_nll(mean, ale, epi, target), epi)
+    assert torch.all(epi_grad_elbo > 0.0)
+
+    # Predictive Student-t NLL matches finite evaluation formula and validates df.
+    t_loss = predictive_student_t_nll_loss(mean.detach(), ale, epi.detach(), target, df=4.5)
+    assert torch.isfinite(t_loss)
+    with pytest.raises(ValueError, match="greater than 2"):
+        predictive_student_t_nll_loss(mean.detach(), ale, epi.detach(), target, df=2.0)
+
+    # Convex hybrids interpolate their endpoints cleanly and reject invalid weights.
+    torch.testing.assert_close(
+        hybrid_gaussian_elbo_nll(mean.detach(), ale, epi.detach(), target, elbo_weight=0.0),
+        pred_loss.detach(),
+    )
+    torch.testing.assert_close(
+        hybrid_gaussian_elbo_nll(mean.detach(), ale, epi.detach(), target, elbo_weight=1.0),
+        elbo_gaussian_nll(mean.detach(), ale, epi.detach(), target),
+    )
+    torch.testing.assert_close(
+        predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=0.0),
+        pred_loss.detach(),
+    )
+    torch.testing.assert_close(
+        predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=1.0),
+        elbo_gaussian_crps(mean.detach(), ale, epi.detach(), target),
+    )
+    with pytest.raises(ValueError, match="elbo_weight"):
+        hybrid_gaussian_elbo_nll(mean.detach(), ale, epi.detach(), target, elbo_weight=1.5)
+    with pytest.raises(ValueError, match="crps_weight"):
+        predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=-0.1)
+
+    # QLIKE penalty >= 0, equals 0 at variance == (target - mean)^2, and detaches mean.
+    m_det = torch.tensor([0.5, -1.0], requires_grad=True)
+    y_det = torch.tensor([1.5, -3.0])
+    v_exact = (y_det - m_det.detach()).square().requires_grad_(True)
+    ql_zero = predictive_qlike_penalty(m_det, v_exact, y_det)
+    assert float(ql_zero.detach()) == pytest.approx(0.0, abs=1e-7)
+    (m_grad, v_grad) = torch.autograd.grad(ql_zero, (m_det, v_exact), allow_unused=True)
+    assert m_grad is None
+    assert v_grad is not None and torch.allclose(v_grad, torch.zeros_like(v_exact), atol=1e-7)
+
+    # Free-Bits KL matches BayesianLinear.kl_divergence at 0 and zeroes sub-threshold KL gradients.
+    layer = BayesianLinear(4, 3, prior_std=0.1, rho_init=-4.0, std_floor=1e-4)
+    with torch.no_grad():
+        layer.weight_mu.zero_()
+        layer.bias_mu.zero_()
+        # Set posterior_std == prior_std so unconstrained KL is ~0 for all neurons.
+        layer.weight_rho.fill_(math.log(math.expm1(0.1 - 1e-4)))
+        layer.bias_rho.fill_(math.log(math.expm1(0.1 - 1e-4)))
+    w_std, b_std = layer.posterior_std()
+    kl_zero_fb = gaussian_kl_divergence(
+        layer.weight_mu,
+        w_std,
+        layer.bias_mu,
+        b_std,
+        layer._log_prior_var,
+        layer._inv_prior_var,
+        layer._log_bias_prior_var,
+        layer._inv_bias_prior_var,
+        free_bits_per_neuron=0.0,
+    )
+    torch.testing.assert_close(kl_zero_fb, layer.kl_divergence())
+    kl_fb = gaussian_kl_divergence(
+        layer.weight_mu,
+        w_std,
+        layer.bias_mu,
+        b_std,
+        layer._log_prior_var,
+        layer._inv_prior_var,
+        layer._log_bias_prior_var,
+        layer._inv_bias_prior_var,
+        free_bits_per_neuron=2.5,
+    )
+    assert float(kl_fb.detach()) == pytest.approx(3 * 2.5)
+    (w_grad,) = torch.autograd.grad(kl_fb, layer.weight_mu)
+    assert torch.equal(w_grad, torch.zeros_like(layer.weight_mu))

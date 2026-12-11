@@ -17,11 +17,27 @@ FEATURE_NAMES: tuple[str, ...] = (
 DYNAMIC_FEATURES: int = len(FEATURE_NAMES)
 
 TargetMode = Literal["log_realized_volatility", "horizon_return"]
-LossMode = Literal["elbo_gaussian", "elbo_student_t", "elbo_crps"]
+LossMode = Literal[
+    "elbo_gaussian",
+    "elbo_student_t",
+    "elbo_crps",
+    "predictive_gaussian",
+    "predictive_student_t",
+    "hybrid_gaussian_elbo",
+    "hybrid_predictive_crps",
+]
 DeviceName = Literal["auto", "cpu", "cuda", "mps"]
 
 _TARGET_MODES: tuple[str, ...] = ("log_realized_volatility", "horizon_return")
-_LOSS_MODES: tuple[str, ...] = ("elbo_gaussian", "elbo_student_t", "elbo_crps")
+_LOSS_MODES: tuple[str, ...] = (
+    "elbo_gaussian",
+    "elbo_student_t",
+    "elbo_crps",
+    "predictive_gaussian",
+    "predictive_student_t",
+    "hybrid_gaussian_elbo",
+    "hybrid_predictive_crps",
+)
 _DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "mps")
 
 
@@ -106,6 +122,14 @@ class TrainConfig:
     kl_weight: float
     kl_warmup_epochs: int
     selection_val_tail_fraction: float
+    skip_mu_lr_scale: float = 3.0
+    rho_lr_scale: float = 2.0
+    eb_burnin_epochs: int = 3
+    eb_prior_floor: float = 0.0
+    free_bits_per_neuron: float = 0.0
+    qlike_weight: float = 0.0
+    hybrid_elbo_weight: float = 0.5
+    hybrid_crps_weight: float = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +194,14 @@ class RunConfig:
     device: DeviceName = "cpu"
 
     selection_val_tail_fraction: float = 1.0
+    skip_mu_lr_scale: float = 3.0
+    rho_lr_scale: float = 2.0
+    eb_burnin_epochs: int = 3
+    eb_prior_floor: float = 0.0
+    free_bits_per_neuron: float = 0.0
+    qlike_weight: float = 0.0
+    hybrid_elbo_weight: float = 0.5
+    hybrid_crps_weight: float = 0.5
 
     def __post_init__(self) -> None:
         for int_field in (
@@ -184,6 +216,7 @@ class RunConfig:
             "patience",
             "min_epochs",
             "kl_warmup_epochs",
+            "eb_burnin_epochs",
             "seed",
             "num_threads",
         ):
@@ -239,6 +272,13 @@ class RunConfig:
             "gradient_clip",
             "kl_weight",
             "selection_val_tail_fraction",
+            "skip_mu_lr_scale",
+            "rho_lr_scale",
+            "eb_prior_floor",
+            "free_bits_per_neuron",
+            "qlike_weight",
+            "hybrid_elbo_weight",
+            "hybrid_crps_weight",
         ):
             object.__setattr__(
                 self, float_field, _require_float(getattr(self, float_field), float_field)
@@ -297,6 +337,27 @@ class RunConfig:
             raise ValueError("gradient_clip must be non-negative")
         if not math.isfinite(self.kl_weight) or self.kl_weight < 0.0:
             raise ValueError("kl_weight must be non-negative")
+        for name, value in (
+            ("skip_mu_lr_scale", self.skip_mu_lr_scale),
+            ("rho_lr_scale", self.rho_lr_scale),
+        ):
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be positive")
+        if self.eb_burnin_epochs < 0:
+            raise ValueError("eb_burnin_epochs must be non-negative")
+        for name, value in (
+            ("eb_prior_floor", self.eb_prior_floor),
+            ("free_bits_per_neuron", self.free_bits_per_neuron),
+            ("qlike_weight", self.qlike_weight),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be non-negative")
+        for name, value in (
+            ("hybrid_elbo_weight", self.hybrid_elbo_weight),
+            ("hybrid_crps_weight", self.hybrid_crps_weight),
+        ):
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1]")
         if self.seed < 0:
             raise ValueError("seed must be non-negative")
         if (
@@ -375,6 +436,14 @@ class RunConfig:
             kl_weight=self.kl_weight,
             kl_warmup_epochs=self.kl_warmup_epochs,
             selection_val_tail_fraction=self.selection_val_tail_fraction,
+            skip_mu_lr_scale=self.skip_mu_lr_scale,
+            rho_lr_scale=self.rho_lr_scale,
+            eb_burnin_epochs=self.eb_burnin_epochs,
+            eb_prior_floor=self.eb_prior_floor,
+            free_bits_per_neuron=self.free_bits_per_neuron,
+            qlike_weight=self.qlike_weight,
+            hybrid_elbo_weight=self.hybrid_elbo_weight,
+            hybrid_crps_weight=self.hybrid_crps_weight,
         )
 
     @property

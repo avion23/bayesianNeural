@@ -9,7 +9,8 @@ import pytest
 import torch
 
 from bayesian_neural.cli import main as cli_main
-from bayesian_neural.core import RunConfig
+from bayesian_neural.core import RunConfig, audit_model_weights
+from bayesian_neural.core.native_backend import is_native_available
 from bayesian_neural.engine import (
     SCHEMA_VERSION,
     Completed,
@@ -79,6 +80,18 @@ def test_kl_schedule_train_ranges_and_selection_metric():
     assert _selection_metric(preds, RunConfig(loss_mode="elbo_crps")) == pytest.approx(
         predictive_crps(preds)
     )
+    assert _selection_metric(preds, RunConfig(loss_mode="predictive_gaussian")) == pytest.approx(
+        predictive_nll(preds)
+    )
+    assert _selection_metric(preds, RunConfig(loss_mode="hybrid_gaussian_elbo")) == pytest.approx(
+        predictive_nll(preds)
+    )
+    assert _selection_metric(
+        preds, RunConfig(loss_mode="predictive_student_t", student_t_df=4.5)
+    ) == pytest.approx(predictive_student_t_nll(preds, df=4.5))
+    assert _selection_metric(
+        preds, RunConfig(loss_mode="hybrid_predictive_crps", hybrid_crps_weight=0.4)
+    ) == pytest.approx(0.6 * predictive_nll(preds) + 0.4 * predictive_crps(preds))
 
 
 def test_warmup_gating_loss_modes_and_hardened_checkpoint_roundtrip(tmp_path):
@@ -239,3 +252,76 @@ def test_evaluation_guards_single_sign_targets_and_cli_fair_value(capsys):
     )
     assert rc == 0
     assert "Probability up:" in capsys.readouterr().out
+
+
+def test_round1_new_loss_modes_free_bits_eb_floor_and_native_max_batch():
+    for bad_kw in (
+        {"skip_mu_lr_scale": 0.0},
+        {"rho_lr_scale": -1.0},
+        {"eb_burnin_epochs": -1},
+        {"eb_prior_floor": -0.01},
+        {"free_bits_per_neuron": -0.5},
+        {"qlike_weight": -0.1},
+        {"hybrid_elbo_weight": 1.2},
+        {"hybrid_crps_weight": -0.2},
+    ):
+        with pytest.raises(ValueError):
+            RunConfig(**bad_kw)
+
+    market = _market(420, seed=13)
+    for loss_mode in (
+        "predictive_gaussian",
+        "predictive_student_t",
+        "hybrid_gaussian_elbo",
+        "hybrid_predictive_crps",
+    ):
+        cfg = RunConfig(
+            window_size=6,
+            horizon=4,
+            target_mode="horizon_return",
+            rv_horizons=(4, 12),
+            hidden_sizes=(8, 4),
+            epochs=4,
+            min_epochs=2,
+            patience=4,
+            batch_size=32,
+            loss_mode=loss_mode,
+            skip_mu_lr_scale=1.0,
+            eb_burnin_epochs=3,
+            eb_prior_floor=0.05,
+            free_bits_per_neuron=2.0,
+            qlike_weight=0.25,
+        )
+        data = prepare_data(market, cfg)
+        res = train_model(cfg, data, backend="auto")
+        assert res.best_epoch >= 2
+        assert math.isfinite(res.test.metrics["predictive_nll_normalized"])
+        audit = audit_model_weights(res.model)
+        assert audit.hidden_dead_neuron_count == 0
+        for layer in res.model._all_bayesian_layers():
+            assert float(layer.prior_std.item()) >= 0.05 - 1e-7
+
+    if is_native_available():
+        # Construct a split whose trailing remainder (< batch_size // 2) merges into a >batch_size batch.
+        market_nat = _market(350, seed=21)
+        cfg_nat = RunConfig(
+            window_size=5,
+            horizon=3,
+            target_mode="log_realized_volatility",
+            rv_horizons=(3, 9),
+            hidden_sizes=(8, 4),
+            epochs=4,
+            min_epochs=2,
+            patience=4,
+            batch_size=32,
+            skip_mu_lr_scale=1.0,
+            eb_burnin_epochs=2,
+        )
+        data_nat = prepare_data(market_nat, cfg_nat)
+        assert len(data_nat.train) % 32 in range(1, 16)
+        res_nat = train_model(cfg_nat, data_nat, close=market_nat.close, backend="native")
+        res_pt = train_model(cfg_nat, data_nat, close=market_nat.close, backend="torch")
+        assert res_nat.best_epoch == res_pt.best_epoch
+        assert res_nat.test.metrics["predictive_nll_normalized"] == pytest.approx(
+            res_pt.test.metrics["predictive_nll_normalized"], abs=2e-3
+        )

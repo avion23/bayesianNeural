@@ -25,7 +25,13 @@ from ..core import (
     elbo_student_t_nll,
     gaussian_crps,
     gaussian_crps_numpy,
+    gaussian_kl_divergence,
     gaussian_nll,
+    hybrid_gaussian_elbo_nll,
+    predictive_gaussian_nll,
+    predictive_nll_crps_hybrid,
+    predictive_qlike_penalty,
+    predictive_student_t_nll_loss,
     resolve_backend,
 )
 from ..market import (
@@ -162,12 +168,15 @@ def _train_ranges(count: int, size: int) -> Iterable[tuple[int, int]]:
 
 def _selection_metric(predictions: PredictionArrays, config: RunConfig) -> float:
     """Validation selection score aligned with ``config.loss_mode``."""
-    if config.loss_mode == "elbo_gaussian":
+    if config.loss_mode in ("elbo_gaussian", "predictive_gaussian", "hybrid_gaussian_elbo"):
         return predictive_nll(predictions)
-    if config.loss_mode == "elbo_student_t":
+    if config.loss_mode in ("elbo_student_t", "predictive_student_t"):
         return predictive_student_t_nll(predictions, df=config.student_t_df)
     if config.loss_mode == "elbo_crps":
         return predictive_crps(predictions)
+    if config.loss_mode == "hybrid_predictive_crps":
+        w = config.hybrid_crps_weight
+        return (1.0 - w) * predictive_nll(predictions) + w * predictive_crps(predictions)
     raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
 
 
@@ -282,9 +291,9 @@ def _score_selection_on_device(
             diff_sq = (batch_y - output.mean).square()
             batch_nll_vec = 0.5 * (_LOG_TWO_PI + torch.log(safe_var) + diff_sq / safe_var)
             nll_sum.add_(batch_nll_vec.sum(dtype=accum_dtype))
-            if config.loss_mode == "elbo_gaussian":
+            if config.loss_mode in ("elbo_gaussian", "predictive_gaussian", "hybrid_gaussian_elbo"):
                 sel_sum.add_(batch_nll_vec.sum(dtype=accum_dtype))
-            elif config.loss_mode == "elbo_student_t":
+            elif config.loss_mode in ("elbo_student_t", "predictive_student_t"):
                 scale_sq = ((df - 2.0) / df) * safe_var
                 batch_t_vec = (
                     -t_log_norm
@@ -295,6 +304,12 @@ def _score_selection_on_device(
             elif config.loss_mode == "elbo_crps":
                 batch_crps_vec = gaussian_crps(output.mean, torch.sqrt(safe_var), batch_y)
                 sel_sum.add_(batch_crps_vec.sum(dtype=accum_dtype))
+            elif config.loss_mode == "hybrid_predictive_crps":
+                batch_crps_vec = gaussian_crps(output.mean, torch.sqrt(safe_var), batch_y)
+                w = float(config.hybrid_crps_weight)
+                sel_sum.add_(
+                    ((1.0 - w) * batch_nll_vec + w * batch_crps_vec).sum(dtype=accum_dtype)
+                )
             else:
                 raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
     finally:
@@ -342,18 +357,18 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
         groups.append(
             {
                 "params": skip_mu,
-                "lr": config.learning_rate * 3.0,
+                "lr": config.learning_rate * config.skip_mu_lr_scale,
                 "weight_decay": 0.0,
-                "lr_scale": 3.0,
+                "lr_scale": config.skip_mu_lr_scale,
             }
         )
     if rho_params:
         groups.append(
             {
                 "params": rho_params,
-                "lr": config.learning_rate * 2.0,
+                "lr": config.learning_rate * config.rho_lr_scale,
                 "weight_decay": 0.0,
-                "lr_scale": 2.0,
+                "lr_scale": config.rho_lr_scale,
             }
         )
     if deterministic_params:
@@ -366,6 +381,100 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
             }
         )
     return torch.optim.AdamW(groups, lr=config.learning_rate, weight_decay=0.0)
+
+
+def _compute_batch_data_loss(
+    output: Any,
+    batch_target: torch.Tensor,
+    config: RunConfig,
+) -> torch.Tensor:
+    aleatoric = getattr(output, "aleatoric_variance", None)
+    epistemic = getattr(output, "epistemic_variance", None)
+    if aleatoric is None or epistemic is None:
+        base_loss = gaussian_nll(output.mean, output.total_variance, batch_target)
+    elif config.loss_mode == "elbo_gaussian":
+        base_loss = elbo_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
+    elif config.loss_mode == "predictive_gaussian":
+        base_loss = predictive_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
+    elif config.loss_mode == "elbo_student_t":
+        base_loss = elbo_student_t_nll(
+            output.mean,
+            aleatoric,
+            epistemic,
+            batch_target,
+            df=config.student_t_df,
+        )
+    elif config.loss_mode == "predictive_student_t":
+        base_loss = predictive_student_t_nll_loss(
+            output.mean,
+            aleatoric,
+            epistemic,
+            batch_target,
+            df=config.student_t_df,
+        )
+    elif config.loss_mode == "elbo_crps":
+        base_loss = elbo_gaussian_crps(output.mean, aleatoric, epistemic, batch_target)
+    elif config.loss_mode == "hybrid_gaussian_elbo":
+        base_loss = hybrid_gaussian_elbo_nll(
+            output.mean,
+            aleatoric,
+            epistemic,
+            batch_target,
+            elbo_weight=config.hybrid_elbo_weight,
+        )
+    elif config.loss_mode == "hybrid_predictive_crps":
+        base_loss = predictive_nll_crps_hybrid(
+            output.mean,
+            aleatoric,
+            epistemic,
+            batch_target,
+            crps_weight=config.hybrid_crps_weight,
+        )
+    else:
+        raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
+
+    if config.qlike_weight > 0.0:
+        qlike = predictive_qlike_penalty(output.mean, output.total_variance, batch_target)
+        return base_loss + config.qlike_weight * qlike
+    return base_loss
+
+
+def _model_kl_divergence(model: BayesianReturnModel, config: RunConfig) -> torch.Tensor:
+    if config.free_bits_per_neuron <= 0.0:
+        return model.kl_divergence()
+    layers = model._all_bayesian_layers()
+    total = torch.zeros(
+        (),
+        device=layers[0].weight_mu.device,
+        dtype=layers[0].weight_mu.dtype,
+    )
+    for layer in layers:
+        weight_std, bias_std = layer.posterior_std()
+        total = total + gaussian_kl_divergence(
+            layer.weight_mu,
+            weight_std,
+            layer.bias_mu,
+            bias_std,
+            layer._log_prior_var,
+            layer._inv_prior_var,
+            layer._log_bias_prior_var,
+            layer._inv_bias_prior_var,
+            weight_prior_mean=layer.weight_prior_mean,
+            free_bits_per_neuron=config.free_bits_per_neuron,
+        )
+    return total
+
+
+def _apply_eb_update(model: BayesianReturnModel, config: RunConfig, beta: float) -> None:
+    model.eb_update(max(beta, 0.05))
+    if config.eb_prior_floor <= 0.0:
+        return
+    floor = float(config.eb_prior_floor)
+    with torch.no_grad():
+        for layer in model._all_bayesian_layers():
+            if layer.weight_prior_std_map is None and float(layer.prior_std.item()) < floor:
+                layer.prior_std.fill_(floor)
+                layer._sync_prior_buffers()
 
 
 def _clip_gradients(model: torch.nn.Module, clip: float) -> None:
@@ -448,29 +557,11 @@ def train_epoch(
         else:
             batch_static = None if epoch_static is None else epoch_static[batch_slice]
             output = model(epoch_inputs[batch_slice], batch_static)
-        aleatoric = getattr(output, "aleatoric_variance", None)
-        epistemic = getattr(output, "epistemic_variance", None)
-        if aleatoric is not None and epistemic is not None:
-            if config.loss_mode == "elbo_gaussian":
-                batch_nll = elbo_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
-            elif config.loss_mode == "elbo_student_t":
-                batch_nll = elbo_student_t_nll(
-                    output.mean,
-                    aleatoric,
-                    epistemic,
-                    batch_target,
-                    df=config.student_t_df,
-                )
-            elif config.loss_mode == "elbo_crps":
-                batch_nll = elbo_gaussian_crps(output.mean, aleatoric, epistemic, batch_target)
-            else:
-                raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
-        else:
-            batch_nll = gaussian_nll(output.mean, output.total_variance, batch_target)
+        batch_nll = _compute_batch_data_loss(output, batch_target, config)
 
         likelihood_weight = (end - start) / total_examples
         if beta > 0.0:
-            kl = model.kl_divergence()
+            kl = _model_kl_divergence(model, config)
             loss = batch_nll + beta * kl / effective_examples
             kl_detached = kl.detach().to(accum_dtype)
         else:
@@ -512,9 +603,9 @@ def _score_selection_numpy(
     tgt_64 = np.asarray(target, dtype=np.float64)
     diff_sq = np.square(tgt_64 - mean_64)
     val_nll = float(np.mean(0.5 * (_LOG_TWO_PI + np.log(safe_var) + diff_sq / safe_var)))
-    if config.loss_mode == "elbo_gaussian":
+    if config.loss_mode in ("elbo_gaussian", "predictive_gaussian", "hybrid_gaussian_elbo"):
         sel_score = val_nll
-    elif config.loss_mode == "elbo_student_t":
+    elif config.loss_mode in ("elbo_student_t", "predictive_student_t"):
         df = float(config.student_t_df)
         t_log_norm = (
             math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
@@ -529,6 +620,10 @@ def _score_selection_numpy(
         )
     elif config.loss_mode == "elbo_crps":
         sel_score = float(np.mean(gaussian_crps_numpy(mean_64, np.sqrt(safe_var), tgt_64)))
+    elif config.loss_mode == "hybrid_predictive_crps":
+        crps_score = float(np.mean(gaussian_crps_numpy(mean_64, np.sqrt(safe_var), tgt_64)))
+        w = float(config.hybrid_crps_weight)
+        sel_score = (1.0 - w) * val_nll + w * crps_score
     else:
         raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
     if not math.isfinite(val_nll) or not math.isfinite(sel_score):
@@ -556,6 +651,9 @@ def _native_training_supported(
         and concept_priors is None
         and concept_prior_stds is None
         and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
+        and config.eb_prior_floor == 0.0
+        and config.free_bits_per_neuron == 0.0
+        and config.qlike_weight == 0.0
     )
 
 
@@ -584,7 +682,7 @@ def _train_native_loop(
     )
     y_sel = np.ascontiguousarray(sel_target.numpy(), dtype=np.float64)
 
-    trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=max(config.batch_size, 1))
+    trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=max(config.batch_size * 2, 1))
     history: list[dict[str, float | str]] = []
     best_snap = None
     best_metric = float("inf")
@@ -624,11 +722,11 @@ def _train_native_loop(
                 student_t_df=config.student_t_df,
                 kl_scale=kl_scale,
                 lr=epoch_lr,
-                skip_mu_lr_scale=3.0,
-                rho_lr_scale=2.0,
+                skip_mu_lr_scale=config.skip_mu_lr_scale,
+                rho_lr_scale=config.rho_lr_scale,
                 grad_clip=config.gradient_clip,
             )
-            if config.eb_enabled and epoch >= _EB_BURNIN_EPOCHS:
+            if config.eb_enabled and epoch >= config.eb_burnin_epochs:
                 trainer.eb_update(beta=max(beta, 0.05))
             trainer.sync_to_engine()
             sel_out = trainer.engine.predict_precomputed(sel_fb, sel_sx, sel_vx)
@@ -688,6 +786,12 @@ def _mlx_training_supported(
         and concept_priors is None
         and concept_prior_stds is None
         and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
+        and config.skip_mu_lr_scale == 3.0
+        and config.rho_lr_scale == 2.0
+        and config.eb_burnin_epochs == _EB_BURNIN_EPOCHS
+        and config.eb_prior_floor == 0.0
+        and config.free_bits_per_neuron == 0.0
+        and config.qlike_weight == 0.0
     )
 
 
@@ -986,8 +1090,8 @@ def train_model(
                     precomputed=precomputed_train,
                 )
                 beta = kl_weight_for_epoch(config, epoch)
-                if config.eb_enabled and epoch >= _EB_BURNIN_EPOCHS:
-                    model.eb_update(max(beta, 0.05))
+                if config.eb_enabled and epoch >= config.eb_burnin_epochs:
+                    _apply_eb_update(model, config, beta)
 
                 model.reset_clamp_stats()
                 selection_nll, selection_score = _score_selection_on_device(

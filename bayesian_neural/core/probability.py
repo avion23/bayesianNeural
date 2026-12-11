@@ -408,6 +408,139 @@ def elbo_gaussian_nll(
     )
 
 
+def predictive_gaussian_nll(
+    mean: torch.Tensor,
+    aleatoric_variance: torch.Tensor,
+    epistemic_variance: torch.Tensor,
+    target: torch.Tensor,
+) -> torch.Tensor:
+    """Predictive Gaussian NLL on total variance ``aleatoric + epistemic``."""
+    mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
+        mean, aleatoric_variance, epistemic_variance, target
+    )
+    tiny = torch.finfo(aleatoric_variance.dtype).tiny
+    total_variance = aleatoric_variance.clamp_min(tiny) + epistemic_variance.clamp_min(0.0)
+    return gaussian_nll(mean, total_variance, target)
+
+
+def predictive_student_t_nll_loss(
+    mean: torch.Tensor,
+    aleatoric_variance: torch.Tensor,
+    epistemic_variance: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    df: float = 4.5,
+) -> torch.Tensor:
+    """Variance-matched predictive Student-t NLL on total variance ``aleatoric + epistemic``."""
+    if not math.isfinite(df) or df <= 2.0:
+        raise ValueError("Student-t df must be finite and strictly greater than 2")
+    mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
+        mean, aleatoric_variance, epistemic_variance, target
+    )
+    tiny = torch.finfo(aleatoric_variance.dtype).tiny
+    total_variance = aleatoric_variance.clamp_min(tiny) + epistemic_variance.clamp_min(0.0)
+    scale_sq = ((df - 2.0) / df) * total_variance
+    diff_sq = (target - mean).square()
+    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
+    return (
+        -log_norm
+        + 0.5 * torch.log(scale_sq)
+        + 0.5 * (df + 1.0) * torch.log1p(diff_sq / (df * scale_sq))
+    ).mean()
+
+
+def hybrid_gaussian_elbo_nll(
+    mean: torch.Tensor,
+    aleatoric_variance: torch.Tensor,
+    epistemic_variance: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    elbo_weight: float = 0.5,
+) -> torch.Tensor:
+    """Convex combination of predictive Gaussian NLL and moment-matched ELBO Gaussian NLL."""
+    if not math.isfinite(elbo_weight) or not 0.0 <= elbo_weight <= 1.0:
+        raise ValueError("elbo_weight must be finite and in [0, 1]")
+    if elbo_weight == 0.0:
+        return predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
+    if elbo_weight == 1.0:
+        return elbo_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
+    pred = predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
+    elbo = elbo_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
+    return (1.0 - elbo_weight) * pred + elbo_weight * elbo
+
+
+def predictive_nll_crps_hybrid(
+    mean: torch.Tensor,
+    aleatoric_variance: torch.Tensor,
+    epistemic_variance: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    crps_weight: float = 0.5,
+) -> torch.Tensor:
+    """Convex combination of predictive Gaussian NLL and closed-form ELBO Gaussian CRPS."""
+    if not math.isfinite(crps_weight) or not 0.0 <= crps_weight <= 1.0:
+        raise ValueError("crps_weight must be finite and in [0, 1]")
+    if crps_weight == 0.0:
+        return predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
+    if crps_weight == 1.0:
+        return elbo_gaussian_crps(mean, aleatoric_variance, epistemic_variance, target)
+    pred = predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
+    crps = elbo_gaussian_crps(mean, aleatoric_variance, epistemic_variance, target)
+    return (1.0 - crps_weight) * pred + crps_weight * crps
+
+
+def predictive_qlike_penalty(
+    mean: torch.Tensor,
+    variance: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    residual_sq_floor: float = 1.0e-8,
+) -> torch.Tensor:
+    """Mean heteroscedastic QLIKE ``E[e^2 / v - log(e^2 / v) - 1]`` with detached residual."""
+    if not math.isfinite(residual_sq_floor) or residual_sq_floor <= 0.0:
+        raise ValueError("residual_sq_floor must be positive and finite")
+    mean, variance, target = torch.broadcast_tensors(mean, variance, target)
+    safe_var = variance.clamp_min(torch.finfo(variance.dtype).tiny)
+    err_sq = (target - mean).detach().square().clamp_min(residual_sq_floor)
+    ratio = err_sq / safe_var
+    return (ratio - torch.log(ratio) - 1.0).mean()
+
+
+def gaussian_kl_divergence(
+    weight_mu: torch.Tensor,
+    weight_std: torch.Tensor,
+    bias_mu: torch.Tensor,
+    bias_std: torch.Tensor,
+    log_prior_var: torch.Tensor,
+    inv_prior_var: torch.Tensor,
+    log_bias_prior_var: torch.Tensor,
+    inv_bias_prior_var: torch.Tensor,
+    *,
+    weight_prior_mean: torch.Tensor | None = None,
+    free_bits_per_neuron: float = 0.0,
+) -> torch.Tensor:
+    """Diagonal Gaussian KL with optional per-output-neuron Free-Bits floor."""
+    if not math.isfinite(free_bits_per_neuron) or free_bits_per_neuron < 0.0:
+        raise ValueError("free_bits_per_neuron must be non-negative and finite")
+    weight_diff = weight_mu - weight_prior_mean if weight_prior_mean is not None else weight_mu
+    kl_weight = 0.5 * (
+        log_prior_var
+        - 2.0 * torch.log(weight_std)
+        + (weight_std.square() + weight_diff.square()) * inv_prior_var
+        - 1.0
+    )
+    kl_bias = 0.5 * (
+        log_bias_prior_var
+        - 2.0 * torch.log(bias_std)
+        + (bias_std.square() + bias_mu.square()) * inv_bias_prior_var
+        - 1.0
+    )
+    if free_bits_per_neuron <= 0.0:
+        return kl_weight.sum() + kl_bias.sum()
+    kl_neuron = kl_weight.sum(dim=-1) + kl_bias
+    return kl_neuron.clamp_min(free_bits_per_neuron).sum()
+
+
 def elbo_gaussian_crps(
     mean: torch.Tensor,
     aleatoric_variance: torch.Tensor,
@@ -503,8 +636,10 @@ __all__ = [
     "elbo_student_t_nll",
     "gaussian_crps",
     "gaussian_crps_numpy",
+    "gaussian_kl_divergence",
     "gaussian_log_prob",
     "gaussian_nll",
+    "hybrid_gaussian_elbo_nll",
     "inverse_softplus",
     "lognormal_aleatoric_moments",
     "normal_quantile",
@@ -512,6 +647,10 @@ __all__ = [
     "npn_moments_and_offdiag_utri",
     "npn_moments_diagnostic",
     "npn_offdiag_covariance",
+    "predictive_gaussian_nll",
+    "predictive_nll_crps_hybrid",
+    "predictive_qlike_penalty",
+    "predictive_student_t_nll_loss",
     "spiegelhalter_sigmoid_moment",
     "spiegelhalter_sigmoid_moments",
 ]
