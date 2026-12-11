@@ -611,3 +611,448 @@ def select_multiscale_vol_ridge(
             )
     assert best_model is not None
     return best_model
+
+
+_HALF_PI = 0.5 * math.pi
+_RQ_FLOOR = RV_VARIANCE_FLOOR * RV_VARIANCE_FLOOR
+_DEFAULT_HARQ_SHORT_THRESHOLD = 60
+
+
+def patton_qlike(
+    realized_var: np.ndarray | Sequence[float],
+    pred_var: np.ndarray | Sequence[float],
+    *,
+    variance_floor: float = RV_VARIANCE_FLOOR,
+) -> float:
+    """Patton (2011) QLIKE loss: mean(realized / pred - log(realized / pred) - 1)."""
+    if not np.isfinite(variance_floor) or variance_floor <= 0.0:
+        raise ValueError("variance_floor must be positive and finite")
+    rv = np.asarray(realized_var, dtype=np.float64).reshape(-1)
+    pv = np.asarray(pred_var, dtype=np.float64).reshape(-1)
+    if len(rv) == 0 or len(rv) != len(pv):
+        raise ValueError("realized_var and pred_var must be non-empty arrays of equal length")
+    if not np.isfinite(rv).all() or not np.isfinite(pv).all():
+        raise ValueError("realized_var and pred_var must be finite")
+    if np.any(rv < 0.0) or np.any(pv <= 0.0):
+        raise ValueError("realized_var must be non-negative and pred_var must be strictly positive")
+    rv_safe = np.maximum(rv, variance_floor)
+    pv_safe = np.maximum(pv, variance_floor)
+    log_ratio = np.log(rv_safe) - np.log(pv_safe)
+    return float(np.mean(np.exp(np.clip(log_ratio, -300.0, 300.0)) - log_ratio - 1.0))
+
+
+def _resolve_harq_horizons(
+    horizons: tuple[int, ...],
+    harq_horizons: Sequence[int] | None,
+) -> tuple[int, ...]:
+    if harq_horizons is not None:
+        return _validate_horizon_tuple(harq_horizons, "harq_horizons")
+    short = tuple(h for h in horizons if h <= _DEFAULT_HARQ_SHORT_THRESHOLD)
+    return short if short else (min(horizons),)
+
+
+def harq_bv_jump_feature_names(
+    horizons: Sequence[int],
+    *,
+    harq_horizons: Sequence[int] | None = None,
+    include_log_rv: bool = False,
+) -> tuple[str, ...]:
+    """Column names produced by ``harq_bv_jump_features`` in exact emission order."""
+    parsed = _validate_horizon_tuple(horizons, "horizons")
+    if not parsed:
+        raise ValueError("horizons must be non-empty")
+    resolved_harq = _resolve_harq_horizons(parsed, harq_horizons)
+    names: list[str] = []
+    if include_log_rv:
+        names.extend(f"log_rv_{h}" for h in parsed)
+    for h in parsed:
+        names.append(f"log_bv_{h}")
+        names.append(f"log_jv_{h}")
+        names.append(f"jump_ratio_{h}")
+    for h in resolved_harq:
+        names.append(f"log_rq_{h}")
+        names.append(f"harq_interact_{h}")
+    return tuple(names)
+
+
+def harq_bv_jump_features(
+    market: MarketSeries,
+    *,
+    horizons: Sequence[int],
+    anchors: np.ndarray,
+    interval_ns: int | None = None,
+    harq_horizons: Sequence[int] | None = None,
+    include_log_rv: bool = False,
+) -> np.ndarray:
+    """Causal O(N) prefix-sum Bipower Variation, Jump Variation, and HARQ quarticity features.
+
+    For each horizon ``h`` at anchor bar ``t``, features use strictly bars ``<= t``:
+      - ``log_bv_{h}``: ``log(max(BV_h, RV_VARIANCE_FLOOR))`` where
+        ``BV_k = (pi/2) * |r_k| |r_{k-1}| / sqrt(dt_k * dt_{k-1})``.
+      - ``log_jv_{h}``: ``log(max(RV_h - BV_h, RV_VARIANCE_FLOOR))``.
+      - ``jump_ratio_{h}``: ``log(1 + max(RV_h - BV_h, 0) / max(BV_h, RV_VARIANCE_FLOOR))``.
+    For each short horizon ``h`` in ``harq_horizons``:
+      - ``log_rq_{h}``: ``log(max(RQ_h, RV_VARIANCE_FLOOR**2))`` where
+        ``RQ_k = (1/3) * r_k^4 / dt_k^2``.
+      - ``harq_interact_{h}``: ``log_rv_{h} * sqrt(RQ_h)`` (Bollerslev-Patton-Quaedvlieg 2016).
+    """
+    parsed = _validate_horizon_tuple(horizons, "horizons")
+    if not parsed:
+        raise ValueError("horizons must be non-empty")
+    resolved_harq = _resolve_harq_horizons(parsed, harq_horizons)
+    rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
+    if len(rows) == 0 or np.any(rows < 0) or np.any(rows >= market.bars):
+        raise ValueError("anchors must be non-empty bar indices inside the market series")
+    resolved_interval = (
+        infer_interval_ns(market.timestamp_ns) if interval_ns is None else int(interval_ns)
+    )
+    if resolved_interval <= 0:
+        raise ValueError("interval_ns must be positive")
+
+    dt_bars = np.maximum(np.diff(market.timestamp_ns) / float(resolved_interval), 1.0)
+    with np.errstate(divide="raise", invalid="raise"):
+        returns = np.diff(np.log(market.close))
+
+    sq_rate = (returns * returns) / dt_bars
+    abs_std_ret = np.abs(returns) / np.sqrt(dt_bars)
+    bv_rate = np.zeros_like(sq_rate)
+    if len(abs_std_ret) > 1:
+        bv_rate[1:] = _HALF_PI * abs_std_ret[1:] * abs_std_ret[:-1]
+    rq_rate = (sq_rate * sq_rate) / 3.0
+
+    zero = np.zeros(1, dtype=np.float64)
+    prefix_rv = np.concatenate((zero, np.cumsum(sq_rate)))
+    prefix_bv = np.concatenate((zero, np.cumsum(bv_rate)))
+    prefix_rq = np.concatenate((zero, np.cumsum(rq_rate)))
+
+    columns: list[np.ndarray] = []
+    rv_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _window_rv(h: int) -> tuple[np.ndarray, np.ndarray]:
+        cached = rv_cache.get(h)
+        if cached is not None:
+            return cached
+        start = np.maximum(rows - h, 0)
+        counts = np.maximum(rows - start, 1)
+        mean_rv = (prefix_rv[rows] - prefix_rv[start]) / counts
+        log_rv = np.log(np.maximum(mean_rv, RV_VARIANCE_FLOOR))
+        rv_cache[h] = (mean_rv, log_rv)
+        return mean_rv, log_rv
+
+    if include_log_rv:
+        for h in parsed:
+            _, log_rv = _window_rv(h)
+            columns.append(log_rv)
+
+    for h in parsed:
+        start = np.maximum(rows - h, 0)
+        mean_rv, _ = _window_rv(h)
+        # At start == 0, bv_rate[0] is 0.0 so only (rows - 1) adjacent return pairs exist.
+        bv_counts = np.where(start == 0, np.maximum(rows - 1, 1), np.maximum(rows - start, 1))
+        mean_bv = (prefix_bv[rows] - prefix_bv[start]) / bv_counts
+        bv_safe = np.maximum(mean_bv, RV_VARIANCE_FLOOR)
+        jv_excess = np.maximum(mean_rv - mean_bv, 0.0)
+        columns.append(np.log(bv_safe))
+        columns.append(np.log(np.maximum(mean_rv - mean_bv, RV_VARIANCE_FLOOR)))
+        columns.append(np.log1p(jv_excess / bv_safe))
+
+    for h in resolved_harq:
+        start = np.maximum(rows - h, 0)
+        counts = np.maximum(rows - start, 1)
+        _, log_rv = _window_rv(h)
+        mean_rq = np.maximum((prefix_rq[rows] - prefix_rq[start]) / counts, 0.0)
+        columns.append(np.log(np.maximum(mean_rq, _RQ_FLOOR)))
+        columns.append(log_rv * np.sqrt(mean_rq))
+
+    return np.ascontiguousarray(np.column_stack(columns), dtype=np.float64)
+
+
+def _harq_bv_j_design(
+    market: MarketSeries,
+    *,
+    anchors: np.ndarray,
+    rv_horizons: tuple[int, ...],
+    gk_horizons: tuple[int, ...],
+    semivariance_horizons: tuple[int, ...],
+    bv_horizons: tuple[int, ...],
+    harq_horizons: tuple[int, ...],
+    include_log_rv: bool,
+    interval_ns: int,
+) -> np.ndarray:
+    parts: list[np.ndarray] = []
+    if rv_horizons or gk_horizons or semivariance_horizons:
+        parts.append(
+            multiscale_volatility_features(
+                market,
+                rv_horizons=rv_horizons,
+                gk_horizons=gk_horizons,
+                semivariance_horizons=semivariance_horizons,
+                anchors=anchors,
+                interval_ns=interval_ns,
+            )
+        )
+    parts.append(
+        harq_bv_jump_features(
+            market,
+            horizons=bv_horizons,
+            anchors=anchors,
+            interval_ns=interval_ns,
+            harq_horizons=harq_horizons,
+            include_log_rv=include_log_rv,
+        )
+    )
+    return np.ascontiguousarray(np.hstack(parts), dtype=np.float64)
+
+
+@dataclass(frozen=True, slots=True)
+class HarqBvJLinear:
+    """Causal HARQ-BV-J (RV + GK + SV + BV + JV + RQ/HARQ) Ridge log-volatility baseline."""
+
+    linear: MultiscaleVolLinear
+    bv_horizons: tuple[int, ...]
+    harq_horizons: tuple[int, ...]
+    rv_horizons: tuple[int, ...] = ()
+    gk_horizons: tuple[int, ...] = ()
+    semivariance_horizons: tuple[int, ...] = ()
+    include_log_rv: bool = False
+
+    def __post_init__(self) -> None:
+        rv_h = _validate_horizon_tuple(self.rv_horizons, "rv_horizons")
+        gk_h = _validate_horizon_tuple(self.gk_horizons, "gk_horizons")
+        sv_h = _validate_horizon_tuple(self.semivariance_horizons, "semivariance_horizons")
+        bv_h = _validate_horizon_tuple(self.bv_horizons, "bv_horizons")
+        if not bv_h:
+            raise ValueError("bv_horizons must be non-empty")
+        harq_h = _validate_horizon_tuple(self.harq_horizons, "harq_horizons")
+        expected_width = (
+            len(rv_h)
+            + len(gk_h)
+            + len(sv_h)
+            + len(
+                harq_bv_jump_feature_names(
+                    bv_h,
+                    harq_horizons=harq_h,
+                    include_log_rv=self.include_log_rv,
+                )
+            )
+        )
+        if expected_width != len(self.linear.weights):
+            raise ValueError(
+                f"HARQ-BV-J metadata width ({expected_width}) does not match weights "
+                f"({len(self.linear.weights)})"
+            )
+        object.__setattr__(self, "rv_horizons", rv_h)
+        object.__setattr__(self, "gk_horizons", gk_h)
+        object.__setattr__(self, "semivariance_horizons", sv_h)
+        object.__setattr__(self, "bv_horizons", bv_h)
+        object.__setattr__(self, "harq_horizons", harq_h)
+
+    @property
+    def feature_names(self) -> tuple[str, ...]:
+        return self.linear.feature_names
+
+    @property
+    def weights(self) -> np.ndarray:
+        return self.linear.weights
+
+    @property
+    def bias(self) -> float:
+        return self.linear.bias
+
+    @property
+    def residual_std(self) -> float:
+        return self.linear.residual_std
+
+    @property
+    def residual_variance(self) -> float:
+        return self.linear.residual_variance
+
+    @property
+    def ridge_alpha(self) -> float:
+        return self.linear.ridge_alpha
+
+    def extract_features(
+        self,
+        features: np.ndarray | MarketSeries,
+        anchors: np.ndarray | None = None,
+        *,
+        interval_ns: int | None = None,
+    ) -> np.ndarray:
+        if isinstance(features, MarketSeries):
+            if anchors is None:
+                raise ValueError("anchors must be provided when predicting from MarketSeries")
+            resolved_interval = (
+                int(interval_ns)
+                if interval_ns is not None
+                else (
+                    self.linear.interval_ns
+                    if self.linear.interval_ns is not None
+                    else infer_interval_ns(features.timestamp_ns)
+                )
+            )
+            arr = _harq_bv_j_design(
+                features,
+                anchors=np.asarray(anchors, dtype=np.int64).reshape(-1),
+                rv_horizons=self.rv_horizons,
+                gk_horizons=self.gk_horizons,
+                semivariance_horizons=self.semivariance_horizons,
+                bv_horizons=self.bv_horizons,
+                harq_horizons=self.harq_horizons,
+                include_log_rv=self.include_log_rv,
+                interval_ns=resolved_interval,
+            )
+            return self.linear._extract_features(arr)
+        return self.linear._extract_features(features, anchors, interval_ns=interval_ns)
+
+    def predict(
+        self,
+        features: np.ndarray | MarketSeries,
+        anchors: np.ndarray | None = None,
+        *,
+        interval_ns: int | None = None,
+    ) -> np.ndarray:
+        arr = self.extract_features(features, anchors, interval_ns=interval_ns)
+        return self.linear.predict(arr)
+
+    def nll(
+        self,
+        features: np.ndarray | MarketSeries,
+        target: np.ndarray,
+        *,
+        anchors: np.ndarray | None = None,
+        interval_ns: int | None = None,
+    ) -> float:
+        mean = self.predict(features, anchors, interval_ns=interval_ns)
+        return _gaussian_nll_const_var(mean, self.residual_variance, target)
+
+    def crps(
+        self,
+        features: np.ndarray | MarketSeries,
+        target: np.ndarray,
+        *,
+        anchors: np.ndarray | None = None,
+        interval_ns: int | None = None,
+    ) -> float:
+        values = np.asarray(target, dtype=np.float64).reshape(-1)
+        mean = self.predict(features, anchors, interval_ns=interval_ns)
+        return float(
+            gaussian_crps_numpy(mean, np.full_like(values, self.residual_std), values).mean()
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.linear.to_dict()
+        payload["rv_horizons"] = list(self.rv_horizons)
+        payload["gk_horizons"] = list(self.gk_horizons)
+        payload["semivariance_horizons"] = list(self.semivariance_horizons)
+        payload["bv_horizons"] = list(self.bv_horizons)
+        payload["harq_horizons"] = list(self.harq_horizons)
+        payload["include_log_rv"] = self.include_log_rv
+        return payload
+
+
+def fit_harq_bv_j(
+    market: MarketSeries,
+    *,
+    train_anchors: np.ndarray,
+    train_targets: np.ndarray,
+    val_anchors: np.ndarray | None = None,
+    val_targets: np.ndarray | None = None,
+    rv_horizons: Sequence[int] = (5, 15, 60, 240, 1440),
+    gk_horizons: Sequence[int] = (),
+    semivariance_horizons: Sequence[int] = (),
+    bv_horizons: Sequence[int] | None = None,
+    harq_horizons: Sequence[int] | None = None,
+    alphas: Sequence[float] = _DEFAULT_RIDGE_ALPHAS,
+    alpha: float = 1.0,
+    standardize: bool = True,
+    interval_ns: int | None = None,
+) -> HarqBvJLinear:
+    """Fit a causal HARQ-BV-J Ridge log-volatility baseline on ``MarketSeries``.
+
+    When ``val_anchors`` and ``val_targets`` are provided, selects the Ridge
+    penalty across ``alphas`` by lowest validation MSE (identical to
+    ``select_multiscale_vol_ridge``). Otherwise fits with fixed ``alpha``.
+    """
+    rv_h = _validate_horizon_tuple(rv_horizons, "rv_horizons")
+    gk_h = _validate_horizon_tuple(gk_horizons, "gk_horizons")
+    sv_h = _validate_horizon_tuple(semivariance_horizons, "semivariance_horizons")
+    bv_h = _validate_horizon_tuple(
+        rv_h if bv_horizons is None else bv_horizons,
+        "bv_horizons",
+    )
+    if not bv_h:
+        raise ValueError("bv_horizons (or rv_horizons when bv_horizons is None) must be non-empty")
+    resolved_harq = _resolve_harq_horizons(bv_h, harq_horizons)
+
+    resolved_interval = (
+        infer_interval_ns(market.timestamp_ns) if interval_ns is None else int(interval_ns)
+    )
+    if resolved_interval <= 0:
+        raise ValueError("interval_ns must be positive")
+
+    include_log_rv = not rv_h
+    tr_anchors = np.asarray(train_anchors, dtype=np.int64).reshape(-1)
+    tr_x = _harq_bv_j_design(
+        market,
+        anchors=tr_anchors,
+        rv_horizons=rv_h,
+        gk_horizons=gk_h,
+        semivariance_horizons=sv_h,
+        bv_horizons=bv_h,
+        harq_horizons=resolved_harq,
+        include_log_rv=include_log_rv,
+        interval_ns=resolved_interval,
+    )
+    feature_names = (
+        *(f"log_rv_{h}" for h in rv_h),
+        *(f"log_gk_{h}" for h in gk_h),
+        *(f"log_semivar_{h}" for h in sv_h),
+        *harq_bv_jump_feature_names(
+            bv_h, harq_horizons=resolved_harq, include_log_rv=include_log_rv
+        ),
+    )
+
+    if (val_anchors is None) != (val_targets is None):
+        raise ValueError("val_anchors and val_targets must both be provided or both be None")
+    if val_anchors is not None and val_targets is not None:
+        va_anchors = np.asarray(val_anchors, dtype=np.int64).reshape(-1)
+        va_x = _harq_bv_j_design(
+            market,
+            anchors=va_anchors,
+            rv_horizons=rv_h,
+            gk_horizons=gk_h,
+            semivariance_horizons=sv_h,
+            bv_horizons=bv_h,
+            harq_horizons=resolved_harq,
+            include_log_rv=include_log_rv,
+            interval_ns=resolved_interval,
+        )
+        linear = select_multiscale_vol_ridge(
+            tr_x,
+            train_targets,
+            va_x,
+            val_targets,
+            alphas=alphas,
+            feature_names=feature_names,
+            standardize=standardize,
+            interval_ns=resolved_interval,
+        )
+    else:
+        linear = fit_multiscale_vol_ridge(
+            tr_x,
+            train_targets,
+            alpha=alpha,
+            feature_names=feature_names,
+            standardize=standardize,
+            interval_ns=resolved_interval,
+        )
+
+    return HarqBvJLinear(
+        linear=linear,
+        bv_horizons=bv_h,
+        harq_horizons=resolved_harq,
+        rv_horizons=rv_h,
+        gk_horizons=gk_h,
+        semivariance_horizons=sv_h,
+        include_log_rv=include_log_rv,
+    )
