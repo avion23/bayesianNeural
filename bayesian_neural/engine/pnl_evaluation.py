@@ -1,0 +1,731 @@
+"""Position-level PnL, variance calibration, PIT, and conformal evaluation."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Iterable
+
+import numpy as np
+from scipy.special import ndtr, stdtr
+from scipy.stats import cramervonmises, kstest, spearmanr
+
+_ALLOWED_MODES = frozenset({"kelly", "unit", "fixed", "inverse_vol"})
+_QUANTILE_LEVELS = np.arange(0.05, 1.0, 0.05, dtype=np.float64)
+
+
+def _as_finite_1d(values: Any, name: str) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be 1-D, got shape {arr.shape}")
+    if arr.size == 0:
+        raise ValueError(f"{name} must be non-empty")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name} must be finite")
+    return np.ascontiguousarray(arr)
+
+
+def _require_positive_df(df: float | None) -> float | None:
+    if df is None:
+        return None
+    val = float(df)
+    if not math.isfinite(val) or val <= 2.0:
+        raise ValueError(f"Student-t df must be finite and > 2, got {df!r}")
+    return val
+
+
+@dataclass(frozen=True, slots=True)
+class PositionPredictions:
+    """Predictive gross/net PnL moments and realized outcomes in flat SoA form."""
+
+    mean_gross: np.ndarray
+    aleatoric_variance: np.ndarray
+    epistemic_variance: np.ndarray
+    total_variance: np.ndarray
+    realized_gross: np.ndarray
+    round_trip_cost: np.ndarray | float
+
+    def __post_init__(self) -> None:
+        mean_gross = _as_finite_1d(self.mean_gross, "mean_gross")
+        n = mean_gross.size
+        ale = _as_finite_1d(self.aleatoric_variance, "aleatoric_variance")
+        epi = _as_finite_1d(self.epistemic_variance, "epistemic_variance")
+        tot = _as_finite_1d(self.total_variance, "total_variance")
+        realized = _as_finite_1d(self.realized_gross, "realized_gross")
+
+        for name, arr in (
+            ("aleatoric_variance", ale),
+            ("epistemic_variance", epi),
+            ("total_variance", tot),
+            ("realized_gross", realized),
+        ):
+            if arr.size != n:
+                raise ValueError(
+                    f"{name} length {arr.size} does not match mean_gross length {n}"
+                )
+
+        if np.ndim(self.round_trip_cost) == 0:
+            cost_val = float(self.round_trip_cost)
+            if not math.isfinite(cost_val) or cost_val < 0.0:
+                raise ValueError(
+                    f"round_trip_cost must be finite and >= 0, got {self.round_trip_cost!r}"
+                )
+            cost = np.full(n, cost_val, dtype=np.float64)
+        else:
+            cost = _as_finite_1d(self.round_trip_cost, "round_trip_cost")
+            if cost.size != n:
+                raise ValueError(
+                    f"round_trip_cost length {cost.size} does not match mean_gross length {n}"
+                )
+            if np.any(cost < 0.0):
+                raise ValueError("round_trip_cost must be non-negative")
+
+        if np.any(ale < 0.0):
+            raise ValueError("aleatoric_variance must be non-negative")
+        if np.any(epi < -1e-12):
+            raise ValueError("epistemic_variance must be non-negative")
+        if np.any(tot <= 0.0):
+            raise ValueError("total_variance must be strictly positive")
+
+        object.__setattr__(self, "mean_gross", mean_gross)
+        object.__setattr__(self, "aleatoric_variance", ale)
+        object.__setattr__(self, "epistemic_variance", np.maximum(epi, 0.0))
+        object.__setattr__(self, "total_variance", tot)
+        object.__setattr__(self, "realized_gross", realized)
+        object.__setattr__(self, "round_trip_cost", cost)
+
+    @property
+    def mean_net(self) -> np.ndarray:
+        return self.mean_gross - self.round_trip_cost
+
+    @property
+    def realized_net(self) -> np.ndarray:
+        return self.realized_gross - self.round_trip_cost
+
+    @property
+    def total_std(self) -> np.ndarray:
+        return np.sqrt(self.total_variance)
+
+
+@dataclass(frozen=True, slots=True)
+class EvalDecisionPolicy:
+    """Decision gating and position sizing policy for PnL evaluation."""
+
+    mode: str = "kelly"
+    kelly_fraction: float = 0.25
+    max_weight: float = 1.0
+    min_expected_net_pnl: float = 0.0
+    min_prob_profitable: float = 0.5
+    min_snr: float = 0.0
+    max_epistemic_share: float = 1.0
+    variance_floor: float = 1e-8
+    fixed_cost: float = 0.0
+    conformal_lower_multiplier: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in _ALLOWED_MODES:
+            raise ValueError(
+                f"mode must be one of {sorted(_ALLOWED_MODES)}, got {self.mode!r}"
+            )
+        for name in (
+            "kelly_fraction",
+            "max_weight",
+            "fixed_cost",
+        ):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+            object.__setattr__(self, name, val)
+
+        min_exp = float(self.min_expected_net_pnl)
+        if not math.isfinite(min_exp):
+            raise ValueError("min_expected_net_pnl must be finite")
+        object.__setattr__(self, "min_expected_net_pnl", min_exp)
+
+        for name in ("min_prob_profitable", "max_epistemic_share"):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or not 0.0 <= val <= 1.0:
+                raise ValueError(f"{name} must be finite and in [0, 1], got {val!r}")
+            object.__setattr__(self, name, val)
+
+        min_snr = float(self.min_snr)
+        if not math.isfinite(min_snr):
+            raise ValueError("min_snr must be finite")
+        object.__setattr__(self, "min_snr", min_snr)
+
+        v_floor = float(self.variance_floor)
+        if not math.isfinite(v_floor) or v_floor <= 0.0:
+            raise ValueError("variance_floor must be finite and > 0")
+        object.__setattr__(self, "variance_floor", v_floor)
+
+        if self.conformal_lower_multiplier is not None:
+            lcb = float(self.conformal_lower_multiplier)
+            if not math.isfinite(lcb) or lcb < 0.0:
+                raise ValueError(
+                    "conformal_lower_multiplier must be finite and >= 0"
+                )
+            object.__setattr__(self, "conformal_lower_multiplier", lcb)
+
+
+@dataclass(frozen=True, slots=True)
+class PnLEvaluationResult:
+    """Complete PnL, calibration, PIT, and conformal evaluation outputs."""
+
+    metrics: dict[str, Any]
+    weights: np.ndarray
+    net_returns: np.ndarray
+    prob_profitable: np.ndarray
+    pit: np.ndarray
+
+
+def probability_profitable(
+    mean_net: np.ndarray | float,
+    total_std: np.ndarray | float,
+    *,
+    df: float | None = None,
+) -> np.ndarray | float:
+    """Compute P(realized_net > 0) under Gaussian or variance-matched Student-t."""
+    df_val = _require_positive_df(df)
+    scalar = np.ndim(mean_net) == 0 and np.ndim(total_std) == 0
+    mu = np.asarray(mean_net, dtype=np.float64)
+    std = np.asarray(total_std, dtype=np.float64)
+    if not (np.isfinite(mu).all() and np.isfinite(std).all()):
+        raise ValueError("mean_net and total_std must be finite")
+    if np.any(std < 0.0):
+        raise ValueError("total_std must be non-negative")
+
+    mu_b, std_b = np.broadcast_arrays(mu, std)
+    out = np.empty_like(mu_b, dtype=np.float64)
+    pos = std_b > 0.0
+    if np.any(pos):
+        if df_val is None:
+            out[pos] = ndtr(mu_b[pos] / std_b[pos])
+        else:
+            scale = std_b[pos] * math.sqrt((df_val - 2.0) / df_val)
+            out[pos] = stdtr(df_val, mu_b[pos] / scale)
+    if np.any(~pos):
+        zero_mu = mu_b[~pos]
+        out[~pos] = np.where(zero_mu > 0.0, 1.0, np.where(zero_mu < 0.0, 0.0, 0.5))
+    return float(out) if scalar else np.ascontiguousarray(out)
+
+
+def decide_weights(
+    preds: PositionPredictions,
+    policy: EvalDecisionPolicy,
+    *,
+    df: float | None = None,
+) -> np.ndarray:
+    """Apply abstention gates and position sizing rule to predictions."""
+    mean_net = preds.mean_net
+    total_std = preds.total_std
+    prob_prof = np.asarray(
+        probability_profitable(mean_net, total_std, df=df), dtype=np.float64
+    )
+    epistemic_share = preds.epistemic_variance / preds.total_variance
+    snr = mean_net / np.maximum(total_std, math.sqrt(policy.variance_floor))
+
+    active = (
+        (mean_net > policy.min_expected_net_pnl)
+        & (prob_prof >= policy.min_prob_profitable)
+        & (snr >= policy.min_snr)
+        & (epistemic_share <= policy.max_epistemic_share)
+    )
+    if policy.conformal_lower_multiplier is not None:
+        lcb = mean_net - policy.conformal_lower_multiplier * total_std
+        active = active & (lcb > policy.min_expected_net_pnl)
+
+    if policy.mode == "kelly":
+        raw_weights = (
+            policy.kelly_fraction
+            * mean_net
+            / np.maximum(preds.total_variance, policy.variance_floor)
+        )
+    elif policy.mode in ("unit", "fixed"):
+        raw_weights = np.full_like(mean_net, policy.max_weight)
+    elif policy.mode == "inverse_vol":
+        raw_weights = (
+            policy.kelly_fraction
+            * mean_net
+            / np.maximum(total_std, math.sqrt(policy.variance_floor))
+        )
+    else:
+        raise ValueError(f"unsupported decision policy mode {policy.mode!r}")
+
+    weights = np.where(active, np.clip(raw_weights, 0.0, policy.max_weight), 0.0)
+    if policy.fixed_cost > 0.0:
+        weights = np.where(weights * mean_net > policy.fixed_cost, weights, 0.0)
+    return np.ascontiguousarray(weights, dtype=np.float64)
+
+
+def _is_constant(arr: np.ndarray) -> bool:
+    span = float(np.ptp(arr))
+    scale = max(1.0, float(np.max(np.abs(arr))))
+    return span <= 1e-14 * scale
+
+
+def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float:
+    if x.size < 2 or _is_constant(x) or _is_constant(y):
+        return 0.0
+    stat = spearmanr(x, y)[0]
+    return float(np.nan_to_num(stat, nan=0.0))
+
+
+def evaluate_variance_calibration(
+    mean_net: np.ndarray,
+    total_variance: np.ndarray,
+    realized_net: np.ndarray,
+    *,
+    aleatoric_variance: np.ndarray | None = None,
+    epistemic_variance: np.ndarray | None = None,
+    bins: int = 10,
+) -> dict[str, float | None]:
+    """Evaluate dispersion, QLIKE, Mincer-Zarnowitz, ENCE, and Spearman rank."""
+    if isinstance(bins, bool) or not isinstance(bins, (int, np.integer)) or int(bins) < 1:
+        raise ValueError(f"bins must be a positive integer, got {bins!r}")
+    mu = _as_finite_1d(mean_net, "mean_net")
+    var = _as_finite_1d(total_variance, "total_variance")
+    y = _as_finite_1d(realized_net, "realized_net")
+    if var.size != mu.size or y.size != mu.size:
+        raise ValueError("mean_net, total_variance, and realized_net must have equal lengths")
+    if np.any(var <= 0.0):
+        raise ValueError("total_variance must be strictly positive")
+
+    err = y - mu
+    err_sq = err * err
+    abs_err = np.abs(err)
+    std = np.sqrt(var)
+
+    dispersion_ratio = float(np.mean(err_sq / var))
+    qlike_proxy = float(np.mean(np.log(var) + err_sq / var))
+
+    homo_var = max(float(np.mean(err_sq)), 1e-24)
+    nll_hetero = 0.5 * float(np.mean(math.log(2.0 * math.pi) + np.log(var) + err_sq / var))
+    nll_homo = 0.5 * float(
+        math.log(2.0 * math.pi) + math.log(homo_var) + np.mean(err_sq) / homo_var
+    )
+    homoscedastic_delta_nll = nll_hetero - nll_homo
+
+    # Mincer-Zarnowitz regression: e^2 = intercept + slope * total_variance
+    v_mean = float(np.mean(var))
+    e2_mean = float(np.mean(err_sq))
+    v_var = float(np.var(var))
+    if not _is_constant(var) and mu.size >= 2:
+        cov = float(np.mean((var - v_mean) * (err_sq - e2_mean)))
+        mz_slope: float | None = cov / v_var
+        mz_intercept = e2_mean - mz_slope * v_mean
+        ss_tot = float(np.sum((err_sq - e2_mean) ** 2))
+        ss_res = float(np.sum((err_sq - (mz_intercept + mz_slope * var)) ** 2))
+        mz_r2: float | None = (1.0 - ss_res / ss_tot) if ss_tot > 1e-24 else 0.0
+    else:
+        mz_intercept = e2_mean
+        mz_slope = None
+        mz_r2 = None
+
+    # Expected Normalized Calibration Error (ENCE) over quantile bins of predicted std.
+    order = np.argsort(std, kind="stable")
+    ence_accum = 0.0
+    n = mu.size
+    for group in np.array_split(order, min(int(bins), n)):
+        if group.size:
+            mstd = float(np.mean(std[group]))
+            rmse = float(np.sqrt(np.mean(err_sq[group])))
+            ence_accum += (group.size / n) * abs(mstd - rmse) / max(mstd, 1e-24)
+
+    spearman_total = _safe_spearman(var, abs_err)
+    spearman_aleatoric: float | None = None
+    if aleatoric_variance is not None:
+        ale = _as_finite_1d(aleatoric_variance, "aleatoric_variance")
+        if ale.size != n:
+            raise ValueError("aleatoric_variance length mismatch")
+        spearman_aleatoric = _safe_spearman(ale, abs_err)
+
+    spearman_epistemic: float | None = None
+    if epistemic_variance is not None:
+        epi = _as_finite_1d(epistemic_variance, "epistemic_variance")
+        if epi.size != n:
+            raise ValueError("epistemic_variance length mismatch")
+        spearman_epistemic = _safe_spearman(epi, abs_err)
+
+    return {
+        "dispersion_ratio": dispersion_ratio,
+        "qlike_proxy": qlike_proxy,
+        "homoscedastic_delta_nll": homoscedastic_delta_nll,
+        "mz_intercept": float(mz_intercept),
+        "mz_slope": mz_slope,
+        "mz_r2": mz_r2,
+        "ence": float(ence_accum),
+        "spearman_total": spearman_total,
+        "spearman_aleatoric": spearman_aleatoric,
+        "spearman_epistemic": spearman_epistemic,
+    }
+
+
+def _compute_pit_array(
+    mean_net: np.ndarray,
+    total_std: np.ndarray,
+    realized_net: np.ndarray,
+    *,
+    df: float | None = None,
+) -> np.ndarray:
+    df_val = _require_positive_df(df)
+    mu = _as_finite_1d(mean_net, "mean_net")
+    std = _as_finite_1d(total_std, "total_std")
+    y = _as_finite_1d(realized_net, "realized_net")
+    if std.size != mu.size or y.size != mu.size:
+        raise ValueError("mean_net, total_std, and realized_net must have equal lengths")
+    if np.any(std <= 0.0):
+        raise ValueError("total_std must be strictly positive")
+
+    z = (y - mu) / std
+    if df_val is None:
+        return np.ascontiguousarray(ndtr(z), dtype=np.float64)
+    scale_factor = math.sqrt((df_val - 2.0) / df_val)
+    return np.ascontiguousarray(stdtr(df_val, z / scale_factor), dtype=np.float64)
+
+
+def evaluate_pit(
+    mean_net: np.ndarray,
+    total_std: np.ndarray,
+    realized_net: np.ndarray,
+    *,
+    df: float | None = None,
+    bins: int = 10,
+) -> dict[str, Any]:
+    """Evaluate Probability Integral Transform uniformity and tail calibration."""
+    if isinstance(bins, bool) or not isinstance(bins, (int, np.integer)) or int(bins) < 1:
+        raise ValueError(f"bins must be a positive integer, got {bins!r}")
+    pit = _compute_pit_array(mean_net, total_std, realized_net, df=df)
+    ks_res = kstest(pit, "uniform")
+    cvm_res = cramervonmises(pit, "uniform")
+    empirical_cdf = np.mean(pit[None, :] <= _QUANTILE_LEVELS[:, None], axis=1)
+    q_rmse = float(np.sqrt(np.mean((empirical_cdf - _QUANTILE_LEVELS) ** 2)))
+    counts, _ = np.histogram(pit, bins=int(bins), range=(0.0, 1.0))
+
+    return {
+        "pit_mean": float(np.mean(pit)),
+        "pit_variance": float(np.var(pit)),
+        "pit_ks_stat": float(ks_res.statistic),
+        "pit_ks_pvalue": float(ks_res.pvalue),
+        "pit_cvm_stat": float(cvm_res.statistic),
+        "pit_left_tail_05": float(np.mean(pit <= 0.05)),
+        "pit_right_tail_95": float(np.mean(pit >= 0.95)),
+        "quantile_calibration_rmse": q_rmse,
+        "pit_histogram": [int(c) for c in counts],
+    }
+
+
+def _winkler_score(
+    lower: np.ndarray,
+    upper: np.ndarray,
+    y: np.ndarray,
+    alpha: float,
+) -> float:
+    width = upper - lower
+    penalty_low = np.where(y < lower, (2.0 / alpha) * (lower - y), 0.0)
+    penalty_high = np.where(y > upper, (2.0 / alpha) * (y - upper), 0.0)
+    return float(np.mean(width + penalty_low + penalty_high))
+
+
+def evaluate_conformal_pnl_intervals(
+    preds: PositionPredictions,
+    cal_preds: PositionPredictions,
+    *,
+    levels: Iterable[float] = (0.5, 0.8, 0.9, 0.95),
+    active_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Evaluate symmetric, asymmetric, and one-sided Conformal VaR/LCB intervals."""
+    cal_z = (cal_preds.realized_net - cal_preds.mean_net) / cal_preds.total_std
+    n_cal = cal_z.size
+    abs_sorted = np.sort(np.abs(cal_z))
+    lower_sorted = np.sort(-cal_z)
+    upper_sorted = np.sort(cal_z)
+
+    if active_mask is not None:
+        mask = np.asarray(active_mask, dtype=bool)
+        if mask.ndim != 1 or mask.size != preds.mean_net.size:
+            raise ValueError("active_mask must be 1-D with same length as preds")
+    else:
+        mask = np.ones(preds.mean_net.size, dtype=bool)
+
+    active_count = int(np.sum(mask))
+    test_mu = preds.mean_net[mask]
+    test_std = preds.total_std[mask]
+    test_y = preds.realized_net[mask]
+
+    level_results: dict[float, dict[str, Any]] = {}
+    flat_metrics: dict[str, Any] = {
+        "cal_count": int(n_cal),
+        "active_count": active_count,
+    }
+
+    for raw_level in levels:
+        level = float(raw_level)
+        if not math.isfinite(level) or not 0.0 < level < 1.0:
+            raise ValueError(f"levels must be finite and in (0, 1), got {raw_level!r}")
+        alpha = 1.0 - level
+
+        rank_sym = int(math.ceil((n_cal + 1) * level))
+        if rank_sym > n_cal:
+            raise ValueError(
+                f"level {level!r} requires rank {rank_sym} > cal_count={n_cal}"
+            )
+        q_sym = float(abs_sorted[rank_sym - 1])
+        q_lcb = float(lower_sorted[rank_sym - 1])
+
+        rank_tail = int(math.ceil((n_cal + 1) * (1.0 - 0.5 * alpha)))
+        if rank_tail <= n_cal:
+            q_asym_lo: float | None = float(lower_sorted[rank_tail - 1])
+            q_asym_hi: float | None = float(upper_sorted[rank_tail - 1])
+        else:
+            q_asym_lo = None
+            q_asym_hi = None
+
+        pct_float = 100.0 * level
+        pct_tag = (
+            str(int(round(pct_float)))
+            if abs(pct_float - round(pct_float)) < 1e-6
+            else f"{level:g}"
+        )
+
+        if active_count == 0:
+            entry: dict[str, Any] = {
+                "nominal_coverage": level,
+                "alpha": alpha,
+                "sym_multiplier": q_sym,
+                "sym_coverage": None,
+                "sym_coverage_error": None,
+                "sym_mean_width": None,
+                "sym_winkler_score": None,
+                "asym_lower_multiplier": q_asym_lo,
+                "asym_upper_multiplier": q_asym_hi,
+                "asym_coverage": None,
+                "asym_coverage_error": None,
+                "asym_mean_width": None,
+                "asym_winkler_score": None,
+                "lcb_multiplier": q_lcb,
+                "lcb_miss_rate": None,
+                "lcb_miss_rate_error": None,
+                "mean_conformal_var": None,
+            }
+        else:
+            sym_lo = test_mu - q_sym * test_std
+            sym_hi = test_mu + q_sym * test_std
+            sym_cov = float(np.mean((test_y >= sym_lo) & (test_y <= sym_hi)))
+            sym_width = float(np.mean(sym_hi - sym_lo))
+            sym_winkler = _winkler_score(sym_lo, sym_hi, test_y, alpha)
+
+            if q_asym_lo is not None and q_asym_hi is not None:
+                asym_lo = test_mu - q_asym_lo * test_std
+                asym_hi = test_mu + q_asym_hi * test_std
+                asym_cov: float | None = float(
+                    np.mean((test_y >= asym_lo) & (test_y <= asym_hi))
+                )
+                asym_cov_err: float | None = asym_cov - level
+                asym_width: float | None = float(np.mean(asym_hi - asym_lo))
+                asym_winkler: float | None = _winkler_score(
+                    asym_lo, asym_hi, test_y, alpha
+                )
+            else:
+                asym_cov = None
+                asym_cov_err = None
+                asym_width = None
+                asym_winkler = None
+
+            lcb = test_mu - q_lcb * test_std
+            lcb_miss = float(np.mean(test_y < lcb))
+            mean_var = float(np.mean(-lcb))
+
+            entry = {
+                "nominal_coverage": level,
+                "alpha": alpha,
+                "sym_multiplier": q_sym,
+                "sym_coverage": sym_cov,
+                "sym_coverage_error": sym_cov - level,
+                "sym_mean_width": sym_width,
+                "sym_winkler_score": sym_winkler,
+                "asym_lower_multiplier": q_asym_lo,
+                "asym_upper_multiplier": q_asym_hi,
+                "asym_coverage": asym_cov,
+                "asym_coverage_error": asym_cov_err,
+                "asym_mean_width": asym_width,
+                "asym_winkler_score": asym_winkler,
+                "lcb_multiplier": q_lcb,
+                "lcb_miss_rate": lcb_miss,
+                "lcb_miss_rate_error": lcb_miss - alpha,
+                "mean_conformal_var": mean_var,
+            }
+
+        level_results[level] = entry
+        flat_metrics[f"sym_coverage_{pct_tag}"] = entry["sym_coverage"]
+        flat_metrics[f"sym_mean_width_{pct_tag}"] = entry["sym_mean_width"]
+        flat_metrics[f"sym_winkler_score_{pct_tag}"] = entry["sym_winkler_score"]
+        flat_metrics[f"asym_coverage_{pct_tag}"] = entry["asym_coverage"]
+        flat_metrics[f"asym_mean_width_{pct_tag}"] = entry["asym_mean_width"]
+        flat_metrics[f"asym_winkler_score_{pct_tag}"] = entry["asym_winkler_score"]
+        flat_metrics[f"lcb_miss_rate_{pct_tag}"] = entry["lcb_miss_rate"]
+        flat_metrics[f"mean_conformal_var_{pct_tag}"] = entry["mean_conformal_var"]
+
+    flat_metrics["levels"] = level_results
+    return flat_metrics
+
+
+def _binary_calibration_ece(
+    probability: np.ndarray,
+    event: np.ndarray,
+    bins: int = 10,
+) -> float:
+    order = np.argsort(probability, kind="stable")
+    n = order.size
+    error = 0.0
+    for group in np.array_split(order, min(bins, n)):
+        if group.size:
+            error += (group.size / n) * abs(
+                float(np.mean(probability[group])) - float(np.mean(event[group]))
+            )
+    return float(error)
+
+
+def evaluate_position_forecaster(
+    preds: PositionPredictions,
+    *,
+    policy: EvalDecisionPolicy = EvalDecisionPolicy(),
+    periods_per_year: float,
+    cal_preds: PositionPredictions | None = None,
+    df: float | None = None,
+    levels: Iterable[float] = (0.5, 0.8, 0.9, 0.95),
+) -> PnLEvaluationResult:
+    """Evaluate trading PnL, risk-adjusted ratios, calibration, PIT, and conformal intervals."""
+    ppy = float(periods_per_year)
+    if not math.isfinite(ppy) or ppy <= 0.0:
+        raise ValueError(
+            f"periods_per_year must be positive and finite, got {periods_per_year!r}"
+        )
+
+    prob_prof = np.asarray(
+        probability_profitable(preds.mean_net, preds.total_std, df=df),
+        dtype=np.float64,
+    )
+    weights = decide_weights(preds, policy, df=df)
+    active = weights > 0.0
+
+    gross_returns = weights * preds.realized_gross
+    fee_drag = weights * preds.round_trip_cost + np.where(active, policy.fixed_cost, 0.0)
+    net_returns = gross_returns - fee_drag
+
+    mean_gross_pnl = float(np.mean(gross_returns))
+    mean_fee_drag = float(np.mean(fee_drag))
+    mean_net_pnl = float(np.mean(net_returns))
+
+    if net_returns.size > 1:
+        std_net = float(np.std(net_returns, ddof=1))
+    else:
+        std_net = 0.0
+    sharpe_step = (mean_net_pnl / std_net) if std_net > 1e-12 else 0.0
+    sharpe_annualized = sharpe_step * math.sqrt(ppy)
+
+    downside = np.minimum(net_returns, 0.0)
+    downside_dev = float(np.sqrt(np.mean(downside * downside)))
+    if downside_dev > 1e-12:
+        sortino_annualized = (mean_net_pnl / downside_dev) * math.sqrt(ppy)
+    else:
+        sortino_annualized = float("inf") if mean_net_pnl > 0.0 else 0.0
+
+    gross_wins = float(np.sum(np.maximum(net_returns, 0.0)))
+    gross_losses = float(-np.sum(np.minimum(net_returns, 0.0)))
+    if gross_losses > 1e-15:
+        profit_factor = gross_wins / gross_losses
+    else:
+        profit_factor = float("inf") if gross_wins > 0.0 else 0.0
+
+    wealth_factors = 1.0 + net_returns
+    ruin = bool(np.any(wealth_factors <= 0.0))
+    equity = np.empty(net_returns.size + 1, dtype=np.float64)
+    equity[0] = 1.0
+    equity[1:] = np.cumprod(np.maximum(wealth_factors, 0.0))
+    peaks = np.maximum.accumulate(equity)
+    drawdowns = np.where(peaks > 0.0, (peaks - equity) / peaks, 0.0)
+    max_drawdown = float(np.max(drawdowns))
+
+    kelly_realized_growth = (
+        float("-inf") if ruin else float(np.mean(np.log1p(net_returns)))
+    )
+    kelly_predicted_growth = float(
+        np.mean(
+            weights * preds.mean_net
+            - np.where(active, policy.fixed_cost, 0.0)
+            - 0.5 * (weights * weights) * preds.total_variance
+        )
+    )
+
+    y_prof = (preds.realized_net > 0.0).astype(np.float64)
+    brier = float(np.mean((prob_prof - y_prof) ** 2))
+    p_bar = float(np.mean(y_prof))
+    brier_ref = p_bar * (1.0 - p_bar)
+    bss: float | None = float(1.0 - brier / brier_ref) if brier_ref > 1e-12 else None
+    ece = _binary_calibration_ece(prob_prof, y_prof)
+
+    var_cal = evaluate_variance_calibration(
+        preds.mean_net,
+        preds.total_variance,
+        preds.realized_net,
+        aleatoric_variance=preds.aleatoric_variance,
+        epistemic_variance=preds.epistemic_variance,
+    )
+    pit_arr = _compute_pit_array(
+        preds.mean_net, preds.total_std, preds.realized_net, df=df
+    )
+    pit_metrics = evaluate_pit(
+        preds.mean_net, preds.total_std, preds.realized_net, df=df
+    )
+
+    metrics: dict[str, Any] = {
+        "sample_count": int(net_returns.size),
+        "active_trade_count": int(np.sum(active)),
+        "abstention_rate": float(1.0 - np.mean(active)),
+        "mean_weight": float(np.mean(weights)),
+        "mean_gross_pnl": mean_gross_pnl,
+        "mean_fee_drag": mean_fee_drag,
+        "mean_net_pnl": mean_net_pnl,
+        "sharpe_step": float(sharpe_step),
+        "sharpe_annualized": float(sharpe_annualized),
+        "sortino_annualized": float(sortino_annualized),
+        "profit_factor": float(profit_factor),
+        "max_drawdown": max_drawdown,
+        "ruin": ruin,
+        "kelly_realized_growth": kelly_realized_growth,
+        "kelly_predicted_growth": kelly_predicted_growth,
+        "prob_profitable_brier": brier,
+        "prob_profitable_bss": bss,
+        "prob_profitable_ece": ece,
+        **var_cal,
+        **pit_metrics,
+    }
+    if cal_preds is not None:
+        metrics["conformal"] = evaluate_conformal_pnl_intervals(
+            preds, cal_preds, levels=levels
+        )
+        if np.any(active):
+            metrics["conformal_active"] = evaluate_conformal_pnl_intervals(
+                preds, cal_preds, levels=levels, active_mask=active
+            )
+
+    return PnLEvaluationResult(
+        metrics=metrics,
+        weights=np.ascontiguousarray(weights),
+        net_returns=np.ascontiguousarray(net_returns),
+        prob_profitable=np.ascontiguousarray(prob_prof),
+        pit=pit_arr,
+    )
+
+
+__all__ = [
+    "EvalDecisionPolicy",
+    "PnLEvaluationResult",
+    "PositionPredictions",
+    "decide_weights",
+    "evaluate_conformal_pnl_intervals",
+    "evaluate_pit",
+    "evaluate_position_forecaster",
+    "evaluate_variance_calibration",
+    "probability_profitable",
+]
