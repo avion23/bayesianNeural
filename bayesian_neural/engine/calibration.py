@@ -10,6 +10,7 @@ import numpy as np
 __all__ = [
     "CalibratedIntervals",
     "apply_dispersion_scale",
+    "asymmetric_conformal_multipliers",
     "calibrate_intervals",
     "conformal_multipliers",
     "fit_center_offset",
@@ -88,6 +89,51 @@ def conformal_multipliers(
                 f"n/(n+1) = {n / (n + 1)!r}"
             )
         result[probability] = float(scores[rank - 1])
+    return result
+
+
+def asymmetric_conformal_multipliers(
+    z: Iterable[float],
+    levels: Iterable[float] = _DEFAULT_LEVELS,
+    *,
+    lower_tail_share: float = 0.5,
+) -> dict[float, tuple[float, float]]:
+    """Finite-sample split-conformal lower/upper multipliers ``(q_lo, q_hi)`` from ``z``.
+
+    For signed residuals ``z = (y - mu) / sigma``, intervals
+    ``[mu - q_lo * sigma, mu + q_hi * sigma]`` achieve finite-sample coverage
+    ``>= level`` via separate conformal quantiles on ``-z`` and ``+z``.
+    """
+    share = float(lower_tail_share)
+    if not np.isfinite(share) or not 0.0 < share < 1.0:
+        raise ValueError(
+            f"lower_tail_share must be finite and in (0, 1), got {lower_tail_share!r}"
+        )
+    array = _validated_vector(z, "z")
+    lower_scores = np.sort(-array)
+    upper_scores = np.sort(array)
+    n = array.size
+    result: dict[float, tuple[float, float]] = {}
+    for level in levels:
+        probability = float(level)
+        if not np.isfinite(probability) or not 0.0 < probability < 1.0:
+            raise ValueError(f"levels must be in (0, 1), got {level!r}")
+        alpha = 1.0 - probability
+        lower_prob = 1.0 - share * alpha
+        upper_prob = 1.0 - (1.0 - share) * alpha
+        rank_lo = int(np.ceil((n + 1) * lower_prob))
+        rank_hi = int(np.ceil((n + 1) * upper_prob))
+        max_rank = max(rank_lo, rank_hi)
+        if max_rank > n:
+            max_tail_prob = max(lower_prob, upper_prob)
+            raise ValueError(
+                f"level {probability!r} (tail prob {max_tail_prob!r}) requires rank "
+                f"{max_rank} > n={n}; largest achievable tail prob is n/(n+1) = {n / (n + 1)!r}"
+            )
+        result[probability] = (
+            float(lower_scores[rank_lo - 1]),
+            float(upper_scores[rank_hi - 1]),
+        )
     return result
 
 
