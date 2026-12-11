@@ -44,6 +44,103 @@ _gh_standard_normal_rule(7, torch.device("cpu"), torch.float64)
 
 # E[log(chi^2_1)] = -gamma - log(2); adding +1.2703628454614782 de-biases log(e^2).
 _LOG_CHI2_1_OFFSET = 1.2703628454614782
+_CHUNK_ROWS = 16384
+
+
+def _chunked_mean_std(
+    x_mat: torch.Tensor,
+    *,
+    chunk_size: int = _CHUNK_ROWS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute float64 column mean and std in cache-sized chunks without full float64 copy."""
+    n_rows, n_cols = x_mat.shape
+    if x_mat.dtype == torch.float64 or n_rows <= chunk_size:
+        x64 = x_mat.to(dtype=torch.float64)
+        mean = x64.mean(dim=0)
+        std = x64.std(dim=0, unbiased=False).clamp_min(1e-2)
+        return mean, std
+    sum_x = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
+    sum_sq = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
+    for start in range(0, n_rows, chunk_size):
+        chunk = x_mat[start : start + chunk_size]
+        sum_x.add_(chunk.sum(dim=0, dtype=torch.float64))
+        sum_sq.add_((chunk * chunk).sum(dim=0, dtype=torch.float64))
+    inv_n = 1.0 / float(max(n_rows, 1))
+    mean = sum_x * inv_n
+    var = (sum_sq * inv_n - mean.square()).clamp_min(0.0)
+    return mean, torch.sqrt(var).clamp_min(1e-2)
+
+
+def _chunked_xt_w_x(
+    x_mat: torch.Tensor,
+    weights: torch.Tensor | None = None,
+    *,
+    chunk_size: int = _CHUNK_ROWS,
+) -> torch.Tensor:
+    """Compute float64 X^T diag(weights) X in cache-resident chunks."""
+    n_rows, n_cols = x_mat.shape
+    if x_mat.dtype == torch.float64 or n_rows <= chunk_size:
+        x64 = x_mat.to(dtype=torch.float64)
+        if weights is None:
+            return x64.T @ x64
+        return (x64 * weights.unsqueeze(1)).T @ x64
+    gram = torch.zeros((n_cols, n_cols), dtype=torch.float64, device=x_mat.device)
+    w_cast = None if weights is None else weights.to(dtype=x_mat.dtype)
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        chunk = x_mat[start:end]
+        if w_cast is None:
+            gram.add_((chunk.T @ chunk).to(dtype=torch.float64))
+        else:
+            wc = w_cast[start:end].unsqueeze(1)
+            gram.add_(((chunk * wc).T @ chunk).to(dtype=torch.float64))
+    return gram
+
+
+def _chunked_xt_y(
+    x_mat: torch.Tensor,
+    vec: torch.Tensor,
+    *,
+    chunk_size: int = _CHUNK_ROWS,
+) -> torch.Tensor:
+    """Compute float64 X^T vec using zero-copy BLAS without full float64 copy of x_mat."""
+    n_rows = x_mat.shape[0]
+    if x_mat.dtype == torch.float64 or n_rows <= chunk_size:
+        return x_mat.to(dtype=torch.float64).T @ vec.to(dtype=torch.float64)
+    return (x_mat.T @ vec.to(dtype=x_mat.dtype)).to(dtype=torch.float64)
+
+
+def _chunked_matvec(
+    x_mat: torch.Tensor,
+    vec: torch.Tensor,
+    *,
+    chunk_size: int = _CHUNK_ROWS,
+) -> torch.Tensor:
+    """Compute float64 X @ vec using zero-copy BLAS without full float64 copy of x_mat."""
+    n_rows = x_mat.shape[0]
+    if x_mat.dtype == torch.float64 or n_rows <= chunk_size:
+        return x_mat.to(dtype=torch.float64) @ vec.to(dtype=torch.float64)
+    return (x_mat @ vec.to(dtype=x_mat.dtype)).to(dtype=torch.float64)
+
+
+def _chunked_xsq_matvec(
+    x_mat: torch.Tensor,
+    vec: torch.Tensor,
+    *,
+    chunk_size: int = _CHUNK_ROWS,
+) -> torch.Tensor:
+    """Compute float64 (X * X) @ vec in cache-resident chunks without full X^2 copy."""
+    n_rows = x_mat.shape[0]
+    if x_mat.dtype == torch.float64 or n_rows <= chunk_size:
+        x64 = x_mat.to(dtype=torch.float64)
+        return (x64 * x64) @ vec.to(dtype=torch.float64)
+    out = torch.empty(n_rows, dtype=torch.float64, device=x_mat.device)
+    v_cast = vec.to(dtype=x_mat.dtype)
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        chunk = x_mat[start:end]
+        out[start:end] = ((chunk * chunk) @ v_cast).to(dtype=torch.float64)
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -1105,28 +1202,30 @@ def _build_sparse_pls_candidates(
     shifts: tuple[float, ...] = (0.0, 1.25, -1.25),
     scale: float = 1.15,
 ) -> list[tuple[torch.Tensor, float, float]]:
-    """Build sparse supervised PLS candidate directions with target deflation."""
+    """Build sparse supervised PLS candidate directions with zero-copy chunked BLAS."""
     _, n_cols = x_mat.shape
-    x_mean = x_mat.mean(dim=0, keepdim=True)
-    x_std = x_mat.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-2)
-    x_normed = (x_mat - x_mean) / x_std
-    x_weighted = x_normed * weights.unsqueeze(1)
-    inv_std = x_std.squeeze(0)
+    x_mean, x_std = _chunked_mean_std(x_mat)
+    inv_std = x_std
 
     cands: list[tuple[torch.Tensor, float, float]] = []
     for tgt, n_comp, k_sparse in targets:
         t_res = (tgt - tgt.mean()).clone()
         k_eff = min(max(k_sparse, 1), n_cols)
         for _ in range(n_comp):
-            corr = x_weighted.T @ t_res
+            wt = weights * t_res
+            xt_wt = _chunked_xt_y(x_mat, wt)
+            corr = (xt_wt - x_mean * float(wt.sum().item())) / x_std
             top_idx = torch.topk(corr.abs(), k_eff).indices
-            w_unit = torch.zeros(n_cols, dtype=torch.float64)
+            w_unit = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
             c_top = corr[top_idx]
             c_norm = float(c_top.norm().item())
             if c_norm <= 1e-12:
                 break
-            w_unit[top_idx] = c_top / c_norm
-            pred = x_normed @ w_unit
+            w_unit_sub = c_top / c_norm
+            w_unit[top_idx] = w_unit_sub
+            # Gather only the k_eff active columns instead of reading all n_cols.
+            x_sub = x_mat[:, top_idx].to(dtype=torch.float64)
+            pred = ((x_sub - x_mean[top_idx]) / x_std[top_idx]) @ w_unit_sub
             pred_norm = float((pred * pred * weights).sum().item())
             if pred_norm > 1e-12:
                 proj_coef = float((t_res * pred * weights).sum().item()) / pred_norm
@@ -1148,17 +1247,17 @@ def _append_deterministic_swim_candidates(
     k_sparse: int,
     pool_size: int = 256,
     n_anchors: int = 16,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Append deterministic-SWIM steepness-pair neurons (zero RNG / zero MC)."""
     n_rows, n_cols = x_mat.shape
     if n_rows < 4 or n_cols < 1:
-        return w_eff, b_eff
+        return w_eff, b_eff, None, None
 
+    x_mean, x_std = _chunked_mean_std(x_mat)
     step = max(1, n_rows // pool_size)
-    idx_pool = torch.arange(0, n_rows, step, dtype=torch.long)[:pool_size]
-    x_pool = x_mat[idx_pool]
-    x_std = x_mat.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-2)
-    xn_pool = (x_pool - x_mat.mean(dim=0, keepdim=True)) / x_std
+    idx_pool = torch.arange(0, n_rows, step, dtype=torch.long, device=x_mat.device)[:pool_size]
+    x_pool = x_mat[idx_pool].to(dtype=torch.float64)
+    xn_pool = (x_pool - x_mean) / x_std
 
     n_ext = min(n_anchors, max(1, x_pool.shape[0] // 2))
     k_eff = min(max(k_sparse, 1), n_cols)
@@ -1180,7 +1279,7 @@ def _append_deterministic_swim_candidates(
             diff_n = xn_pool[jb] - xn_pool[ia]
             if n_cols > k_eff:
                 keep = torch.topk(diff_n.abs(), k_eff).indices
-                mask_k = torch.zeros(n_cols, dtype=torch.float64)
+                mask_k = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
                 mask_k[keep] = 1.0
                 diff_raw = diff_raw * mask_k
             d_sq = float(diff_raw.square().sum().item())
@@ -1195,10 +1294,14 @@ def _append_deterministic_swim_candidates(
             extra_b.append(b_sw)
 
     if not extra_w:
-        return w_eff, b_eff
+        return w_eff, b_eff, None, None
+    w_ex = torch.stack(extra_w)
+    b_ex = torch.tensor(extra_b, dtype=torch.float64, device=x_mat.device)
     return (
-        torch.cat((w_eff, torch.stack(extra_w)), dim=0),
-        torch.cat((b_eff, torch.tensor(extra_b, dtype=torch.float64)), dim=0),
+        torch.cat((w_eff, w_ex), dim=0),
+        torch.cat((b_eff, b_ex), dim=0),
+        w_ex,
+        b_ex,
     )
 
 
@@ -1214,11 +1317,11 @@ def _gram_omp_select_dual(
     max_row_norm: float,
     use_swim: bool,
     k_sparse: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Scale candidates, optionally append Deterministic-SWIM, and run dual-target Gram-OMP."""
-    _, n_cols = x_mat.shape
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-GEMM projection + chunked float64 NPN Gram-OMP dual-target selector."""
+    n_rows, n_cols = x_mat.shape
     if not raw_cands:
-        eye_w = torch.eye(min(out_dim, n_cols), n_cols, dtype=torch.float64)
+        eye_w = torch.eye(min(out_dim, n_cols), n_cols, dtype=torch.float64, device=x_mat.device)
         raw_list: list[tuple[torch.Tensor, float, float]] = [
             (eye_w[i], 0.0, 1.15) for i in range(eye_w.shape[0])
         ]
@@ -1226,18 +1329,20 @@ def _gram_omp_select_dual(
         raw_list = list(raw_cands)
 
     w_mat = torch.stack([w for w, _, _ in raw_list])
-    proj = x_mat @ w_mat.T
-    p_mean = proj.mean(dim=0, keepdim=True)
-    p_std = proj.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-2)
-    scales = torch.tensor([sc for _, _, sc in raw_list], dtype=torch.float64).unsqueeze(0)
-    shifts = torch.tensor([sh for _, sh, _ in raw_list], dtype=torch.float64).unsqueeze(0)
-    w_norms = w_mat.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    gains = torch.minimum(scales / p_std, max_row_norm / w_norms.T)
-    w_eff = w_mat * gains.T
-    b_eff = -(gains * p_mean).squeeze(0) + shifts.squeeze(0)
+    # Single float32 BLAS GEMM instead of two separate float64 GEMMs.
+    proj_base = x_mat @ w_mat.T.to(dtype=x_mat.dtype)
+    p_mean, p_std = _chunked_mean_std(proj_base)
+    scales = torch.tensor([sc for _, _, sc in raw_list], dtype=torch.float64, device=x_mat.device)
+    shifts = torch.tensor([sh for _, sh, _ in raw_list], dtype=torch.float64, device=x_mat.device)
+    w_norms = w_mat.norm(dim=1).clamp_min(1e-12)
+    gains = torch.minimum(scales / p_std, max_row_norm / w_norms)
+    w_eff = w_mat * gains.unsqueeze(1)
+    b_eff = -(gains * p_mean) + shifts
 
+    w_swim: torch.Tensor | None = None
+    b_swim: torch.Tensor | None = None
     if use_swim:
-        w_eff, b_eff = _append_deterministic_swim_candidates(
+        w_eff, b_eff, w_swim, b_swim = _append_deterministic_swim_candidates(
             x_mat,
             w_eff,
             b_eff,
@@ -1246,38 +1351,91 @@ def _gram_omp_select_dual(
             k_sparse=k_sparse,
         )
 
-    # Guarantee at least out_dim non-zero candidate rows even on tiny synthetic dims.
+    w_extra_rows: list[torch.Tensor] = []
+    b_extra_vals: list[float] = []
     if w_eff.shape[0] < out_dim:
-        extra_rows: list[torch.Tensor] = []
-        extra_bias: list[float] = []
         for idx in range(out_dim - w_eff.shape[0]):
             col = idx % n_cols
-            ew = torch.zeros(n_cols, dtype=torch.float64)
+            ew = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
             ew[col] = min(max_row_norm, 0.25)
-            extra_rows.append(ew)
-            extra_bias.append(0.8 * ((idx % 3) - 1))
-        w_eff = torch.cat((w_eff, torch.stack(extra_rows)), dim=0)
-        b_eff = torch.cat((b_eff, torch.tensor(extra_bias, dtype=torch.float64)), dim=0)
+            w_extra_rows.append(ew)
+            b_extra_vals.append(0.8 * ((idx % 3) - 1))
+        w_ex = torch.stack(w_extra_rows)
+        b_ex = torch.tensor(b_extra_vals, dtype=torch.float64, device=x_mat.device)
+        w_eff = torch.cat((w_eff, w_ex), dim=0)
+        b_eff = torch.cat((b_eff, b_ex), dim=0)
+        w_swim = w_ex if w_swim is None else torch.cat((w_swim, w_ex), dim=0)
+        b_swim = b_ex if b_swim is None else torch.cat((b_swim, b_ex), dim=0)
 
-    z_pre = x_mat @ w_eff.T + b_eff.unsqueeze(0)
-    phi, _ = npn_moments(z_pre, None, alpha=alpha)
-    phi_c = phi - phi.mean(dim=0, keepdim=True)
-    sqrt_w = torch.sqrt(weights).unsqueeze(1)
-    phi_w = phi_c * sqrt_w
-    gram = phi_w.T @ phi_w
+    proj_extra = None if w_swim is None else (x_mat @ w_swim.T.to(dtype=x_mat.dtype))
+    n_cands = int(w_eff.shape[0])
+    n_base = int(proj_base.shape[1])
+
+    # Chunked NPN activation + float64 Gram & target-correlation accumulation (avoids float32 cancellation).
+    w_sum = float(weights.sum().item())
+    inv_w_sum = 1.0 / max(w_sum, 1e-12)
+    r_c = r_target - float((weights * r_target).sum().item()) * inv_w_sum
+    z_c = z_target - float((weights * z_target).sum().item()) * inv_w_sum
+    wr = weights * r_c
+    wz = weights * z_c
+
+    phi_w_sum = torch.zeros(n_cands, dtype=torch.float64, device=x_mat.device)
+    gram_raw = torch.zeros((n_cands, n_cands), dtype=torch.float64, device=x_mat.device)
+    g_r = torch.zeros(n_cands, dtype=torch.float64, device=x_mat.device)
+    g_z = torch.zeros(n_cands, dtype=torch.float64, device=x_mat.device)
+
+    use_f32_npn = x_mat.dtype != torch.float64 and n_rows > _CHUNK_ROWS
+    gains_c = gains.to(dtype=x_mat.dtype)
+    b_base_c = b_eff[:n_base].to(dtype=x_mat.dtype)
+    b_swim_c = None if b_swim is None else b_swim.to(dtype=x_mat.dtype)
+
+    for start in range(0, n_rows, _CHUNK_ROWS):
+        end = min(start + _CHUNK_ROWS, n_rows)
+        if use_f32_npn:
+            z_chunk32 = torch.empty((end - start, n_cands), dtype=x_mat.dtype, device=x_mat.device)
+            z_chunk32[:, :n_base] = proj_base[start:end] * gains_c + b_base_c
+            if proj_extra is not None and b_swim_c is not None:
+                z_chunk32[:, n_base:] = proj_extra[start:end] + b_swim_c
+            phi32, _ = npn_moments(z_chunk32, None, alpha=alpha)
+            phi_chunk = phi32.to(dtype=torch.float64)
+        else:
+            z_chunk = torch.empty((end - start, n_cands), dtype=torch.float64, device=x_mat.device)
+            z_chunk[:, :n_base] = (
+                proj_base[start:end].to(dtype=torch.float64) * gains + b_eff[:n_base]
+            )
+            if proj_extra is not None and b_swim is not None:
+                z_chunk[:, n_base:] = proj_extra[start:end].to(dtype=torch.float64) + b_swim
+            phi_chunk, _ = npn_moments(z_chunk, None, alpha=alpha)
+        wc = weights[start:end]
+        phi_w = phi_chunk * wc.unsqueeze(1)
+        phi_w_sum.add_(phi_w.sum(dim=0))
+        gram_raw.addmm_(phi_w.T, phi_chunk)
+        g_r.addmv_(phi_chunk.T, wr[start:end])
+        g_z.addmv_(phi_chunk.T, wz[start:end])
+
+    phi_w_mean = phi_w_sum * inv_w_sum
+    gram = gram_raw - w_sum * torch.outer(phi_w_mean, phi_w_mean)
+    gram = 0.5 * (gram + gram.T)
     diag_g = torch.diag(gram).clamp_min(1e-12)
-    n_cands = phi.shape[1]
 
-    def _omp(tgt: torch.Tensor, n_pick: int, exclude: set[int]) -> list[int]:
-        tc = (tgt - tgt.mean()) * torch.sqrt(weights)
-        g_vec = phi_w.T @ tc
+    def _omp(g_vec: torch.Tensor, n_pick: int, exclude: set[int]) -> list[int]:
         selected: list[int] = []
         used = set(exclude)
         for _ in range(n_pick):
             if selected:
-                idx_s = torch.tensor(selected, dtype=torch.long)
-                g_ss = gram[idx_s][:, idx_s] + 1e-3 * torch.diag(diag_g[idx_s])
-                chol = torch.linalg.cholesky(g_ss)
+                idx_s = torch.tensor(selected, dtype=torch.long, device=x_mat.device)
+                diag_s = diag_g[idx_s]
+                g_sub = gram[idx_s][:, idx_s]
+                reg = 1e-3 * diag_s
+                chol: torch.Tensor | None = None
+                for jitter in (1.0, 10.0, 100.0, 1000.0):
+                    g_ss = g_sub + torch.diag(reg * jitter + 1e-9)
+                    chol_try, info = torch.linalg.cholesky_ex(g_ss)
+                    if int(info.item()) == 0:
+                        chol = chol_try
+                        break
+                if chol is None:
+                    break
                 alpha_s = torch.cholesky_solve(g_vec[idx_s].unsqueeze(1), chol).squeeze(1)
                 g_js = gram[:, idx_s]
                 r_all = g_vec - g_js @ alpha_s
@@ -1292,7 +1450,9 @@ def _gram_omp_select_dual(
                     scores[j] = -1.0
             best_j = int(torch.argmax(scores).item())
             if float(scores[best_j].item()) <= 0.0:
-                rem_cands = [(float(rem_norm[j].item()), j) for j in range(n_cands) if j not in used]
+                rem_cands = [
+                    (float(rem_norm[j].item()), j) for j in range(n_cands) if j not in used
+                ]
                 if not rem_cands:
                     break
                 best_j = max(rem_cands)[1]
@@ -1302,10 +1462,10 @@ def _gram_omp_select_dual(
 
     n_mean = (out_dim + 1) // 2
     n_var = out_dim - n_mean
-    sel_m = _omp(r_target, n_mean, set())
-    sel_v = _omp(z_target, n_var, set(sel_m))
+    sel_m = _omp(g_r, n_mean, set())
+    sel_v = _omp(g_z, n_var, set(sel_m))
     sel = sel_m + sel_v
-    return w_eff[sel], b_eff[sel], phi[:, sel]
+    return w_eff[sel], b_eff[sel]
 
 
 def _program_wsp2_hidden_layer(
@@ -1326,8 +1486,8 @@ def _program_wsp2_hidden_layer(
     )
     layer.bias_mu[:n_used].copy_(b_sel.to(dtype=layer.bias_mu.dtype))
 
-    active_slice = layer.weight_mu[:n_used, col_offset : col_offset + in_used].detach().to(
-        dtype=torch.float64
+    active_slice = (
+        layer.weight_mu[:n_used, col_offset : col_offset + in_used].detach().to(dtype=torch.float64)
     )
     active_mask = active_slice.abs() > 1e-8
     n_act = max(int(active_mask.sum().item()), 1)
@@ -1371,8 +1531,8 @@ def _compile_wsp2_hidden_layers(
     low_idx: int | None,
     max_active_neurons: int | None,
     use_swim: bool,
-) -> torch.Tensor:
-    """Round 3: Supervised PLS + domain + Deterministic-SWIM + Gram-OMP hidden compilation."""
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Round 3+5: Zero-copy chunked PLS + domain + SWIM + Gram-OMP hidden compilation."""
     num_bnn = len(model.bnn_layers)
     win_size = model.window_size
     n_dyn = model.num_features
@@ -1388,7 +1548,7 @@ def _compile_wsp2_hidden_layers(
         cap_l = h_l if max_active_neurons is None else min(h_l, max_active_neurons)
 
         if l_idx == 0:
-            x_in = flat_bounded.to(dtype=torch.float64)
+            x_in = flat_bounded
             n_rows, in_dim = x_in.shape
             k_pls = min(16, max(4, n_rows // 30))
             raw_cands = _build_sparse_pls_candidates(
@@ -1398,7 +1558,6 @@ def _compile_wsp2_hidden_layers(
                 shifts=(0.0, 1.25, -1.25),
                 scale=1.15,
             )
-            # Sparse domain shocks & multi-scale volatility/leverage contrasts.
             w_short = max(2, win_size // 6)
             short_w = torch.zeros(in_dim, dtype=torch.float64)
             early_w = torch.zeros(in_dim, dtype=torch.float64)
@@ -1435,7 +1594,7 @@ def _compile_wsp2_hidden_layers(
                         raw_cands.append((cw, 0.0, 1.15))
                         raw_cands.append((cw, 1.25, 1.15))
 
-            w_sel, b_sel, _ = _gram_omp_select_dual(
+            w_sel, b_sel = _gram_omp_select_dual(
                 x_in,
                 raw_cands,
                 r_skip,
@@ -1452,14 +1611,23 @@ def _compile_wsp2_hidden_layers(
             cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
             continue
 
-        h_prev = cur_act[:, :cur_in_used].to(dtype=torch.float64)
-        h_centered = h_prev - h_prev.mean(dim=0, keepdim=True)
-        h_weighted = h_centered * weights.unsqueeze(1)
+        h_prev = cur_act[:, :cur_in_used]
+        h_mean_1, _ = _chunked_mean_std(h_prev)
+        w_sum = float(weights.sum().item())
+        inv_ws = 1.0 / max(w_sum, 1e-12)
+        wr_c = weights * (r_skip - float((weights * r_skip).sum().item()) * inv_ws)
+        wz_c = weights * (z_var - float((weights * z_var).sum().item()) * inv_ws)
+        wy_c = weights * (y64 - float((weights * y64).sum().item()) * inv_ws)
         k_top = min(8, cur_in_used)
-        top_r = torch.topk((h_weighted.T @ (r_skip - r_skip.mean())).abs(), k_top).indices.tolist()
-        top_z = torch.topk((h_weighted.T @ (z_var - z_var.mean())).abs(), k_top).indices.tolist()
+        top_r = torch.topk(
+            (_chunked_xt_y(h_prev, wr_c) - h_mean_1 * float(wr_c.sum().item())).abs(), k_top
+        ).indices.tolist()
+        top_z = torch.topk(
+            (_chunked_xt_y(h_prev, wz_c) - h_mean_1 * float(wz_c.sum().item())).abs(), k_top
+        ).indices.tolist()
         top_y = torch.topk(
-            (h_weighted.T @ (y64 - y64.mean())).abs(), min(6, cur_in_used)
+            (_chunked_xt_y(h_prev, wy_c) - h_mean_1 * float(wy_c.sum().item())).abs(),
+            min(6, cur_in_used),
         ).indices.tolist()
 
         raw_cands_l: list[tuple[torch.Tensor, float, float]] = []
@@ -1489,7 +1657,7 @@ def _compile_wsp2_hidden_layers(
             )
         )
 
-        w_sel_l, b_sel_l, _ = _gram_omp_select_dual(
+        w_sel_l, b_sel_l = _gram_omp_select_dual(
             h_prev,
             raw_cands_l,
             r_skip,
@@ -1505,7 +1673,7 @@ def _compile_wsp2_hidden_layers(
         z_mean, z_v = layer_l.forward_moments(cur_act, cur_var)
         cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
 
-    return cur_act.to(dtype=torch.float64)
+    return cur_act, cur_var
 
 
 def _align_head_eb_priors(model: BayesianReturnModel) -> None:
@@ -1539,25 +1707,29 @@ def _purged_block_cv_ridge_oof(
     n_folds: int = 4,
     bias_pen: float = 1e-4,
 ) -> tuple[float, torch.Tensor]:
-    """Select weighted ridge penalty by purged chronological blocked CV and return OOF predictions."""
+    """Select weighted ridge penalty by purged chronological blocked CV using chunked BLAS."""
     n_rows, n_cols = design.shape
     if n_rows < 32:
         lam = float(candidates[len(candidates) // 2])
         pen = torch.full((n_cols,), lam, dtype=torch.float64, device=design.device)
         pen[-1] = bias_pen
-        sqrt_w = torch.sqrt(weights)
-        xw = design * sqrt_w.unsqueeze(1)
-        yw = target * sqrt_w
-        th = torch.linalg.solve(xw.T @ xw + torch.diag(pen), xw.T @ yw)
-        return lam, design @ th
+        g_all = _chunked_xt_w_x(design, weights)
+        r_all = _chunked_xt_y(design, weights * target)
+        chol = torch.linalg.cholesky(g_all + torch.diag(pen))
+        th = torch.cholesky_solve(r_all.unsqueeze(-1), chol).squeeze(-1)
+        return lam, _chunked_matvec(design, th)
 
-    sqrt_w = torch.sqrt(weights)
-    xw = design * sqrt_w.unsqueeze(1)
-    yw = target * sqrt_w
+    wy = weights * target
     bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
     purge = min(max(int(horizon_purge), 0), max(n_rows // (n_folds * 3), 0))
-    g_folds = [xw[bounds[k] : bounds[k + 1]].T @ xw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
-    r_folds = [xw[bounds[k] : bounds[k + 1]].T @ yw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+    g_folds = [
+        _chunked_xt_w_x(design[bounds[k] : bounds[k + 1]], weights[bounds[k] : bounds[k + 1]])
+        for k in range(n_folds)
+    ]
+    r_folds = [
+        _chunked_xt_y(design[bounds[k] : bounds[k + 1]], wy[bounds[k] : bounds[k + 1]])
+        for k in range(n_folds)
+    ]
     g_tot = sum(g_folds[1:], g_folds[0].clone())
     r_tot = sum(r_folds[1:], r_folds[0].clone())
 
@@ -1578,17 +1750,15 @@ def _purged_block_cv_ridge_oof(
             if purge > 0:
                 la = max(0, a - purge)
                 if la < a:
-                    xp, yp = xw[la:a], yw[la:a]
-                    g_tr = g_tr - xp.T @ xp
-                    r_tr = r_tr - xp.T @ yp
+                    g_tr = g_tr - _chunked_xt_w_x(design[la:a], weights[la:a])
+                    r_tr = r_tr - _chunked_xt_y(design[la:a], wy[la:a])
                 rb = min(n_rows, b + purge)
                 if b < rb:
-                    xp, yp = xw[b:rb], yw[b:rb]
-                    g_tr = g_tr - xp.T @ xp
-                    r_tr = r_tr - xp.T @ yp
+                    g_tr = g_tr - _chunked_xt_w_x(design[b:rb], weights[b:rb])
+                    r_tr = r_tr - _chunked_xt_y(design[b:rb], wy[b:rb])
             chol = torch.linalg.cholesky(g_tr + diag_pen)
             th = torch.cholesky_solve(r_tr.unsqueeze(-1), chol).squeeze(-1)
-            pred = design[a:b] @ th
+            pred = _chunked_matvec(design[a:b], th)
             oof[a:b] = pred
             err = target[a:b] - pred
             tot_se += float((weights[a:b] * err.square()).sum().item())
@@ -1619,14 +1789,17 @@ def _select_var_ridge_oof_nll(
         return float(candidates[len(candidates) // 2])
     if n_rows > max_cv_rows:
         step = max(1, n_rows // max_cv_rows)
-        idx = torch.arange(0, n_rows, step, dtype=torch.long)[:max_cv_rows]
-        dv_sub = des_v[idx]
+        idx = torch.arange(0, n_rows, step, dtype=torch.long, device=des_v.device)[:max_cv_rows]
+        dv_sub = des_v[idx].to(dtype=torch.float64)
         e2_sub = e2_oof[idx]
         eta_sub = eta_target[idx]
         scale_fac = float(n_rows) / float(dv_sub.shape[0])
-        purge = min(max(int(math.ceil(horizon_purge / float(step))), 0), max(dv_sub.shape[0] // (n_folds * 3), 0))
+        purge = min(
+            max(int(math.ceil(horizon_purge / float(step))), 0),
+            max(dv_sub.shape[0] // (n_folds * 3), 0),
+        )
     else:
-        dv_sub = des_v
+        dv_sub = des_v.to(dtype=torch.float64)
         e2_sub = e2_oof
         eta_sub = eta_target
         scale_fac = 1.0
@@ -1634,11 +1807,33 @@ def _select_var_ridge_oof_nll(
 
     m_rows = dv_sub.shape[0]
     bounds = [int(round(i * m_rows / n_folds)) for i in range(n_folds + 1)]
-    g0_f = [dv_sub[bounds[k] : bounds[k + 1]].T @ dv_sub[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
-    r0_f = [dv_sub[bounds[k] : bounds[k + 1]].T @ eta_sub[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
-    g0_tot = sum(g0_f[1:], g0_f[0].clone())
-    r0_tot = sum(r0_f[1:], r0_f[0].clone())
     zeros_sub = torch.zeros(m_rows, dtype=torch.float64, device=des_v.device)
+
+    # Precompute purged train slices per fold once outside the lambda loop.
+    fold_slices: list[
+        tuple[
+            int,
+            int,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ]
+    ] = []
+    for k in range(n_folds):
+        a, b = bounds[k], bounds[k + 1]
+        la = max(0, a - purge)
+        rb = min(m_rows, b + purge)
+        mask = torch.ones(m_rows, dtype=torch.bool, device=des_v.device)
+        mask[la:rb] = False
+        dv_tr = dv_sub[mask]
+        e2_tr = e2_sub[mask]
+        z_tr = zeros_sub[mask]
+        g0_tr = dv_tr.T @ dv_tr
+        r0_tr = dv_tr.T @ eta_sub[mask]
+        fold_slices.append((a, b, dv_tr, e2_tr, z_tr, g0_tr, r0_tr, dv_sub[a:b]))
 
     best_lam = float(candidates[0])
     best_nll = float("inf")
@@ -1648,17 +1843,9 @@ def _select_var_ridge_oof_nll(
         pen[-1] = 1e-3
         diag_pen = torch.diag(pen)
         tot_nll = 0.0
-        for k in range(n_folds):
-            a, b = bounds[k], bounds[k + 1]
-            la = max(0, a - purge)
-            rb = min(m_rows, b + purge)
-            mask = torch.ones(m_rows, dtype=torch.bool, device=des_v.device)
-            mask[la:rb] = False
-            dv_tr, e2_tr, z_tr = dv_sub[mask], e2_sub[mask], zeros_sub[mask]
-            g_tr = dv_tr.T @ dv_tr + diag_pen
-            r_tr = dv_tr.T @ eta_sub[mask]
-            chol0 = torch.linalg.cholesky(g_tr)
-            th = torch.cholesky_solve(r_tr.unsqueeze(-1), chol0).squeeze(-1)
+        for a, b, dv_tr, e2_tr, z_tr, g0_tr, r0_tr, dv_val in fold_slices:
+            chol0 = torch.linalg.cholesky(g0_tr + diag_pen)
+            th = torch.cholesky_solve(r0_tr.unsqueeze(-1), chol0).squeeze(-1)
             for _ in range(3):
                 eta = (dv_tr @ th).clamp(-15.0, 15.0)
                 ale, d_ale = _lognormal_aleatoric_and_deriv(
@@ -1671,7 +1858,7 @@ def _select_var_ridge_oof_nll(
                 chol = torch.linalg.cholesky(h_mat)
                 delta = torch.cholesky_solve(grad.unsqueeze(-1), chol).squeeze(-1)
                 th = th - 0.75 * delta
-            eta_val = (dv_sub[a:b] @ th).clamp(-15.0, 15.0)
+            eta_val = (dv_val @ th).clamp(-15.0, 15.0)
             ale_val, _ = _lognormal_aleatoric_and_deriv(
                 eta_val, zeros_sub[a:b], variance_floor=variance_floor
             )
@@ -1697,7 +1884,7 @@ def _compile_wsp2_joint_heads_irls(
     vov_ridge: float,
     use_swim: bool,
 ) -> None:
-    """Round 3 + Round 4: Precision-weighted supervised hidden circuits + alternating IRLS joint heads."""
+    """Round 3+4+5: Chunked BLAS supervised hidden circuits + alternating IRLS joint heads."""
     from .model import PrecomputedInputs
 
     pre_in = cast(PrecomputedInputs, pre)
@@ -1708,12 +1895,13 @@ def _compile_wsp2_joint_heads_irls(
 
     has_skip = model.summary_skip is not None and pre_in.summary_x is not None
     has_vov = model.vov_head is not None and pre_in.vov_x is not None
-    s_x = pre_in.summary_x.to(dtype=torch.float64) if has_skip and pre_in.summary_x is not None else None
-    v_x = pre_in.vov_x.to(dtype=torch.float64) if has_vov and pre_in.vov_x is not None else None
+    s_x = pre_in.summary_x if has_skip and pre_in.summary_x is not None else None
+    v_x = pre_in.vov_x if has_vov and pre_in.vov_x is not None else None
     ds = int(s_x.shape[1]) if s_x is not None else 0
     dv = int(v_x.shape[1]) if v_x is not None else 0
 
-    ones = torch.ones((n_rows, 1), dtype=torch.float64, device=y64.device)
+    base_dtype = pre_in.flat_bounded.dtype
+    ones_base = torch.ones((n_rows, 1), dtype=base_dtype, device=y64.device)
     unit_w = torch.ones(n_rows, dtype=torch.float64, device=y64.device)
 
     # 1. Initial skip mean + variance pass for precision weighting BEFORE hidden circuit compilation.
@@ -1723,14 +1911,13 @@ def _compile_wsp2_joint_heads_irls(
     lam_grid_v = [max(2.0, c * ov_v * n_rows) for c in (0.004, 0.015, 0.04, 0.12)]
 
     if s_x is not None:
-        des_s = torch.cat((s_x, ones), dim=1)
-        lam_s = (
-            float(mean_ridge)
-            if mean_ridge is not None
-            else _purged_block_cv_ridge_oof(des_s, y64, unit_w, lam_grid_s, horizon_purge=eff_h)[0]
-        )
-        _, oof_s0 = _purged_block_cv_ridge_oof(
-            des_s, y64, unit_w, (lam_s,), horizon_purge=eff_h
+        des_s = torch.cat((s_x, ones_base), dim=1)
+        lam_s, oof_s0 = _purged_block_cv_ridge_oof(
+            des_s,
+            y64,
+            unit_w,
+            (float(mean_ridge),) if mean_ridge is not None else lam_grid_s,
+            horizon_purge=eff_h,
         )
         r_oof0 = y64 - oof_s0
         z_var0 = torch.log(r_oof0.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
@@ -1745,7 +1932,7 @@ def _compile_wsp2_joint_heads_irls(
         v0_blocks.append(s_x)
     if v_x is not None:
         v0_blocks.append(v_x)
-    v0_blocks.append(ones)
+    v0_blocks.append(ones_base)
     des_v0 = torch.cat(v0_blocks, dim=1)
 
     p_t0 = ((z_var0 - LOG_VARIANCE_MIN) / LOG_VARIANCE_RANGE).clamp(1e-3, 1.0 - 1e-3)
@@ -1763,13 +1950,13 @@ def _compile_wsp2_joint_heads_irls(
         )
     )
     pen_v0 = torch.full((des_v0.shape[1],), lam_v, dtype=torch.float64, device=y64.device)
-    pen_v0[-1] = 1e-3
-    chol_v0 = torch.linalg.cholesky(des_v0.T @ des_v0 + torch.diag(pen_v0))
-    th_v0 = torch.cholesky_solve((des_v0.T @ eta_t0).unsqueeze(-1), chol_v0).squeeze(-1)
+    pen_v0[-1] = 0.25
+    chol_v0 = torch.linalg.cholesky(_chunked_xt_w_x(des_v0) + torch.diag(pen_v0))
+    th_v0 = torch.cholesky_solve(_chunked_xt_y(des_v0, eta_t0).unsqueeze(-1), chol_v0).squeeze(-1)
     s2_0 = (
         torch.exp(
             LOG_VARIANCE_MIN
-            + LOG_VARIANCE_RANGE * torch.sigmoid((des_v0 @ th_v0).clamp(-15.0, 15.0))
+            + LOG_VARIANCE_RANGE * torch.sigmoid(_chunked_matvec(des_v0, th_v0).clamp(-15.0, 15.0))
         )
         + vfloor
     )
@@ -1786,23 +1973,22 @@ def _compile_wsp2_joint_heads_irls(
         )
         pen_s = torch.full((ds + 1,), lam_s, dtype=torch.float64, device=y64.device)
         pen_s[-1] = 1e-4
-        sqw = torch.sqrt(w_prec)
-        des_sw = des_s * sqw.unsqueeze(1)
-        chol_s = torch.linalg.cholesky(des_sw.T @ des_sw + torch.diag(pen_s))
-        th_s = torch.cholesky_solve((des_sw.T @ (y64 * sqw)).unsqueeze(-1), chol_s).squeeze(-1)
-        mu_skip = des_s @ th_s
+        chol_s = torch.linalg.cholesky(_chunked_xt_w_x(des_s, w_prec) + torch.diag(pen_s))
+        th_s = torch.cholesky_solve(
+            _chunked_xt_y(des_s, w_prec * y64).unsqueeze(-1), chol_s
+        ).squeeze(-1)
+        mu_skip = _chunked_matvec(des_s, th_s)
         r_skip = y64 - mu_skip
         r_oof = y64 - oof_s1
         z_var = torch.log(r_oof.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
     else:
-        th_s = None
         mu_skip = torch.zeros_like(y64)
         r_skip = y64
         r_oof = y64
         z_var = z_var0
 
-    # 2. Supervised PLS + domain + Deterministic-SWIM + Gram-OMP hidden layers (precision-weighted).
-    h_pen_cur = _compile_wsp2_hidden_layers(
+    # 2. Supervised PLS + domain + Deterministic-SWIM + Gram-OMP hidden layers (returns h_pen, h_var).
+    h_pen_raw, h_var = _compile_wsp2_hidden_layers(
         model,
         pre_in.flat_bounded,
         pre_in.flat_bounded_sq,
@@ -1816,21 +2002,7 @@ def _compile_wsp2_joint_heads_irls(
         max_active_neurons=max_active_neurons,
         use_swim=use_swim,
     )
-    # Re-extract moments through compiled hidden layers.
-    num_bnn = len(model.bnn_layers)
-    h_val = pre_in.flat_bounded
-    h_var: torch.Tensor | None = None
-    for idx in range(num_bnn - 1):
-        layer_m = cast(BayesianLinear, model.bnn_layers[idx])
-        h_val, h_var = layer_m.forward_moments(
-            h_val,
-            h_var,
-            input_sq=pre_in.flat_bounded_sq if idx == 0 else None,
-        )
-        h_val, h_var = model.activation.forward_moments(h_val, h_var)
-    del h_pen_cur
-    h_pen = h_val.to(dtype=torch.float64)
-    dh = int(h_pen.shape[1])
+    dh = int(h_pen_raw.shape[1])
 
     # 3. Alternating Heteroscedastic IRLS / Damped Gauss-Newton Joint Head Compilation (4 rounds).
     lam_mlp_m = (
@@ -1843,9 +2015,9 @@ def _compile_wsp2_joint_heads_irls(
     if s_x is not None:
         m_blocks.append(s_x)
         pen_m_parts.append(torch.full((ds,), lam_s, dtype=torch.float64, device=y64.device))
-    m_blocks.append(h_pen)
+    m_blocks.append(h_pen_raw.to(dtype=base_dtype))
     pen_m_parts.append(torch.full((dh,), lam_mlp_m, dtype=torch.float64, device=y64.device))
-    m_blocks.append(ones)
+    m_blocks.append(ones_base)
     pen_m_parts.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
     des_m = torch.cat(m_blocks, dim=1)
     pen_jm = torch.cat(pen_m_parts)
@@ -1859,12 +2031,17 @@ def _compile_wsp2_joint_heads_irls(
     if v_x is not None:
         v_blocks.append(v_x)
         pen_v_parts.append(torch.full((dv,), lam_v, dtype=torch.float64, device=y64.device))
-    v_blocks.append(h_pen)
+    v_blocks.append(h_pen_raw.to(dtype=base_dtype))
     pen_v_parts.append(
-        torch.full((dh,), 10.0 * lam_v if (has_skip or has_vov) else lam_v, dtype=torch.float64, device=y64.device)
+        torch.full(
+            (dh,),
+            10.0 * lam_v if (has_skip or has_vov) else lam_v,
+            dtype=torch.float64,
+            device=y64.device,
+        )
     )
-    v_blocks.append(ones)
-    pen_v_parts.append(torch.tensor([1e-3], dtype=torch.float64, device=y64.device))
+    v_blocks.append(ones_base)
+    pen_v_parts.append(torch.tensor([0.25], dtype=torch.float64, device=y64.device))
     des_v = torch.cat(v_blocks, dim=1)
     pen_jv = torch.cat(pen_v_parts)
     diag_pjv = torch.diag(pen_jv)
@@ -1873,15 +2050,20 @@ def _compile_wsp2_joint_heads_irls(
     bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
 
     def _solve_joint_mean_oof(wp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        sqp = torch.sqrt(wp)
-        dmw = des_m * sqp.unsqueeze(1)
-        ymw = y64 * sqp
+        wy = wp * y64
         if n_folds == 1:
-            chol = torch.linalg.cholesky(dmw.T @ dmw + diag_pjm)
-            th_full = torch.cholesky_solve((dmw.T @ ymw).unsqueeze(-1), chol).squeeze(-1)
-            return th_full, (y64 - des_m @ th_full).square(), dmw
-        g_f = [dmw[bounds[k] : bounds[k + 1]].T @ dmw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
-        r_f = [dmw[bounds[k] : bounds[k + 1]].T @ ymw[bounds[k] : bounds[k + 1]] for k in range(n_folds)]
+            g_all = _chunked_xt_w_x(des_m, wp)
+            chol = torch.linalg.cholesky(g_all + diag_pjm)
+            th_full = torch.cholesky_solve(_chunked_xt_y(des_m, wy).unsqueeze(-1), chol).squeeze(-1)
+            return th_full, (y64 - _chunked_matvec(des_m, th_full)).square(), torch.diagonal(g_all)
+        g_f = [
+            _chunked_xt_w_x(des_m[bounds[k] : bounds[k + 1]], wp[bounds[k] : bounds[k + 1]])
+            for k in range(n_folds)
+        ]
+        r_f = [
+            _chunked_xt_y(des_m[bounds[k] : bounds[k + 1]], wy[bounds[k] : bounds[k + 1]])
+            for k in range(n_folds)
+        ]
         g_t = sum(g_f[1:], g_f[0].clone())
         r_t = sum(r_f[1:], r_f[0].clone())
         oof = torch.empty(n_rows, dtype=torch.float64, device=y64.device)
@@ -1889,45 +2071,47 @@ def _compile_wsp2_joint_heads_irls(
             a, b = bounds[k], bounds[k + 1]
             ch_k = torch.linalg.cholesky(g_t - g_f[k] + diag_pjm)
             th_k = torch.cholesky_solve((r_t - r_f[k]).unsqueeze(-1), ch_k).squeeze(-1)
-            oof[a:b] = des_m[a:b] @ th_k
+            oof[a:b] = _chunked_matvec(des_m[a:b], th_k)
         ch_full = torch.linalg.cholesky(g_t + diag_pjm)
         th_full = torch.cholesky_solve(r_t.unsqueeze(-1), ch_full).squeeze(-1)
-        return th_full, (y64 - oof).square(), dmw
+        return th_full, (y64 - oof).square(), torch.diagonal(g_t)
 
-    th_m, e2_oof, dmw_cur = _solve_joint_mean_oof(w_prec)
+    th_m, e2_oof, gram_m_diag = _solve_joint_mean_oof(w_prec)
     th_v = torch.zeros(des_v.shape[1], dtype=torch.float64, device=y64.device)
     th_v[: ds + dv] = th_v0[:-1]
     th_v[-1] = th_v0[-1]
     epi_est = torch.zeros(n_rows, dtype=torch.float64, device=y64.device)
     rvv_est = torch.zeros(n_rows, dtype=torch.float64, device=y64.device)
-    h_var_64 = h_var.to(dtype=torch.float64) if h_var is not None else None
+
+    def _var_obj(
+        tv: torch.Tensor,
+        rvv_cur: torch.Tensor,
+        epi_cur: torch.Tensor,
+        e2_cur: torch.Tensor,
+    ) -> tuple[float, torch.Tensor, torch.Tensor]:
+        eta = _chunked_matvec(des_v, tv).clamp(-15.0, 15.0)
+        ale, d_ale = _lognormal_aleatoric_and_deriv(eta, rvv_cur, variance_floor=vfloor)
+        tot = (ale + epi_cur).clamp_min(1e-12)
+        loss = 0.5 * (torch.log(tot) + e2_cur / tot).sum() + 0.5 * (pen_jv * tv.square()).sum()
+        return float(loss.item()), d_ale, tot
 
     for irls_it in range(4):
-        # Student-t robustness (nu=20) on extreme residual spikes in early iterations, exact Gaussian in final iterations.
-        def _var_obj(tv: torch.Tensor) -> tuple[float, torch.Tensor, torch.Tensor]:
-            eta = (des_v @ tv).clamp(-15.0, 15.0)
-            ale, d_ale = _lognormal_aleatoric_and_deriv(eta, rvv_est, variance_floor=vfloor)
-            tot = (ale + epi_est).clamp_min(1e-12)
-            loss = 0.5 * (torch.log(tot) + e2_oof / tot).sum() + 0.5 * (pen_jv * tv.square()).sum()
-            return float(loss.item()), d_ale, tot
-
-        cur_loss, d_ale, tot = _var_obj(th_v)
-        for _ in range(5):
+        cur_loss, d_ale, tot = _var_obj(th_v, rvv_est, epi_est, e2_oof)
+        for _ in range(3):
             r_i = d_ale / tot
             ratio = e2_oof / tot
             if irls_it < 2:
-                # Damped Student-t influence on extreme train jump spikes
                 ratio = 21.0 * ratio / (20.0 + ratio)
-            grad = 0.5 * (des_v.T @ (r_i * (1.0 - ratio))) + pen_jv * th_v
+            grad = 0.5 * _chunked_xt_y(des_v, r_i * (1.0 - ratio)) + pen_jv * th_v
             fw = (0.5 * r_i.square()).clamp_min(1e-6)
-            h_gn = (des_v * fw.unsqueeze(1)).T @ des_v + diag_pjv
+            h_gn = _chunked_xt_w_x(des_v, fw) + diag_pjv
             chol = torch.linalg.cholesky(h_gn)
             delta = torch.cholesky_solve(grad.unsqueeze(-1), chol).squeeze(-1)
             step = 1.0
             accepted = False
-            for _ in range(6):
+            for _ in range(5):
                 cand = th_v - step * delta
-                cand_loss, cand_da, cand_tot = _var_obj(cand)
+                cand_loss, cand_da, cand_tot = _var_obj(cand, rvv_est, epi_est, e2_oof)
                 if cand_loss < cur_loss - 1e-9:
                     th_v, cur_loss, d_ale, tot = cand, cand_loss, cand_da, cand_tot
                     accepted = True
@@ -1937,32 +2121,29 @@ def _compile_wsp2_joint_heads_irls(
                 break
 
         prec_next = (1.0 / tot).clamp(max=50.0)
-        th_m, e2_oof, dmw_cur = _solve_joint_mean_oof(prec_next)
+        th_m, e2_oof, gram_m_diag = _solve_joint_mean_oof(prec_next)
 
-        # Estimate epistemic variance + log-var posterior variance for exact GH alignment in final IRLS rounds
-        if irls_it == 1 and h_var_64 is not None:
-            std_m_est = torch.rsqrt((dmw_cur.square().sum(dim=0) + pen_jm).clamp_min(1e-8))
+        if irls_it == 1 and h_var is not None:
+            std_m_est = torch.rsqrt((gram_m_diag + pen_jm).clamp_min(1e-8))
             w_out_m = th_m[ds : ds + dh]
             std_out_m = std_m_est[ds : ds + dh]
-            epi_est = (
-                (h_var_64 @ (w_out_m.square() + std_out_m.square()))
-                + (des_m.square() @ std_m_est.square())
-            ).clamp_min(0.0)
+            hv_w_m = _chunked_matvec(h_var, w_out_m.square() + std_out_m.square())
+            epi_est = (hv_w_m + _chunked_xsq_matvec(des_m, std_m_est.square())).clamp_min(0.0)
             ri_e = d_ale / tot
             fw_e = (0.5 * ri_e.square()).clamp_min(1e-6)
-            std_v_est = torch.rsqrt(((des_v.square() * fw_e.unsqueeze(1)).sum(dim=0) + pen_jv).clamp_min(1e-8))
+            h_v_diag_e = torch.diagonal(_chunked_xt_w_x(des_v, fw_e))
+            std_v_est = torch.rsqrt((h_v_diag_e + pen_jv).clamp_min(1e-8))
             w_out_v = th_v[ds + dv : ds + dv + dh]
             std_out_v = std_v_est[ds + dv : ds + dv + dh]
-            rvv_est = (
-                (h_var_64 @ (w_out_v.square() + std_out_v.square()))
-                + (des_v.square() @ std_v_est.square())
-            ).clamp_min(0.0)
+            hv_w_v = _chunked_matvec(h_var, w_out_v.square() + std_out_v.square())
+            rvv_est = (hv_w_v + _chunked_xsq_matvec(des_v, std_v_est.square())).clamp_min(0.0)
 
     # 4. Final Laplace / Fisher posterior stds and write-back into head modules.
-    std_m = torch.rsqrt((dmw_cur.square().sum(dim=0) + pen_jm).clamp_min(1e-8))
+    std_m = torch.rsqrt((gram_m_diag + pen_jm).clamp_min(1e-8))
     ri_f = d_ale / tot
     fw_f = (0.5 * ri_f.square()).clamp_min(1e-6)
-    std_v = torch.rsqrt(((des_v.square() * fw_f.unsqueeze(1)).sum(dim=0) + pen_jv).clamp_min(1e-8))
+    h_v_diag_f = torch.diagonal(_chunked_xt_w_x(des_v, fw_f))
+    std_v = torch.rsqrt((h_v_diag_f + pen_jv).clamp_min(1e-8))
 
     out_layer = cast(BayesianLinear, model.bnn_layers[-1])
     if s_x is not None and model.summary_skip is not None:
@@ -1971,9 +2152,13 @@ def _compile_wsp2_joint_heads_irls(
         skip.bias_mu[0] = float(th_m[-1].item())
         skip.weight_mu[1].copy_(th_v[:ds].to(dtype=skip.weight_mu.dtype))
         skip.bias_mu[1] = 0.0
-        skip.weight_rho[0].copy_(_std_to_rho(std_m[:ds], skip.std_floor).to(dtype=skip.weight_rho.dtype))
+        skip.weight_rho[0].copy_(
+            _std_to_rho(std_m[:ds], skip.std_floor).to(dtype=skip.weight_rho.dtype)
+        )
         skip.bias_rho[0] = _scalar_std_to_rho(float(std_m[-1].item()), skip.std_floor)
-        skip.weight_rho[1].copy_(_std_to_rho(std_v[:ds], skip.std_floor).to(dtype=skip.weight_rho.dtype))
+        skip.weight_rho[1].copy_(
+            _std_to_rho(std_v[:ds], skip.std_floor).to(dtype=skip.weight_rho.dtype)
+        )
         skip.bias_rho[1] = _scalar_std_to_rho(0.02, skip.std_floor)
 
     if v_x is not None and model.vov_head is not None:
@@ -2261,9 +2446,7 @@ def compile_analytical_weights(
     for l_idx in range(num_bnn - 1):
         layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
         if l_idx == 0:
-            z_mean, z_var = layer_l.forward_moments(
-                cur_act, None, input_sq=pre.flat_bounded_sq
-            )
+            z_mean, z_var = layer_l.forward_moments(cur_act, None, input_sq=pre.flat_bounded_sq)
             cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
             continue
 
@@ -2318,9 +2501,7 @@ def compile_analytical_weights(
             layer_l.bias_mu[row] = float(-gain * p_mean + shift)
             mask_l[row, :cur_in_used] = w_scaled.abs() > 0.0
 
-        active_std_l = min(
-            0.015, 0.15 / math.sqrt(float(max(cur_in_used, 1) * max(n_samples, 1)))
-        )
+        active_std_l = min(0.015, 0.15 / math.sqrt(float(max(cur_in_used, 1) * max(n_samples, 1))))
         _set_layer_rho_from_active_mask(
             layer_l,
             mask_l,
@@ -2467,6 +2648,12 @@ def _lognormal_aleatoric_and_deriv(
 
     rm = raw_var_mean.to(dtype=torch.float64)
     rv = raw_var_variance.to(dtype=torch.float64).clamp_min(0.0)
+    if not bool(torch.any(rv > 0.0).item()):
+        sig = torch.sigmoid(rm)
+        ale_core = torch.exp(LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * sig)
+        ale = ale_core + float(variance_floor)
+        d_ale = LOG_VARIANCE_RANGE * sig * (1.0 - sig) * ale_core
+        return ale, d_ale
     z_nodes, w_nodes = _gh_standard_normal_rule(11, rm.device, torch.float64)
     std = _safe_sqrt(rv).unsqueeze(-1)
     sig = torch.sigmoid(rm.unsqueeze(-1) + std * z_nodes)
