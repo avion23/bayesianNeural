@@ -479,3 +479,170 @@ def test_train_mlx_smoke_and_selection(loss_mode: str) -> None:
     assert np.isfinite(res.validation_metrics["nll_normalized"])
     assert np.isfinite(res.test_metrics["nll_normalized"])
     assert res.test_predictions[0].shape == (32,)
+
+
+def test_multi_batch_k_step_and_async_eval_parity() -> None:
+    """Fused K-step compiled training and async_eval match sequential K=1 step-by-step."""
+    rng = np.random.default_rng(99)
+    cfg = MlxModelConfig(
+        window_size=12,
+        num_features=6,
+        num_static_features=8,
+        hidden_sizes=(16, 8),
+        use_summary_skip=True,
+    )
+    model_seq = MlxBNN(cfg, seed=7)
+    model_k = MlxBNN(cfg, seed=7)
+
+    w_np = rng.normal(0.0, 1.0, size=(64, 12, 6)).astype(np.float32)
+    s_np = rng.normal(0.0, 1.0, size=(64, 8)).astype(np.float32)
+    y_np = rng.normal(0.0, 1.0, size=(64,)).astype(np.float32)
+    model_seq.fit_summary_whitening(w_np, s_np)
+    model_k.load_state_dict(model_seq.state_dict())
+
+    pre = model_seq.precompute_inputs(w_np, s_np, device="gpu")
+    tgt = mx.array(y_np, dtype=mx.float32)
+    lr = mx.array(1e-3, dtype=mx.float32)
+    beta_eff = mx.array(0.5 / 100.0, dtype=mx.float32)
+    mx.eval(tgt, lr, beta_eff)
+
+    param_keys = model_seq._param_key_order()
+    p1 = tuple(model_seq.params[k] for k in param_keys)
+    m1 = tuple(mx.zeros_like(v) for v in p1)
+    v1 = tuple(mx.zeros_like(v) for v in p1)
+    b1_1, b2_1 = mx.array(1.0, dtype=mx.float32), mx.array(1.0, dtype=mx.float32)
+
+    pk = tuple(model_k.params[k] for k in param_keys)
+    mk = tuple(mx.zeros_like(v) for v in pk)
+    vk = tuple(mx.zeros_like(v) for v in pk)
+    b1_k, b2_k = mx.array(1.0, dtype=mx.float32), mx.array(1.0, dtype=mx.float32)
+
+    pr1, _ = model_seq._prior_tuple_and_means()
+    prk, _ = model_k._prior_tuple_and_means()
+
+    step1 = model_seq._get_compiled_tuple_train_step(
+        loss_mode="elbo_gaussian",
+        student_t_df=4.5,
+        gradient_clip=10.0,
+        compute_kl=True,
+        has_prior_means=False,
+        device_key="gpu",
+    )
+    step4 = model_k._get_compiled_tuple_k_train_step(
+        loss_mode="elbo_gaussian",
+        student_t_df=4.5,
+        gradient_clip=10.0,
+        compute_kl=True,
+        has_prior_means=False,
+        k_steps=4,
+        batch_size=16,
+        device_key="gpu",
+    )
+
+    nll_seq = mx.array(0.0, dtype=mx.float32)
+    kl_seq = mx.array(0.0, dtype=mx.float32)
+    with mx.stream(mx.gpu):
+        for i in range(4):
+            s, e = i * 16, (i + 1) * 16
+            p1, m1, v1, b1_1, b2_1, bn, bk, _ = step1(
+                p1,
+                pr1,
+                m1,
+                v1,
+                b1_1,
+                b2_1,
+                lr,
+                beta_eff,
+                pre.flat_bounded[s:e],
+                pre.flat_bounded_sq[s:e],
+                pre.summary_x[s:e],
+                pre.summary_x_sq[s:e],
+                pre.vov_x[s:e],
+                pre.vov_x_sq[s:e],
+                tgt[s:e],
+            )
+            nll_seq = nll_seq + bn
+            kl_seq = kl_seq + bk
+        pk, mk, vk, b1_k, b2_k, nll_k, kl_k = step4(
+            pk,
+            prk,
+            mk,
+            vk,
+            b1_k,
+            b2_k,
+            lr,
+            beta_eff,
+            pre.flat_bounded,
+            pre.flat_bounded_sq,
+            pre.summary_x,
+            pre.summary_x_sq,
+            pre.vov_x,
+            pre.vov_x_sq,
+            tgt,
+        )
+    mx.eval(*p1, *pk, nll_seq, kl_seq, nll_k, kl_k)
+    assert abs(float(nll_seq.item()) - float(nll_k.item())) <= 1e-5
+    kl_seq_v = float(kl_seq.item())
+    kl_k_v = float(kl_k.item())
+    assert abs(kl_seq_v - kl_k_v) / max(1.0, abs(kl_seq_v)) <= 1e-5
+    for a, b in zip(p1, pk, strict=True):
+        assert _max_rel(np.array(a), np.array(b)) <= 1e-5
+
+    # End-to-end train_mlx parity between K=1 sync vs K=4 async_eval
+    tr_w = rng.normal(0.0, 1.0, size=(160, 12, 6)).astype(np.float32)
+    tr_s = rng.normal(0.0, 1.0, size=(160, 8)).astype(np.float32)
+    tr_y = (0.25 * tr_w[:, -1, 0] + rng.normal(0.0, 0.2, size=(160,))).astype(np.float32)
+    va_w = rng.normal(0.0, 1.0, size=(32, 12, 6)).astype(np.float32)
+    va_s = rng.normal(0.0, 1.0, size=(32, 8)).astype(np.float32)
+    va_y = (0.25 * va_w[:, -1, 0] + rng.normal(0.0, 0.2, size=(32,))).astype(np.float32)
+
+    common = dict(
+        train_win=tr_w,
+        train_static=tr_s,
+        train_target=tr_y,
+        val_win=va_w,
+        val_static=va_s,
+        val_target=va_y,
+        test_win=va_w,
+        test_static=va_s,
+        test_target=va_y,
+        config=cfg,
+        horizon=4,
+        batch_size=32,
+        epochs=4,
+        min_epochs=2,
+        patience=4,
+        seed=11,
+        device="auto",
+    )
+    res_seq = train_mlx(**common, eval_every_batches=2, multi_batch_k=1, async_eval=False)
+    res_fused = train_mlx(**common, eval_every_batches=4, multi_batch_k=4, async_eval=True)
+    assert res_seq.best_epoch == res_fused.best_epoch
+    assert abs(res_seq.best_val_score - res_fused.best_val_score) <= 1e-5
+    for arr_a, arr_b in zip(res_seq.test_predictions, res_fused.test_predictions, strict=True):
+        assert _max_rel(arr_a, arr_b) <= 1e-5
+
+
+@pytest.mark.parametrize("use_summary_skip", [True, False])
+def test_metal_kernels_vs_cpu_fallback_and_pytorch_parity(use_summary_skip: bool) -> None:
+    """Metal-fused raw features, NPN1D, offdiag, and GH11 match CPU fallback and PyTorch."""
+    pt, mlx_m, rng = _make_paired_models(21, seed=505, use_summary_skip=use_summary_skip)
+    w_np = rng.normal(0.0, 1.0, size=(16, 61, 6)).astype(np.float32)
+    s_np = rng.normal(0.0, 1.0, size=(16, 21)).astype(np.float32)
+
+    pre_gpu = mlx_m.precompute_inputs(w_np, s_np, device="gpu")
+    pre_cpu = mlx_m.precompute_inputs(w_np, s_np, device="cpu")
+    assert _max_rel(np.array(pre_gpu.flat_bounded), np.array(pre_cpu.flat_bounded)) <= 1e-5
+    if use_summary_skip:
+        assert pre_gpu.summary_x is not None and pre_cpu.summary_x is not None
+        assert pre_gpu.vov_x is not None and pre_cpu.vov_x is not None
+        assert _max_rel(np.array(pre_gpu.summary_x), np.array(pre_cpu.summary_x)) <= 1e-5
+        assert _max_rel(np.array(pre_gpu.vov_x), np.array(pre_cpu.vov_x)) <= 1e-5
+
+    with torch.no_grad():
+        pt_out = pt(torch.from_numpy(w_np), torch.from_numpy(s_np))
+    for dev in ("auto", "gpu", "cpu"):
+        out = mlx_m.predict(w_np, s_np, device=dev, compiled=True)
+        assert _max_rel(np.array(out.mean), pt_out.mean.numpy()) <= 1e-5
+        assert _max_rel(np.array(out.aleatoric_variance), pt_out.aleatoric_variance.numpy()) <= 1e-5
+        assert _max_rel(np.array(out.epistemic_variance), pt_out.epistemic_variance.numpy()) <= 1e-5
