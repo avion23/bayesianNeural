@@ -12,6 +12,7 @@ import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -44,6 +45,819 @@ _GH7_Z_NP = (_GH7_X * math.sqrt(2.0)).astype(np.float32)
 _GH7_PROB_NP = (_GH7_W / math.sqrt(math.pi)).astype(np.float32)
 
 
+def _f32_lit(val: float) -> str:
+    return f"{float(val):.9e}f"
+
+
+def _can_use_metal(mx: Any, use_metal: bool) -> bool:
+    return bool(use_metal and mx.metal.is_available())
+
+
+@lru_cache(maxsize=32)
+def _get_npn1d_metal_fn(r: float, q: float, tau: float, alpha: float) -> Any:
+    mx = _require_mlx()
+    r_s = _f32_lit(r)
+    q_s = _f32_lit(q)
+    qq_s = _f32_lit(q * q)
+    tau_s = _f32_lit(tau)
+    alpha_s = _f32_lit(alpha)
+    aa_s = _f32_lit(alpha * alpha)
+    a2_s = _f32_lit(2.0 * alpha)
+
+    fwd_k = mx.fast.metal_kernel(
+        name="bnn_npn1d_fwd",
+        input_names=["mean", "var"],
+        output_names=["out_mean", "out_var"],
+        source=f"""
+        uint i = thread_position_in_grid.x;
+        float m = mean[i];
+        float vv = var[i];
+        float sm = metal::clamp(m, -1.0e10f, 1.0e10f);
+        float v = vv > 0.0f ? vv : 0.0f;
+        float tau_v = {tau_s} * v;
+        float m_sq = sm * sm;
+        float tau_m_sq = {tau_s} * m_sq;
+        float d = 1.0f + tau_v;
+        float inv_d = 1.0f / d;
+        float denom_two = 1.0f + 2.0f * tau_v;
+        float inv_two = 1.0f / denom_two;
+        float e_1d = metal::sqrt(inv_d) * metal::exp(-0.5f * tau_m_sq * inv_d);
+        float expected_exp = {q_s} * e_1d;
+        float om = {r_s} - expected_exp;
+        float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+                        + tau_m_sq * inv_d * tau_v * inv_two;
+        float ov = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two)
+                 * (1.0f - metal::exp(-log_ratio));
+        if (ov < 0.0f) ov = 0.0f;
+        if ({alpha_s} != 0.0f) {{
+            float e_vp = {tau_s} * sm * inv_d * expected_exp;
+            om += {alpha_s} * sm;
+            ov += {aa_s} * v + {a2_s} * v * e_vp;
+            if (ov < 0.0f) ov = 0.0f;
+        }}
+        out_mean[i] = om;
+        out_var[i] = ov;
+        """,
+    )
+    bwd_k = mx.fast.metal_kernel(
+        name="bnn_npn1d_bwd",
+        input_names=["mean", "var", "cot_m", "cot_v"],
+        output_names=["d_mean", "d_var"],
+        source=f"""
+        uint i = thread_position_in_grid.x;
+        float m = mean[i];
+        float vv = var[i];
+        float gm = cot_m[i];
+        float gv = cot_v[i];
+        float sm = metal::clamp(m, -1.0e10f, 1.0e10f);
+        bool m_in = (m >= -1.0e10f && m <= 1.0e10f);
+        float v = vv > 0.0f ? vv : 0.0f;
+        bool v_pos = (vv > 0.0f);
+        float tau_v = {tau_s} * v;
+        float m_sq = sm * sm;
+        float tau_m_sq = {tau_s} * m_sq;
+        float d = 1.0f + tau_v;
+        float inv_d = 1.0f / d;
+        float denom_two = 1.0f + 2.0f * tau_v;
+        float inv_two = 1.0f / denom_two;
+        float e1 = {q_s} * metal::sqrt(inv_d) * metal::exp(-0.5f * tau_m_sq * inv_d);
+        float e2 = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two);
+        float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+                        + tau_m_sq * inv_d * tau_v * inv_two;
+        float ov_base = e2 * (1.0f - metal::exp(-log_ratio));
+
+        float de1_dm = -{tau_s} * sm * inv_d * e1;
+        float de1_dv = 0.5f * {tau_s} * inv_d * (tau_m_sq * inv_d - 1.0f) * e1;
+        float de2_dm = -2.0f * {tau_s} * sm * inv_two * e2;
+        float de2_dv = {tau_s} * inv_two * (2.0f * tau_m_sq * inv_two - 1.0f) * e2;
+
+        float dom_dm = -de1_dm + {alpha_s};
+        float dom_dv = -de1_dv;
+        float e_vp = {tau_s} * sm * inv_d * e1;
+        float ov_raw = (ov_base > 0.0f ? ov_base : 0.0f) + {aa_s} * v + {a2_s} * v * e_vp;
+        float ov_gate = (ov_raw > 0.0f) ? 1.0f : 0.0f;
+        float base_gate = (ov_base > 0.0f) ? 1.0f : 0.0f;
+
+        float dov_base_dm = base_gate * (de2_dm - 2.0f * e1 * de1_dm);
+        float dov_base_dv = base_gate * (de2_dv - 2.0f * e1 * de1_dv);
+        float devp_dm = {tau_s} * inv_d * (e1 + sm * de1_dm);
+        float devp_dv = {tau_s} * sm * inv_d * (de1_dv - {tau_s} * inv_d * e1);
+        float dov_dm = ov_gate * (dov_base_dm + {a2_s} * v * devp_dm);
+        float dov_dv = ov_gate * (dov_base_dv + {aa_s} + {a2_s} * (e_vp + v * devp_dv));
+
+        d_mean[i] = m_in ? (gm * dom_dm + gv * dov_dm) : 0.0f;
+        d_var[i] = v_pos ? (gm * dom_dv + gv * dov_dv) : 0.0f;
+        """,
+    )
+
+    @mx.custom_function
+    def _npn1d(mean: Any, var: Any) -> tuple[Any, Any]:
+        n = int(mean.size)
+        om, ov = fwd_k(
+            inputs=[mean, var],
+            template=[],
+            grid=(n, 1, 1),
+            threadgroup=(min(256, n), 1, 1),
+            output_shapes=[mean.shape, mean.shape],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        return om, ov
+
+    @_npn1d.vjp
+    def _npn1d_vjp(primals: Any, cotangents: Any, outputs: Any) -> tuple[Any, Any]:
+        mean, var = primals
+        gm, gv = cotangents
+        n = int(mean.size)
+        dm, dv = bwd_k(
+            inputs=[mean, var, gm, gv],
+            template=[],
+            grid=(n, 1, 1),
+            threadgroup=(min(256, n), 1, 1),
+            output_shapes=[mean.shape, mean.shape],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        return dm, dv
+
+    return _npn1d
+
+
+@lru_cache(maxsize=32)
+def _get_p_utri_metal_fn(d_dim: int) -> Any:
+    mx = _require_mlx()
+    p_dim = (d_dim * (d_dim - 1)) // 2
+    fwd_k = mx.fast.metal_kernel(
+        name=f"bnn_p_utri_fwd_{d_dim}",
+        input_names=["w", "ui", "uj"],
+        output_names=["out"],
+        source="""
+        uint tid = thread_position_in_grid.x;
+        uint H = w_shape[1];
+        uint p = tid / H;
+        uint k = tid - p * H;
+        uint i = (uint)ui[p];
+        uint j = (uint)uj[p];
+        out[tid] = w[i * H + k] * w[j * H + k];
+        """,
+    )
+    bwd_k = mx.fast.metal_kernel(
+        name=f"bnn_p_utri_bwd_{d_dim}",
+        input_names=["w", "cot"],
+        output_names=["dw"],
+        source=f"""
+        uint tid = thread_position_in_grid.x;
+        uint H = w_shape[1];
+        uint i = tid / H;
+        uint k = tid - i * H;
+        float acc = 0.0f;
+        for (uint j = 0; j < {d_dim}u; ++j) {{
+            if (j == i) continue;
+            uint a = i < j ? i : j;
+            uint b = i < j ? j : i;
+            uint p = a * {d_dim}u - ((a * (a + 1u)) >> 1) + (b - a - 1u);
+            acc += cot[p * H + k] * w[j * H + k];
+        }}
+        dw[tid] = acc;
+        """,
+    )
+
+    @mx.custom_function
+    def _p_utri(w_in: Any, ui_in: Any, uj_in: Any) -> Any:
+        h_dim = int(w_in.shape[1])
+        n = p_dim * h_dim
+        return fwd_k(
+            inputs=[w_in, ui_in, uj_in],
+            template=[],
+            grid=(n, 1, 1),
+            threadgroup=(min(256, n), 1, 1),
+            output_shapes=[(p_dim, h_dim)],
+            output_dtypes=[mx.float32],
+        )[0]
+
+    @_p_utri.vjp
+    def _p_utri_vjp(primals: Any, cotangents: Any, outputs: Any) -> tuple[Any, None, None]:
+        w_in = primals[0]
+        cot = cotangents[0] if isinstance(cotangents, (list, tuple)) else cotangents
+        h_dim = int(w_in.shape[1])
+        n = d_dim * h_dim
+        dw = bwd_k(
+            inputs=[w_in, cot],
+            template=[],
+            grid=(n, 1, 1),
+            threadgroup=(min(256, n), 1, 1),
+            output_shapes=[(d_dim, h_dim)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return dw, None, None
+
+    return _p_utri
+
+
+@lru_cache(maxsize=32)
+def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha: float) -> Any:
+    mx = _require_mlx()
+    p_dim = (d_dim * (d_dim - 1)) // 2
+    r_s = _f32_lit(r)
+    q_s = _f32_lit(q)
+    qq_s = _f32_lit(q * q)
+    tau_s = _f32_lit(tau)
+    alpha_s = _f32_lit(alpha)
+    aa_s = _f32_lit(alpha * alpha)
+    a2_s = _f32_lit(2.0 * alpha)
+    tg_fwd = 128 if p_dim >= 128 else 32
+    tg_bwd = ((d_dim + 31) // 32) * 32
+
+    fwd_k = mx.fast.metal_kernel(
+        name=f"bnn_npn_offdiag_fwd_{d_dim}",
+        input_names=["mean", "var", "cov_z", "ui", "uj"],
+        output_names=["out_mean", "out_var", "cov_out"],
+        source=f"""
+        uint b = threadgroup_position_in_grid.x;
+        uint tid = thread_position_in_threadgroup.x;
+        threadgroup float sh_sm[{d_dim}];
+        threadgroup float sh_v[{d_dim}];
+        threadgroup float sh_d[{d_dim}];
+        threadgroup float sh_msqd[{d_dim}];
+        threadgroup float sh_e1d[{d_dim}];
+        threadgroup float sh_evp[{d_dim}];
+
+        uint row_off = b * {d_dim}u;
+        for (uint i = tid; i < {d_dim}u; i += {tg_fwd}u) {{
+            float m = mean[row_off + i];
+            float vv = var[row_off + i];
+            float sm = metal::clamp(m, -1.0e10f, 1.0e10f);
+            float v = vv > 0.0f ? vv : 0.0f;
+            float tau_v = {tau_s} * v;
+            float m_sq = sm * sm;
+            float tau_m_sq = {tau_s} * m_sq;
+            float d = 1.0f + tau_v;
+            float inv_d = 1.0f / d;
+            float denom_two = 1.0f + 2.0f * tau_v;
+            float inv_two = 1.0f / denom_two;
+            float msq_d = m_sq * inv_d;
+            float e_1d = metal::sqrt(inv_d) * metal::exp(-0.5f * {tau_s} * msq_d);
+            float expected_exp = {q_s} * e_1d;
+            float om = {r_s} - expected_exp;
+            float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+                            + tau_m_sq * inv_d * tau_v * inv_two;
+            float ov = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two)
+                     * (1.0f - metal::exp(-log_ratio));
+            if (ov < 0.0f) ov = 0.0f;
+            float e_vp = 0.0f;
+            if ({alpha_s} != 0.0f) {{
+                e_vp = {tau_s} * sm * inv_d * expected_exp;
+                om += {alpha_s} * sm;
+                ov += {aa_s} * v + {a2_s} * v * e_vp;
+                if (ov < 0.0f) ov = 0.0f;
+            }}
+            out_mean[row_off + i] = om;
+            out_var[row_off + i] = ov;
+            sh_sm[i] = sm;
+            sh_v[i] = v;
+            sh_d[i] = d;
+            sh_msqd[i] = msq_d;
+            sh_e1d[i] = e_1d;
+            sh_evp[i] = e_vp;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint p_off = b * {p_dim}u;
+        for (uint p = tid; p < {p_dim}u; p += {tg_fwd}u) {{
+            uint i = (uint)ui[p];
+            uint j = (uint)uj[p];
+            float d_prod = sh_d[i] * sh_d[j];
+            float max_c_sq = sh_v[i] * sh_v[j];
+            float cz = cov_z[p_off + p];
+            float tau_c = {tau_s} * cz;
+            float tau_c_sq = metal::min(tau_c * tau_c, ({tau_s} * {tau_s}) * max_c_sq);
+            float ratio_c = metal::min(tau_c_sq / d_prod, 1.0f - 1.0e-7f);
+            float det = metal::max(d_prod - tau_c_sq, 1.0f);
+            float delta = metal::min(
+                -0.5f * metal::log(1.0f - ratio_c)
+                + (0.5f * {tau_s} / det)
+                * (
+                    2.0f * tau_c * (sh_sm[i] * sh_sm[j])
+                    - tau_c_sq * (sh_msqd[i] + sh_msqd[j])
+                ),
+                40.0f
+            );
+            float cov = {qq_s} * (sh_e1d[i] * sh_e1d[j]) * (metal::exp(delta) - 1.0f);
+            if ({alpha_s} != 0.0f) {{
+                cov += {aa_s} * cz + {alpha_s} * cz * (sh_evp[i] + sh_evp[j]);
+            }}
+            cov_out[p_off + p] = cov;
+        }}
+        """,
+    )
+    bwd_k = mx.fast.metal_kernel(
+        name=f"bnn_npn_offdiag_bwd_{d_dim}",
+        input_names=["mean", "var", "cov_z", "cot_m", "cot_v", "cot_cov"],
+        output_names=["d_mean", "d_var", "d_cov_z"],
+        source=f"""
+        uint b = threadgroup_position_in_grid.x;
+        uint tid = thread_position_in_threadgroup.x;
+        threadgroup float sh_sm[{d_dim}];
+        threadgroup float sh_v[{d_dim}];
+        threadgroup float sh_d[{d_dim}];
+        threadgroup float sh_inv_d[{d_dim}];
+        threadgroup float sh_msqd[{d_dim}];
+        threadgroup float sh_e1d[{d_dim}];
+        threadgroup float sh_evp[{d_dim}];
+
+        uint row_off = b * {d_dim}u;
+        float acc_dm = 0.0f;
+        float acc_dv = 0.0f;
+        bool m_in = false;
+        bool v_pos = false;
+
+        if (tid < {d_dim}u) {{
+            float m = mean[row_off + tid];
+            float vv = var[row_off + tid];
+            float gm = cot_m[row_off + tid];
+            float gv = cot_v[row_off + tid];
+            float sm = metal::clamp(m, -1.0e10f, 1.0e10f);
+            m_in = (m >= -1.0e10f && m <= 1.0e10f);
+            float v = vv > 0.0f ? vv : 0.0f;
+            v_pos = (vv > 0.0f);
+            float tau_v = {tau_s} * v;
+            float m_sq = sm * sm;
+            float tau_m_sq = {tau_s} * m_sq;
+            float d = 1.0f + tau_v;
+            float inv_d = 1.0f / d;
+            float denom_two = 1.0f + 2.0f * tau_v;
+            float inv_two = 1.0f / denom_two;
+            float msq_d = m_sq * inv_d;
+            float e_1d = metal::sqrt(inv_d) * metal::exp(-0.5f * {tau_s} * msq_d);
+            float e1 = {q_s} * e_1d;
+            float e2 = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two);
+            float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+                            + tau_m_sq * inv_d * tau_v * inv_two;
+            float ov_base = e2 * (1.0f - metal::exp(-log_ratio));
+
+            float de1_dm = -{tau_s} * sm * inv_d * e1;
+            float de1_dv = 0.5f * {tau_s} * inv_d * (tau_m_sq * inv_d - 1.0f) * e1;
+            float de2_dm = -2.0f * {tau_s} * sm * inv_two * e2;
+            float de2_dv = {tau_s} * inv_two * (2.0f * tau_m_sq * inv_two - 1.0f) * e2;
+
+            float dom_dm = -de1_dm + {alpha_s};
+            float dom_dv = -de1_dv;
+            float e_vp = {tau_s} * sm * inv_d * e1;
+            float ov_raw = (ov_base > 0.0f ? ov_base : 0.0f) + {aa_s} * v + {a2_s} * v * e_vp;
+            float ov_gate = (ov_raw > 0.0f) ? 1.0f : 0.0f;
+            float base_gate = (ov_base > 0.0f) ? 1.0f : 0.0f;
+
+            float dov_base_dm = base_gate * (de2_dm - 2.0f * e1 * de1_dm);
+            float dov_base_dv = base_gate * (de2_dv - 2.0f * e1 * de1_dv);
+            float devp_dm = {tau_s} * inv_d * (e1 + sm * de1_dm);
+            float devp_dv = {tau_s} * sm * inv_d * (de1_dv - {tau_s} * inv_d * e1);
+            float dov_dm = ov_gate * (dov_base_dm + {a2_s} * v * devp_dm);
+            float dov_dv = ov_gate * (dov_base_dv + {aa_s} + {a2_s} * (e_vp + v * devp_dv));
+
+            acc_dm = gm * dom_dm + gv * dov_dm;
+            acc_dv = gm * dom_dv + gv * dov_dv;
+
+            sh_sm[tid] = sm;
+            sh_v[tid] = v;
+            sh_d[tid] = d;
+            sh_inv_d[tid] = inv_d;
+            sh_msqd[tid] = msq_d;
+            sh_e1d[tid] = e_1d;
+            sh_evp[tid] = e_vp;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < {d_dim}u) {{
+            uint i = tid;
+            float sm_i = sh_sm[i];
+            float v_i = sh_v[i];
+            float d_i = sh_d[i];
+            float inv_d_i = sh_inv_d[i];
+            float msqd_i = sh_msqd[i];
+            float e1d_i = sh_e1d[i];
+            float evp_i = sh_evp[i];
+            float de1d_i_dm = -{tau_s} * sm_i * inv_d_i * e1d_i;
+            float de1d_i_dv = 0.5f * {tau_s} * inv_d_i * ({tau_s} * msqd_i - 1.0f) * e1d_i;
+            float devp_i_dm = {q_s} * {tau_s} * inv_d_i * (e1d_i + sm_i * de1d_i_dm);
+            float devp_i_dv = {q_s} * {tau_s} * sm_i * inv_d_i
+                            * (de1d_i_dv - {tau_s} * inv_d_i * e1d_i);
+            float dmsqd_i_dm = 2.0f * sm_i * inv_d_i;
+            float dmsqd_i_dv = -msqd_i * {tau_s} * inv_d_i;
+
+            uint p_off = b * {p_dim}u;
+            for (uint j = 0; j < {d_dim}u; ++j) {{
+                if (j == i) continue;
+                uint a = i < j ? i : j;
+                uint c_idx = i < j ? j : i;
+                uint p = a * {d_dim}u - ((a * (a + 1u)) >> 1) + (c_idx - a - 1u);
+                float gc = cot_cov[p_off + p];
+                float cz = cov_z[p_off + p];
+                float sm_j = sh_sm[j];
+                float v_j = sh_v[j];
+                float d_j = sh_d[j];
+                float msqd_j = sh_msqd[j];
+                float e1d_j = sh_e1d[j];
+                float evp_j = sh_evp[j];
+
+                float d_prod = d_i * d_j;
+                float max_c_sq = v_i * v_j;
+                float tau_c = {tau_s} * cz;
+                float tau_c_raw_sq = tau_c * tau_c;
+                float cap = ({tau_s} * {tau_s}) * max_c_sq;
+                bool in_cap = (tau_c_raw_sq <= cap);
+                float tau_c_sq = in_cap ? tau_c_raw_sq : cap;
+
+                float ratio_raw = tau_c_sq / d_prod;
+                bool ratio_ok = (ratio_raw <= (1.0f - 1.0e-7f));
+                float ratio_c = ratio_ok ? ratio_raw : (1.0f - 1.0e-7f);
+
+                float det_raw = d_prod - tau_c_sq;
+                bool det_ok = (det_raw >= 1.0f);
+                float det = det_ok ? det_raw : 1.0f;
+
+                float num = 2.0f * tau_c * (sm_i * sm_j) - tau_c_sq * (msqd_i + msqd_j);
+                float half_tau_over_det = (0.5f * {tau_s}) / det;
+                float delta_raw = -0.5f * metal::log(1.0f - ratio_c) + half_tau_over_det * num;
+                bool delta_ok = (delta_raw <= 40.0f);
+                float delta = delta_ok ? delta_raw : 40.0f;
+
+                float exp_delta = metal::exp(delta);
+                float expm1_delta = exp_delta - 1.0f;
+                float prod_e = {qq_s} * e1d_i * e1d_j;
+
+                float s_delta = delta_ok ? (gc * prod_e * exp_delta) : 0.0f;
+                float s_expm1 = gc * {qq_s} * e1d_j * expm1_delta;
+
+                float s_ratio = ratio_ok ? (s_delta * 0.5f / (1.0f - ratio_c)) : 0.0f;
+                float s_det = det_ok ? (-s_delta * half_tau_over_det * num / det) : 0.0f;
+                float s_num = s_delta * half_tau_over_det;
+
+                float s_dprod = s_det - s_ratio * (tau_c_sq / (d_prod * d_prod));
+                float s_tau_c_sq = -s_det + s_ratio / d_prod - s_num * (msqd_i + msqd_j);
+
+                float dm_i = s_expm1 * de1d_i_dm
+                           + s_num * (2.0f * tau_c * sm_j - tau_c_sq * dmsqd_i_dm);
+                float dv_i = s_expm1 * de1d_i_dv
+                           + s_dprod * (d_j * {tau_s})
+                           + s_num * (-tau_c_sq * dmsqd_i_dv);
+                if (!in_cap) {{
+                    dv_i += s_tau_c_sq * (({tau_s} * {tau_s}) * v_j);
+                }}
+                if ({alpha_s} != 0.0f) {{
+                    dm_i += gc * {alpha_s} * cz * devp_i_dm;
+                    dv_i += gc * {alpha_s} * cz * devp_i_dv;
+                }}
+                acc_dm += dm_i;
+                acc_dv += dv_i;
+
+                if (i < j) {{
+                    float d_tau_c = s_num * (2.0f * sm_i * sm_j)
+                                  + (in_cap ? (s_tau_c_sq * 2.0f * tau_c) : 0.0f);
+                    float dcz = d_tau_c * {tau_s};
+                    if ({alpha_s} != 0.0f) {{
+                        dcz += gc * ({aa_s} + {alpha_s} * (evp_i + evp_j));
+                    }}
+                    d_cov_z[p_off + p] = dcz;
+                }}
+            }}
+            d_mean[row_off + i] = m_in ? acc_dm : 0.0f;
+            d_var[row_off + i] = v_pos ? acc_dv : 0.0f;
+        }}
+        """,
+    )
+
+    @mx.custom_function
+    def _npn_offdiag(mean_in: Any, var_in: Any, cz_in: Any, ui_in: Any, uj_in: Any) -> Any:
+        b_dim = int(mean_in.shape[0])
+        om, ov, co = fwd_k(
+            inputs=[mean_in, var_in, cz_in, ui_in, uj_in],
+            template=[],
+            grid=(b_dim * tg_fwd, 1, 1),
+            threadgroup=(tg_fwd, 1, 1),
+            output_shapes=[(b_dim, d_dim), (b_dim, d_dim), (b_dim, p_dim)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        return om, ov, co
+
+    @_npn_offdiag.vjp
+    def _npn_offdiag_vjp(primals: Any, cotangents: Any, outputs: Any) -> Any:
+        mean_in, var_in, cz_in = primals[0], primals[1], primals[2]
+        gm, gv, gc = cotangents
+        b_dim = int(mean_in.shape[0])
+        dm, dv, dcz = bwd_k(
+            inputs=[mean_in, var_in, cz_in, gm, gv, gc],
+            template=[],
+            grid=(b_dim * tg_bwd, 1, 1),
+            threadgroup=(tg_bwd, 1, 1),
+            output_shapes=[(b_dim, d_dim), (b_dim, d_dim), (b_dim, p_dim)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        return dm, dv, dcz, None, None
+
+    return _npn_offdiag
+
+
+@lru_cache(maxsize=32)
+def _get_gh11_metal_fn(variance_floor: float) -> Any:
+    mx = _require_mlx()
+    z_consts = ", ".join(_f32_lit(float(x)) for x in _GH11_Z_NP)
+    w_consts = ", ".join(_f32_lit(float(x)) for x in _GH11_PROB_NP)
+    log_min_exp = _f32_lit(math.exp(LOG_VARIANCE_MIN))
+    log_range = _f32_lit(LOG_VARIANCE_RANGE)
+    v_floor_s = _f32_lit(variance_floor)
+    header = f"""
+    constant float GH11_Z[11] = {{{z_consts}}};
+    constant float GH11_W[11] = {{{w_consts}}};
+    """
+
+    fwd_k = mx.fast.metal_kernel(
+        name="bnn_gh11_aleatoric_fwd",
+        input_names=["raw_mean", "raw_var"],
+        output_names=["out"],
+        header=header,
+        source=f"""
+        uint i = thread_position_in_grid.x;
+        float rm = raw_mean[i];
+        float rv = raw_var[i];
+        float clamped = rv > 0.0f ? rv : 0.0f;
+        float s = clamped > 0.0f ? metal::sqrt(clamped > 1.0e-24f ? clamped : 1.0e-24f) : 0.0f;
+        float acc = 0.0f;
+        for (int k = 0; k < 11; ++k) {{
+            float x = rm + s * GH11_Z[k];
+            float sig = 1.0f / (1.0f + metal::exp(-x));
+            acc += GH11_W[k] * metal::exp({log_range} * sig);
+        }}
+        out[i] = {v_floor_s} + {log_min_exp} * acc;
+        """,
+    )
+    bwd_k = mx.fast.metal_kernel(
+        name="bnn_gh11_aleatoric_bwd",
+        input_names=["raw_mean", "raw_var", "cotan"],
+        output_names=["d_mean", "d_var"],
+        header=header,
+        source=f"""
+        uint i = thread_position_in_grid.x;
+        float rm = raw_mean[i];
+        float rv = raw_var[i];
+        float g = cotan[i];
+        float clamped = rv > 0.0f ? rv : 0.0f;
+        float s_safe = clamped > 1.0e-24f ? clamped : 1.0e-24f;
+        float s = clamped > 0.0f ? metal::sqrt(s_safe) : 0.0f;
+        float ds_drv = (clamped > 1.0e-24f) ? (0.5f / s) : 0.0f;
+        float dm = 0.0f;
+        float dv = 0.0f;
+        for (int k = 0; k < 11; ++k) {{
+            float zk = GH11_Z[k];
+            float x = rm + s * zk;
+            float sig = 1.0f / (1.0f + metal::exp(-x));
+            float e = metal::exp({log_range} * sig);
+            float coeff = GH11_W[k] * {log_min_exp} * {log_range} * e * sig * (1.0f - sig);
+            dm += coeff;
+            dv += coeff * zk;
+        }}
+        d_mean[i] = g * dm;
+        d_var[i] = g * dv * ds_drv;
+        """,
+    )
+
+    @mx.custom_function
+    def _gh11(rm: Any, rv: Any) -> Any:
+        n = int(rm.shape[0])
+        return fwd_k(
+            inputs=[rm, rv],
+            template=[],
+            grid=(n, 1, 1),
+            threadgroup=(min(256, n), 1, 1),
+            output_shapes=[(n,)],
+            output_dtypes=[mx.float32],
+        )[0]
+
+    @_gh11.vjp
+    def _gh11_vjp(primals: Any, cotangents: Any, outputs: Any) -> tuple[Any, Any]:
+        rm, rv = primals
+        cot = cotangents[0] if isinstance(cotangents, (list, tuple)) else cotangents
+        n = int(rm.shape[0])
+        dm, dv = bwd_k(
+            inputs=[rm, rv, cot],
+            template=[],
+            grid=(n, 1, 1),
+            threadgroup=(min(256, n), 1, 1),
+            output_shapes=[(n,), (n,)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        return dm, dv
+
+    return _gh11
+
+
+@lru_cache(maxsize=32)
+def _get_raw_features_metal_fn(
+    win_len: int,
+    num_features: int,
+    num_static: int,
+    input_leak: float,
+    use_summary_skip: bool,
+) -> Any:
+    mx = _require_mlx()
+    clip_s = _f32_lit(_INPUT_SOFT_CLIP)
+    leak_s = _f32_lit(input_leak)
+    layer0_w = win_len * num_features + num_static
+    sum_dim = 3 * num_features + 2 * num_static
+    vov_dim = 2 * num_features + (3 if num_static > 0 else 0)
+    tg = 64 if max(num_features, num_static) > 32 else 32
+    skip_flag = 1 if use_summary_skip else 0
+
+    if num_static > 0:
+        if use_summary_skip:
+            static_skip_inner = f"""
+                float sx = {clip_s} * exact_asinh(x / {clip_s});
+                sum_raw[b * {sum_dim}u + {3 * num_features}u + j] = sx;
+                sum_raw[b * {sum_dim}u + {3 * num_features + num_static}u + j] =
+                    0.5f * metal::log(sx * sx + 1.0e-4f);
+                sh_s[j] = bx;
+            """
+            static_skip_tail = f"""
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {{
+            float sum_bx = 0.0f;
+            for (uint j = 0; j < {num_static}u; ++j) sum_bx += sh_s[j];
+            float mean_bx = sum_bx / {float(num_static):.9e}f;
+            float sum_dev_sq = 0.0f;
+            float max_dev = 0.0f;
+            for (uint j = 0; j < {num_static}u; ++j) {{
+                float dev = sh_s[j] - mean_bx;
+                sum_dev_sq += dev * dev;
+                max_dev = metal::fmax(max_dev, metal::fabs(dev));
+            }}
+            float rv_std = metal::sqrt(sum_dev_sq / {float(num_static):.9e}f + 1.0e-4f);
+            float rv_slope = metal::fabs(sh_s[0] - sh_s[{num_static - 1}u]);
+            uint vo = b * {vov_dim}u;
+            vov_out[vo + {2 * num_features}u] = rv_std;
+            vov_out[vo + {2 * num_features + 1}u] = rv_slope;
+            vov_out[vo + {2 * num_features + 2}u] = max_dev;
+            vov_sq_out[vo + {2 * num_features}u] = rv_std * rv_std;
+            vov_sq_out[vo + {2 * num_features + 1}u] = rv_slope * rv_slope;
+            vov_sq_out[vo + {2 * num_features + 2}u] = max_dev * max_dev;
+        }}
+            """
+        else:
+            static_skip_inner = ""
+            static_skip_tail = ""
+        static_block = f"""
+        for (uint j = tid; j < {num_static}u; j += {tg}u) {{
+            float x = s_in[b * {num_static}u + j];
+            float bx = {clip_s} * metal::tanh(x / {clip_s});
+            if ({leak_s} > 0.0f) {{
+                bx += {leak_s} * metal::clamp(x, -1.0e4f, 1.0e4f);
+            }}
+            flat_b[b * {layer0_w}u + {win_len * num_features}u + j] = bx;
+            flat_b_sq[b * {layer0_w}u + {win_len * num_features}u + j] = bx * bx;
+            {static_skip_inner}
+        }}
+        {static_skip_tail}
+        """
+    else:
+        static_block = ""
+
+    sh_decl = (
+        f"threadgroup float sh_s[{max(num_static, 1)}];"
+        if (num_static > 0 and use_summary_skip)
+        else ""
+    )
+    asinh_header = (
+        """
+    inline float exact_asinh(float u) {
+        float a = metal::fabs(u);
+        float r = metal::sqrt(a * a + 1.0f);
+        float l;
+        if (a < 1.0f) {
+            float y = a + (a * a) / (r + 1.0f);
+            float w = 1.0f + y;
+            l = (w == 1.0f) ? y : metal::log(w) * (y / (w - 1.0f));
+        } else {
+            l = metal::log(a + r);
+        }
+        return metal::copysign(l, u);
+    }
+    """
+        if use_summary_skip
+        else ""
+    )
+    if use_summary_skip:
+        win_skip_vars = """
+            float sum_sx = 0.0f;
+            float sum_sx_sq = 0.0f;
+            float last_sx = 0.0f;
+            float sum_abx = 0.0f;
+            float sum_bx_sq = 0.0f;
+            float max_abx = 0.0f;
+        """
+        win_skip_loop = f"""
+                float sx = {clip_s} * exact_asinh(x / {clip_s});
+                sum_sx += sx;
+                sum_sx_sq += sx * sx;
+                last_sx = sx;
+                float abx = metal::fabs(bx);
+                sum_abx += abx;
+                sum_bx_sq += bx * bx;
+                max_abx = metal::fmax(max_abx, abx);
+        """
+        win_skip_post = f"""
+            float mean_abx = sum_abx / {float(win_len):.9e}f;
+            float sum_dev_sq = 0.0f;
+            for (uint t = 0; t < {win_len}u; ++t) {{
+                float dev = metal::fabs(flat_b[out_base + t * {num_features}u]) - mean_abx;
+                sum_dev_sq += dev * dev;
+            }}
+            uint s_off = b * {sum_dim}u;
+            sum_raw[s_off + f] = sum_sx / {float(win_len):.9e}f;
+            sum_raw[s_off + {num_features}u + f] =
+                0.5f * metal::log(sum_sx_sq / {float(win_len):.9e}f + 1.0e-4f);
+            sum_raw[s_off + {2 * num_features}u + f] = last_sx;
+
+            uint v_off = b * {vov_dim}u;
+            float v0 = metal::log(sum_dev_sq / {float(win_len):.9e}f + 1.0e-4f);
+            float v1 = max_abx - metal::sqrt(sum_bx_sq / {float(win_len):.9e}f + 1.0e-4f);
+            vov_out[v_off + f] = v0;
+            vov_out[v_off + {num_features}u + f] = v1;
+            vov_sq_out[v_off + f] = v0 * v0;
+            vov_sq_out[v_off + {num_features}u + f] = v1 * v1;
+        """
+    else:
+        win_skip_vars = ""
+        win_skip_loop = ""
+        win_skip_post = ""
+
+    kernel = mx.fast.metal_kernel(
+        name=f"bnn_raw_feats_{win_len}_{num_features}_{num_static}_{skip_flag}",
+        input_names=["w_in", "s_in"] if num_static > 0 else ["w_in"],
+        output_names=(
+            ["flat_b", "flat_b_sq", "sum_raw", "vov_out", "vov_sq_out"]
+            if use_summary_skip
+            else ["flat_b", "flat_b_sq"]
+        ),
+        header=asinh_header,
+        source=f"""
+        uint b = threadgroup_position_in_grid.x;
+        uint tid = thread_position_in_threadgroup.x;
+        {sh_decl}
+
+        for (uint f = tid; f < {num_features}u; f += {tg}u) {{
+            uint w_base = b * {win_len * num_features}u + f;
+            uint out_base = b * {layer0_w}u + f;
+            {win_skip_vars}
+
+            for (uint t = 0; t < {win_len}u; ++t) {{
+                float x = w_in[w_base + t * {num_features}u];
+                float bx = {clip_s} * metal::tanh(x / {clip_s});
+                if ({leak_s} > 0.0f) {{
+                    bx += {leak_s} * metal::clamp(x, -1.0e4f, 1.0e4f);
+                }}
+                flat_b[out_base + t * {num_features}u] = bx;
+                flat_b_sq[out_base + t * {num_features}u] = bx * bx;
+                {win_skip_loop}
+            }}
+            {win_skip_post}
+        }}
+        {static_block}
+        """,
+    )
+
+    def _run_raw(
+        w_arr: Any, s_arr: Any | None, summary_mean: Any | None, summary_whiten: Any | None
+    ) -> tuple[Any, Any, Any | None, Any | None, Any | None, Any | None]:
+        b_dim = int(w_arr.shape[0])
+        inputs = [w_arr, s_arr] if num_static > 0 else [w_arr]
+        if use_summary_skip:
+            shapes = [
+                (b_dim, layer0_w),
+                (b_dim, layer0_w),
+                (b_dim, sum_dim),
+                (b_dim, vov_dim),
+                (b_dim, vov_dim),
+            ]
+            dtypes = [mx.float32, mx.float32, mx.float32, mx.float32, mx.float32]
+            fb, fb_sq, sum_raw, vx, vx_sq = kernel(
+                inputs=inputs,
+                template=[],
+                grid=(b_dim * tg, 1, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=shapes,
+                output_dtypes=dtypes,
+            )
+            sx = (sum_raw - summary_mean) @ summary_whiten
+            return fb, fb_sq, sx, sx * sx, vx, vx_sq
+        fb, fb_sq = kernel(
+            inputs=inputs,
+            template=[],
+            grid=(b_dim * tg, 1, 1),
+            threadgroup=(tg, 1, 1),
+            output_shapes=[(b_dim, layer0_w), (b_dim, layer0_w)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        return fb, fb_sq, None, None, None, None
+
+    return _run_raw
+
+
 def _require_mlx() -> Any:
     try:
         import mlx.core as mx
@@ -70,8 +884,8 @@ def _resolve_stream(mx: Any, device: str, *, batch_size: int | None = None) -> A
     if device in ("gpu", "mlx"):
         return mx.gpu if mx.metal.is_available() else mx.cpu
     if device == "auto":
-        # Small batches are launch-latency bound on Metal; CPU/AMX wins for B <= 8.
-        if batch_size is not None and batch_size <= 8:
+        # Tiny batches are launch-latency bound on Metal; CPU/AMX wins for B <= 4.
+        if batch_size is not None and batch_size <= 4:
             return mx.cpu
         return mx.gpu if mx.metal.is_available() else mx.cpu
     raise ValueError(f"unsupported MLX device selector: {device!r}")
@@ -361,7 +1175,11 @@ def _npn_moments_mx(
     q: float = 2.0,
     tau: float = 1.0,
     alpha: float = 0.0,
+    use_metal: bool = False,
 ) -> tuple[Any, Any]:
+    if variance is not None and _can_use_metal(mx, use_metal) and int(mean.size) > 0:
+        return _get_npn1d_metal_fn(float(r), float(q), float(tau), float(alpha))(mean, variance)
+
     stable_mean = mx.clip(mean, -1.0e10, 1.0e10)
     mean_sq = stable_mean * stable_mean
     tau_mean_sq = tau * mean_sq if tau != 1.0 else mean_sq
@@ -409,8 +1227,15 @@ def _npn_moments_and_offdiag_utri_mx(
     q: float = 2.0,
     tau: float = 1.0,
     alpha: float = 0.0,
+    use_metal: bool = False,
 ) -> tuple[Any, Any, Any]:
     """Fused 1D Stein-Weierstrass moments and upper-triangular off-diagonal covariances."""
+    d_dim = int(mean.shape[1])
+    if _can_use_metal(mx, use_metal) and 1 < d_dim <= 128 and int(mean.shape[0]) > 0:
+        return _get_npn_offdiag_metal_fn(d_dim, float(r), float(q), float(tau), float(alpha))(
+            mean, diag_variance, cov_z_utri, idx_i, idx_j
+        )
+
     stable_mean = mx.clip(mean, -1.0e10, 1.0e10)
     v = mx.maximum(diag_variance, 0.0)
     tau_v = tau * v if tau != 1.0 else v
@@ -473,7 +1298,10 @@ def _lognormal_aleatoric_moments_mx(
     w11_nodes: Any,
     *,
     variance_floor: float,
+    use_metal: bool = False,
 ) -> Any:
+    if _can_use_metal(mx, use_metal) and int(raw_mean.shape[0]) > 0:
+        return _get_gh11_metal_fn(float(variance_floor))(raw_mean, raw_variance)
     std = _safe_sqrt(mx, raw_variance)[:, None]
     sig = mx.sigmoid(raw_mean[:, None] + std * z11_nodes[None, :])
     return variance_floor + math.exp(LOG_VARIANCE_MIN) * (
@@ -659,6 +1487,7 @@ def _forward_precomputed_train_seq(
     z11_nodes: Any,
     w11_nodes: Any,
     compute_kl: bool,
+    use_metal: bool = False,
 ) -> tuple[Any, Any, Any, Any]:
     """Tuple-indexed analytical forward + KL avoiding dict traversal in compiled steps."""
     value = flat_bounded
@@ -668,6 +1497,7 @@ def _forward_precomputed_train_seq(
     penultimate_idx = last_idx - 1
     offdiag_cov_utri: Any | None = None
     total_kl = mx.array(0.0, dtype=mx.float32)
+    metal_active = _can_use_metal(mx, use_metal)
 
     for idx in range(num_bnn_layers):
         p_off = idx * 4
@@ -699,7 +1529,11 @@ def _forward_precomputed_train_seq(
                 and utri_idx_i is not None
                 and utri_idx_j is not None
             ):
-                p_utri = w_mu[utri_idx_i] * w_mu[utri_idx_j]
+                d_pen = int(w_mu.shape[0])
+                if metal_active and 1 < d_pen <= 128:
+                    p_utri = _get_p_utri_metal_fn(d_pen)(w_mu, utri_idx_i, utri_idx_j)
+                else:
+                    p_utri = w_mu[utri_idx_i] * w_mu[utri_idx_j]
                 cov_z_utri = mx.maximum(prev_var, 0.0) @ p_utri.T
                 value, variance, offdiag_cov_utri = _npn_moments_and_offdiag_utri_mx(
                     mx,
@@ -712,14 +1546,26 @@ def _forward_precomputed_train_seq(
                     q=2.0,
                     tau=1.0,
                     alpha=stein_alpha,
+                    use_metal=metal_active,
                 )
             else:
                 value, variance = _npn_moments_mx(
-                    mx, value, variance, r=1.0, q=2.0, tau=1.0, alpha=stein_alpha
+                    mx,
+                    value,
+                    variance,
+                    r=1.0,
+                    q=2.0,
+                    tau=1.0,
+                    alpha=stein_alpha,
+                    use_metal=metal_active,
                 )
             value_sq = value * value
         elif offdiag_cov_utri is not None and utri_idx_i is not None and utri_idx_j is not None:
-            w_out_utri = w_mu[:, utri_idx_i] * w_mu[:, utri_idx_j]
+            d_pen = int(w_mu.shape[1])
+            if metal_active and 1 < d_pen <= 128:
+                w_out_utri = _get_p_utri_metal_fn(d_pen)(w_mu.T, utri_idx_i, utri_idx_j).T
+            else:
+                w_out_utri = w_mu[:, utri_idx_i] * w_mu[:, utri_idx_j]
             offdiag_out_var = 2.0 * (offdiag_cov_utri @ w_out_utri.T)
             variance = mx.maximum(variance + offdiag_out_var, 0.0)
 
@@ -790,6 +1636,7 @@ def _forward_precomputed_train_seq(
         z11_nodes,
         w11_nodes,
         variance_floor=variance_floor,
+        use_metal=metal_active,
     )
     epistemic = mx.maximum(raw_epistemic, 0.0)
     return mean_col, aleatoric, epistemic, total_kl
@@ -816,6 +1663,7 @@ def _forward_precomputed_train(
     z11_nodes: Any,
     w11_nodes: Any,
     compute_kl: bool,
+    use_metal: bool = False,
 ) -> tuple[Any, Any, Any, Any]:
     prefixes = [f"bnn_{idx}" for idx in range(num_bnn_layers)]
     if use_summary_skip:
@@ -862,6 +1710,7 @@ def _forward_precomputed_train(
         z11_nodes=z11_nodes,
         w11_nodes=w11_nodes,
         compute_kl=compute_kl,
+        use_metal=use_metal,
     )
 
 
@@ -885,6 +1734,7 @@ def _forward_eval_cached_tuple(
     utri_idx_j: Any | None,
     z11_nodes: Any,
     w11_nodes: Any,
+    use_metal: bool = False,
 ) -> tuple[Any, Any, Any, Any]:
     value = flat_bounded
     value_sq = flat_bounded_sq
@@ -894,27 +1744,30 @@ def _forward_eval_cached_tuple(
     offdiag_cov_utri: Any | None = None
     has_utri = utri_idx_i is not None and utri_idx_j is not None
     utri_base = (num_bnn_layers + (2 if use_summary_skip else 0)) * 5
+    metal_active = _can_use_metal(mx, use_metal)
 
     for idx in range(num_bnn_layers):
         off = idx * 5
-        w_mu = cache_tup[off]
+        w_mu_t = cache_tup[off]
         b_mu = cache_tup[off + 1]
-        w_var = cache_tup[off + 2]
+        w_var_t = cache_tup[off + 2]
         b_var = cache_tup[off + 3]
         prev_var = variance
-        out_mean = value @ w_mu.T + b_mu
+        out_mean = value @ w_mu_t + b_mu
         if variance is None:
-            out_var = value_sq @ w_var.T + b_var
+            out_var = value_sq @ w_var_t + b_var
         else:
-            second_moment = cache_tup[off + 4]
-            out_var = mx.maximum(variance, 0.0) @ second_moment.T + value_sq @ w_var.T + b_var
+            var_pair_t = cache_tup[off + 4]
+            out_var = (
+                mx.concatenate([mx.maximum(variance, 0.0), value_sq], axis=-1) @ var_pair_t + b_var
+            )
         value = out_mean
         variance = mx.maximum(out_var, 0.0)
 
         if idx < last_idx:
             if idx == penultimate_idx and prev_var is not None and has_utri:
-                p_utri = cache_tup[utri_base]
-                cov_z_utri = mx.maximum(prev_var, 0.0) @ p_utri.T
+                p_utri_t = cache_tup[utri_base]
+                cov_z_utri = mx.maximum(prev_var, 0.0) @ p_utri_t
                 value, variance, offdiag_cov_utri = _npn_moments_and_offdiag_utri_mx(
                     mx,
                     value,
@@ -926,31 +1779,42 @@ def _forward_eval_cached_tuple(
                     q=2.0,
                     tau=1.0,
                     alpha=stein_alpha,
+                    use_metal=metal_active,
                 )
             else:
                 value, variance = _npn_moments_mx(
-                    mx, value, variance, r=1.0, q=2.0, tau=1.0, alpha=stein_alpha
+                    mx,
+                    value,
+                    variance,
+                    r=1.0,
+                    q=2.0,
+                    tau=1.0,
+                    alpha=stein_alpha,
+                    use_metal=metal_active,
                 )
             value_sq = value * value
         elif offdiag_cov_utri is not None and has_utri:
-            w_out_utri = cache_tup[utri_base + 1]
-            offdiag_out_var = 2.0 * (offdiag_cov_utri @ w_out_utri.T)
+            w_out_utri_t = cache_tup[utri_base + 1]
+            offdiag_out_var = 2.0 * (offdiag_cov_utri @ w_out_utri_t)
             variance = mx.maximum(variance + offdiag_out_var, 0.0)
 
     assert variance is not None
 
     if use_summary_skip and summary_x is not None and summary_x_sq is not None:
         s_off = num_bnn_layers * 5
-        sw_mu = cache_tup[s_off]
+        sw_mu_t = cache_tup[s_off]
         sb_mu = cache_tup[s_off + 1]
-        sw_var = cache_tup[s_off + 2]
+        sw_var_t = cache_tup[s_off + 2]
         sb_var = cache_tup[s_off + 3]
-        s_mean = summary_x @ sw_mu.T + sb_mu
+        s_mean = summary_x @ sw_mu_t + sb_mu
         if summary_var is None:
-            s_var = summary_x_sq @ sw_var.T + sb_var
+            s_var = summary_x_sq @ sw_var_t + sb_var
         else:
-            s_sec = cache_tup[s_off + 4]
-            s_var = mx.maximum(summary_var, 0.0) @ s_sec.T + summary_x_sq @ sw_var.T + sb_var
+            s_pair_t = cache_tup[s_off + 4]
+            s_var = (
+                mx.concatenate([mx.maximum(summary_var, 0.0), summary_x_sq], axis=-1) @ s_pair_t
+                + sb_var
+            )
         value = value + s_mean
         variance = variance + mx.maximum(s_var, 0.0)
 
@@ -961,12 +1825,12 @@ def _forward_eval_cached_tuple(
 
     if use_summary_skip and vov_x is not None and vov_x_sq is not None:
         v_off = (num_bnn_layers + 1) * 5
-        vw_mu = cache_tup[v_off]
+        vw_mu_t = cache_tup[v_off]
         vb_mu = cache_tup[v_off + 1]
-        vw_var = cache_tup[v_off + 2]
+        vw_var_t = cache_tup[v_off + 2]
         vb_var = cache_tup[v_off + 3]
-        v_mean = vov_x @ vw_mu.T + vb_mu
-        v_var = vov_x_sq @ vw_var.T + vb_var
+        v_mean = vov_x @ vw_mu_t + vb_mu
+        v_var = vov_x_sq @ vw_var_t + vb_var
         raw_var_mean = raw_var_mean + v_mean[:, 0]
         raw_var_variance = raw_var_variance + v_var[:, 0]
 
@@ -978,6 +1842,7 @@ def _forward_eval_cached_tuple(
         z11_nodes,
         w11_nodes,
         variance_floor=variance_floor,
+        use_metal=metal_active,
     )
     epistemic = mx.maximum(raw_epistemic, 0.0)
     return mean_col, aleatoric, epistemic, aleatoric + epistemic
@@ -1085,6 +1950,10 @@ class MlxBNN:
         self._compiled_eval_selection: dict[tuple[str, float, str], Any] = {}
         self._compiled_train_steps: dict[tuple[str, float, float, bool, str], Any] = {}
         self._compiled_tuple_train_steps: dict[tuple[str, float, float, bool, bool, str], Any] = {}
+        self._compiled_tuple_k_train_steps: dict[
+            tuple[str, float, float, bool, bool, int, int, str], Any
+        ] = {}
+        self._compiled_epoch_gather: dict[tuple[bool, str], Any] = {}
 
     def _init_layer(
         self,
@@ -1154,15 +2023,15 @@ class MlxBNN:
         for prefix in self._layer_keys:
             items.extend(
                 (
-                    cache[f"{prefix}_w_mu"],
+                    cache[f"{prefix}_w_mu_t"],
                     cache[f"{prefix}_b_mu"],
-                    cache[f"{prefix}_w_var"],
+                    cache[f"{prefix}_w_var_t"],
                     cache[f"{prefix}_b_var"],
-                    cache[f"{prefix}_second_moment"],
+                    cache[f"{prefix}_var_pair_t"],
                 )
             )
         if self.utri_idx_i is not None and self.utri_idx_j is not None:
-            items.extend((cache["p_utri"], cache["w_out_utri"]))
+            items.extend((cache["p_utri_t"], cache["w_out_utri_t"]))
         tup = tuple(items)
         self._eval_cache_tuple = tup
         return tup
@@ -1181,18 +2050,23 @@ class MlxBNN:
             b_std = self.config.std_floor + _softplus(mx, b_rho)
             w_var = w_std * w_std
             b_var = b_std * b_std
-            cache[f"{prefix}_w_mu"] = w_mu
+            second_moment = w_mu * w_mu + w_var
+            cache[f"{prefix}_w_mu_t"] = mx.contiguous(w_mu.T)
             cache[f"{prefix}_b_mu"] = b_mu
-            cache[f"{prefix}_w_var"] = w_var
+            cache[f"{prefix}_w_var_t"] = mx.contiguous(w_var.T)
             cache[f"{prefix}_b_var"] = b_var
-            cache[f"{prefix}_second_moment"] = w_mu * w_mu + w_var
+            cache[f"{prefix}_var_pair_t"] = mx.contiguous(
+                mx.concatenate([second_moment, w_var], axis=1).T
+            )
         if self.utri_idx_i is not None and self.utri_idx_j is not None:
             pen_prefix = f"bnn_{self.num_bnn_layers - 2}"
             out_prefix = f"bnn_{self.num_bnn_layers - 1}"
-            w_pen = cache[f"{pen_prefix}_w_mu"]
-            w_out = cache[f"{out_prefix}_w_mu"]
-            cache["p_utri"] = w_pen[self.utri_idx_i] * w_pen[self.utri_idx_j]
-            cache["w_out_utri"] = w_out[:, self.utri_idx_i] * w_out[:, self.utri_idx_j]
+            w_pen = self.params[f"{pen_prefix}_w_mu"]
+            w_out = self.params[f"{out_prefix}_w_mu"]
+            cache["p_utri_t"] = mx.contiguous((w_pen[self.utri_idx_i] * w_pen[self.utri_idx_j]).T)
+            cache["w_out_utri_t"] = mx.contiguous(
+                (w_out[:, self.utri_idx_i] * w_out[:, self.utri_idx_j]).T
+            )
         mx.eval(*cache.values())
         self._eval_cache = cache
         return cache
@@ -1348,27 +2222,38 @@ class MlxBNN:
         static_inputs: np.ndarray | Any | None = None,
         reg: float = 1e-3,
     ) -> None:
-        """Fit centered ZCA Mahalanobis whitening in float64 on CPU."""
+        """Fit centered ZCA Mahalanobis whitening (GPU summary for large N, float64 cov)."""
         if not self.config.use_summary_skip:
             return
-        w_np = np.asarray(window_inputs, dtype=np.float64)
-        if len(w_np) < 2:
+        n_rows = len(window_inputs)
+        if n_rows < 2:
             return
-        w_skip = _INPUT_SOFT_CLIP * np.arcsinh(w_np / _INPUT_SOFT_CLIP)
-        win_mean = w_skip.mean(axis=1)
-        win_log_rms = 0.5 * np.log(np.mean(w_skip * w_skip, axis=1) + 1e-4)
-        win_latest = w_skip[:, -1, :]
-        if self.config.num_static_features > 0:
-            if static_inputs is None:
-                raise ValueError("static_inputs required when num_static_features > 0")
-            s_np = np.asarray(static_inputs, dtype=np.float64)
-            s_skip = _INPUT_SOFT_CLIP * np.arcsinh(s_np / _INPUT_SOFT_CLIP)
-            s_log_rms = 0.5 * np.log(s_skip * s_skip + 1e-4)
-            summary = np.concatenate(
-                [win_mean, win_log_rms, win_latest, s_skip, s_log_rms], axis=-1
-            )
+        mx = self.mx
+        if n_rows >= 1024 and mx.metal.is_available():
+            w_arr, s_arr = self._validate_inputs_np_or_mx(window_inputs, static_inputs)
+            with mx.stream(mx.gpu):
+                win_skip = _skip_source(mx, w_arr)
+                static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
+                summary_mx = _summary_features_mx(mx, win_skip, static_skip)
+            mx.eval(summary_mx)
+            summary = np.array(summary_mx, dtype=np.float64)
         else:
-            summary = np.concatenate([win_mean, win_log_rms, win_latest], axis=-1)
+            w_np = np.asarray(window_inputs, dtype=np.float64)
+            w_skip = _INPUT_SOFT_CLIP * np.arcsinh(w_np / _INPUT_SOFT_CLIP)
+            win_mean = w_skip.mean(axis=1)
+            win_log_rms = 0.5 * np.log(np.mean(w_skip * w_skip, axis=1) + 1e-4)
+            win_latest = w_skip[:, -1, :]
+            if self.config.num_static_features > 0:
+                if static_inputs is None:
+                    raise ValueError("static_inputs required when num_static_features > 0")
+                s_np = np.asarray(static_inputs, dtype=np.float64)
+                s_skip = _INPUT_SOFT_CLIP * np.arcsinh(s_np / _INPUT_SOFT_CLIP)
+                s_log_rms = 0.5 * np.log(s_skip * s_skip + 1e-4)
+                summary = np.concatenate(
+                    [win_mean, win_log_rms, win_latest, s_skip, s_log_rms], axis=-1
+                )
+            else:
+                summary = np.concatenate([win_mean, win_log_rms, win_latest], axis=-1)
 
         s_mean = summary.mean(axis=0, keepdims=True)
         centered = summary - s_mean
@@ -1379,7 +2264,6 @@ class MlxBNN:
         inv_sqrt = 1.0 / np.sqrt(np.maximum(eigvals, reg))
         whiten = (eigvecs * inv_sqrt[None, :]) @ eigvecs.T
 
-        mx = self.mx
         self.summary_mean = mx.array(s_mean.squeeze(0).astype(np.float32), dtype=mx.float32)
         self.summary_whiten = mx.array(whiten.astype(np.float32), dtype=mx.float32)
         mx.eval(self.summary_mean, self.summary_whiten)
@@ -1395,30 +2279,50 @@ class MlxBNN:
         mx = self.mx
         stream = _resolve_stream(mx, device)
         w_arr, s_arr = self._validate_inputs_np_or_mx(window_inputs, static_inputs)
+        use_raw_metal = (
+            stream != mx.cpu
+            and mx.metal.is_available()
+            and int(w_arr.shape[0]) > 0
+            and self.config.num_static_features <= 256
+        )
         with mx.stream(stream):
-            bounded_win = _bound_inputs(mx, w_arr, self.config.input_leak)
-            flat_win = bounded_win.reshape(w_arr.shape[0], -1)
-            if s_arr is not None:
-                bounded_static = _bound_inputs(mx, s_arr, self.config.input_leak)
-                flat_bounded = mx.concatenate([flat_win, bounded_static], axis=-1)
+            if use_raw_metal:
+                raw_fn = _get_raw_features_metal_fn(
+                    self.config.window_size,
+                    self.config.num_features,
+                    self.config.num_static_features,
+                    self.config.input_leak,
+                    self.config.use_summary_skip,
+                )
+                flat_bounded, flat_bounded_sq, summary_x, summary_x_sq, vov_x, vov_x_sq = raw_fn(
+                    w_arr, s_arr, self.summary_mean, self.summary_whiten
+                )
             else:
-                bounded_static = None
-                flat_bounded = flat_win
-            flat_bounded_sq = flat_bounded * flat_bounded
+                bounded_win = _bound_inputs(mx, w_arr, self.config.input_leak)
+                flat_win = bounded_win.reshape(w_arr.shape[0], -1)
+                if s_arr is not None:
+                    bounded_static = _bound_inputs(mx, s_arr, self.config.input_leak)
+                    flat_bounded = mx.concatenate([flat_win, bounded_static], axis=-1)
+                else:
+                    bounded_static = None
+                    flat_bounded = flat_win
+                flat_bounded_sq = flat_bounded * flat_bounded
 
-            summary_x = None
-            summary_x_sq = None
-            vov_x = None
-            vov_x_sq = None
-            if self.config.use_summary_skip:
-                assert self.summary_mean is not None and self.summary_whiten is not None
-                win_skip = _skip_source(mx, w_arr)
-                static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
-                summary_raw = _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
-                summary_x = summary_raw @ self.summary_whiten
-                summary_x_sq = summary_x * summary_x
-                vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
-                vov_x_sq = vov_x * vov_x
+                summary_x = None
+                summary_x_sq = None
+                vov_x = None
+                vov_x_sq = None
+                if self.config.use_summary_skip:
+                    assert self.summary_mean is not None and self.summary_whiten is not None
+                    win_skip = _skip_source(mx, w_arr)
+                    static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
+                    summary_raw = (
+                        _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
+                    )
+                    summary_x = summary_raw @ self.summary_whiten
+                    summary_x_sq = summary_x * summary_x
+                    vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
+                    vov_x_sq = vov_x * vov_x
 
         to_eval = [flat_bounded, flat_bounded_sq]
         if summary_x is not None:
@@ -1447,6 +2351,21 @@ class MlxBNN:
         utri_j = self.utri_idx_j
         z11 = self._z11_nodes
         w11 = self._w11_nodes
+        use_metal = device_key == "gpu" and mx.metal.is_available()
+        use_raw_metal = (
+            use_metal and not has_w_var and not has_s_var and cfg.num_static_features <= 256
+        )
+        raw_fn = (
+            _get_raw_features_metal_fn(
+                cfg.window_size,
+                cfg.num_features,
+                cfg.num_static_features,
+                cfg.input_leak,
+                cfg.use_summary_skip,
+            )
+            if use_raw_metal
+            else None
+        )
 
         def _predict_raw(
             cache_tup: tuple[Any, ...],
@@ -1457,45 +2376,51 @@ class MlxBNN:
             w_var_arr: Any | None,
             s_var_arr: Any | None,
         ) -> tuple[Any, Any, Any, Any]:
-            bounded_win = _bound_inputs(mx, w_arr, cfg.input_leak)
-            flat_win = bounded_win.reshape(w_arr.shape[0], -1)
-            if s_arr is not None:
-                bounded_static = _bound_inputs(mx, s_arr, cfg.input_leak)
-                flat_bounded = mx.concatenate([flat_win, bounded_static], axis=-1)
+            if raw_fn is not None and int(w_arr.shape[0]) > 0:
+                flat_bounded, flat_bounded_sq, summary_x, summary_x_sq, vov_x, vov_x_sq = raw_fn(
+                    w_arr, s_arr, summary_mean, summary_whiten
+                )
+                flat_var, summary_var = None, None
             else:
-                bounded_static = None
-                flat_bounded = flat_win
-            flat_bounded_sq = flat_bounded * flat_bounded
+                bounded_win = _bound_inputs(mx, w_arr, cfg.input_leak)
+                flat_win = bounded_win.reshape(w_arr.shape[0], -1)
+                if s_arr is not None:
+                    bounded_static = _bound_inputs(mx, s_arr, cfg.input_leak)
+                    flat_bounded = mx.concatenate([flat_win, bounded_static], axis=-1)
+                else:
+                    bounded_static = None
+                    flat_bounded = flat_win
+                flat_bounded_sq = flat_bounded * flat_bounded
 
-            if cfg.use_summary_skip:
-                assert summary_mean is not None and summary_whiten is not None
-                win_skip = _skip_source(mx, w_arr)
-                static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
-                summary_raw = _summary_features_mx(mx, win_skip, static_skip) - summary_mean
-                summary_x = summary_raw @ summary_whiten
-                summary_x_sq = summary_x * summary_x
-                vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
-                vov_x_sq = vov_x * vov_x
-            else:
-                win_skip = None
-                static_skip = None
-                summary_x = None
-                summary_x_sq = None
-                vov_x = None
-                vov_x_sq = None
+                if cfg.use_summary_skip:
+                    assert summary_mean is not None and summary_whiten is not None
+                    win_skip = _skip_source(mx, w_arr)
+                    static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
+                    summary_raw = _summary_features_mx(mx, win_skip, static_skip) - summary_mean
+                    summary_x = summary_raw @ summary_whiten
+                    summary_x_sq = summary_x * summary_x
+                    vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
+                    vov_x_sq = vov_x * vov_x
+                else:
+                    win_skip = None
+                    static_skip = None
+                    summary_x = None
+                    summary_x_sq = None
+                    vov_x = None
+                    vov_x_sq = None
 
-            flat_var, summary_var = _compute_input_variances_mx(
-                mx,
-                w_arr,
-                s_arr,
-                w_var_arr,
-                s_var_arr,
-                win_skip,
-                static_skip,
-                summary_whiten,
-                input_leak=cfg.input_leak,
-                use_summary_skip=cfg.use_summary_skip,
-            )
+                flat_var, summary_var = _compute_input_variances_mx(
+                    mx,
+                    w_arr,
+                    s_arr,
+                    w_var_arr,
+                    s_var_arr,
+                    win_skip,
+                    static_skip,
+                    summary_whiten,
+                    input_leak=cfg.input_leak,
+                    use_summary_skip=cfg.use_summary_skip,
+                )
 
             return _forward_eval_cached_tuple(
                 mx,
@@ -1516,6 +2441,7 @@ class MlxBNN:
                 utri_idx_j=utri_j,
                 z11_nodes=z11,
                 w11_nodes=w11,
+                use_metal=use_metal,
             )
 
         def _predict_raw_no_var(
@@ -1542,6 +2468,7 @@ class MlxBNN:
         utri_j = self.utri_idx_j
         z11 = self._z11_nodes
         w11 = self._w11_nodes
+        use_metal = device_key == "gpu" and mx.metal.is_available()
 
         def _predict_pre(
             cache_tup: tuple[Any, ...],
@@ -1571,6 +2498,7 @@ class MlxBNN:
                 utri_idx_j=utri_j,
                 z11_nodes=z11,
                 w11_nodes=w11,
+                use_metal=use_metal,
             )
 
         compiled = mx.compile(_predict_pre)
@@ -1595,6 +2523,7 @@ class MlxBNN:
         utri_j = self.utri_idx_j
         z11 = self._z11_nodes
         w11 = self._w11_nodes
+        use_metal = device_key == "gpu" and mx.metal.is_available()
         df = float(student_t_df)
         t_log_norm = (
             math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
@@ -1629,6 +2558,7 @@ class MlxBNN:
                 utri_idx_j=utri_j,
                 z11_nodes=z11,
                 w11_nodes=w11,
+                use_metal=use_metal,
             )
             safe_var = mx.maximum(tot, _F32_TINY)
             diff = target - mean
@@ -1791,6 +2721,7 @@ class MlxBNN:
                     utri_idx_j=self.utri_idx_j,
                     z11_nodes=self._z11_nodes,
                     w11_nodes=self._w11_nodes,
+                    use_metal=(device_key == "gpu"),
                 )
         if sync:
             mx.eval(mean, ale, epi, tot)
@@ -1955,6 +2886,7 @@ class MlxBNN:
         z7 = self._z7_nodes
         w7 = self._w7_nodes
         compute_kl = beta != 0.0
+        use_metal = mx.default_device() == mx.gpu and mx.metal.is_available()
 
         def _loss_fn(
             params: dict[str, Any],
@@ -1979,6 +2911,7 @@ class MlxBNN:
                 z11_nodes=z11,
                 w11_nodes=w11,
                 compute_kl=compute_kl,
+                use_metal=use_metal,
             )
             nll = _elbo_loss_mx(
                 mx,
@@ -2196,28 +3129,60 @@ class MlxBNN:
             pm_list.append(self.priors.get(f"{prefix}_w_prior_mean"))
         return tuple(pr_list), tuple(pm_list)
 
-    def _get_compiled_tuple_train_step(
+    def _get_compiled_epoch_gather(self, *, use_summary_skip: bool, device_key: str) -> Any:
+        cache_key = (use_summary_skip, device_key)
+        fn = self._compiled_epoch_gather.get(cache_key)
+        if fn is not None:
+            return fn
+        mx = self.mx
+
+        if use_summary_skip:
+
+            def _gather_with_skip(
+                flat_bounded: Any,
+                flat_bounded_sq: Any,
+                summary_x: Any,
+                summary_x_sq: Any,
+                vov_x: Any,
+                vov_x_sq: Any,
+                target: Any,
+                perm: Any,
+            ) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+                return (
+                    flat_bounded[perm],
+                    flat_bounded_sq[perm],
+                    summary_x[perm],
+                    summary_x_sq[perm],
+                    vov_x[perm],
+                    vov_x_sq[perm],
+                    target[perm],
+                )
+
+            compiled = mx.compile(_gather_with_skip)
+        else:
+
+            def _gather_no_skip(
+                flat_bounded: Any,
+                flat_bounded_sq: Any,
+                target: Any,
+                perm: Any,
+            ) -> tuple[Any, Any, Any]:
+                return flat_bounded[perm], flat_bounded_sq[perm], target[perm]
+
+            compiled = mx.compile(_gather_no_skip)
+
+        self._compiled_epoch_gather[cache_key] = compiled
+        return compiled
+
+    def _build_tuple_step_core(
         self,
         *,
         loss_mode: str,
         student_t_df: float,
         gradient_clip: float,
         compute_kl: bool,
-        has_prior_means: bool,
-        device_key: str,
+        device_key: str = "gpu",
     ) -> Any:
-        cache_key = (
-            loss_mode,
-            float(student_t_df),
-            float(gradient_clip),
-            compute_kl,
-            has_prior_means,
-            device_key,
-        )
-        fn = self._compiled_tuple_train_steps.get(cache_key)
-        if fn is not None:
-            return fn
-
         mx = self.mx
         cfg = self.config
         num_layers = self.num_bnn_layers
@@ -2227,13 +3192,13 @@ class MlxBNN:
         w11 = self._w11_nodes
         z7 = self._z7_nodes
         w7 = self._w7_nodes
+        use_metal = device_key == "gpu" and mx.metal.is_available()
         param_keys = self._param_key_order()
         n_params = len(param_keys)
         lr_scales = tuple(_layer_lr_scale(k) for k in param_keys)
         beta1 = 0.9
         beta2 = 0.999
         eps = 1e-8
-        empty_pm = tuple(None for _ in self._layer_keys)
 
         def _step_core(
             param_tup: tuple[Any, ...],
@@ -2284,6 +3249,7 @@ class MlxBNN:
                     z11_nodes=z11,
                     w11_nodes=w11,
                     compute_kl=compute_kl,
+                    use_metal=use_metal,
                 )
                 nll = _elbo_loss_mx(
                     mx,
@@ -2337,6 +3303,40 @@ class MlxBNN:
                 obj,
             )
 
+        return _step_core
+
+    def _get_compiled_tuple_train_step(
+        self,
+        *,
+        loss_mode: str,
+        student_t_df: float,
+        gradient_clip: float,
+        compute_kl: bool,
+        has_prior_means: bool,
+        device_key: str,
+    ) -> Any:
+        cache_key = (
+            loss_mode,
+            float(student_t_df),
+            float(gradient_clip),
+            compute_kl,
+            has_prior_means,
+            device_key,
+        )
+        fn = self._compiled_tuple_train_steps.get(cache_key)
+        if fn is not None:
+            return fn
+
+        mx = self.mx
+        empty_pm = tuple(None for _ in self._layer_keys)
+        _step_core = self._build_tuple_step_core(
+            loss_mode=loss_mode,
+            student_t_df=student_t_df,
+            gradient_clip=gradient_clip,
+            compute_kl=compute_kl,
+            device_key=device_key,
+        )
+
         if has_prior_means:
             compiled = mx.compile(_step_core)
         else:
@@ -2388,6 +3388,147 @@ class MlxBNN:
 
             compiled = mx.compile(_step_no_pm)
         self._compiled_tuple_train_steps[cache_key] = compiled
+        return compiled
+
+    def _get_compiled_tuple_k_train_step(
+        self,
+        *,
+        loss_mode: str,
+        student_t_df: float,
+        gradient_clip: float,
+        compute_kl: bool,
+        has_prior_means: bool,
+        k_steps: int,
+        batch_size: int,
+        device_key: str,
+    ) -> Any:
+        cache_key = (
+            loss_mode,
+            float(student_t_df),
+            float(gradient_clip),
+            compute_kl,
+            has_prior_means,
+            k_steps,
+            batch_size,
+            device_key,
+        )
+        fn = self._compiled_tuple_k_train_steps.get(cache_key)
+        if fn is not None:
+            return fn
+
+        mx = self.mx
+        empty_pm = tuple(None for _ in self._layer_keys)
+        _step_core = self._build_tuple_step_core(
+            loss_mode=loss_mode,
+            student_t_df=student_t_df,
+            gradient_clip=gradient_clip,
+            compute_kl=compute_kl,
+            device_key=device_key,
+        )
+
+        def _k_step_core(
+            param_tup: tuple[Any, ...],
+            prior_tup: tuple[Any, ...],
+            prior_mean_tup: tuple[Any | None, ...],
+            m_tup: tuple[Any, ...],
+            v_tup: tuple[Any, ...],
+            b1_pow: Any,
+            b2_pow: Any,
+            lr: Any,
+            beta_over_eff: Any,
+            flat_bounded: Any,
+            flat_bounded_sq: Any,
+            summary_x: Any | None,
+            summary_x_sq: Any | None,
+            vov_x: Any | None,
+            vov_x_sq: Any | None,
+            target: Any,
+        ) -> tuple[
+            tuple[Any, ...],
+            tuple[Any, ...],
+            tuple[Any, ...],
+            Any,
+            Any,
+            Any,
+            Any,
+        ]:
+            nll_sum = mx.array(0.0, dtype=mx.float32)
+            kl_sum = mx.array(0.0, dtype=mx.float32)
+            for idx in range(k_steps):
+                s = idx * batch_size
+                e = s + batch_size
+                param_tup, m_tup, v_tup, b1_pow, b2_pow, b_nll, b_kl, _ = _step_core(
+                    param_tup,
+                    prior_tup,
+                    prior_mean_tup,
+                    m_tup,
+                    v_tup,
+                    b1_pow,
+                    b2_pow,
+                    lr,
+                    beta_over_eff,
+                    flat_bounded[s:e],
+                    flat_bounded_sq[s:e],
+                    None if summary_x is None else summary_x[s:e],
+                    None if summary_x_sq is None else summary_x_sq[s:e],
+                    None if vov_x is None else vov_x[s:e],
+                    None if vov_x_sq is None else vov_x_sq[s:e],
+                    target[s:e],
+                )
+                nll_sum = nll_sum + b_nll
+                kl_sum = kl_sum + b_kl
+            return param_tup, m_tup, v_tup, b1_pow, b2_pow, nll_sum, kl_sum
+
+        if has_prior_means:
+            compiled = mx.compile(_k_step_core)
+        else:
+
+            def _k_step_no_pm(
+                param_tup: tuple[Any, ...],
+                prior_tup: tuple[Any, ...],
+                m_tup: tuple[Any, ...],
+                v_tup: tuple[Any, ...],
+                b1_pow: Any,
+                b2_pow: Any,
+                lr: Any,
+                beta_over_eff: Any,
+                flat_bounded: Any,
+                flat_bounded_sq: Any,
+                summary_x: Any | None,
+                summary_x_sq: Any | None,
+                vov_x: Any | None,
+                vov_x_sq: Any | None,
+                target: Any,
+            ) -> tuple[
+                tuple[Any, ...],
+                tuple[Any, ...],
+                tuple[Any, ...],
+                Any,
+                Any,
+                Any,
+                Any,
+            ]:
+                return _k_step_core(
+                    param_tup,
+                    prior_tup,
+                    empty_pm,
+                    m_tup,
+                    v_tup,
+                    b1_pow,
+                    b2_pow,
+                    lr,
+                    beta_over_eff,
+                    flat_bounded,
+                    flat_bounded_sq,
+                    summary_x,
+                    summary_x_sq,
+                    vov_x,
+                    vov_x_sq,
+                    target,
+                )
+
+            compiled = mx.compile(_k_step_no_pm)
+        self._compiled_tuple_k_train_steps[cache_key] = compiled
         return compiled
 
 
@@ -2537,7 +3678,9 @@ def train_mlx(
     selection_val_tail_fraction: float = 1.0,
     seed: int = 0,
     device: str = "auto",
-    eval_every_batches: int = 32,
+    eval_every_batches: int = 64,
+    multi_batch_k: int = 1,
+    async_eval: bool = True,
 ) -> MlxTrainingResult:
     """End-to-end compiled MLX training + validation selection + test evaluation."""
     mx = _require_mlx()
@@ -2596,7 +3739,19 @@ def train_mlx(
     eval_elapsed = 0.0
     epochs_ran = 0
     batch_ranges = list(_train_ranges(total_examples, batch_size))
+    n_full_batches = sum(1 for s, e in batch_ranges if (e - s) == batch_size)
+    k_chunk = max(1, int(multi_batch_k))
+    if k_chunk > n_full_batches:
+        k_chunk = 1
     eval_batch_size = max(batch_size, 4096)
+    gather_fn = (
+        model._get_compiled_epoch_gather(
+            use_summary_skip=config.use_summary_skip,
+            device_key=device_key,
+        )
+        if total_examples > batch_size
+        else None
+    )
 
     for epoch in range(1, epochs + 1):
         epochs_ran = epoch
@@ -2619,15 +3774,49 @@ def train_mlx(
             has_prior_means=has_prior_means,
             device_key=device_key,
         )
+        k_step_fn = (
+            model._get_compiled_tuple_k_train_step(
+                loss_mode=loss_mode,
+                student_t_df=student_t_df,
+                gradient_clip=gradient_clip,
+                compute_kl=compute_kl,
+                has_prior_means=has_prior_means,
+                k_steps=k_chunk,
+                batch_size=batch_size,
+                device_key=device_key,
+            )
+            if k_chunk > 1
+            else None
+        )
 
         with mx.stream(stream):
-            if total_examples > batch_size:
+            if gather_fn is not None:
                 perm_mx = mx.random.permutation(
                     total_examples,
                     key=mx.random.key(seed + _SHUFFLE_EPOCH_STRIDE * epoch),
                 )
-                epoch_pre = pre_train.gather(perm_mx)
-                epoch_tgt = dev_train_target[perm_mx]
+                if config.use_summary_skip:
+                    fb, fb_sq, sx, sx_sq, vx, vx_sq, epoch_tgt = gather_fn(
+                        pre_train.flat_bounded,
+                        pre_train.flat_bounded_sq,
+                        pre_train.summary_x,
+                        pre_train.summary_x_sq,
+                        pre_train.vov_x,
+                        pre_train.vov_x_sq,
+                        dev_train_target,
+                        perm_mx,
+                    )
+                    epoch_pre = MlxPrecomputedInputs(fb, fb_sq, sx, sx_sq, vx, vx_sq)
+                    mx.async_eval(fb, fb_sq, sx, sx_sq, vx, vx_sq, epoch_tgt)
+                else:
+                    fb, fb_sq, epoch_tgt = gather_fn(
+                        pre_train.flat_bounded,
+                        pre_train.flat_bounded_sq,
+                        dev_train_target,
+                        perm_mx,
+                    )
+                    epoch_pre = MlxPrecomputedInputs(fb, fb_sq, None, None, None, None)
+                    mx.async_eval(fb, fb_sq, epoch_tgt)
             else:
                 epoch_pre = pre_train
                 epoch_tgt = dev_train_target
@@ -2637,8 +3826,68 @@ def train_mlx(
 
             nll_accum = mx.array(0.0, dtype=mx.float32)
             kl_accum = mx.array(0.0, dtype=mx.float32)
+            b_idx = 0
+            full_weight = batch_size / float(total_examples)
 
-            for b_idx, (start, end) in enumerate(batch_ranges):
+            while k_step_fn is not None and b_idx + k_chunk <= n_full_batches:
+                start = b_idx * batch_size
+                end = start + k_chunk * batch_size
+                chunk_pre = epoch_pre.slice_batch(start, end)
+                chunk_tgt = epoch_tgt[start:end]
+                if has_prior_means:
+                    p_tup, m_tup, v_tup, b1_pow, b2_pow, k_nll, k_kl = k_step_fn(
+                        p_tup,
+                        prior_tup,
+                        prior_mean_tup,
+                        m_tup,
+                        v_tup,
+                        b1_pow,
+                        b2_pow,
+                        lr_arr,
+                        beta_eff_arr,
+                        chunk_pre.flat_bounded,
+                        chunk_pre.flat_bounded_sq,
+                        chunk_pre.summary_x,
+                        chunk_pre.summary_x_sq,
+                        chunk_pre.vov_x,
+                        chunk_pre.vov_x_sq,
+                        chunk_tgt,
+                    )
+                else:
+                    p_tup, m_tup, v_tup, b1_pow, b2_pow, k_nll, k_kl = k_step_fn(
+                        p_tup,
+                        prior_tup,
+                        m_tup,
+                        v_tup,
+                        b1_pow,
+                        b2_pow,
+                        lr_arr,
+                        beta_eff_arr,
+                        chunk_pre.flat_bounded,
+                        chunk_pre.flat_bounded_sq,
+                        chunk_pre.summary_x,
+                        chunk_pre.summary_x_sq,
+                        chunk_pre.vov_x,
+                        chunk_pre.vov_x_sq,
+                        chunk_tgt,
+                    )
+                nll_accum = nll_accum + k_nll * full_weight
+                kl_accum = kl_accum + k_kl * full_weight
+                b_idx += k_chunk
+                if eval_every_batches > 0 and b_idx % eval_every_batches < k_chunk:
+                    eval_fn = mx.async_eval if async_eval else mx.eval
+                    eval_fn(
+                        nll_accum,
+                        kl_accum,
+                        b1_pow,
+                        b2_pow,
+                        *p_tup,
+                        *m_tup,
+                        *v_tup,
+                    )
+
+            while b_idx < len(batch_ranges):
+                start, end = batch_ranges[b_idx]
                 weight = (end - start) / float(total_examples)
                 batch_pre = epoch_pre.slice_batch(start, end)
                 batch_tgt = epoch_tgt[start:end]
@@ -2681,8 +3930,10 @@ def train_mlx(
                     )
                 nll_accum = nll_accum + b_nll * weight
                 kl_accum = kl_accum + b_kl * weight
-                if eval_every_batches > 0 and (b_idx + 1) % eval_every_batches == 0:
-                    mx.eval(
+                b_idx += 1
+                if eval_every_batches > 0 and b_idx % eval_every_batches == 0:
+                    eval_fn = mx.async_eval if async_eval else mx.eval
+                    eval_fn(
                         nll_accum,
                         kl_accum,
                         b1_pow,
