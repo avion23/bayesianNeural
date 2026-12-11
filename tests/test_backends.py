@@ -452,3 +452,11 @@ def test_train_model_backend_dispatch_and_parity() -> None:
     else:
         with pytest.raises(BackendUnavailableError):
             train_model(cfg, data, close=market.close, backend="native")
+
+    if is_backend_available("mlx"):
+        res_mlx = train_model(cfg, data, close=market.close, backend="mlx")
+        assert res_mlx.best_epoch >= 1
+        assert np.isfinite(res_mlx.test.metrics["predictive_nll_normalized"])
+        assert res_mlx.test.metrics["predictive_nll_normalized"] == pytest.approx(
+            res_torch.test.metrics["predictive_nll_normalized"], abs=0.05
+        )

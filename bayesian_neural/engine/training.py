@@ -594,7 +594,12 @@ def _train_native_loop(
         tr_fb, tr_sx, tr_vx = trainer.engine.precompute_inputs(win_tr, stat_tr)
         sel_fb, sel_sx, sel_vx = trainer.engine.precompute_inputs(win_sel, stat_sel)
         n_train = len(y_tr)
-        effective_examples = float(max(1, n_train))
+        stride_ratio = min(1.0, config.resolved_train_stride / float(config.horizon))
+        effective_examples = (
+            float(config.effective_sample_size)
+            if config.effective_sample_size > 0.0
+            else max(1.0, n_train * stride_ratio)
+        )
         for epoch in range(1, config.epochs + 1):
             epoch_lr = lr_for_epoch(config, epoch)
             beta = kl_weight_for_epoch(config, epoch)
@@ -663,6 +668,106 @@ def _train_native_loop(
         return history, best_epoch
     finally:
         trainer.close()
+
+
+def _mlx_training_supported(
+    config: RunConfig,
+    device: torch.device,
+    *,
+    progress: ProgressStore | str | Path | None,
+    resume: bool,
+    progress_callback: Callable[[dict[str, Any]], None] | None,
+    concept_priors: Mapping[int, torch.Tensor] | None,
+    concept_prior_stds: Mapping[int, torch.Tensor] | None,
+) -> bool:
+    return (
+        device.type in ("cpu", "mps")
+        and progress is None
+        and not resume
+        and progress_callback is None
+        and concept_priors is None
+        and concept_prior_stds is None
+        and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
+    )
+
+
+def _train_mlx_loop(
+    model: BayesianReturnModel,
+    config: RunConfig,
+    train_win: torch.Tensor,
+    train_static: torch.Tensor | None,
+    train_target: torch.Tensor,
+    val_win: torch.Tensor,
+    val_static: torch.Tensor | None,
+    val_target: torch.Tensor,
+    test_win: torch.Tensor,
+    test_static: torch.Tensor | None,
+    test_target: torch.Tensor,
+) -> tuple[list[dict[str, float | str]], int]:
+    from ..core.mlx_backend import MlxModelConfig, train_mlx
+
+    mlx_cfg = MlxModelConfig.from_run_config(config)
+    mlx_device = "cpu" if config.device == "cpu" else "auto"
+    mlx_res = train_mlx(
+        train_win=np.ascontiguousarray(train_win.numpy(), dtype=np.float32),
+        train_static=(
+            None
+            if train_static is None
+            else np.ascontiguousarray(train_static.numpy(), dtype=np.float32)
+        ),
+        train_target=np.ascontiguousarray(train_target.numpy(), dtype=np.float32),
+        val_win=np.ascontiguousarray(val_win.numpy(), dtype=np.float32),
+        val_static=(
+            None
+            if val_static is None
+            else np.ascontiguousarray(val_static.numpy(), dtype=np.float32)
+        ),
+        val_target=np.ascontiguousarray(val_target.numpy(), dtype=np.float32),
+        test_win=np.ascontiguousarray(test_win.numpy(), dtype=np.float32),
+        test_static=(
+            None
+            if test_static is None
+            else np.ascontiguousarray(test_static.numpy(), dtype=np.float32)
+        ),
+        test_target=np.ascontiguousarray(test_target.numpy(), dtype=np.float32),
+        config=mlx_cfg,
+        horizon=config.horizon,
+        train_stride=config.resolved_train_stride,
+        batch_size=config.batch_size,
+        epochs=config.epochs,
+        patience=config.patience,
+        min_epochs=config.min_epochs,
+        learning_rate=config.learning_rate,
+        gradient_clip=config.gradient_clip,
+        kl_weight=config.kl_weight,
+        kl_warmup_epochs=config.kl_warmup_epochs,
+        eb_enabled=config.eb_enabled,
+        loss_mode=config.loss_mode,
+        student_t_df=config.student_t_df,
+        effective_sample_size=config.effective_sample_size,
+        selection_val_tail_fraction=config.selection_val_tail_fraction,
+        seed=config.seed,
+        device=mlx_device,
+    )
+    state = {k: torch.from_numpy(v) for k, v in mlx_res.model.state_dict().items()}
+    model.load_state_dict(state, strict=False)
+    history: list[dict[str, float | str]] = [
+        {
+            "stage": "training",
+            "epoch": float(row["epoch"]),
+            "train_nll": float(row["train_nll"]),
+            "objective": float(row["objective"]),
+            "kl": float(row["kl"]),
+            "kl_weight": float(row["kl_weight"]),
+            "validation_nll": float(row["validation_nll"]),
+            "selection_metric": float(row["selection_metric"]),
+            "learning_rate": float(row["learning_rate"]),
+            "log_variance_clamp_fraction": 0.0,
+            "variance_floor_clamp_fraction": 0.0,
+        }
+        for row in mlx_res.history
+    ]
+    return history, int(mlx_res.best_epoch)
 
 
 def train_model(
@@ -828,6 +933,36 @@ def train_model(
         elif resolved_backend == "native" and backend != "auto":
             raise ValueError(
                 "backend='native' requires device='cpu' without resume/progress/concept_priors"
+            )
+        elif resolved_backend == "mlx" and _mlx_training_supported(
+            config,
+            device,
+            progress=progress,
+            resume=resume,
+            progress_callback=progress_callback,
+            concept_priors=concept_priors,
+            concept_prior_stds=concept_prior_stds,
+        ):
+            history, best_epoch = _train_mlx_loop(
+                model,
+                config,
+                train_win,
+                train_static,
+                train_target,
+                val_win,
+                val_static,
+                val_target,
+                test_win,
+                test_static,
+                test_target,
+            )
+            best_state = clone_state_dict(model.state_dict())
+            phase = "final"
+            start_epoch = config.epochs + 1
+            last_epoch = best_epoch
+        elif resolved_backend == "mlx" and backend != "auto":
+            raise ValueError(
+                "backend='mlx' requires cpu/mps device without resume/progress/concept_priors"
             )
         else:
             last_epoch = start_epoch - 1

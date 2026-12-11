@@ -101,9 +101,7 @@ class MlxModelConfig:
         if not self.hidden_sizes or any(w <= 0 for w in self.hidden_sizes):
             raise ValueError("hidden_sizes must contain positive widths")
         if self.prior_std <= 0.0 or self.std_floor <= 0.0 or self.variance_floor <= 0.0:
-            raise ValueError(
-                "prior_std, std_floor, and variance_floor must be positive"
-            )
+            raise ValueError("prior_std, std_floor, and variance_floor must be positive")
         if not math.isfinite(self.stein_alpha) or self.stein_alpha < 0.0:
             raise ValueError("stein_alpha must be non-negative")
         if not math.isfinite(self.input_leak) or not 0.0 <= self.input_leak < 1.0:
@@ -178,9 +176,7 @@ class MlxPrecomputedInputs:
             flat_bounded=self.flat_bounded[start:end],
             flat_bounded_sq=self.flat_bounded_sq[start:end],
             summary_x=None if self.summary_x is None else self.summary_x[start:end],
-            summary_x_sq=(
-                None if self.summary_x_sq is None else self.summary_x_sq[start:end]
-            ),
+            summary_x_sq=(None if self.summary_x_sq is None else self.summary_x_sq[start:end]),
             vov_x=None if self.vov_x is None else self.vov_x[start:end],
             vov_x_sq=None if self.vov_x_sq is None else self.vov_x_sq[start:end],
         )
@@ -190,9 +186,7 @@ class MlxPrecomputedInputs:
             flat_bounded=self.flat_bounded[indices],
             flat_bounded_sq=self.flat_bounded_sq[indices],
             summary_x=None if self.summary_x is None else self.summary_x[indices],
-            summary_x_sq=(
-                None if self.summary_x_sq is None else self.summary_x_sq[indices]
-            ),
+            summary_x_sq=(None if self.summary_x_sq is None else self.summary_x_sq[indices]),
             vov_x=None if self.vov_x is None else self.vov_x[indices],
             vov_x_sq=None if self.vov_x_sq is None else self.vov_x_sq[indices],
         )
@@ -278,9 +272,7 @@ def _summary_variance_mx(
     w_inv = 1.0 / float(win_skip.shape[1])
     mean_var = mx.mean(clamped_var, axis=1) * w_inv
     msq = mx.mean(mx.square(win_skip), axis=1) + 1e-4
-    log_rms_var = (
-        w_inv * mx.mean(mx.square(win_skip) * clamped_var, axis=1) / mx.square(msq)
-    )
+    log_rms_var = w_inv * mx.mean(mx.square(win_skip) * clamped_var, axis=1) / mx.square(msq)
     latest_var = clamped_var[:, -1, :]
     if static_skip is not None and static_skip.shape[-1] > 0:
         if typed_static is not None and static_var is not None:
@@ -321,9 +313,7 @@ def _compute_input_variances_mx(
         flat_var_w = (deriv_w * deriv_w * clamped_w_var).reshape(batch, -1)
     else:
         clamped_w_var = mx.zeros_like(w_arr)
-        flat_var_w = mx.zeros(
-            (batch, w_arr.shape[1] * w_arr.shape[2]), dtype=mx.float32
-        )
+        flat_var_w = mx.zeros((batch, w_arr.shape[1] * w_arr.shape[2]), dtype=mx.float32)
 
     if s_arr is not None:
         if s_var_arr is not None:
@@ -391,23 +381,17 @@ def _npn_moments_mx(
     out_mean = r - expected_exp
 
     log_ratio = (
-        0.5 * mx.log1p(tau_var * tau_var * inv_two)
-        + tau_mean_sq * inv_one * tau_var * inv_two
+        0.5 * mx.log1p(tau_var * tau_var * inv_two) + tau_mean_sq * inv_one * tau_var * inv_two
     )
     out_var = mx.maximum(
-        (q * q)
-        * mx.rsqrt(denom_two)
-        * mx.exp(-tau_mean_sq * inv_two)
-        * (-mx.expm1(-log_ratio)),
+        (q * q) * mx.rsqrt(denom_two) * mx.exp(-tau_mean_sq * inv_two) * (-mx.expm1(-log_ratio)),
         0.0,
     )
     if alpha != 0.0:
         e_vprime = tau * stable_mean * inv_one * expected_exp
         out_mean = out_mean + alpha * stable_mean
         out_var = mx.maximum(
-            out_var
-            + (alpha * alpha) * clamped_var
-            + (2.0 * alpha) * clamped_var * e_vprime,
+            out_var + (alpha * alpha) * clamped_var + (2.0 * alpha) * clamped_var * e_vprime,
             0.0,
         )
     return out_mean, out_var
@@ -438,26 +422,17 @@ def _npn_moments_and_offdiag_utri_mx(
     inv_two = 1.0 / denom_two
 
     mu_sq_over_d = mean_sq * inv_d
-    e_1d = mx.sqrt(inv_d) * mx.exp(
-        -0.5 * (tau * mu_sq_over_d if tau != 1.0 else mu_sq_over_d)
-    )
+    e_1d = mx.sqrt(inv_d) * mx.exp(-0.5 * (tau * mu_sq_over_d if tau != 1.0 else mu_sq_over_d))
     expected_exp = q * e_1d
     out_mean = r - expected_exp
 
-    log_ratio = (
-        0.5 * mx.log1p(tau_v * tau_v * inv_two) + tau_mean_sq * inv_d * tau_v * inv_two
-    )
+    log_ratio = 0.5 * mx.log1p(tau_v * tau_v * inv_two) + tau_mean_sq * inv_d * tau_v * inv_two
     out_var = mx.maximum(
-        (q * q)
-        * mx.rsqrt(denom_two)
-        * mx.exp(-tau_mean_sq * inv_two)
-        * (-mx.expm1(-log_ratio)),
+        (q * q) * mx.rsqrt(denom_two) * mx.exp(-tau_mean_sq * inv_two) * (-mx.expm1(-log_ratio)),
         0.0,
     )
     if alpha != 0.0:
-        e_vprime_1d = (
-            (tau * stable_mean if tau != 1.0 else stable_mean) * inv_d * expected_exp
-        )
+        e_vprime_1d = (tau * stable_mean if tau != 1.0 else stable_mean) * inv_d * expected_exp
         out_mean = out_mean + alpha * stable_mean
         out_var = mx.maximum(
             out_var + (alpha * alpha) * v + (2.0 * alpha) * v * e_vprime_1d,
@@ -559,11 +534,7 @@ def elbo_student_t_nll(
     mu_nodes = mean[:, None] + epi_std * z7[None, :]
     diff = target[:, None] - mu_nodes
     diff_sq = diff * diff
-    log_norm = (
-        math.lgamma(0.5 * (df + 1.0))
-        - math.lgamma(0.5 * df)
-        - 0.5 * math.log(math.pi * df)
-    )
+    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
     tail_expectation = mx.log1p(diff_sq / (df * scale_sq[:, None])) @ w7
     nll = -log_norm + 0.5 * mx.log(scale_sq) + 0.5 * (df + 1.0) * tail_expectation
     return mx.mean(nll)
@@ -585,9 +556,7 @@ def _elbo_loss_mx(
         safe_ale = mx.maximum(aleatoric_variance, _F32_TINY)
         safe_epi = mx.maximum(epistemic_variance, 0.0)
         diff = target - mean
-        return mx.mean(
-            0.5 * (_LOG_TWO_PI + mx.log(safe_ale) + (diff * diff + safe_epi) / safe_ale)
-        )
+        return mx.mean(0.5 * (_LOG_TWO_PI + mx.log(safe_ale) + (diff * diff + safe_epi) / safe_ale))
     if loss_mode == "elbo_crps":
         safe_ale = mx.maximum(aleatoric_variance, _F32_TINY)
         safe_tot = safe_ale + mx.maximum(epistemic_variance, 0.0)
@@ -599,9 +568,7 @@ def _elbo_loss_mx(
         crps_tot = tot_std * (z * erf_term + 2.0 * normal_pdf - _INV_SQRT_PI)
         return mx.mean(crps_tot + _INV_SQRT_PI * (tot_std - ale_std))
     if loss_mode == "elbo_student_t":
-        scale_sq = ((student_t_df - 2.0) / student_t_df) * mx.maximum(
-            aleatoric_variance, _F32_TINY
-        )
+        scale_sq = ((student_t_df - 2.0) / student_t_df) * mx.maximum(aleatoric_variance, _F32_TINY)
         epi_std = _safe_sqrt(mx, epistemic_variance)[:, None]
         mu_nodes = mean[:, None] + epi_std * z7[None, :]
         diff = target[:, None] - mu_nodes
@@ -611,9 +578,7 @@ def _elbo_loss_mx(
             - 0.5 * math.log(math.pi * student_t_df)
         )
         tail_exp = mx.log1p((diff * diff) / (student_t_df * scale_sq[:, None])) @ w7
-        return mx.mean(
-            -log_norm + 0.5 * mx.log(scale_sq) + 0.5 * (student_t_df + 1.0) * tail_exp
-        )
+        return mx.mean(-log_norm + 0.5 * mx.log(scale_sq) + 0.5 * (student_t_df + 1.0) * tail_exp)
     raise ValueError(f"unsupported loss_mode: {loss_mode!r}")
 
 
@@ -645,10 +610,7 @@ def _layer_moments_and_kl(
         return w_var, b_var, mx.array(0.0, dtype=mx.float32)
     w_diff = w_mu - w_prior_mean if w_prior_mean is not None else w_mu
     kl_w = 0.5 * mx.sum(
-        log_w_prior_var
-        - mx.log(w_var)
-        + (w_var + w_diff * w_diff) * inv_w_prior_var
-        - 1.0
+        log_w_prior_var - mx.log(w_var) + (w_var + w_diff * w_diff) * inv_w_prior_var - 1.0
     )
     kl_b = 0.5 * mx.sum(
         log_b_prior_var - mx.log(b_var) + (b_var + b_mu * b_mu) * inv_b_prior_var - 1.0
@@ -729,9 +691,7 @@ def _forward_precomputed_train_seq(
         )
         total_kl = total_kl + layer_kl
         prev_var = variance
-        value, variance = _linear_moments(
-            mx, value, variance, value_sq, w_mu, b_mu, w_var, b_var
-        )
+        value, variance = _linear_moments(mx, value, variance, value_sq, w_mu, b_mu, w_var, b_var)
         if idx < last_idx:
             if (
                 idx == penultimate_idx
@@ -758,11 +718,7 @@ def _forward_precomputed_train_seq(
                     mx, value, variance, r=1.0, q=2.0, tau=1.0, alpha=stein_alpha
                 )
             value_sq = value * value
-        elif (
-            offdiag_cov_utri is not None
-            and utri_idx_i is not None
-            and utri_idx_j is not None
-        ):
+        elif offdiag_cov_utri is not None and utri_idx_i is not None and utri_idx_j is not None:
             w_out_utri = w_mu[:, utri_idx_i] * w_mu[:, utri_idx_j]
             offdiag_out_var = 2.0 * (offdiag_cov_utri @ w_out_utri.T)
             variance = mx.maximum(variance + offdiag_out_var, 0.0)
@@ -822,9 +778,7 @@ def _forward_precomputed_train_seq(
             compute_kl=compute_kl,
         )
         total_kl = total_kl + v_kl
-        v_mean, v_var = _linear_moments(
-            mx, vov_x, None, vov_x_sq, vw_mu, vb_mu, vw_var, vb_var
-        )
+        v_mean, v_var = _linear_moments(mx, vov_x, None, vov_x_sq, vw_mu, vb_mu, vw_var, vb_var)
         raw_var_mean = raw_var_mean + v_mean[:, 0]
         raw_var_variance = raw_var_variance + v_var[:, 0]
 
@@ -953,9 +907,7 @@ def _forward_eval_cached_tuple(
             out_var = value_sq @ w_var.T + b_var
         else:
             second_moment = cache_tup[off + 4]
-            out_var = (
-                mx.maximum(variance, 0.0) @ second_moment.T + value_sq @ w_var.T + b_var
-            )
+            out_var = mx.maximum(variance, 0.0) @ second_moment.T + value_sq @ w_var.T + b_var
         value = out_mean
         variance = mx.maximum(out_var, 0.0)
 
@@ -998,11 +950,7 @@ def _forward_eval_cached_tuple(
             s_var = summary_x_sq @ sw_var.T + sb_var
         else:
             s_sec = cache_tup[s_off + 4]
-            s_var = (
-                mx.maximum(summary_var, 0.0) @ s_sec.T
-                + summary_x_sq @ sw_var.T
-                + sb_var
-            )
+            s_var = mx.maximum(summary_var, 0.0) @ s_sec.T + summary_x_sq @ sw_var.T + sb_var
         value = value + s_mean
         variance = variance + mx.maximum(s_var, 0.0)
 
@@ -1136,9 +1084,7 @@ class MlxBNN:
         self._compiled_precomputed_predict: dict[str, Any] = {}
         self._compiled_eval_selection: dict[tuple[str, float, str], Any] = {}
         self._compiled_train_steps: dict[tuple[str, float, float, bool, str], Any] = {}
-        self._compiled_tuple_train_steps: dict[
-            tuple[str, float, float, bool, bool, str], Any
-        ] = {}
+        self._compiled_tuple_train_steps: dict[tuple[str, float, float, bool, bool, str], Any] = {}
 
     def _init_layer(
         self,
@@ -1154,33 +1100,32 @@ class MlxBNN:
     ) -> None:
         mx = self.mx
         fan_std = 1.0 / math.sqrt(in_features)
+
+        def _init_weights(std: float) -> np.ndarray:
+            shape = (out_features, in_features)
+            u1 = np.clip(self._rng.uniform(0.0, 1.0, size=shape), 1e-7, 1.0 - 1e-7)
+            u2 = self._rng.uniform(0.0, 2.0 * math.pi, size=shape)
+            return (std * np.sqrt(-2.0 * np.log(u1)) * np.cos(u2)).astype(np.float32)
+
         if zero_mu:
             w_mu_np = np.zeros((out_features, in_features), dtype=np.float32)
             b_mu_np = np.zeros((out_features,), dtype=np.float32)
         elif is_output:
-            w_mu_np = self._rng.normal(
-                0.0, 0.05 * fan_std, size=(out_features, in_features)
-            ).astype(np.float32)
+            w_mu_np = _init_weights(0.05 * fan_std)
             b_mu_np = np.zeros((out_features,), dtype=np.float32)
             if out_features >= 2:
                 p0 = (0.0 - LOG_VARIANCE_MIN) / LOG_VARIANCE_RANGE
                 b_mu_np[1] = math.log(p0 / (1.0 - p0))
         else:
-            w_mu_np = self._rng.normal(
-                0.0, fan_std, size=(out_features, in_features)
-            ).astype(np.float32)
-            b_mu_np = self._rng.uniform(-1.0, 1.0, size=(out_features,)).astype(
-                np.float32
-            )
+            w_mu_np = _init_weights(fan_std)
+            b_mu_np = self._rng.uniform(-1.0, 1.0, size=(out_features,)).astype(np.float32)
 
         self.params[f"{prefix}_w_mu"] = mx.array(w_mu_np, dtype=mx.float32)
         self.params[f"{prefix}_w_rho"] = mx.full(
             (out_features, in_features), float(rho_init), dtype=mx.float32
         )
         self.params[f"{prefix}_b_mu"] = mx.array(b_mu_np, dtype=mx.float32)
-        self.params[f"{prefix}_b_rho"] = mx.full(
-            (out_features,), float(rho_init), dtype=mx.float32
-        )
+        self.params[f"{prefix}_b_rho"] = mx.full((out_features,), float(rho_init), dtype=mx.float32)
 
         p_var = prior_std * prior_std
         bp_var = bias_prior_std * bias_prior_std
@@ -1280,9 +1225,7 @@ class MlxBNN:
                 p_std = float(_to_np(state_dict[f"{pt_prefix}.prior_std"]).item())
                 p_var = p_std * p_std
                 self.priors[f"{prefix}_inv_w"] = mx.array(1.0 / p_var, dtype=mx.float32)
-                self.priors[f"{prefix}_log_w"] = mx.array(
-                    math.log(p_var), dtype=mx.float32
-                )
+                self.priors[f"{prefix}_log_w"] = mx.array(math.log(p_var), dtype=mx.float32)
                 self._layer_meta[prefix]["prior_std"] = p_std
             if f"{pt_prefix}.weight_prior_mean" in state_dict:
                 self.priors[f"{prefix}_w_prior_mean"] = mx.array(
@@ -1307,19 +1250,11 @@ class MlxBNN:
                 if f"{pt_prefix}.prior_std" in state_dict:
                     p_std = float(_to_np(state_dict[f"{pt_prefix}.prior_std"]).item())
                     p_var = p_std * p_std
-                    self.priors[f"{prefix}_inv_w"] = mx.array(
-                        1.0 / p_var, dtype=mx.float32
-                    )
-                    self.priors[f"{prefix}_log_w"] = mx.array(
-                        math.log(p_var), dtype=mx.float32
-                    )
+                    self.priors[f"{prefix}_inv_w"] = mx.array(1.0 / p_var, dtype=mx.float32)
+                    self.priors[f"{prefix}_log_w"] = mx.array(math.log(p_var), dtype=mx.float32)
                     self._layer_meta[prefix]["prior_std"] = p_std
-            self.summary_mean = mx.array(
-                _to_np(state_dict["summary_mean"]), dtype=mx.float32
-            )
-            self.summary_whiten = mx.array(
-                _to_np(state_dict["summary_whiten"]), dtype=mx.float32
-            )
+            self.summary_mean = mx.array(_to_np(state_dict["summary_mean"]), dtype=mx.float32)
+            self.summary_whiten = mx.array(_to_np(state_dict["summary_whiten"]), dtype=mx.float32)
 
         mx.eval(*self.params.values(), *self.priors.values())
         if self.summary_mean is not None:
@@ -1342,9 +1277,7 @@ class MlxBNN:
         if self.config.use_summary_skip:
             for pt_prefix, prefix in (("summary_skip", "skip"), ("vov_head", "vov")):
                 out[f"{pt_prefix}.weight_mu"] = np.array(self.params[f"{prefix}_w_mu"])
-                out[f"{pt_prefix}.weight_rho"] = np.array(
-                    self.params[f"{prefix}_w_rho"]
-                )
+                out[f"{pt_prefix}.weight_rho"] = np.array(self.params[f"{prefix}_w_rho"])
                 out[f"{pt_prefix}.bias_mu"] = np.array(self.params[f"{prefix}_b_mu"])
                 out[f"{pt_prefix}.bias_rho"] = np.array(self.params[f"{prefix}_b_rho"])
                 out[f"{pt_prefix}.prior_std"] = np.array(
@@ -1386,9 +1319,7 @@ class MlxBNN:
             )
         if self.config.num_static_features == 0:
             if static_inputs is not None and static_inputs.shape[-1] != 0:
-                raise ValueError(
-                    f"expected 0 static features, got {tuple(static_inputs.shape)}"
-                )
+                raise ValueError(f"expected 0 static features, got {tuple(static_inputs.shape)}")
             return w_arr, None
         if static_inputs is None:
             raise ValueError(
@@ -1449,9 +1380,7 @@ class MlxBNN:
         whiten = (eigvecs * inv_sqrt[None, :]) @ eigvecs.T
 
         mx = self.mx
-        self.summary_mean = mx.array(
-            s_mean.squeeze(0).astype(np.float32), dtype=mx.float32
-        )
+        self.summary_mean = mx.array(s_mean.squeeze(0).astype(np.float32), dtype=mx.float32)
         self.summary_whiten = mx.array(whiten.astype(np.float32), dtype=mx.float32)
         mx.eval(self.summary_mean, self.summary_whiten)
 
@@ -1485,9 +1414,7 @@ class MlxBNN:
                 assert self.summary_mean is not None and self.summary_whiten is not None
                 win_skip = _skip_source(mx, w_arr)
                 static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
-                summary_raw = (
-                    _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
-                )
+                summary_raw = _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
                 summary_x = summary_raw @ self.summary_whiten
                 summary_x_sq = summary_x * summary_x
                 vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
@@ -1544,9 +1471,7 @@ class MlxBNN:
                 assert summary_mean is not None and summary_whiten is not None
                 win_skip = _skip_source(mx, w_arr)
                 static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
-                summary_raw = (
-                    _summary_features_mx(mx, win_skip, static_skip) - summary_mean
-                )
+                summary_raw = _summary_features_mx(mx, win_skip, static_skip) - summary_mean
                 summary_x = summary_raw @ summary_whiten
                 summary_x_sq = summary_x * summary_x
                 vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
@@ -1600,13 +1525,9 @@ class MlxBNN:
             summary_mean: Any | None,
             summary_whiten: Any | None,
         ) -> tuple[Any, Any, Any, Any]:
-            return _predict_raw(
-                cache_tup, w_arr, s_arr, summary_mean, summary_whiten, None, None
-            )
+            return _predict_raw(cache_tup, w_arr, s_arr, summary_mean, summary_whiten, None, None)
 
-        compiled = mx.compile(
-            _predict_raw if (has_w_var or has_s_var) else _predict_raw_no_var
-        )
+        compiled = mx.compile(_predict_raw if (has_w_var or has_s_var) else _predict_raw_no_var)
         self._compiled_raw_predict[cache_key] = compiled
         return compiled
 
@@ -1676,9 +1597,7 @@ class MlxBNN:
         w11 = self._w11_nodes
         df = float(student_t_df)
         t_log_norm = (
-            math.lgamma(0.5 * (df + 1.0))
-            - math.lgamma(0.5 * df)
-            - 0.5 * math.log(math.pi * df)
+            math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
         )
 
         def _eval_sel(
@@ -1761,9 +1680,7 @@ class MlxBNN:
             w_var_arr = (
                 window_variance
                 if isinstance(window_variance, mx.array)
-                else mx.array(
-                    np.asarray(window_variance, dtype=np.float32), dtype=mx.float32
-                )
+                else mx.array(np.asarray(window_variance, dtype=np.float32), dtype=mx.float32)
             )
             if w_var_arr.dtype != mx.float32:
                 w_var_arr = w_var_arr.astype(mx.float32)
@@ -1776,9 +1693,7 @@ class MlxBNN:
             s_var_arr = (
                 static_variance
                 if isinstance(static_variance, mx.array)
-                else mx.array(
-                    np.asarray(static_variance, dtype=np.float32), dtype=mx.float32
-                )
+                else mx.array(np.asarray(static_variance, dtype=np.float32), dtype=mx.float32)
             )
             if s_var_arr.dtype != mx.float32:
                 s_var_arr = s_var_arr.astype(mx.float32)
@@ -1828,15 +1743,11 @@ class MlxBNN:
                     flat_bounded = flat_win
                 flat_bounded_sq = flat_bounded * flat_bounded
                 if self.config.use_summary_skip:
-                    assert (
-                        self.summary_mean is not None
-                        and self.summary_whiten is not None
-                    )
+                    assert self.summary_mean is not None and self.summary_whiten is not None
                     win_skip = _skip_source(mx, w_arr)
                     static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
                     summary_raw = (
-                        _summary_features_mx(mx, win_skip, static_skip)
-                        - self.summary_mean
+                        _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
                     )
                     summary_x = summary_raw @ self.summary_whiten
                     summary_x_sq = summary_x * summary_x
@@ -1894,9 +1805,7 @@ class MlxBNN:
     ) -> MlxModelOutput:
         """Compiled inference on already-precomputed arrays."""
         mx = self.mx
-        stream = _resolve_stream(
-            mx, device, batch_size=int(precomputed.flat_bounded.shape[0])
-        )
+        stream = _resolve_stream(mx, device, batch_size=int(precomputed.flat_bounded.shape[0]))
         device_key = "cpu" if stream == mx.cpu else "gpu"
         cache_tup = self._get_eval_cache_tuple()
         fn = self._get_compiled_precomputed_predict(device_key)
@@ -2011,12 +1920,8 @@ class MlxBNN:
             )
             new_std = math.sqrt(lambda_new)
             meta["prior_std"] = new_std
-            self.priors[f"{prefix}_inv_w"] = mx.array(
-                1.0 / lambda_new, dtype=mx.float32
-            )
-            self.priors[f"{prefix}_log_w"] = mx.array(
-                math.log(lambda_new), dtype=mx.float32
-            )
+            self.priors[f"{prefix}_inv_w"] = mx.array(1.0 / lambda_new, dtype=mx.float32)
+            self.priors[f"{prefix}_log_w"] = mx.array(math.log(lambda_new), dtype=mx.float32)
             new_stds.append(new_std)
         mx.eval(
             *[self.priors[f"{p}_inv_w"] for p in self._layer_keys],
@@ -2502,9 +2407,7 @@ def _train_ranges(count: int, size: int) -> Iterable[tuple[int, int]]:
         start = end
 
 
-def _predictive_nll_np(
-    mean: np.ndarray, total_var: np.ndarray, target: np.ndarray
-) -> float:
+def _predictive_nll_np(mean: np.ndarray, total_var: np.ndarray, target: np.ndarray) -> float:
     m = mean.astype(np.float64, copy=False)
     v = np.maximum(total_var.astype(np.float64, copy=False), np.finfo(np.float64).tiny)
     t = target.astype(np.float64, copy=False)
@@ -2518,11 +2421,7 @@ def _predictive_student_t_nll_np(
     v = np.maximum(total_var.astype(np.float64, copy=False), np.finfo(np.float64).tiny)
     scale_sq = ((df - 2.0) / df) * v
     diff = target.astype(np.float64, copy=False) - mean.astype(np.float64, copy=False)
-    log_norm = (
-        math.lgamma(0.5 * (df + 1.0))
-        - math.lgamma(0.5 * df)
-        - 0.5 * math.log(math.pi * df)
-    )
+    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
     return float(
         np.mean(
             -log_norm
@@ -2532,15 +2431,11 @@ def _predictive_student_t_nll_np(
     )
 
 
-def _predictive_crps_np(
-    mean: np.ndarray, total_var: np.ndarray, target: np.ndarray
-) -> float:
+def _predictive_crps_np(mean: np.ndarray, total_var: np.ndarray, target: np.ndarray) -> float:
     from scipy.special import erf  # type: ignore[import-untyped]
 
     m = mean.astype(np.float64, copy=False)
-    s = np.sqrt(
-        np.maximum(total_var.astype(np.float64, copy=False), np.finfo(np.float64).tiny)
-    )
+    s = np.sqrt(np.maximum(total_var.astype(np.float64, copy=False), np.finfo(np.float64).tiny))
     t = target.astype(np.float64, copy=False)
     z = (t - m) / s
     pdf = np.exp(-0.5 * z * z) * _INV_SQRT_2PI
@@ -2711,14 +2606,8 @@ def train_mlx(
         else:
             prog = min(max(epoch - 1, 0), epochs - 1) / float(epochs - 1)
             min_lr = 0.05 * learning_rate
-            epoch_lr = min_lr + 0.5 * (learning_rate - min_lr) * (
-                1.0 + math.cos(math.pi * prog)
-            )
-        beta = (
-            kl_weight * min(1.0, epoch / kl_warmup_epochs)
-            if kl_warmup_epochs > 0
-            else kl_weight
-        )
+            epoch_lr = min_lr + 0.5 * (learning_rate - min_lr) * (1.0 + math.cos(math.pi * prog))
+        beta = kl_weight * min(1.0, epoch / kl_warmup_epochs) if kl_warmup_epochs > 0 else kl_weight
         compute_kl = beta != 0.0
         prior_tup, prior_mean_tup = model._prior_tuple_and_means()
         has_prior_means = any(pm is not None for pm in prior_mean_tup)
@@ -2812,17 +2701,11 @@ def train_mlx(
             *m_tup,
             *v_tup,
         )
-        model.params = dict(zip(param_keys, p_tup))
+        model.params = dict(zip(param_keys, p_tup, strict=True))
         train_nll = float(nll_accum.item())
         kl_val = float(kl_accum.item())
-        obj_val = (
-            train_nll + (beta / eff_examples) * kl_val if compute_kl else train_nll
-        )
-        if not (
-            math.isfinite(train_nll)
-            and math.isfinite(kl_val)
-            and math.isfinite(obj_val)
-        ):
+        obj_val = train_nll + (beta / eff_examples) * kl_val if compute_kl else train_nll
+        if not (math.isfinite(train_nll) and math.isfinite(kl_val) and math.isfinite(obj_val)):
             raise FloatingPointError(f"non-finite objective at epoch {epoch}")
 
         if eb_enabled and epoch >= _EB_BURNIN_EPOCHS:
@@ -2896,9 +2779,7 @@ def train_mlx(
     return MlxTrainingResult(
         model=model,
         best_epoch=best_epoch,
-        best_val_score=best_metric
-        if math.isfinite(best_metric)
-        else val_metrics["nll_normalized"],
+        best_val_score=best_metric if math.isfinite(best_metric) else val_metrics["nll_normalized"],
         duration_seconds=time.perf_counter() - started,
         train_seconds=train_elapsed,
         eval_seconds=eval_elapsed,

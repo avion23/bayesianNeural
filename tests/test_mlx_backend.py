@@ -6,8 +6,6 @@ import numpy as np
 import pytest
 import torch
 
-mx = pytest.importorskip("mlx.core")
-
 from bayesian_neural.core import (
     BayesianReturnModel,
     RunConfig,
@@ -35,6 +33,8 @@ from bayesian_neural.core.mlx_backend import (
     elbo_student_t_nll as mlx_elbo_student_t,
 )
 from bayesian_neural.engine.training import _optimizer
+
+mx = pytest.importorskip("mlx.core")
 
 
 def _max_rel(actual: np.ndarray, expected: np.ndarray) -> float:
@@ -77,13 +77,9 @@ def _make_paired_models(
             pt.summary_skip.bias_mu.normal_(0.0, 0.2)
             pt.vov_head.weight_mu.normal_(0.0, 0.2)
             pt.vov_head.bias_mu.normal_(0.0, 0.2)
-            fit_w = torch.from_numpy(
-                rng.normal(0.0, 1.0, size=(256, 61, 6)).astype(np.float32)
-            )
+            fit_w = torch.from_numpy(rng.normal(0.0, 1.0, size=(256, 61, 6)).astype(np.float32))
             fit_s = (
-                torch.from_numpy(
-                    rng.normal(0.0, 1.0, size=(256, s_dim)).astype(np.float32)
-                )
+                torch.from_numpy(rng.normal(0.0, 1.0, size=(256, s_dim)).astype(np.float32))
                 if s_dim > 0
                 else None
             )
@@ -131,9 +127,7 @@ def test_forward_precomputed_and_split_parity(s_dim: int) -> None:
     for b_size, scale in ((1, 1.0), (16, 1.0), (64, 50.0)):
         w_np = rng.normal(0.0, scale, size=(b_size, 61, 6)).astype(np.float32)
         s_np = (
-            rng.normal(0.0, scale, size=(b_size, s_dim)).astype(np.float32)
-            if s_dim > 0
-            else None
+            rng.normal(0.0, scale, size=(b_size, s_dim)).astype(np.float32) if s_dim > 0 else None
         )
         with torch.no_grad():
             pt_out = pt(
@@ -162,20 +156,12 @@ def test_forward_precomputed_and_split_parity(s_dim: int) -> None:
                     )
                     <= tol
                 )
-                assert (
-                    _max_rel(
-                        np.array(out.total_variance), pt_out.total_variance.numpy()
-                    )
-                    <= tol
-                )
+                assert _max_rel(np.array(out.total_variance), pt_out.total_variance.numpy()) <= tol
 
         pre = mlx_m.precompute_inputs(w_np, s_np, device="auto")
         pre_out = mlx_m.predict_precomputed(pre, device="auto")
         assert _max_rel(np.array(pre_out.mean), pt_out.mean.numpy()) <= tol
-        assert (
-            _max_rel(np.array(pre_out.total_variance), pt_out.total_variance.numpy())
-            <= tol
-        )
+        assert _max_rel(np.array(pre_out.total_variance), pt_out.total_variance.numpy()) <= tol
 
         split_m, split_a, split_e, split_t = mlx_m.predict_split(
             pre, batch_size=max(1, b_size // 2), device="auto"
@@ -192,14 +178,8 @@ def test_uncertain_inputs_parity(s_dim: int) -> None:
 
     w_np = rng.normal(0.0, 1.0, size=(32, 61, 6)).astype(np.float32)
     wv_np = np.abs(rng.normal(0.0, 0.5, size=(32, 61, 6))).astype(np.float32)
-    s_np = (
-        rng.normal(0.0, 1.0, size=(32, s_dim)).astype(np.float32) if s_dim > 0 else None
-    )
-    sv_np = (
-        np.abs(rng.normal(0.0, 0.5, size=(32, s_dim))).astype(np.float32)
-        if s_dim > 0
-        else None
-    )
+    s_np = rng.normal(0.0, 1.0, size=(32, s_dim)).astype(np.float32) if s_dim > 0 else None
+    sv_np = np.abs(rng.normal(0.0, 0.5, size=(32, s_dim))).astype(np.float32) if s_dim > 0 else None
 
     cases: list[tuple[np.ndarray | None, np.ndarray | None]] = [(wv_np, sv_np)]
     if s_dim > 0:
@@ -225,15 +205,11 @@ def test_uncertain_inputs_parity(s_dim: int) -> None:
             )
             assert _max_rel(np.array(out.mean), pt_out.mean.numpy()) <= 1e-5
             assert (
-                _max_rel(
-                    np.array(out.aleatoric_variance), pt_out.aleatoric_variance.numpy()
-                )
+                _max_rel(np.array(out.aleatoric_variance), pt_out.aleatoric_variance.numpy())
                 <= 1e-5
             )
             assert (
-                _max_rel(
-                    np.array(out.epistemic_variance), pt_out.epistemic_variance.numpy()
-                )
+                _max_rel(np.array(out.epistemic_variance), pt_out.epistemic_variance.numpy())
                 <= 1e-5
             )
 
@@ -245,32 +221,26 @@ def test_kl_loss_grads_and_selection_score_parity(s_dim: int, loss_mode: str) ->
     pt.train()
 
     w_np = rng.normal(0.0, 1.0, size=(64, 61, 6)).astype(np.float32)
-    s_np = (
-        rng.normal(0.0, 1.0, size=(64, s_dim)).astype(np.float32) if s_dim > 0 else None
-    )
+    s_np = rng.normal(0.0, 1.0, size=(64, s_dim)).astype(np.float32) if s_dim > 0 else None
     y_np = rng.normal(0.0, 1.0, size=(64,)).astype(np.float32)
     pre_mlx = mlx_m.precompute_inputs(w_np, s_np)
 
     pt.zero_grad()
-    po = pt(
-        torch.from_numpy(w_np), torch.from_numpy(s_np) if s_np is not None else None
-    )
+    po = pt(torch.from_numpy(w_np), torch.from_numpy(s_np) if s_np is not None else None)
     yt = torch.from_numpy(y_np)
     if loss_mode == "elbo_gaussian":
-        nll_t = elbo_gaussian_nll(
-            po.mean, po.aleatoric_variance, po.epistemic_variance, yt
-        )
+        nll_t = elbo_gaussian_nll(po.mean, po.aleatoric_variance, po.epistemic_variance, yt)
         mx_fn = mlx_elbo_nll
     elif loss_mode == "elbo_crps":
-        nll_t = elbo_gaussian_crps(
-            po.mean, po.aleatoric_variance, po.epistemic_variance, yt
-        )
+        nll_t = elbo_gaussian_crps(po.mean, po.aleatoric_variance, po.epistemic_variance, yt)
         mx_fn = mlx_elbo_crps
     else:
         nll_t = elbo_student_t_nll(
             po.mean, po.aleatoric_variance, po.epistemic_variance, yt, df=4.5
         )
-        mx_fn = lambda m, a, e, t: mlx_elbo_student_t(m, a, e, t, df=4.5)
+
+        def mx_fn(m, a, e, t):
+            return mlx_elbo_student_t(m, a, e, t, df=4.5)
 
     kl_t = pt.kl_divergence()
     obj_t = nll_t + (0.5 / 1000.0) * kl_t
@@ -285,10 +255,7 @@ def test_kl_loss_grads_and_selection_score_parity(s_dim: int, loss_mode: str) ->
             mx.array(y_np, dtype=mx.float32),
         ).item()
     )
-    assert (
-        abs(standalone_nll - float(nll_t.item())) / max(1.0, abs(float(nll_t.item())))
-        <= 1e-5
-    )
+    assert abs(standalone_nll - float(nll_t.item())) / max(1.0, abs(float(nll_t.item()))) <= 1e-5
 
     mx_kl = float(mlx_m.kl_divergence().item())
     assert abs(mx_kl - float(kl_t.item())) / max(1.0, abs(float(kl_t.item()))) <= 1e-5
@@ -345,7 +312,7 @@ def test_empirical_bayes_update_parity(s_dim: int) -> None:
         pt_eb = pt.eb_update(beta)
         mx_eb = mlx_m.eb_update(beta)
         assert len(pt_eb) == len(mx_eb)
-        max_abs = max(abs(a - b) for a, b in zip(pt_eb, mx_eb))
+        max_abs = max(abs(a - b) for a, b in zip(pt_eb, mx_eb, strict=True))
         assert max_abs <= 1e-6
         pt_kl = float(pt.kl_divergence().item())
         mx_kl = float(mlx_m.kl_divergence().item())
@@ -420,9 +387,7 @@ def test_10step_adamw_and_eb_parity_vs_pytorch() -> None:
         kl_t = pt.kl_divergence()
         obj_t = nll_t + (0.5 / 1000.0) * kl_t
         obj_t.backward()
-        torch.nn.utils.clip_grad_norm_(
-            pt.parameters(), cfg.gradient_clip, error_if_nonfinite=True
-        )
+        torch.nn.utils.clip_grad_norm_(pt.parameters(), cfg.gradient_clip, error_if_nonfinite=True)
         opt.step()
 
         with mx.stream(mx.gpu):
@@ -444,13 +409,13 @@ def test_10step_adamw_and_eb_parity_vs_pytorch() -> None:
                 tgt_mx,
             )
         mx.eval(*p_tup, *m_tup, *v_tup, b1p, b2p, b_nll, b_kl, b_obj)
-        mlx_m.params = dict(zip(param_keys, p_tup))
+        mlx_m.params = dict(zip(param_keys, p_tup, strict=True))
 
         # Include Empirical-Bayes updates starting at step 3
         if step >= 3:
             pt_eb = pt.eb_update(0.5)
             mx_eb = mlx_m.eb_update(0.5)
-            assert max(abs(a - b) for a, b in zip(pt_eb, mx_eb)) <= 1e-6
+            assert max(abs(a - b) for a, b in zip(pt_eb, mx_eb, strict=True)) <= 1e-6
 
         loss_rel = abs(float(b_obj.item()) - float(obj_t.item())) / max(
             1.0, abs(float(obj_t.item()))

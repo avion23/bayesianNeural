@@ -250,6 +250,38 @@ def run_epoch(
             elapsed = time.perf_counter() - start
         finally:
             trainer.close()
+    elif resolved == "mlx":
+        from bayesian_neural.core.mlx_backend import MlxModelConfig, train_mlx
+
+        win_tr = np.ascontiguousarray(inputs.numpy(), dtype=np.float32)
+        stat_tr = (
+            None
+            if static_inputs is None
+            else np.ascontiguousarray(static_inputs.numpy(), dtype=np.float32)
+        )
+        tgt_tr = np.ascontiguousarray(target.numpy(), dtype=np.float32)
+        mlx_cfg = MlxModelConfig.from_run_config(config)
+        res_mlx = train_mlx(
+            train_win=win_tr,
+            train_static=stat_tr,
+            train_target=tgt_tr,
+            val_win=win_tr[: max(32, min(512, len(win_tr)))],
+            val_static=None if stat_tr is None else stat_tr[: max(32, min(512, len(stat_tr)))],
+            val_target=tgt_tr[: max(32, min(512, len(tgt_tr)))],
+            test_win=win_tr[:32],
+            test_static=None if stat_tr is None else stat_tr[:32],
+            test_target=tgt_tr[:32],
+            config=mlx_cfg,
+            horizon=config.horizon,
+            batch_size=config.batch_size,
+            epochs=1,
+            min_epochs=1,
+            patience=1,
+            learning_rate=config.learning_rate,
+            seed=config.seed,
+            device="auto",
+        )
+        elapsed = float(res_mlx.train_seconds)
     else:
         optimizer = _optimizer(model, config)
         precomputed = model.precompute_inputs(inputs, static_inputs)
@@ -386,7 +418,12 @@ def run_full(
         }
 
     start = time.perf_counter()
-    result = train_model(config, prepared, close=market.close)
+    result = train_model(
+        config,
+        prepared,
+        close=market.close,
+        backend="mlx" if resolved == "mlx" else "torch",
+    )
     return {
         "mode": "full",
         "profile": profile,
@@ -463,6 +500,36 @@ def _bench_inference_batch(
             }
         finally:
             engine.close()
+    elif backend == "mlx":
+        import mlx.core as mx
+
+        from bayesian_neural.core.mlx_backend import MlxBNN, MlxModelConfig
+
+        mlx_cfg = MlxModelConfig(
+            window_size=model.window_size,
+            num_features=model.num_features,
+            num_static_features=model.num_static_features,
+            hidden_sizes=model.hidden_sizes,
+            use_summary_skip=model.use_summary_skip,
+            stein_alpha=model.stein_alpha,
+            input_leak=model.input_leak,
+            std_floor=model.std_floor,
+            variance_floor=model.variance_floor,
+        )
+        mlx_model = MlxBNN(mlx_cfg, seed=2026)
+        mlx_model.load_state_dict(model.state_dict())
+
+        def _run_mlx_infer() -> None:
+            out_mx = mlx_model.predict(win_np, stat_np, device="auto", compiled=True)
+            mx.eval(out_mx.mean, out_mx.total_variance)
+
+        mlx_stats = _time_fn_ms(_run_mlx_infer, warmup=warmup, iters=iters)
+        pfp_s = mlx_stats["p50_ms"] / 1000.0
+        entry["pfp_seconds"] = round(pfp_s, 6)
+        entry["mlx"] = {
+            **mlx_stats,
+            "rows_per_s": round(rows / max(pfp_s, math.ulp(0.0)), 1),
+        }
     else:
         with torch.inference_mode():
             pt_stats = _time_fn_ms(
@@ -628,6 +695,43 @@ def run_breakdown(
             }
         finally:
             trainer.close()
+    elif resolved == "mlx":
+        from bayesian_neural.core.mlx_backend import MlxBNN, MlxModelConfig, train_mlx
+
+        mlx_cfg = MlxModelConfig.from_run_config(config)
+        mlx_model = MlxBNN(mlx_cfg, seed=config.seed)
+        mlx_model.load_state_dict(model.state_dict())
+        t_pre0 = time.perf_counter()
+        mlx_model.precompute_inputs(win_tr, stat_tr, device="auto")
+        precompute_s = time.perf_counter() - t_pre0
+
+        res_mlx = train_mlx(
+            train_win=win_tr,
+            train_static=stat_tr,
+            train_target=y_tr,
+            val_win=win_tr[:512],
+            val_static=None if stat_tr is None else stat_tr[:512],
+            val_target=y_tr[:512],
+            test_win=win_tr[:64],
+            test_static=None if stat_tr is None else stat_tr[:64],
+            test_target=y_tr[:64],
+            config=mlx_cfg,
+            horizon=config.horizon,
+            batch_size=config.batch_size,
+            epochs=1,
+            min_epochs=1,
+            patience=1,
+            learning_rate=config.learning_rate,
+            seed=config.seed,
+            device="auto",
+        )
+        train_breakdown = {
+            "train_rows": len(y_tr),
+            "prep_s": round(prep_s, 4),
+            "precompute_s": round(precompute_s, 4),
+            "train_epoch_s": round(float(res_mlx.train_seconds), 4),
+            "eval_s": round(float(res_mlx.eval_seconds), 4),
+        }
     else:
         win_t = torch.from_numpy(win_tr)
         stat_t = None if stat_tr is None else torch.from_numpy(stat_tr)
@@ -721,6 +825,54 @@ def run_breakdown(
                 }
         finally:
             engine.close()
+    elif resolved == "mlx":
+        import mlx.core as mx
+
+        from bayesian_neural.core.mlx_backend import MlxBNN, MlxModelConfig
+
+        mlx_cfg = MlxModelConfig.from_run_config(config)
+        mlx_model = MlxBNN(mlx_cfg, seed=config.seed)
+        mlx_model.load_state_dict(model.state_dict())
+        for b in batches:
+            w = np.ascontiguousarray(
+                rng.normal(
+                    0.0, 1.0, size=(b, config.window_size, config.resolved_dynamic_features)
+                ),
+                dtype=np.float32,
+            )
+            s = (
+                np.ascontiguousarray(
+                    rng.normal(0.0, 1.0, size=(b, config.resolved_static_features)),
+                    dtype=np.float32,
+                )
+                if config.resolved_static_features > 0
+                else None
+            )
+            iters = 300 if b <= 16 else (80 if b <= 256 else 20)
+            warmup = 20 if b <= 16 else 5
+            pre_ms = _time_fn_ms(
+                lambda w=w, s=s: mlx_model.precompute_inputs(w, s, device="auto"),
+                warmup=warmup,
+                iters=iters,
+            )
+            pre_mx = mlx_model.precompute_inputs(w, s, device="auto")
+
+            def _fwd_mx(pre_mx=pre_mx) -> None:
+                out_mx = mlx_model.predict_precomputed(pre_mx, device="auto", compiled=True)
+                mx.eval(out_mx.mean, out_mx.total_variance)
+
+            def _e2e_mx(w=w, s=s) -> None:
+                out_mx = mlx_model.predict(w, s, device="auto", compiled=True)
+                mx.eval(out_mx.mean, out_mx.total_variance)
+
+            fwd_ms = _time_fn_ms(_fwd_mx, warmup=warmup, iters=iters)
+            e2e_ms = _time_fn_ms(_e2e_mx, warmup=warmup, iters=iters)
+            infer_breakdown[str(b)] = {
+                "precompute_p50_ms": pre_ms["p50_ms"],
+                "forward_precomputed_p50_ms": fwd_ms["p50_ms"],
+                "end_to_end_p50_ms": e2e_ms["p50_ms"],
+                "rows_per_s": round(b / max(e2e_ms["p50_ms"] / 1000.0, math.ulp(0.0)), 1),
+            }
     else:
         model.eval()
         for b in batches:
