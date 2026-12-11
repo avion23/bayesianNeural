@@ -973,3 +973,180 @@ Artifacts: `bayesian_neural/fair_value.py`, `tests/test_fair_value.py`,
   (`config.canonical_vol.json`), and the calibration layer and RV6 OLS
   incumbent in the package (`bayesian_neural/calibration.py`,
   `baseline.RvOls`).
+
+---
+
+# v6 Research & Engineering Push (`bayesian-neural 6.0.0`)
+
+Phases 24–28 record the v6 first-principles rewrite: inverted L2 package
+decomposition, data causality & Layer-0 prior-scaling fixes, matched-feature
+linear controls across 4 assets (`9h` vs `15m`), the pre-registered 5-horizon BTC
+return/position probe, the 3-round M4 Max speed hillclimb (`Native C11` + `MLX`),
+and Weight-Space Programming (`WSP-Audit`, `WSP-0`, `WSP-1`, `WSP-Patch`). Every
+run uses **zero `nn.Dropout`** and **zero Monte Carlo sampling**.
+
+## Phase 24 — v6 Inverted L2 Architecture, Causality Fixes & Schema-8 Hardening
+
+Architecture and correctness upgrades landed on `feat/v6-first-principles`:
+
+- **Inverted L2 Package Tree**: `core/` (config, `backend.py`, `probability.py`,
+  `model.py`, `paired.py`, `weight_space.py`, `_native_pfp.c`,
+  `native_backend.py`, `mlx_backend.py`), `market/` (`data.py`, `baseline.py`),
+  `engine/` (`training.py`, `checkpoint.py`, `calibration.py`, `evaluation.py`,
+  `pnl_evaluation.py`, `paired_training.py`, `progress.py`, `recipe.py`),
+  `pricing/` (`fair_value.py`, `position.py`), and `cli/` (`commands.py`).
+- **Causality & Scaling Fixes (`market/data.py`, `core/model.py`)**:
+  - Decoupled anchor-level trailing volatility features (`static_inputs`) from
+    tiled 61-bar dynamic windows, with dedicated `static_center` /
+    `static_scale` in `Normalizer`.
+  - Fixed timestamp coercion (`assume_ns=(timestamp_name == "timestamp_ns")`),
+    normalized trailing RV/Garman–Klass/semivariance variance rates by
+    `dt_bars = max(diff(timestamp_ns) / interval_ns, 1.0)`, and extended gap
+    masking to `gap_start = max(start_bar - 1, 0)` so `lag1_close_log_return`
+    and `horizon_return_targets` never cross a timestamp gap.
+  - Scaled Layer-0 prior std by `effective_width0 = W * (D + S)`
+    (`min(2 * prior_std, 1 / sqrt(effective_width0))`).
+- **Schema-8 & Paired Pricing**: `engine/checkpoint.py` enforces `SCHEMA_VERSION = 8`
+  (`diagonal_pfp_gaussian_bnn`). `core/paired.py` (`PairedReturnVolatilityModel`)
+  and `pricing/position.py` (`assess_position`) compose `horizon_return` and
+  `log_realized_volatility` models via Law of Total Variance and 16-node
+  Gauss–Hermite quadrature, exposed via CLI `position` and `fair-value`.
+
+## Phase 25 — Matched-Feature Volatility Controls Across 4 Assets (`9h` vs `15m`)
+
+Question: when OLS and Ridge receive the **exact same features** the BNN sees
+(`static_inputs` + window summary statistics `[win_mean, win_log_rms, win_latest]`,
+39 features at `9h` and 32 features at `15m`), does the BNN actually beat linear
+controls?
+
+Method: `scripts/verify_canonical_config.py`, `market/baseline.py`
+(`fit_multiscale_vol_linear`, `select_multiscale_vol_ridge` with train-only SVD
+and validation-NLL alpha grid `{0.0, 1.0, 10.0, 100.0}` or `{1e-4..1e5}`).
+Artifacts: `scratch/controls_btc.json` (BTC 3 seeds + 4-asset `stride=horizon`)
+and `scratch/multi_asset_controls.json` (ETH/BNB/DOGE `9h` and `15m` with
+`train_stride=60` at `15m`).
+
+Result (**9h: Matched OLS/Ridge beats BNN 4/4; 15m: BNN beats Matched OLS/Ridge 4/4**):
+
+| Horizon / Asset | BNN Test NLL | Matched OLS NLL | Matched Ridge NLL | BNN Test `r` | Matched OLS `r` | Winner |
+|---|---:|---:|---:|---:|---:|---|
+| **BTC `9h`** (3-seed mean / OLS) | `0.90825` (`0.90788` s0) | **`0.90031`** | **`0.90031`** | `0.72824` | **`0.73209`** | **Matched OLS/Ridge** |
+| **ETH `9h`** (`multi_asset_controls`) | `0.87671` | **`0.86701`** | `0.86736` | `0.68490` | **`0.69005`** | **Matched OLS/Ridge** |
+| **BNB `9h`** (`multi_asset_controls`) | `0.83447` | **`0.81367`** | **`0.81367`** | `0.79259` | **`0.79556`** | **Matched OLS/Ridge** |
+| **DOGE `9h`** (`multi_asset_controls`) | `0.69994` | **`0.68163`** | **`0.68163`** | `0.75478` | **`0.76237`** | **Matched OLS/Ridge** |
+| **BTC `15m`** (3-seed mean / OLS) | **`0.70682`** (`0.70738` s0) | `0.75737` | `0.75737` | **`0.83438`** | `0.81934` | **BNN** |
+| **ETH `15m`** (`stride=15` / `stride=60`) | **`0.70670`** / **`0.71280`** | `0.74040` / `0.74136` | `0.74097` / `0.74110` | **`0.78931`** / **`0.78753`** | `0.77949` / `0.77934` | **BNN** |
+| **BNB `15m`** (`stride=15` / `stride=60`) | **`0.73506`** / **`0.74540`** | `0.77410` / `0.76789` | `0.77410` / `0.76772` | **`0.82442`** / **`0.82318`** | `0.81677` / `0.81545` | **BNN** |
+| **DOGE `15m`** (`stride=15` / `stride=60`) | **`-0.27771`** / **`-0.24769`** | `0.85696` / `0.85117` | `0.85696` / `0.85117` | **`0.82301`** / **`0.82268`** | `0.81168` / `0.80327` | **BNN** |
+
+Pooled `controls_btc.json`: at `9h`, `test_sum_nll` is `3.3190` (BNN) vs
+**`3.2796`** (Matched OLS) / `3.2809` (Matched Ridge), `test_mean_r` `0.7401` vs
+**`0.7428`**. At `15m`, `test_sum_nll` is **`1.8714`** (BNN) vs `3.1288`
+(Matched OLS) / `3.1294` (Matched Ridge), `test_mean_r` **`0.8175`** vs
+`0.8068`. On DOGE `15m` (`target_scale=3.421`), the heteroskedastic BNN adapts
+its variance scale across calm vs turbulent regimes (`NLL = -0.2777` / `-0.2477`),
+whereas homoskedastic OLS/Ridge stays fixed at train residual std (`0.8570` / `0.8512`).
+
+## Phase 26 — Pre-Registered 5-Horizon BTC Return Signal, PnL & Calibration Probe
+
+Question: does a paired `horizon_return` + `log_realized_volatility` BNN
+(`BNN_Return_Vol`) find tradable OOS return alpha or calibrated return variance
+across five horizons `H ∈ {5, 15, 60, 240, 1440}` minutes?
+
+Method: `scripts/btc_return_signal_probe.py` on BTC 1-minute data (3,953,512 bars,
+`seed=0`, `max_train_samples=60,000`, 50% chronological prefix validation
+selection / 50% suffix conformal calibration, `B=1000` bootstrap, joint
+5-horizon step-down Holm–Bonferroni, 1-bar `open[t+1]` execution delay,
+`gross_0bps`, `maker_4bps`, `taker_10bps`). Baselines: `M0` (zero mean), `M1`
+(unconditional sign), `M2` (causal OHLCV + multiscale vol Ridge). Artifact:
+`results/btc_return_probe/summary.json` (`total_elapsed_seconds=344.45s`,
+`dropout_used=false`, `monte_carlo_sampling_used=false`).
+
+Result (**honest null on return alpha; strong heteroscedastic variance calibration**):
+
+| Horizon (`open[t+1]`) | `n` (test) | BNN `r` (`p_holm`) | BNN $R^2_{\text{OOS}}$ | `4 bps` `unit_always` Sharpe | `4 bps` `kelly_gated` Sharpe (`abst%`, `p_holm`) | MZ Slope | ENCE | Conformal 95% (`unit_always` / `kelly`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`5m`** | `118,593` | `+0.00542` (`0.309`) | `-0.004269` | `-85.14` | `-2.19` (`99.8%`, `1.000`) | `1.1834` | `0.0419` | `0.9531` / `0.9531` |
+| **`15m`** | `39,531` | `+0.00266` (`1.000`) | `-0.002064` | `-27.98` | `+0.39` (`99.4%`, `1.000`) | `0.9974` | `0.0314` | `0.9523` / `0.9524` |
+| **`60m`** | `9,882` | `-0.00810` (`1.000`) | `-0.012447` | `-8.06` | `-5.23` (`49.0%`, `1.000`) | `0.9158` | `0.0421` | `0.9465` / `0.9464` |
+| **`240m`** | `2,470` | `+0.00089` (`1.000`) | `-0.003676` | `-1.52` | `-1.37` (`42.7%`, `1.000`) | `0.9449` | `0.0466` | `0.9441` / `0.9454` |
+| **`1440m`** | `411` | `-0.00516` (`1.000`) | `-0.041334` | `-0.20` | `+0.03` (`6.8%`, `1.000`) | `0.6474` | `0.1343` | `0.9489` / `0.9472` |
+
+Under `taker_10bps`, `unit_always` Sharpe ranges from `-211.36` (`5m`) to
+`-0.66` (`1440m`), and `kelly_gated` yields `p_holm >= 0.445` across all
+horizons (`100%` abstention except 1 trade at `5m` and 14 at `15m`). Meanwhile,
+variance calibration is robust across all 5 horizons: `homoscedastic_delta_nll`
+is strictly negative (`-0.2703` at `5m`, `-0.2522` at `15m`, `-0.1900` at `60m`,
+`-0.1375` at `240m`, `-0.0038` at `1440m`), MZ slopes span `0.647–1.183`, ENCE
+spans `0.031–0.134`, and conformal 95% coverage holds at `0.944–0.953`.
+
+## Phase 27 — 3-Round First-Principles Speed Hillclimb on Apple M4 Max
+
+Goal: accelerate training and low-latency / batched inference without changing
+analytical PFP math. Artifacts: `scratch/bench_before.json` (`7300c00`),
+`scratch/hillclimb_r1.json`, `scratch/hillclimb_r2.json`,
+`scratch/hillclimb_r3.json`.
+
+| Round / Backend | `15m` Train (`184k`) | `9h` Train (`5k`) | `B=1` `p50` | `B=16` `p50` | `B=256` `p50` | `B=4096` `p50` | Parity vs PyTorch |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Before (`7300c00`, PyTorch CPU)** | `85.37 s` (`test_nll 0.7191`) | `9.12 s` (`test_nll 0.8904`) | `0.3042 ms` | `0.7464 ms` | `4.7861 ms` | `24.5649 ms` | ref (MPS `TypeError`) |
+| **R1 (PyTorch DoD + `effective_width0`)** | `114.99 s` (`81.39 s` MPS) | `8.05 s` | `0.2711 ms` | `1.0299 ms` | `4.2993 ms` | `19.2559 ms` | — |
+| **R2 Native C11 (`cblas` + Accelerate)** | `53.16 s` (`test_nll 0.7074`) | `4.13 s` (`test_nll 0.9079`) | `0.0248 ms` | `0.1259 ms` | `1.6780 ms` | `29.5968 ms` | — |
+| **R2 MLX GPU (`mx.compile`)** | `24.95 s` (`16.92 s` `bs=1024`) | `1.79 s` | `0.9380 ms` | `0.9972 ms` | `1.5974 ms` | `3.8788 ms` | `<= 9.18e-6` |
+| **R3 Native C11 (GCD+vForce+NEON+precomp)** | **`14.70 s`** (`5.81x`) | **`1.11 s`** (`8.20x`) | **`0.0222 ms`** (`13.72x`) | **`0.1073 ms`** (`6.96x`) | **`0.6542 ms`** (`7.32x`) | `5.7220 ms` (`4.29x`) | `<= 1.09e-6` |
+| **R3 MLX GPU (32-batch cadence + comp sel)** | `22.85 s` (`3.74x`) | `1.84 s` (`4.95x`) | `0.7521 ms` | `0.8429 ms` | `1.1117 ms` | **`3.5149 ms`** (`1.17M/s`) | `<= 9.18e-6` |
+
+## Phase 28 — Weight-Space Programming (`WSP-Audit`, `WSP-0`, `WSP-1`, `WSP-Patch`) & Parity
+
+Question: can we inspect raw BNN parameters (`audit_model_weights`), compile
+models directly in weight space without SGD (`WSP-0`, `WSP-1`), or surgically
+prune and recalibrate trained models (`WSP-Patch`)?
+
+Artifacts: `results/weight_space/summary.json`, `scratch/wsp_cross_asset.json`,
+`scratch/wsp_cross_asset_15m.json`, `scratch/wsp_accel_parity.json`.
+
+- **Weight Audit Findings (`Learned`)**: In SGD-trained BTC checkpoints,
+  **`94.25%`** (`25,012 / 26,539`, `15m`) and **`96.38%`** (`26,036 / 27,015`,
+  `9h`) of Bayesian weights have sub-unit SNR (`|mu|/sigma < 1`), with `58/96`
+  (`15m`) and `64/96` (`9h`) dead hidden neurons.
+- **BTC `15m` & `9h` 5-Way Comparison**:
+  - `15m`: `Learned` (`130.89s`, `NLL=0.7074`, `r=0.8334`, `mz=0.3261`),
+    `WSP-0` (`0.35s`, `NLL=1.2444`, `r=0.8225`, `ood10=20.68x`),
+    `WSP-1` (`4.28s`, `NLL=0.7319`, `r=0.8253`, **`mz=0.8470`**, `459/26539` active weights, `0/96` dead neurons),
+    `WSP-1 + 5-ep FT` (`88.45s`, `NLL=0.7087`, `r=0.8343`),
+    `Learned + WSP-Patch` (`2.99s`, **`NLL=0.6992`**, `r=0.8337`, `crps=0.3824`, `mz=0.5579`).
+  - `9h`: `Learned` (`16.63s`, **`NLL=0.9079`**, `r=0.7280`),
+    `WSP-0` (`0.03s`, `NLL=1.4692`, `r=0.7034`),
+    `WSP-1` (`0.20s`, `NLL=0.9297`, `r=0.7283`),
+    `WSP-1 + 5-ep FT` (`3.28s`, `NLL=0.9273`, `r=0.7315`),
+    `Learned + WSP-Patch` (`0.12s`, `NLL=0.9093`, `r=0.7279`, `val_nll 1.0389 -> 1.0193`, `unc_rho=0.1157`).
+- **Cross-Asset ETH / BNB / DOGE**:
+  - `9h` (`wsp_cross_asset.json`): `WSP-1` takes `0.14–0.17s` and reaches
+    `NLL` `0.8748` (ETH, beating `Learned` `0.8767`), `0.8354` (BNB vs `0.8345`),
+    and `0.6963` (DOGE, beating `Learned` `0.6999`). `Learned + WSP-Patch` takes
+    `0.06–0.10s` and improves BNB (`0.8197`) and DOGE (`0.6851`).
+  - `15m` (`wsp_cross_asset_15m.json`, `train_stride=60`): `WSP-1` takes
+    `0.97–3.00s` (`NLL` `0.7289 / 0.7663 / -0.1390` vs `Learned`
+    `0.7128 / 0.7454 / -0.2477`); `Learned + WSP-Patch` improves ETH (`0.7106`,
+    `mz 0.4075`) while trailing on BNB (`0.7540`) and DOGE (`-0.1551`).
+- **Cross-Backend Parity (`wsp_accel_parity.json`)**: Across `84/84` checks
+  covering `WSP-0`, `WSP-1`, and `WSP-Patch` on `15m`/`9h` test splits, OOD
+  `10x`/`20x`/`std=100` inputs, and sparse/zero-weight edge cases, both
+  Native-C and MLX GPU match PyTorch within `<= 3.62e-5` unit-scale relative
+  error (`<= 7.04e-8` test NLL difference).
+
+## Where v6 leaves the project
+
+- **Clean L2 architecture & zero-MC contract**: `bayesian-neural 6.0.0` runs
+  analytically across PyTorch, Native C11+Accelerate+GCD (`5.81x`–`8.20x` train
+  speedup, `0.022 ms` `B=1` inference), and MLX GPU (`1.17M rows/s` at
+  `B=4096`) with `<= 9.2e-6` standard parity and `<= 3.62e-5` sparse WSP parity.
+- **Honest empirical boundaries**:
+  - Return prediction is null across `H ∈ {5, 15, 60, 240, 1440}` min ($R^2_{\text{OOS}} < 0$,
+    negative net Sharpe under 4 and 10 bps fees).
+  - At `9h`, matched-feature OLS/Ridge beats the BNN on all 4 assets; at `15m`,
+    the BNN beats matched-feature OLS/Ridge on all 4 assets.
+  - Heteroscedastic uncertainty & conformal calibration are real (`MZ 0.65–1.18`,
+    `ENCE 0.031–0.134`, conformal 95% `0.944–0.953`), and `WSP-1` / `WSP-Patch`
+    turn weight-space inspection into a fast, transparent engineering lever.
+
