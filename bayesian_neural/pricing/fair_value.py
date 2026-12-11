@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import math
 
 import numpy as np
@@ -88,29 +87,4 @@ def fair_value(
     return result
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Print calculator result from explicitly supplied inputs."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--strike", type=float, required=True)
-    parser.add_argument("--current", type=float, required=True)
-    parser.add_argument("--minutes-left", type=float, required=True)
-    parser.add_argument("--sigma15", type=float, required=True)
-    parser.add_argument("--log-sigma-std", type=float, default=0.0)
-    parser.add_argument("--market-yes", type=float)
-    args = parser.parse_args(argv)
-    result = fair_value(
-        args.strike,
-        args.current,
-        args.minutes_left,
-        args.sigma15,
-        log_sigma_std=args.log_sigma_std,
-        market_yes=args.market_yes,
-    )
-    print(f"Probability up: {result['p_up']:.2%}")
-    print(f"Fair YES: {result['fair_yes']:.6f} | Fair NO: {result['fair_no']:.6f}")
-    if "edge" in result:
-        print(f"Edge (fair minus market): {result['edge']:+.6f}")
-
-
-if __name__ == "__main__":
-    main()
+__all__ = ["fair_value", "prob_up", "sigma_remaining"]

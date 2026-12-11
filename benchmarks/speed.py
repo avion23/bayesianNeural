@@ -19,21 +19,23 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
-from bayesian_neural.config import RunConfig  # noqa: E402
-from bayesian_neural.data import MarketSeries, prepare_data  # noqa: E402
-from bayesian_neural.model import (  # noqa: E402
+from bayesian_neural.core import (  # noqa: E402
     LOG_VARIANCE_MIN,
     LOG_VARIANCE_RANGE,
     BayesianLinear,
     BayesianReturnModel,
+    RunConfig,
 )
-from bayesian_neural.training import (  # noqa: E402
-    _normalized_tensors,
-    _optimizer,
+from bayesian_neural.engine import (  # noqa: E402
     build_model,
     train_epoch,
     train_model,
 )
+from bayesian_neural.engine.training import (  # noqa: E402
+    _normalized_tensors,
+    _optimizer,
+)
+from bayesian_neural.market import MarketSeries, prepare_data  # noqa: E402
 
 _DEFAULT_EPOCH_BARS = 150_000
 _DEFAULT_FULL_BARS = 150_000
@@ -90,11 +92,7 @@ def _mc_sample_forward(
     """Sequential Monte-Carlo weight-sampling baseline for speed comparison."""
     pre = model.precompute_inputs(inputs)
     flat = pre.flat_bounded
-    summary_x = (
-        pre.summary_x @ model.summary_whiten
-        if model.summary_skip is not None and pre.summary_x is not None
-        else None
-    )
+    summary_x = pre.summary_x
     vov_x = pre.vov_x
     means = []
     aleatorics = []
@@ -137,12 +135,20 @@ def cmd_epoch() -> int:
     bars = _env_int("SPEED_BENCH_BARS", _DEFAULT_EPOCH_BARS)
     config = bench_config(epochs=1, min_epochs=1)
     prepared = prepare_data(synthetic_market(bars), config)
-    inputs, target = _normalized_tensors(prepared.train, prepared)
+    inputs, static_inputs, target = _normalized_tensors(prepared.train, prepared)
     model = build_model(config)
     optimizer = _optimizer(model, config)
     start = time.perf_counter()
     train_epoch(
-        model, inputs, target, optimizer, config, 1, torch.device("cpu"), shuffle=True
+        model,
+        inputs,
+        target,
+        optimizer,
+        config,
+        1,
+        torch.device("cpu"),
+        static_inputs=static_inputs,
+        shuffle=True,
     )
     print(
         json.dumps(
@@ -186,7 +192,7 @@ def cmd_inference() -> int:
     rows = _env_int("SPEED_BENCH_INFER_ROWS", _DEFAULT_INFER_ROWS)
     config = bench_config()
     model = build_model(config).eval()
-    inputs = torch.randn(rows, config.window_size, config.resolved_input_features)
+    inputs = torch.randn(rows, config.window_size, config.resolved_dynamic_features)
     # Warm up kernels.
     with torch.no_grad():
         model.predict(inputs[:64])

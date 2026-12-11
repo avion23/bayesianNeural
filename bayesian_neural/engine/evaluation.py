@@ -1,4 +1,4 @@
-"""Proper Gaussian scores, calibration, direction, and fee diagnostics."""
+"""Proper Gaussian scores, calibration, and distributional metrics."""
 
 from __future__ import annotations
 
@@ -11,10 +11,8 @@ import torch
 from scipy.special import ndtr, ndtri
 from scipy.stats import kstest, spearmanr
 
-from .baseline import UnconditionalGaussian
-from .config import RunConfig
-from .data import Normalizer
-from .probability import gaussian_crps_numpy, gaussian_nll
+from ..core import RunConfig, gaussian_crps_numpy, gaussian_nll
+from ..market import Normalizer, UnconditionalGaussian
 
 _QUANTILE_LEVELS = np.arange(0.05, 1.0, 0.05)
 _QUANTILE_Z = ndtri(_QUANTILE_LEVELS)[:, None]
@@ -117,41 +115,6 @@ def predictive_crps(predictions: PredictionArrays, target_scale: float = 1.0) ->
     )
 
 
-def _strategy_metrics(
-    location: np.ndarray,
-    target: np.ndarray,
-    threshold: float,
-    fee_bps: float,
-) -> dict[str, Any]:
-    if threshold < 0.0 or fee_bps < 0.0:
-        raise ValueError("threshold and fee_bps must be non-negative")
-    position = np.where(
-        location > threshold,
-        1.0,
-        np.where(location < -threshold, -1.0, 0.0),
-    )
-    turnover = np.empty_like(position)
-    turnover[0] = abs(float(position[0]))
-    turnover[1:] = np.abs(position[1:] - position[:-1])
-    gross = position * target
-    fees = turnover * (fee_bps / 10_000.0)
-    active = position != 0.0
-    return {
-        "strategy_threshold": float(threshold),
-        "strategy_gross_return": float(np.mean(gross)),
-        "strategy_fee_return": float(np.mean(fees)),
-        "strategy_net_return": float(np.mean(gross - fees)),
-        "strategy_turnover": float(np.mean(turnover)),
-        "trade_coverage": float(np.mean(active)),
-        "active_directional_accuracy": (
-            float(np.mean(position[active] == np.sign(target[active])))
-            if np.any(active)
-            else 0.0
-        ),
-        "active_trade_count": int(np.sum(active)),
-    }
-
-
 def _direction_calibration_error(
     probability: np.ndarray,
     event: np.ndarray,
@@ -177,9 +140,9 @@ def evaluate_predictions(
     config: RunConfig,
     *,
     baseline: UnconditionalGaussian | None = None,
-    include_threshold_sweep: bool = False,
 ) -> EvaluationResult:
     """Evaluate a frozen split using pure vectorized NumPy/Cephes ufuncs."""
+    del config
     target_scale = normalizer.target_scale
     location = np.asarray(
         normalizer.denormalize_targets(predictions.location), dtype=np.float64
@@ -274,11 +237,6 @@ def evaluate_predictions(
     }
     if target_sign_degenerate:
         metrics["directional_accuracy_note"] = "undefined: target has a single sign"
-        metrics["strategy_metrics_note"] = "undefined: target has a single sign"
-    else:
-        metrics.update(
-            _strategy_metrics(location, target, config.trade_threshold, config.fee_bps)
-        )
     if baseline is not None:
         baseline_nll = baseline.nll(predictions.target)
         baseline_crps = baseline.crps(predictions.target) * target_scale
@@ -290,15 +248,6 @@ def evaluate_predictions(
                 "crps_improvement_vs_unconditional": baseline_crps - final_crps,
             }
         )
-    if (
-        include_threshold_sweep
-        and config.threshold_sweep
-        and not target_sign_degenerate
-    ):
-        metrics["diagnostic_threshold_sweep"] = [
-            _strategy_metrics(location, target, threshold, config.fee_bps)
-            for threshold in config.threshold_sweep
-        ]
     return EvaluationResult(metrics, predictions)
 
 
@@ -308,4 +257,5 @@ __all__ = [
     "evaluate_predictions",
     "predictive_crps",
     "predictive_nll",
+    "predictive_student_t_nll",
 ]

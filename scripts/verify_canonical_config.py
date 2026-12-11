@@ -18,11 +18,14 @@ if str(REPO_ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 import polars as pl  # noqa: E402
 
-from bayesian_neural.baseline import fit_rv_ols  # noqa: E402
-from bayesian_neural.config import RunConfig  # noqa: E402
-from bayesian_neural.data import MarketSeries, prepare_data, read_parquet  # noqa: E402
-from bayesian_neural.recipe import RV6_HORIZONS  # noqa: E402
-from bayesian_neural.training import train_model  # noqa: E402
+from bayesian_neural.core import RunConfig  # noqa: E402
+from bayesian_neural.engine import RV6_HORIZONS, train_model  # noqa: E402
+from bayesian_neural.market import (  # noqa: E402
+    MarketSeries,
+    fit_rv_ols,
+    prepare_data,
+    read_parquet,
+)
 
 CONFIG_PATH = REPO_ROOT / "config.canonical_vol.json"
 P21_HORIZONS = (

@@ -1,4 +1,4 @@
-"""Command-line interface for analytical NPN-PFP BNN training and inference."""
+"""Command-line interface for analytical NPN-PFP BNN training, inference, and pricing."""
 
 from __future__ import annotations
 
@@ -6,24 +6,28 @@ import argparse
 import json
 from pathlib import Path
 
-from .checkpoint import BayesianPredictor, load_checkpoint_payload, save_checkpoint
-from .config import RunConfig
-from .data import prepare_data, read_parquet
-from .progress import (
+from ..core import RunConfig
+from ..engine import (
+    BayesianPredictor,
     ProgressError,
     ProgressStore,
     build_run_identity,
-    canonical_config_identity,
-    identity_digest,
+    load_checkpoint_payload,
+    save_checkpoint,
     sha256_file,
+    train_model,
 )
-from .training import train_model
+from ..market import prepare_data, read_parquet
+from ..pricing import fair_value
 
 
 def _load_config(path: str | None) -> RunConfig:
-    if path is None:
-        path = Path(__file__).resolve().parents[1] / "config.canonical_vol_15m.json"
-    with open(path, "r", encoding="utf-8") as stream:
+    resolved = (
+        Path(__file__).resolve().parents[2] / "config.canonical_vol_15m.json"
+        if path is None
+        else Path(path)
+    )
+    with resolved.open("r", encoding="utf-8") as stream:
         return RunConfig.from_dict(json.load(stream))
 
 
@@ -64,16 +68,6 @@ def cmd_train(args: argparse.Namespace) -> int:
     output.mkdir(parents=True, exist_ok=True)
     progress = ProgressStore(output)
     raw_sha256 = sha256_file(args.data)
-    config_identity = canonical_config_identity(config)
-    partial_identity = {
-        "config_identity": config_identity,
-        "config_sha256": identity_digest(config_identity),
-        "data_identity": {
-            "raw_data_sha256": raw_sha256,
-            "exchange": args.exchange,
-            "symbol": args.symbol,
-        },
-    }
     if args.resume:
         if not progress.manifest_path.exists():
             raise ProgressError(
@@ -84,18 +78,6 @@ def cmd_train(args: argparse.Namespace) -> int:
             raise ProgressError(
                 "output already contains checkpoint.pt; choose a new output or --resume"
             )
-        progress.initialize_pending(partial_identity)
-        _print_progress(
-            {
-                "status": "pending",
-                "phase": "prepare",
-                "epoch": 0,
-                "elapsed_seconds": 0.0,
-                "last_step_seconds": 0.0,
-                "epoch_duration_seconds": 0.0,
-                "examples_per_second": 0.0,
-            }
-        )
     market = read_parquet(args.data, exchange=args.exchange, symbol=args.symbol)
     prepared = prepare_data(market, config)
     identity = build_run_identity(
@@ -136,6 +118,22 @@ def cmd_predict(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fair_value(args: argparse.Namespace) -> int:
+    result = fair_value(
+        args.strike,
+        args.current,
+        args.minutes_left,
+        args.sigma15,
+        log_sigma_std=args.log_sigma_std,
+        market_yes=args.market_yes,
+    )
+    print(f"Probability up: {result['p_up']:.2%}")
+    print(f"Fair YES: {result['fair_yes']:.6f} | Fair NO: {result['fair_no']:.6f}")
+    if "edge" in result:
+        print(f"Edge (fair minus market): {result['edge']:+.6f}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sampling-free analytical diagonal Gaussian Bitcoin volatility forecasting",
@@ -171,9 +169,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--device", default="cpu", choices=("auto", "cpu", "cuda", "mps")
     )
     predict.set_defaults(function=cmd_predict)
+
+    fv = subparsers.add_parser("fair-value")
+    fv.add_argument("--strike", type=float, required=True)
+    fv.add_argument("--current", type=float, required=True)
+    fv.add_argument("--minutes-left", type=float, required=True)
+    fv.add_argument("--sigma15", type=float, required=True)
+    fv.add_argument("--log-sigma-std", type=float, default=0.0)
+    fv.add_argument("--market-yes", type=float)
+    fv.set_defaults(function=cmd_fair_value)
     return parser
 
 
-def main() -> int:
-    args = build_parser().parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     return int(args.function(args))
+
+
+__all__ = [
+    "build_parser",
+    "cmd_fair_value",
+    "cmd_inspect",
+    "cmd_predict",
+    "cmd_train",
+    "main",
+]

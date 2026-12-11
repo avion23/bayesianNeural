@@ -10,16 +10,8 @@ from typing import Any
 
 import numpy as np
 
-from .config import RunConfig
+from ..core import DYNAMIC_FEATURES, FEATURE_NAMES, RunConfig
 
-FEATURE_NAMES = (
-    "open_log_return",
-    "high_log_return",
-    "low_log_return",
-    "close_log_return",
-    "volume_log_return",
-    "lag1_close_log_return",
-)
 _VOLUME_FLOOR = 1e-12
 _NORMAL_IQR_FACTOR = 1.3489795003921634
 _GK_CLOSE_OPEN_COEFF = 2.0 * math.log(2.0) - 1.0
@@ -89,7 +81,10 @@ class MarketSeries:
         if missing:
             raise ValueError("missing OHLCV columns: " + ", ".join(missing))
         return cls(
-            _coerce_timestamp_ns(value[timestamp_name]),
+            _coerce_timestamp_ns(
+                value[timestamp_name],
+                assume_ns=(timestamp_name == "timestamp_ns"),
+            ),
             *(value[name] for name in required),
         )
 
@@ -104,6 +99,7 @@ class ExampleSplit:
     end_bar: np.ndarray
     target_end_bar: np.ndarray
     end_time_ns: np.ndarray
+    static_inputs: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         inputs = np.asarray(self.inputs, dtype=np.float32)
@@ -115,13 +111,24 @@ class ExampleSplit:
         if inputs.ndim != 3:
             raise ValueError("inputs must have shape [examples, window, features]")
         count = len(targets)
+        if self.static_inputs is None:
+            static = np.empty((count, 0), dtype=np.float32)
+        else:
+            static = np.asarray(self.static_inputs, dtype=np.float32)
+        if static.ndim != 2:
+            raise ValueError("static_inputs must have shape [examples, static_features]")
         if any(
-            len(value) != count for value in (inputs, start, end, target_end, end_time)
+            len(value) != count
+            for value in (inputs, static, start, end, target_end, end_time)
         ):
             raise ValueError("example arrays must have equal length")
         if count == 0:
             raise ValueError("example splits must not be empty")
-        if not np.isfinite(inputs).all() or not np.isfinite(targets).all():
+        if (
+            not np.isfinite(inputs).all()
+            or not np.isfinite(static).all()
+            or not np.isfinite(targets).all()
+        ):
             raise ValueError("example inputs and targets must be finite")
         if np.any(start > end) or np.any(end >= target_end):
             raise ValueError("example bar intervals are invalid")
@@ -129,6 +136,7 @@ class ExampleSplit:
             raise ValueError("example end timestamps must be strictly increasing")
         for name, value in (
             ("inputs", inputs),
+            ("static_inputs", static),
             ("targets", targets),
             ("start_bar", start),
             ("end_bar", end),
@@ -142,6 +150,33 @@ class ExampleSplit:
 
 
 @dataclass(frozen=True, slots=True)
+class InferenceWindow:
+    """Latest unnormalized inference features split into dynamic window and static anchor."""
+
+    inputs: np.ndarray
+    static_inputs: np.ndarray
+
+    def __post_init__(self) -> None:
+        inputs = np.asarray(self.inputs, dtype=np.float32)
+        static = np.asarray(self.static_inputs, dtype=np.float32)
+        if inputs.ndim != 2:
+            raise ValueError("InferenceWindow.inputs must be 2D [window, features]")
+        if static.ndim != 1:
+            raise ValueError("InferenceWindow.static_inputs must be 1D [static_features]")
+        if not np.isfinite(inputs).all() or not np.isfinite(static).all():
+            raise ValueError("InferenceWindow arrays must be finite")
+        object.__setattr__(self, "inputs", np.ascontiguousarray(inputs))
+        object.__setattr__(self, "static_inputs", np.ascontiguousarray(static))
+
+
+def _fit_column_stats(sample_1d: np.ndarray) -> tuple[float, float]:
+    q25, med, q75 = np.quantile(sample_1d, (0.25, 0.50, 0.75))
+    std_val = float(np.std(sample_1d, dtype=np.float64))
+    iqr_val = float(q75 - q25)
+    return float(med), max(iqr_val / _NORMAL_IQR_FACTOR, std_val, 1e-6)
+
+
+@dataclass(frozen=True, slots=True)
 class Normalizer:
     """Train-only robust feature scaling and target center/scale."""
 
@@ -149,6 +184,8 @@ class Normalizer:
     feature_scale: np.ndarray
     target_scale: float
     target_center: float = 0.0
+    static_center: np.ndarray | None = None
+    static_scale: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         center = np.asarray(self.feature_center, dtype=np.float32)
@@ -159,12 +196,28 @@ class Normalizer:
             raise ValueError("feature normalization contains non-finite values")
         if np.any(scale <= 0.0):
             raise ValueError("feature scales must be positive")
+        if (self.static_center is None) != (self.static_scale is None):
+            raise ValueError("static_center and static_scale must both be set or None")
+        if self.static_center is None:
+            s_center = np.empty(0, dtype=np.float32)
+            s_scale = np.empty(0, dtype=np.float32)
+        else:
+            s_center = np.asarray(self.static_center, dtype=np.float32)
+            s_scale = np.asarray(self.static_scale, dtype=np.float32)
+            if s_center.ndim != 1 or s_scale.shape != s_center.shape:
+                raise ValueError("static normalization arrays must have equal 1D shapes")
+            if not np.isfinite(s_center).all() or not np.isfinite(s_scale).all():
+                raise ValueError("static normalization contains non-finite values")
+            if np.any(s_scale <= 0.0):
+                raise ValueError("static scales must be positive")
         if not np.isfinite(self.target_scale) or self.target_scale <= 0.0:
             raise ValueError("target_scale must be positive and finite")
         if not np.isfinite(self.target_center):
             raise ValueError("target_center must be finite")
         object.__setattr__(self, "feature_center", np.ascontiguousarray(center))
         object.__setattr__(self, "feature_scale", np.ascontiguousarray(scale))
+        object.__setattr__(self, "static_center", np.ascontiguousarray(s_center))
+        object.__setattr__(self, "static_scale", np.ascontiguousarray(s_scale))
         object.__setattr__(self, "target_scale", float(self.target_scale))
         object.__setattr__(self, "target_center", float(self.target_center))
 
@@ -174,6 +227,7 @@ class Normalizer:
         inputs: np.ndarray,
         targets: np.ndarray,
         *,
+        static_inputs: np.ndarray | None = None,
         center_targets: bool | None = None,
     ) -> "Normalizer":
         if len(inputs) == 0 or len(targets) == 0:
@@ -183,23 +237,26 @@ class Normalizer:
         centers = np.empty(num_features, dtype=np.float64)
         scales = np.empty(num_features, dtype=np.float64)
         for col_idx in range(num_features):
-            col_slice = arr[..., col_idx]
-            # Static anchor-level features broadcast across window_size have
-            # identical empirical CDFs on bar 0, saving 61x sort memory & time.
-            if (
-                col_slice.ndim == 2
-                and col_slice.shape[1] > 1
-                and np.array_equal(col_slice[:, 0], col_slice[:, -1])
-                and np.array_equal(col_slice[:, 0], col_slice[:, col_slice.shape[1] // 2])
-            ):
-                sample_1d = col_slice[:, 0]
-            else:
-                sample_1d = col_slice.reshape(-1)
-            q25, med, q75 = np.quantile(sample_1d, (0.25, 0.50, 0.75))
-            std_val = float(np.std(sample_1d, dtype=np.float64))
-            iqr_val = float(q75 - q25)
-            centers[col_idx] = float(med)
-            scales[col_idx] = max(iqr_val / _NORMAL_IQR_FACTOR, std_val, 1e-6)
+            centers[col_idx], scales[col_idx] = _fit_column_stats(
+                arr[..., col_idx].reshape(-1)
+            )
+
+        if static_inputs is not None:
+            s_arr = np.asarray(static_inputs, dtype=np.float32)
+            if s_arr.ndim != 2 or len(s_arr) != len(arr):
+                raise ValueError(
+                    "static_inputs must be 2D with the same example count as inputs"
+                )
+            num_static = s_arr.shape[1]
+            s_centers = np.empty(num_static, dtype=np.float64)
+            s_scales = np.empty(num_static, dtype=np.float64)
+            for col_idx in range(num_static):
+                s_centers[col_idx], s_scales[col_idx] = _fit_column_stats(
+                    s_arr[:, col_idx]
+                )
+        else:
+            s_centers = np.empty(0, dtype=np.float32)
+            s_scales = np.empty(0, dtype=np.float32)
 
         target = np.asarray(targets, dtype=np.float64).reshape(-1)
         if center_targets is None:
@@ -210,13 +267,42 @@ class Normalizer:
         target_iqr = float(tq75 - tq25)
         target_sigma = float(np.std(centered_target))
         target_scale = max(target_iqr / _NORMAL_IQR_FACTOR, target_sigma, 1e-8)
-        return cls(centers, scales, target_scale, target_center)
+        return cls(
+            centers,
+            scales,
+            target_scale,
+            target_center,
+            static_center=s_centers,
+            static_scale=s_scales,
+        )
 
     def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
         arr = np.asarray(inputs, dtype=np.float32)
         out = np.empty_like(arr, dtype=np.float32)
         np.subtract(arr, self.feature_center, out=out)
         np.divide(out, self.feature_scale, out=out)
+        return out
+
+    def normalize_static(self, static_inputs: np.ndarray) -> np.ndarray:
+        arr = np.asarray(static_inputs, dtype=np.float32)
+        assert self.static_center is not None and self.static_scale is not None
+        if arr.ndim == 1:
+            if len(arr) != len(self.static_center):
+                raise ValueError(
+                    f"expected {len(self.static_center)} static features, got {len(arr)}"
+                )
+        elif arr.ndim == 2:
+            if arr.shape[1] != len(self.static_center):
+                raise ValueError(
+                    f"expected {len(self.static_center)} static features, got {arr.shape[1]}"
+                )
+        else:
+            raise ValueError("static_inputs must be 1D or 2D")
+        if len(self.static_center) == 0:
+            return np.ascontiguousarray(arr, dtype=np.float32)
+        out = np.empty_like(arr, dtype=np.float32)
+        np.subtract(arr, self.static_center, out=out)
+        np.divide(out, self.static_scale, out=out)
         return out
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
@@ -229,9 +315,12 @@ class Normalizer:
         return np.asarray(targets) * self.target_scale + self.target_center
 
     def to_dict(self) -> dict[str, Any]:
+        assert self.static_center is not None and self.static_scale is not None
         return {
             "feature_center": self.feature_center.tolist(),
             "feature_scale": self.feature_scale.tolist(),
+            "static_center": self.static_center.tolist(),
+            "static_scale": self.static_scale.tolist(),
             "target_scale": self.target_scale,
             "target_center": self.target_center,
         }
@@ -241,14 +330,28 @@ class Normalizer:
         if not isinstance(value, Mapping):
             raise ValueError("invalid normalizer object")
         required = {"feature_center", "feature_scale", "target_scale"}
-        allowed = required | {"target_center"}
+        allowed = required | {"target_center", "static_center", "static_scale"}
         if not required.issubset(value) or not set(value).issubset(allowed):
             raise ValueError("invalid normalizer keys")
+        has_sc = "static_center" in value
+        has_ss = "static_scale" in value
+        if has_sc != has_ss:
+            raise ValueError("static_center and static_scale must both be present")
         return cls(
             np.asarray(value["feature_center"], dtype=np.float32),
             np.asarray(value["feature_scale"], dtype=np.float32),
             float(value["target_scale"]),
             float(value.get("target_center", 0.0)),
+            static_center=(
+                np.asarray(value["static_center"], dtype=np.float32)
+                if has_sc
+                else None
+            ),
+            static_scale=(
+                np.asarray(value["static_scale"], dtype=np.float32)
+                if has_ss
+                else None
+            ),
         )
 
 
@@ -268,6 +371,27 @@ class PreparedData:
             raise ValueError("expected_interval_ns must be positive")
         if self.normalizer.feature_center.shape != (self.train.inputs.shape[-1],):
             raise ValueError("normalizer does not match the input feature width")
+        assert self.normalizer.static_center is not None
+        assert self.train.static_inputs is not None
+        if self.normalizer.static_center.shape != (self.train.static_inputs.shape[-1],):
+            raise ValueError("normalizer does not match the static feature width")
+        expected_win_shape = self.train.inputs.shape[1:]
+        expected_static_width = self.train.static_inputs.shape[1]
+        for split_name, split in (
+            ("validation", self.validation),
+            ("test", self.test),
+        ):
+            if split.inputs.shape[1:] != expected_win_shape:
+                raise ValueError(
+                    f"{split_name} dynamic shape {split.inputs.shape[1:]} "
+                    f"does not match train {expected_win_shape}"
+                )
+            assert split.static_inputs is not None
+            if split.static_inputs.shape[1] != expected_static_width:
+                raise ValueError(
+                    f"{split_name} static width {split.static_inputs.shape[1]} "
+                    f"does not match train {expected_static_width}"
+                )
         if not isinstance(self.gap_dropped_examples, Mapping):
             raise ValueError("gap_dropped_examples must map split names to counts")
         counts = {
@@ -279,12 +403,14 @@ class PreparedData:
         object.__setattr__(self, "gap_dropped_examples", counts)
 
 
-def _coerce_timestamp_ns(values: Any) -> np.ndarray:
+def _coerce_timestamp_ns(values: Any, *, assume_ns: bool = False) -> np.ndarray:
     array = np.asarray(values)
     if np.issubdtype(array.dtype, np.datetime64):
         return array.astype("datetime64[ns]").astype(np.int64)
     if np.issubdtype(array.dtype, np.integer):
         integer = array.astype(np.int64)
+        if assume_ns:
+            return integer
         magnitude = float(np.median(np.abs(integer)))
         multiplier = (
             1_000_000_000
@@ -379,34 +505,38 @@ def compute_features(market: MarketSeries) -> np.ndarray:
     return np.ascontiguousarray(features.astype(np.float32, copy=False))
 
 
-def _multiscale_volatility_columns(
+@dataclass(frozen=True, slots=True)
+class _MultiscalePrefixes:
+    prefix_rv: np.ndarray | None
+    prefix_gk: np.ndarray | None
+    prefix_neg: np.ndarray | None
+
+
+def _build_multiscale_prefixes(
     market: MarketSeries,
     *,
-    rv_horizons: Sequence[int],
-    gk_horizons: Sequence[int],
-    semivariance_horizons: Sequence[int],
-    anchors: np.ndarray,
     interval_ns: int,
-) -> np.ndarray:
-    """Causal gap-rate-normalized close RV, Garman-Klass range RV, and downside semivariance."""
-    rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
+    need_rv: bool,
+    need_gk: bool,
+    need_sv: bool,
+) -> _MultiscalePrefixes:
     dt_bars = np.maximum(
         np.diff(market.timestamp_ns) / float(max(interval_ns, 1)), 1.0
     )
-    with np.errstate(divide="raise", invalid="raise"):
-        returns = np.diff(np.log(market.close))
-    sq_rate = (returns * returns) / dt_bars
-    columns: list[np.ndarray] = []
+    returns: np.ndarray | None = None
+    sq_rate: np.ndarray | None = None
+    if need_rv or need_sv:
+        with np.errstate(divide="raise", invalid="raise"):
+            returns = np.diff(np.log(market.close))
+        sq_rate = (returns * returns) / dt_bars
 
-    if rv_horizons:
-        prefix_rv = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(sq_rate)))
-        for horizon in rv_horizons:
-            start = np.maximum(rows - int(horizon), 0)
-            counts = np.maximum(rows - start, 1)
-            mean_var = (prefix_rv[rows] - prefix_rv[start]) / counts
-            columns.append(np.log(np.maximum(mean_var, RV_VARIANCE_FLOOR)))
-
-    if gk_horizons:
+    prefix_rv = (
+        np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(sq_rate)))
+        if need_rv and sq_rate is not None
+        else None
+    )
+    prefix_gk: np.ndarray | None = None
+    if need_gk:
         with np.errstate(divide="raise", invalid="raise"):
             log_hl = np.log(market.high[1:] / market.low[1:])
             log_co = np.log(market.close[1:] / market.open[1:])
@@ -421,84 +551,103 @@ def _multiscale_volatility_columns(
             / dt_bars
         )
         prefix_gk = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(gk_var)))
-        for horizon in gk_horizons:
-            start = np.maximum(rows - int(horizon), 0)
-            counts = np.maximum(rows - start, 1)
-            mean_gk = (prefix_gk[rows] - prefix_gk[start]) / counts
-            columns.append(np.log(np.maximum(mean_gk, RV_VARIANCE_FLOOR)))
-
-    if semivariance_horizons:
-        neg_sq_rate = np.where(returns < 0.0, sq_rate, 0.0)
-        prefix_neg = np.concatenate(
-            (np.zeros(1, dtype=np.float64), np.cumsum(neg_sq_rate))
+    prefix_neg = (
+        np.concatenate(
+            (
+                np.zeros(1, dtype=np.float64),
+                np.cumsum(np.where(returns < 0.0, sq_rate, 0.0)),
+            )
         )
-        for horizon in semivariance_horizons:
-            start = np.maximum(rows - int(horizon), 0)
-            counts = np.maximum(rows - start, 1)
-            mean_neg = (prefix_neg[rows] - prefix_neg[start]) / counts
-            columns.append(np.log(np.maximum(mean_neg, RV_VARIANCE_FLOOR)))
+        if need_sv and returns is not None and sq_rate is not None
+        else None
+    )
+    return _MultiscalePrefixes(prefix_rv=prefix_rv, prefix_gk=prefix_gk, prefix_neg=prefix_neg)
 
-    return np.column_stack(columns).astype(np.float32, copy=False)
+
+def _gather_horizon_columns(
+    prefix: np.ndarray,
+    rows: np.ndarray,
+    horizons: Sequence[int],
+    columns: list[np.ndarray],
+) -> None:
+    for horizon in horizons:
+        start = np.maximum(rows - int(horizon), 0)
+        counts = np.maximum(rows - start, 1)
+        mean_var = (prefix[rows] - prefix[start]) / counts
+        columns.append(np.log(np.maximum(mean_var, RV_VARIANCE_FLOOR)))
+
+
+def multiscale_volatility_features(
+    market: MarketSeries,
+    *,
+    rv_horizons: Sequence[int],
+    gk_horizons: Sequence[int],
+    semivariance_horizons: Sequence[int],
+    anchors: np.ndarray,
+    interval_ns: int,
+    _prefixes: _MultiscalePrefixes | None = None,
+) -> np.ndarray:
+    """Causal dt_bars-normalized close RV, Garman-Klass range RV, and downside semivariance."""
+    rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
+    if not (rv_horizons or gk_horizons or semivariance_horizons):
+        return np.empty((len(rows), 0), dtype=np.float64)
+    prefixes = _prefixes or _build_multiscale_prefixes(
+        market,
+        interval_ns=interval_ns,
+        need_rv=bool(rv_horizons),
+        need_gk=bool(gk_horizons),
+        need_sv=bool(semivariance_horizons),
+    )
+    columns: list[np.ndarray] = []
+    if rv_horizons:
+        assert prefixes.prefix_rv is not None
+        _gather_horizon_columns(prefixes.prefix_rv, rows, rv_horizons, columns)
+    if gk_horizons:
+        assert prefixes.prefix_gk is not None
+        _gather_horizon_columns(prefixes.prefix_gk, rows, gk_horizons, columns)
+    if semivariance_horizons:
+        assert prefixes.prefix_neg is not None
+        _gather_horizon_columns(prefixes.prefix_neg, rows, semivariance_horizons, columns)
+    return np.column_stack(columns).astype(np.float64, copy=False)
+
+
+def window_feature_names_for_config(config: RunConfig) -> list[str]:
+    """Dynamic per-bar window feature names matching ``config.resolved_dynamic_features``."""
+    names = list(FEATURE_NAMES)
+    if config.resolved_dynamic_features > len(names):
+        names.extend(
+            f"extra_feature_{idx}"
+            for idx in range(len(names), config.resolved_dynamic_features)
+        )
+    return names[: config.resolved_dynamic_features]
+
+
+def static_feature_names_for_config(config: RunConfig) -> list[str]:
+    """Static anchor-level feature names matching ``config.resolved_static_features``."""
+    return [
+        *(f"log_rv_{horizon}" for horizon in config.rv_horizons),
+        *(f"log_gk_{horizon}" for horizon in config.gk_horizons),
+        *(f"log_semivar_{horizon}" for horizon in config.semivariance_horizons),
+    ]
 
 
 def feature_names_for_config(config: RunConfig) -> list[str]:
-    """Canonical feature-name vector matching ``config.resolved_input_features``."""
-    names = list(FEATURE_NAMES)
-    if config.rv_horizons or config.gk_horizons or config.semivariance_horizons:
-        names.extend(f"log_rv_{horizon}" for horizon in config.rv_horizons)
-        names.extend(f"log_gk_{horizon}" for horizon in config.gk_horizons)
-        names.extend(f"log_semivar_{horizon}" for horizon in config.semivariance_horizons)
-    elif config.resolved_input_features > len(names):
-        names.extend(
-            f"extra_feature_{idx}"
-            for idx in range(len(names), config.resolved_input_features)
-        )
-    return names
+    """Combined dynamic + static feature names matching ``config.resolved_input_features``."""
+    return window_feature_names_for_config(config) + static_feature_names_for_config(
+        config
+    )
 
 
-def _discounted_targets_at(
-    close: np.ndarray,
-    anchors: np.ndarray,
-    *,
-    horizon: int,
-    gamma: float,
-) -> np.ndarray:
-    """Evaluate discounted close log-return sums only at requested anchor indices."""
-    with np.errstate(divide="raise", invalid="raise"):
-        returns = np.diff(np.log(np.asarray(close, dtype=np.float64).reshape(-1)))
-    if gamma == 1.0:
-        prefix = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(returns)))
-        return np.asarray(prefix[anchors + horizon] - prefix[anchors], dtype=np.float32)
-    windows = np.lib.stride_tricks.sliding_window_view(returns, horizon)[anchors]
-    weights = np.power(float(gamma), np.arange(horizon, dtype=np.float64))
-    return np.asarray(windows @ weights, dtype=np.float32)
-
-
-def discounted_close_targets(
-    close: np.ndarray,
-    *,
-    horizon: int,
-    gamma: float,
-) -> np.ndarray:
-    """Return every discounted sum of future raw close log returns."""
-    if horizon <= 0 or not 0.0 < gamma <= 1.0:
-        raise ValueError("horizon must be positive and gamma must be in (0, 1]")
+def horizon_return_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
+    """Return exact O(N) forward horizon close log returns ``log(close[t+H]/close[t])``."""
+    if horizon <= 0:
+        raise ValueError("horizon must be positive")
     prices = np.asarray(close, dtype=np.float64).reshape(-1)
     if len(prices) <= horizon or np.any(prices <= 0.0) or not np.isfinite(prices).all():
         raise ValueError("close prices must be finite, positive, and span the horizon")
     with np.errstate(divide="raise", invalid="raise"):
-        returns = np.diff(np.log(prices))
-    if gamma == 1.0:
-        prefix = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(returns)))
-        return np.asarray(prefix[horizon:] - prefix[:-horizon], dtype=np.float32)
-    weights = np.power(float(gamma), np.arange(horizon, dtype=np.float64))
-    if horizon >= 64 and len(returns) >= 4 * horizon:
-        from scipy.signal import oaconvolve
-
-        conv = oaconvolve(returns, weights[::-1], mode="valid")
-        return np.asarray(conv, dtype=np.float32)
-    windows = np.lib.stride_tricks.sliding_window_view(returns, horizon)
-    return np.asarray(windows @ weights, dtype=np.float32)
+        log_prices = np.log(prices)
+    return np.asarray(log_prices[horizon:] - log_prices[:-horizon], dtype=np.float32)
 
 
 def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
@@ -522,7 +671,19 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     """Build causal windows, mode-selected targets, purged splits, and scaling."""
     if market.bars <= config.window_size + config.horizon:
         raise ValueError("not enough bars for one complete example")
-    interval = config.expected_interval_ns or infer_interval_ns(market.timestamp_ns)
+
+    train_boundary = int(market.bars * config.train_fraction)
+    validation_boundary = int(
+        market.bars * (config.train_fraction + config.validation_fraction)
+    )
+    if not 0 < train_boundary < validation_boundary < market.bars:
+        raise ValueError("split boundaries are invalid")
+    if config.expected_interval_ns == 0 and train_boundary < 2:
+        raise ValueError("training partition needs at least two bars to infer interval")
+    interval = config.expected_interval_ns or infer_interval_ns(
+        market.timestamp_ns[:train_boundary]
+    )
+
     differences = np.diff(market.timestamp_ns)
     contiguous = (
         np.abs(differences - interval) / float(interval) <= config.gap_tolerance
@@ -540,19 +701,13 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         config.window_size, market.bars - config.horizon, dtype=np.int64
     )
     start_bar = anchors - config.window_size
+    gap_start = np.maximum(start_bar - 1, 0)
     target_end_bar = anchors + config.horizon
     end_time_ns = market.timestamp_ns[anchors]
 
-    valid = (gap_prefix[target_end_bar] - gap_prefix[start_bar]) == 0
+    valid = (gap_prefix[target_end_bar] - gap_prefix[gap_start]) == 0
     if not np.any(valid):
         raise ValueError("no gap-free examples remain")
-
-    train_boundary = int(market.bars * config.train_fraction)
-    validation_boundary = int(
-        market.bars * (config.train_fraction + config.validation_fraction)
-    )
-    if not 0 < train_boundary < validation_boundary < market.bars:
-        raise ValueError("split boundaries are invalid")
 
     gap_dropped_examples = {
         "train": int(np.sum(~valid & (target_end_bar < train_boundary))),
@@ -568,41 +723,39 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     has_multiscale = bool(
         config.rv_horizons or config.gk_horizons or config.semivariance_horizons
     )
-    vol_targets = (
+    prefixes = (
+        _build_multiscale_prefixes(
+            market,
+            interval_ns=int(interval),
+            need_rv=bool(config.rv_horizons),
+            need_gk=bool(config.gk_horizons),
+            need_sv=bool(config.semivariance_horizons),
+        )
+        if has_multiscale
+        else None
+    )
+    all_targets = (
         realized_vol_targets(market.close, horizon=config.horizon)
         if config.target_mode == "log_realized_volatility"
-        else None
+        else horizon_return_targets(market.close, horizon=config.horizon)
     )
 
     def gather(rows: np.ndarray) -> ExampleSplit:
         row_anchors = anchors[rows]
-        split_targets = (
-            vol_targets[row_anchors]
-            if vol_targets is not None
-            else _discounted_targets_at(
-                market.close,
-                row_anchors,
-                horizon=config.horizon,
-                gamma=config.gamma,
-            )
-        )
+        split_targets = all_targets[row_anchors]
+        split_inputs = np.ascontiguousarray(windows[rows], dtype=np.float32)
         if has_multiscale:
-            extra_cols = _multiscale_volatility_columns(
+            split_static = multiscale_volatility_features(
                 market,
                 rv_horizons=config.rv_horizons,
                 gk_horizons=config.gk_horizons,
                 semivariance_horizons=config.semivariance_horizons,
                 anchors=row_anchors,
                 interval_ns=int(interval),
-            )
-            total_feat = windows.shape[2] + extra_cols.shape[1]
-            split_inputs = np.empty(
-                (len(rows), config.window_size, total_feat), dtype=np.float32
-            )
-            split_inputs[:, :, : windows.shape[2]] = windows[rows]
-            split_inputs[:, :, windows.shape[2] :] = extra_cols[:, None, :]
+                _prefixes=prefixes,
+            ).astype(np.float32, copy=False)
         else:
-            split_inputs = np.ascontiguousarray(windows[rows], dtype=np.float32)
+            split_static = np.empty((len(rows), 0), dtype=np.float32)
         return ExampleSplit(
             split_inputs,
             split_targets,
@@ -610,6 +763,7 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
             row_anchors,
             target_end_bar[rows],
             end_time_ns[rows],
+            static_inputs=split_static,
         )
 
     train_rows = np.flatnonzero(valid & (target_end_bar < train_boundary))[
@@ -641,6 +795,7 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
     normalizer = Normalizer.fit(
         splits[0].inputs,
         splits[0].targets,
+        static_inputs=splits[0].static_inputs,
         center_targets=(config.target_mode == "log_realized_volatility"),
     )
     return PreparedData(*splits, normalizer, int(interval), gap_dropped_examples)
@@ -650,8 +805,8 @@ def latest_window(
     market: MarketSeries,
     config: RunConfig,
     expected_interval_ns: int,
-) -> np.ndarray:
-    """Return the latest unnormalized feature window after gap validation."""
+) -> InferenceWindow:
+    """Return the latest unnormalized dynamic window and static features after gap validation."""
     if expected_interval_ns <= 0:
         raise ValueError("expected_interval_ns must be positive")
     if market.bars < config.window_size + 1:
@@ -686,19 +841,37 @@ def latest_window(
 
     window = compute_features(tail)[-config.window_size :]
     if all_horizons:
-        extra_cols = _multiscale_volatility_columns(
+        static = multiscale_volatility_features(
             tail,
             rv_horizons=config.rv_horizons,
             gk_horizons=config.gk_horizons,
             semivariance_horizons=config.semivariance_horizons,
             anchors=np.array([tail.bars - 1], dtype=np.int64),
             interval_ns=expected_interval_ns,
-        )
-        broadcast_cols = np.broadcast_to(
-            extra_cols[0, None, :],
-            (config.window_size, extra_cols.shape[1]),
-        )
-        window = np.concatenate((window, broadcast_cols), axis=1).astype(
-            np.float32, copy=False
-        )
-    return window
+        )[0].astype(np.float32, copy=False)
+    else:
+        static = np.empty(0, dtype=np.float32)
+    return InferenceWindow(inputs=window, static_inputs=static)
+
+
+__all__ = [
+    "DYNAMIC_FEATURES",
+    "ExampleSplit",
+    "FEATURE_NAMES",
+    "InferenceWindow",
+    "MarketSeries",
+    "Normalizer",
+    "PreparedData",
+    "RV_VARIANCE_FLOOR",
+    "compute_features",
+    "feature_names_for_config",
+    "horizon_return_targets",
+    "infer_interval_ns",
+    "latest_window",
+    "multiscale_volatility_features",
+    "prepare_data",
+    "read_parquet",
+    "realized_vol_targets",
+    "static_feature_names_for_config",
+    "window_feature_names_for_config",
+]

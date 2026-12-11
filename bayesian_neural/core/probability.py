@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Literal, overload
 
 import numpy as np
 import torch
@@ -11,7 +12,9 @@ from scipy.special import erf, ndtri
 _PI_OVER_8 = math.pi / 8.0
 _INV_SQRT_2 = 1.0 / math.sqrt(2.0)
 _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_TWO_INV_SQRT_2PI = 2.0 * _INV_SQRT_2PI
 _INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
+_LOG_2PI = math.log(2.0 * math.pi)
 
 # Exact 11-node and 7-node Gauss-Hermite rules transformed to standard normal Z ~ N(0, 1).
 _GH11_X, _GH11_W = np.polynomial.hermite.hermgauss(11)
@@ -77,6 +80,7 @@ def spiegelhalter_sigmoid_moment(
     return spiegelhalter_sigmoid_moments(mean, variance)[0]
 
 
+@overload
 def lognormal_aleatoric_moments(
     raw_mean: torch.Tensor,
     raw_variance: torch.Tensor,
@@ -84,8 +88,32 @@ def lognormal_aleatoric_moments(
     log_min: float,
     log_range: float,
     variance_floor: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact 11-node Gauss-Hermite E[sigma_ale^2] and Var[log sigma_ale^2].
+    return_var_log_var: Literal[True],
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def lognormal_aleatoric_moments(
+    raw_mean: torch.Tensor,
+    raw_variance: torch.Tensor,
+    *,
+    log_min: float,
+    log_range: float,
+    variance_floor: float,
+    return_var_log_var: Literal[False] = False,
+) -> tuple[torch.Tensor, None]: ...
+
+
+def lognormal_aleatoric_moments(
+    raw_mean: torch.Tensor,
+    raw_variance: torch.Tensor,
+    *,
+    log_min: float,
+    log_range: float,
+    variance_floor: float,
+    return_var_log_var: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Exact 11-node Gauss-Hermite E[sigma_ale^2] and optional Var[log sigma_ale^2].
 
     Guarantees first-order stochastic-dominance monotonicity in ``raw_mean`` and
     strict upper bound ``variance_floor + exp(log_min + log_range)`` for all variances.
@@ -94,12 +122,16 @@ def lognormal_aleatoric_moments(
     z_nodes, w_nodes = _gh_standard_normal_rule(11, raw_mean.device, raw_mean.dtype)
     std = _safe_sqrt(raw_variance).unsqueeze(-1)
     sig = torch.sigmoid(raw_mean.unsqueeze(-1) + std * z_nodes)
-    log_v = log_min + log_range * sig
-    aleatoric = variance_floor + (torch.exp(log_v) * w_nodes).sum(dim=-1)
-    mean_sig = (sig * w_nodes).sum(dim=-1, keepdim=True)
-    var_log_var = (log_range * log_range) * (
-        (sig - mean_sig).square() * w_nodes
-    ).sum(dim=-1)
+    aleatoric = (
+        torch.matmul(torch.exp(log_range * sig), w_nodes) * math.exp(log_min)
+        + variance_floor
+    )
+    if not return_var_log_var:
+        return aleatoric, None
+    mean_sig = torch.matmul(sig, w_nodes).unsqueeze(-1)
+    var_log_var = (log_range * log_range) * torch.matmul(
+        (sig - mean_sig).square(), w_nodes
+    )
     return aleatoric, var_log_var.clamp_min(0.0)
 
 
@@ -108,43 +140,69 @@ def _npn_core(
     variance: torch.Tensor,
     r: float,
     q: float,
-    log_q_sq: float,
     tau: float,
     alpha: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     stable_mean = mean.clamp(-1.0e10, 1.0e10)
-    tau_mean_square = tau * stable_mean.square()
     clamped_var = variance.clamp_min(0.0)
-    tau_variance = tau * clamped_var
-    inv_one = (1.0 + tau_variance).reciprocal()
+    if tau != 1.0:
+        tau_variance = tau * clamped_var
+        tau_mean_sq = tau * stable_mean.square()
+    else:
+        tau_variance = clamped_var
+        tau_mean_sq = stable_mean.square()
+
+    d1 = 1.0 + tau_variance
+    inv_one = d1.reciprocal()
     denominator_two = 1.0 + 2.0 * tau_variance
     inv_two = denominator_two.reciprocal()
 
-    expected_exp = (
-        q * torch.sqrt(inv_one) * torch.exp(-0.5 * tau_mean_square * inv_one)
-    )
+    mu_sq_over_d_notau = stable_mean.square() * inv_one
+    e_1d = torch.rsqrt(d1) * torch.exp(-0.5 * tau_mean_sq * inv_one)
+    expected_exp = q * e_1d
     output_mean = r - expected_exp
 
-    log_second = (
-        log_q_sq - 0.5 * torch.log(denominator_two) - tau_mean_square * inv_two
-    )
     log_ratio = (
         0.5 * torch.log1p(tau_variance.square() * inv_two)
-        + tau_mean_square * inv_one * tau_variance * inv_two
+        + (tau_mean_sq * inv_one) * tau_variance * inv_two
     )
-    output_variance = (
-        torch.exp(log_second) * (-torch.expm1(-log_ratio))
-    ).clamp_min(0.0)
+    # Overflow-free second moment factor: (q^2 / sqrt(d2)) * exp(-tau * mu^2 / d2) <= q^2.
+    second_factor = (
+        (q * q) * torch.rsqrt(denominator_two) * torch.exp(-tau_mean_sq * inv_two)
+    )
+    output_variance = (second_factor * (-torch.expm1(-log_ratio))).clamp_min(0.0)
     if alpha != 0.0:
         # Exact Stein's Lemma cross-covariance: Cov(Z, v(Z)) = Var(Z) * E[v'(Z)].
-        e_vprime = tau * stable_mean * inv_one * expected_exp
+        e_vprime = (
+            (tau * stable_mean if tau != 1.0 else stable_mean) * inv_one * expected_exp
+        )
         output_mean = output_mean + alpha * stable_mean
         output_variance = (
             output_variance
             + (alpha * alpha) * clamped_var
             + (2.0 * alpha) * clamped_var * e_vprime
         ).clamp_min(0.0)
-    return output_mean, output_variance, log_ratio
+    return (
+        output_mean,
+        output_variance,
+        log_ratio,
+        stable_mean,
+        clamped_var,
+        d1,
+        inv_one,
+        mu_sq_over_d_notau,
+        e_1d,
+    )
 
 
 def npn_moments(
@@ -163,20 +221,75 @@ def npn_moments(
         raise ValueError("alpha must be finite")
     if variance is None:
         stable_mean = mean.clamp(-1.0e10, 1.0e10)
-        out = r - q * torch.exp(-0.5 * tau * stable_mean.square())
+        sq = stable_mean.square()
+        exponent = (-0.5 * tau) * sq if tau != 1.0 else -0.5 * sq
+        out = r - q * torch.exp(exponent)
         if alpha != 0.0:
             out = out + alpha * stable_mean
         return out, torch.zeros_like(mean)
-    out_mean, out_var, _ = _npn_core(
+    out_mean, out_var, *_ = _npn_core(
         mean,
         variance,
         float(r),
         float(q),
-        2.0 * math.log(q),
         float(tau),
         float(alpha),
     )
     return out_mean, out_var
+
+
+def npn_moments_and_offdiag_utri(
+    mean: torch.Tensor,
+    diag_variance: torch.Tensor,
+    cov_z_utri: torch.Tensor,
+    idx_i: torch.Tensor,
+    idx_j: torch.Tensor,
+    *,
+    r: float = 1.0,
+    q: float = 2.0,
+    tau: float = 1.0,
+    alpha: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused 1D Stein-Weierstrass moments and upper-triangular off-diagonal covariances."""
+    out_mean, out_var, _, stable_mean, v, d, inv_d, mu_sq_over_d, e_1d = _npn_core(
+        mean,
+        diag_variance,
+        float(r),
+        float(q),
+        float(tau),
+        float(alpha),
+    )
+    d_i = d[:, idx_i]
+    d_j = d[:, idx_j]
+    d_prod = d_i * d_j
+    max_c_sq = v[:, idx_i] * v[:, idx_j]
+    if tau != 1.0:
+        tau_c = tau * cov_z_utri
+        tau_c_sq = torch.minimum(tau_c.square(), (tau * tau) * max_c_sq)
+        half_tau = 0.5 * tau
+    else:
+        tau_c = cov_z_utri
+        tau_c_sq = torch.minimum(tau_c.square(), max_c_sq)
+        half_tau = 0.5
+    ratio_c = (tau_c_sq / d_prod).clamp(max=1.0 - 1e-7)
+    det = (d_prod - tau_c_sq).clamp_min(1.0)
+
+    mu_prod = stable_mean[:, idx_i] * stable_mean[:, idx_j]
+    mu_sq_sum = mu_sq_over_d[:, idx_i] + mu_sq_over_d[:, idx_j]
+    delta = (
+        -0.5 * torch.log1p(-ratio_c)
+        + (half_tau / det) * (2.0 * tau_c * mu_prod - tau_c_sq * mu_sq_sum)
+    ).clamp(max=40.0)
+
+    cov_utri = (q * q) * (e_1d[:, idx_i] * e_1d[:, idx_j]) * torch.expm1(delta)
+    if alpha != 0.0:
+        e_vprime = ((q * tau) if tau != 1.0 else q) * stable_mean * inv_d * e_1d
+        cov_utri = (
+            cov_utri
+            + (alpha * alpha) * cov_z_utri
+            + alpha * cov_z_utri * (e_vprime[:, idx_i] + e_vprime[:, idx_j])
+        )
+    return out_mean, out_var, cov_utri
 
 
 def npn_offdiag_covariance(
@@ -198,7 +311,7 @@ def npn_offdiag_covariance(
     d = 1.0 + tau * v
     inv_d = d.reciprocal()
     mu_sq_over_d = stable_mean.square() * inv_d
-    e_1d = torch.sqrt(inv_d) * torch.exp(-0.5 * tau * mu_sq_over_d)
+    e_1d = torch.rsqrt(d) * torch.exp(-0.5 * tau * mu_sq_over_d)
 
     d_prod = d.unsqueeze(-1) * d.unsqueeze(-2)
     max_c_sq = v.unsqueeze(-1) * v.unsqueeze(-2)
@@ -244,12 +357,11 @@ def npn_moments_diagnostic(
         raise ValueError("q and tau must be positive")
     if not math.isfinite(alpha):
         raise ValueError("alpha must be finite")
-    out_mean, out_var, log_ratio = _npn_core(
+    out_mean, out_var, log_ratio, *_ = _npn_core(
         mean,
         variance,
         float(r),
         float(q),
-        2.0 * math.log(q),
         float(tau),
         float(alpha),
     )
@@ -271,7 +383,7 @@ def gaussian_log_prob(
     mean, variance, target = torch.broadcast_tensors(mean, variance, target)
     variance = variance.clamp_min(torch.finfo(variance.dtype).tiny)
     return -0.5 * (
-        torch.log(2.0 * torch.pi * variance) + (target - mean).square() / variance
+        _LOG_2PI + torch.log(variance) + (target - mean).square() / variance
     )
 
 
@@ -290,12 +402,7 @@ def elbo_gaussian_nll(
     epistemic_variance: torch.Tensor,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    """Moment-matched variational expected Gaussian NLL using E_q[sigma_ale^2].
-
-    Evaluates E_{mu_w}[ -log N(y; mu_w, E_q[sigma_ale^2]) ] in closed form.
-    Using E_q[sigma_ale^2] directly (rather than E_q[1/sigma_ale^2]) keeps the
-    training objective aligned with moment-matched predictive NLL at inference.
-    """
+    """Moment-matched variational expected Gaussian NLL using E_q[sigma_ale^2]."""
     mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
         mean, aleatoric_variance, epistemic_variance, target
     )
@@ -303,8 +410,11 @@ def elbo_gaussian_nll(
         torch.finfo(aleatoric_variance.dtype).tiny
     )
     safe_epistemic = epistemic_variance.clamp_min(0.0)
-    base_nll = -gaussian_log_prob(mean, safe_aleatoric, target)
-    return (base_nll + 0.5 * safe_epistemic / safe_aleatoric).mean()
+    return 0.5 * (
+        _LOG_2PI
+        + torch.log(safe_aleatoric)
+        + ((target - mean).square() + safe_epistemic) / safe_aleatoric
+    ).mean()
 
 
 def elbo_gaussian_crps(
@@ -322,7 +432,12 @@ def elbo_gaussian_crps(
     safe_tot = safe_ale + epistemic_variance.clamp_min(0.0)
     ale_std = torch.sqrt(safe_ale)
     tot_std = torch.sqrt(safe_tot)
-    crps_tot = gaussian_crps(mean, tot_std, target)
+    z = (target - mean) / tot_std
+    crps_tot = tot_std * (
+        z * torch.erf(z * _INV_SQRT_2)
+        + _TWO_INV_SQRT_2PI * torch.exp(-0.5 * z.square())
+        - _INV_SQRT_PI
+    )
     return (crps_tot + _INV_SQRT_PI * (tot_std - ale_std)).mean()
 
 
@@ -351,12 +466,10 @@ def elbo_student_t_nll(
         - math.lgamma(0.5 * df)
         - 0.5 * math.log(math.pi * df)
     )
-    nll_nodes = (
-        -log_norm
-        + 0.5 * torch.log(scale_sq.unsqueeze(-1))
-        + 0.5 * (df + 1.0) * torch.log1p(diff_sq / (df * scale_sq.unsqueeze(-1)))
+    gh_term = torch.matmul(
+        torch.log1p(diff_sq / (df * scale_sq).unsqueeze(-1)), w_nodes
     )
-    return (nll_nodes * w_nodes).sum(dim=-1).mean()
+    return (-log_norm + 0.5 * torch.log(scale_sq) + 0.5 * (df + 1.0) * gh_term).mean()
 
 
 def gaussian_crps(
@@ -372,10 +485,10 @@ def gaussian_crps(
         torch.finfo(standard_deviation.dtype).tiny
     )
     z = (target - mean) / standard_deviation
-    normal_pdf = torch.exp(-0.5 * z.square()) * _INV_SQRT_2PI
-    normal_cdf = 0.5 * (1.0 + torch.erf(z * _INV_SQRT_2))
     return standard_deviation * (
-        z * (2.0 * normal_cdf - 1.0) + 2.0 * normal_pdf - _INV_SQRT_PI
+        z * torch.erf(z * _INV_SQRT_2)
+        + _TWO_INV_SQRT_2PI * torch.exp(-0.5 * z.square())
+        - _INV_SQRT_PI
     )
 
 
@@ -391,10 +504,10 @@ def gaussian_crps_numpy(
     )
     target_arr = np.asarray(target, dtype=np.float64)
     z = (target_arr - mean_arr) / std_arr
-    normal_pdf = np.exp(-0.5 * z * z) * _INV_SQRT_2PI
-    normal_cdf = 0.5 * (1.0 + erf(z * _INV_SQRT_2))
     return std_arr * (
-        z * (2.0 * normal_cdf - 1.0) + 2.0 * normal_pdf - _INV_SQRT_PI
+        z * erf(z * _INV_SQRT_2)
+        + _TWO_INV_SQRT_2PI * np.exp(-0.5 * z * z)
+        - _INV_SQRT_PI
     )
 
 
@@ -417,6 +530,7 @@ __all__ = [
     "lognormal_aleatoric_moments",
     "normal_quantile",
     "npn_moments",
+    "npn_moments_and_offdiag_utri",
     "npn_moments_diagnostic",
     "npn_offdiag_covariance",
     "spiegelhalter_sigmoid_moment",

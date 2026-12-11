@@ -1,4 +1,4 @@
-"""Training loop invariants: warmup gating, loss-matched selection, tail-batch merge, checkpoints, resume."""
+"""Training loop invariants: warmup gating, loss-matched selection, FSM resume, hardened v8 checkpoints."""
 
 from __future__ import annotations
 
@@ -8,23 +8,34 @@ import numpy as np
 import pytest
 import torch
 
-from bayesian_neural.checkpoint import BayesianPredictor, save_checkpoint
-from bayesian_neural.config import RunConfig
-from bayesian_neural.data import MarketSeries, prepare_data
-from bayesian_neural.evaluation import (
-    PredictionArrays,
+from bayesian_neural.cli import main as cli_main
+from bayesian_neural.core import RunConfig
+from bayesian_neural.engine import (
+    Completed,
+    CompleteRun,
+    Finalized,
+    FinalizeRun,
+    Idle,
+    ProgressError,
+    ProgressStore,
+    RecordEpoch,
+    Running,
+    SCHEMA_VERSION,
+    StartRun,
     evaluate_predictions,
+    kl_weight_for_epoch,
+    load_checkpoint_payload,
     predictive_crps,
     predictive_nll,
     predictive_student_t_nll,
-)
-from bayesian_neural.progress import ProgressStore
-from bayesian_neural.training import (
-    _selection_metric,
-    _train_ranges,
-    kl_weight_for_epoch,
+    save_checkpoint,
+    step,
     train_model,
 )
+from bayesian_neural.engine.checkpoint import BayesianPredictor
+from bayesian_neural.engine.evaluation import PredictionArrays
+from bayesian_neural.engine.training import _selection_metric, _train_ranges
+from bayesian_neural.market import MarketSeries, prepare_data
 
 
 def _market(count: int = 500, seed: int = 3) -> MarketSeries:
@@ -70,13 +81,14 @@ def test_kl_schedule_train_ranges_and_selection_metric():
     )
 
 
-def test_warmup_gating_loss_modes_and_checkpoint_roundtrip(tmp_path):
+def test_warmup_gating_loss_modes_and_hardened_checkpoint_roundtrip(tmp_path):
     market = _market(600, seed=11)
     for loss_mode in ("elbo_gaussian", "elbo_student_t", "elbo_crps"):
         cfg = RunConfig(
             window_size=6,
             horizon=4,
-            target_mode="delayed_return",
+            target_mode="horizon_return",
+            rv_horizons=(4, 12),
             hidden_sizes=(12, 6),
             epochs=5,
             min_epochs=3,
@@ -94,17 +106,81 @@ def test_warmup_gating_loss_modes_and_checkpoint_roundtrip(tmp_path):
 
     ckpt = tmp_path / "model.pt"
     save_checkpoint(ckpt, res)
+    payload = load_checkpoint_payload(ckpt)
+    assert payload["schema_version"] == SCHEMA_VERSION == 8
+    assert "window_feature_names" in payload and "static_feature_names" in payload
     loaded = BayesianPredictor.load(ckpt)
     pred = loaded.predict_market(market)
     assert math.isfinite(pred["mean"]) and pred["total_std"] > 0.0
 
+    # Fail closed on legacy v7 schema.
+    v7_payload = dict(payload)
+    v7_payload["schema_version"] = 7
+    v7_ckpt = tmp_path / "v7.pt"
+    torch.save(v7_payload, v7_ckpt)
+    with pytest.raises(ValueError):
+        load_checkpoint_payload(v7_ckpt)
 
-def test_progress_store_resume_matches_uninterrupted_run(tmp_path):
+    # Log-realized-volatility checkpoints emit explicit median <= mean <= rms volatility.
+    vol_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=3,
+        min_epochs=1,
+        patience=3,
+    )
+    vol_data = prepare_data(market, vol_cfg)
+    vol_res = train_model(vol_cfg, vol_data, close=market.close)
+    vol_ckpt = tmp_path / "vol_model.pt"
+    save_checkpoint(vol_ckpt, vol_res)
+    vol_pred = BayesianPredictor.load(vol_ckpt).predict_market(market)
+    assert (
+        vol_pred["predicted_volatility_median"]
+        <= vol_pred["predicted_volatility_mean"]
+        <= vol_pred["predicted_volatility_rms"]
+    )
+
+
+def test_progress_fsm_and_fail_closed_resume(tmp_path):
+    s0 = Idle()
+    s1, _ = step(s0, StartRun())
+    assert isinstance(s1, Running)
+    s2, _ = step(
+        s1,
+        RecordEpoch(
+            epoch=1,
+            best_epoch=1,
+            best_metric=0.5,
+            stale_count=0,
+            step_seconds=0.25,
+            examples=100,
+        ),
+    )
+    assert isinstance(s2, Running) and s2.slot == 1 and s2.elapsed_seconds == pytest.approx(0.25)
+    s3, _ = step(
+        s2,
+        FinalizeRun(
+            best_epoch=1,
+            best_metric=0.5,
+            stale_count=0,
+            step_seconds=0.1,
+            examples=50,
+        ),
+    )
+    assert isinstance(s3, Finalized)
+    s4, _ = step(s3, CompleteRun(summary={"ok": True}))
+    assert isinstance(s4, Completed)
+    with pytest.raises(ProgressError):
+        step(s4, StartRun())
+
     market = _market(400, seed=9)
     cfg = RunConfig(
         window_size=5,
         horizon=3,
-        target_mode="delayed_return",
+        target_mode="horizon_return",
         hidden_sizes=(8, 4),
         epochs=4,
         min_epochs=1,
@@ -113,6 +189,11 @@ def test_progress_store_resume_matches_uninterrupted_run(tmp_path):
     )
     data = prepare_data(market, cfg)
     full = train_model(cfg, data)
+
+    # resume=True on missing manifest must fail closed.
+    missing_store = ProgressStore(tmp_path / "missing")
+    with pytest.raises(ProgressError):
+        train_model(cfg, data, progress=missing_store, resume=True)
 
     store = ProgressStore(tmp_path / "run")
 
@@ -124,20 +205,37 @@ def test_progress_store_resume_matches_uninterrupted_run(tmp_path):
         train_model(cfg, data, progress=store, progress_callback=_stop_at_epoch_2)
     resumed = train_model(cfg, data, progress=store, resume=True)
     assert resumed.best_epoch == full.best_epoch
+    assert resumed.duration_seconds > 0.0
     for k, v in full.model.state_dict().items():
         assert torch.equal(v, resumed.model.state_dict()[k])
 
 
-def test_evaluation_guards_single_sign_targets():
-    cfg = RunConfig(window_size=5, horizon=3, target_mode="delayed_return")
+def test_evaluation_guards_single_sign_targets_and_cli_fair_value(capsys):
+    cfg = RunConfig(window_size=5, horizon=3, target_mode="horizon_return")
     data = prepare_data(_market(300, seed=4), cfg)
     preds = PredictionArrays(
         location=np.full(10, 0.2),
         aleatoric_variance=np.full(10, 0.5),
         epistemic_variance=np.full(10, 0.1),
         total_variance=np.full(10, 0.6),
-        target=np.full(10, 1.0),  # strictly positive -> directional AUC/Brier undefined
+        target=np.full(10, 1.0),
     )
     ev = evaluate_predictions(preds, data.normalizer, cfg)
     assert math.isfinite(ev.metrics["predictive_nll_normalized"])
     assert ev.metrics["directional_accuracy"] is None
+
+    rc = cli_main(
+        [
+            "fair-value",
+            "--strike",
+            "100000",
+            "--current",
+            "100500",
+            "--minutes-left",
+            "7.5",
+            "--sigma15",
+            "0.005",
+        ]
+    )
+    assert rc == 0
+    assert "Probability up:" in capsys.readouterr().out

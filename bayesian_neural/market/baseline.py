@@ -9,8 +9,8 @@ from typing import Any
 
 import numpy as np
 
+from ..core import gaussian_crps_numpy
 from .data import RV_VARIANCE_FLOOR
-from .probability import gaussian_crps_numpy
 
 # Corsi (2009) HAR-RV trailing multipliers in units of target horizon.
 _HAR_WINDOW_MULTIPLIERS = (1, 5, 22)

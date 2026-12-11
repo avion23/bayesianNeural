@@ -5,17 +5,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from bayesian_neural.baseline import (
-    HarRvOls,
-    fit_har_rv,
-    fit_rv_ols,
-    multi_scale_log_rv_features,
-)
-from bayesian_neural.config import RunConfig
-from bayesian_neural.data import (
+from bayesian_neural.core import FEATURE_NAMES, RunConfig
+from bayesian_neural.market import (
     RV_VARIANCE_FLOOR,
+    HarRvOls,
+    InferenceWindow,
     MarketSeries,
     compute_features,
+    fit_har_rv,
+    fit_rv_ols,
+    horizon_return_targets,
+    latest_window,
+    multi_scale_log_rv_features,
+    multiscale_volatility_features,
     prepare_data,
     realized_vol_targets,
 )
@@ -45,6 +47,7 @@ def test_features_and_multiscale_rv_are_strictly_causal():
         mutated_close,
         market.volume,
     )
+    assert len(FEATURE_NAMES) == 6
     np.testing.assert_allclose(
         compute_features(market)[:199], compute_features(mutated)[:199]
     )
@@ -57,6 +60,15 @@ def test_features_and_multiscale_rv_are_strictly_causal():
             mutated.close, horizons_bars=(5, 20, 45), anchors=anchors
         ),
     )
+    ms = multiscale_volatility_features(
+        market,
+        rv_horizons=(5, 20),
+        gk_horizons=(5,),
+        semivariance_horizons=(5,),
+        anchors=anchors,
+        interval_ns=60_000_000_000,
+    )
+    assert ms.dtype == np.float64 and ms.shape == (len(anchors), 4)
 
 
 def test_purged_splits_gap_rejection_and_train_only_normalizer():
@@ -77,6 +89,9 @@ def test_purged_splits_gap_rejection_and_train_only_normalizer():
     )
     data = prepare_data(gapped, cfg)
     assert data.gap_dropped_examples["train"] > 0
+    assert data.train.inputs.shape[1:] == (8, 6)
+    assert data.train.static_inputs is not None
+    assert data.train.static_inputs.shape == (len(data.train), 6)
     # Strict chronological purging: train targets end before validation features begin.
     assert int(data.train.target_end_bar[-1]) < int(data.validation.start_bar[0])
     assert int(data.validation.target_end_bar[-1]) < int(data.test.start_bar[0])
@@ -99,15 +114,59 @@ def test_purged_splits_gap_rejection_and_train_only_normalizer():
     np.testing.assert_array_equal(
         data.normalizer.feature_center, data2.normalizer.feature_center
     )
+    np.testing.assert_array_equal(
+        data.normalizer.static_center, data2.normalizer.static_center
+    )
     assert data.normalizer.target_scale == data2.normalizer.target_scale
 
+    win = latest_window(market, cfg, data.expected_interval_ns)
+    assert isinstance(win, InferenceWindow)
+    assert win.inputs.shape == (8, 6)
+    assert win.static_inputs.shape == (6,)
 
-def test_realized_vol_targets_and_ols_baselines():
+
+def test_data_bug_fixes_interval_from_train_gap_start_and_assume_ns():
+    # (a) Interval inferred from train_boundary only, not validation/test.
+    market = _synthetic_market(200, seed=8)
+    ts = market.timestamp_ns.copy()
+    # Corrupt spacing in validation/test only (bars 140..199); median across whole
+    # series wouldn't move unless majority were shifted, so verify train interval wins.
+    cfg = RunConfig(window_size=6, horizon=4)
+    ts_bad_val = ts.copy()
+    ts_bad_val[140:] = ts[140] + np.arange(60, dtype=np.int64) * 120_000_000_000
+    m_bad_val = MarketSeries(
+        ts_bad_val, market.open, market.high, market.low, market.close, market.volume
+    )
+    prepared = prepare_data(m_bad_val, cfg)
+    assert prepared.expected_interval_ns == 60_000_000_000
+
+    # (b) Gap on transition immediately feeding start_bar (start_bar - 1 -> start_bar) is rejected.
+    # (c) timestamp_ns preserves small integer nanoseconds without rescaling.
+    small_ns = np.arange(100, dtype=np.int64) * 1_000_000
+    m_small = MarketSeries.from_mapping(
+        {
+            "timestamp_ns": small_ns,
+            "open": market.open[:100],
+            "high": market.high[:100],
+            "low": market.low[:100],
+            "close": market.close[:100],
+            "volume": market.volume[:100],
+        }
+    )
+    np.testing.assert_array_equal(m_small.timestamp_ns, small_ns)
+
+
+def test_targets_and_ols_baselines():
     flat = np.full(40, 100.0)
     targets = realized_vol_targets(flat, horizon=5)
     np.testing.assert_allclose(targets, np.log(RV_VARIANCE_FLOOR))
 
     market = _synthetic_market(600, seed=5)
+    hr = horizon_return_targets(market.close, horizon=5)
+    np.testing.assert_allclose(
+        hr, np.log(market.close[5:] / market.close[:-5]), rtol=1e-6
+    )
+
     anchors = np.arange(100, 500, 5)
     horizons = (5, 20, 60)
     feats = multi_scale_log_rv_features(

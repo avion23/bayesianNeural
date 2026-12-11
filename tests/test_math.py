@@ -6,10 +6,11 @@ import math
 
 import pytest
 import torch
+import torch.nn.functional as F
 
-from bayesian_neural.fair_value import prob_up
-from bayesian_neural.model import BayesianLinear, BayesianReturnModel
-from bayesian_neural.probability import (
+from bayesian_neural.core import (
+    BayesianLinear,
+    BayesianReturnModel,
     elbo_gaussian_crps,
     elbo_gaussian_nll,
     elbo_student_t_nll,
@@ -17,8 +18,10 @@ from bayesian_neural.probability import (
     gaussian_nll,
     lognormal_aleatoric_moments,
     npn_moments,
+    npn_moments_and_offdiag_utri,
     npn_offdiag_covariance,
 )
+from bayesian_neural.pricing import prob_up
 
 
 def test_bayesian_linear_moments_kl_and_eb_bias_consistency():
@@ -101,6 +104,40 @@ def test_stein_weierstrass_unary_and_bivariate_match_mc():
     torch.testing.assert_close(offdiag, mc_cov, rtol=0.05, atol=0.02)
 
 
+def test_upper_triangular_hadamard_matches_dense_formula():
+    torch.manual_seed(23)
+    batch, d_prev, d_pen, d_out = 12, 64, 32, 2
+    prev_var = torch.rand(batch, d_prev) * 0.5
+    w_mu = torch.randn(d_pen, d_prev) * 0.2
+    w_out = torch.randn(d_out, d_pen) * 0.2
+    z_mean = torch.randn(batch, d_pen)
+    z_var = torch.rand(batch, d_pen) * 0.8 + 0.05
+
+    # Dense reference.
+    scaled_v = prev_var.unsqueeze(1) * w_mu.unsqueeze(0)
+    cov_z_dense = torch.matmul(scaled_v, w_mu.T)
+    dense_m, dense_v = npn_moments(z_mean, z_var, r=1.0, q=2.0, tau=1.0, alpha=0.10)
+    dense_offdiag = npn_offdiag_covariance(
+        z_mean, z_var, cov_z_dense, q=2.0, tau=1.0, alpha=0.10
+    )
+    cw = torch.matmul(dense_offdiag, w_out.T)
+    dense_proj = (cw * w_out.T.unsqueeze(0)).sum(dim=1)
+
+    # Upper-triangular Hadamard path.
+    tri = torch.triu_indices(d_pen, d_pen, offset=1)
+    idx_i, idx_j = tri[0], tri[1]
+    p_utri = w_mu[idx_i] * w_mu[idx_j]
+    cov_z_utri = F.linear(prev_var, p_utri)
+    utri_m, utri_v, cov_utri = npn_moments_and_offdiag_utri(
+        z_mean, z_var, cov_z_utri, idx_i, idx_j, r=1.0, q=2.0, tau=1.0, alpha=0.10
+    )
+    utri_proj = 2.0 * F.linear(cov_utri, w_out[:, idx_i] * w_out[:, idx_j])
+
+    torch.testing.assert_close(utri_m, dense_m, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(utri_v, dense_v, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(utri_proj, dense_proj, rtol=1e-5, atol=1e-5)
+
+
 def test_gh11_aleatoric_moments_monotone_and_bounded():
     upper = 1e-6 + math.exp(4.0)
     raw_means = torch.linspace(-10.0, 10.0, 41)
@@ -111,7 +148,18 @@ def test_gh11_aleatoric_moments_monotone_and_bounded():
             log_min=-6.0,
             log_range=10.0,
             variance_floor=1e-6,
+            return_var_log_var=True,
         )
+        ale_fast, var_none = lognormal_aleatoric_moments(
+            raw_means,
+            torch.full_like(raw_means, raw_var),
+            log_min=-6.0,
+            log_range=10.0,
+            variance_floor=1e-6,
+            return_var_log_var=False,
+        )
+        assert var_none is None
+        torch.testing.assert_close(ale_fast, ale)
         assert torch.all(ale >= 1e-6) and torch.all(ale <= upper + 1e-5)
         assert torch.all(ale[1:] >= ale[:-1] - 1e-6)
         assert torch.all(var_log >= 0.0)
@@ -125,7 +173,7 @@ def test_elbo_losses_match_mc_and_exact_formulas():
     target = torch.tensor([0.0, -1.5, 2.4])
 
     # Gaussian ELBO = base NLL + 0.5 * epi / ale.
-    expected_gnll = (gaussian_nll(mean, ale, target) + (0.5 * epi / ale).mean())
+    expected_gnll = gaussian_nll(mean, ale, target) + (0.5 * epi / ale).mean()
     torch.testing.assert_close(elbo_gaussian_nll(mean, ale, epi, target), expected_gnll)
 
     # CRPS ELBO matches MC expectation over q(mu_W).

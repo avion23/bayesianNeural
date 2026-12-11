@@ -8,12 +8,19 @@ from dataclasses import dataclass, replace
 import numpy as np
 import torch
 
-from .baseline import RvOls, fit_rv_ols, multi_scale_log_rv_features
+from ..core import BayesianReturnModel, RunConfig
+from ..market import (
+    ExampleSplit,
+    MarketSeries,
+    Normalizer,
+    PreparedData,
+    RvOls,
+    fit_rv_ols,
+    multi_scale_log_rv_features,
+    prepare_data,
+)
 from .calibration import CalibratedIntervals, calibrate_intervals
-from .config import RunConfig
-from .data import ExampleSplit, MarketSeries, Normalizer, PreparedData, prepare_data
 from .evaluation import PredictionArrays
-from .model import BayesianReturnModel
 from .training import TrainingResult, _normalized_tensors, predict_split, train_model
 
 RV6_HORIZONS = (61, 183, 549, 1647, 2745, 12078)
@@ -37,7 +44,9 @@ class ResidualRecipeResult:
             raise ValueError("split must be train, validation or test")
         residual = self.train_result.data
         original = getattr(self.data, split)
-        inputs, _ = _normalized_tensors(getattr(residual, split), residual)
+        inputs, static_inputs, _ = _normalized_tensors(
+            getattr(residual, split), residual
+        )
         target = self.data.normalizer.normalize_targets(original.targets)
         prediction = predict_split(
             self.model,
@@ -45,6 +54,7 @@ class ResidualRecipeResult:
             torch.from_numpy(target),
             self.config.batch_size,
             next(self.model.parameters()).device,
+            static_inputs=static_inputs,
         )
         scale = residual.normalizer.target_scale / self.data.normalizer.target_scale
         offset = residual.normalizer.target_center / self.data.normalizer.target_scale
@@ -105,6 +115,7 @@ def make_residual_data(
         normalizer=Normalizer.fit(
             splits["train"].inputs,
             splits["train"].targets,
+            static_inputs=splits["train"].static_inputs,
             center_targets=False,
         ),
     ), ols
@@ -118,6 +129,11 @@ def _slice_split(split: ExampleSplit, sl: slice) -> ExampleSplit:
         end_bar=np.ascontiguousarray(split.end_bar[sl]),
         target_end_bar=np.ascontiguousarray(split.target_end_bar[sl]),
         end_time_ns=np.ascontiguousarray(split.end_time_ns[sl]),
+        static_inputs=(
+            None
+            if split.static_inputs is None
+            else np.ascontiguousarray(split.static_inputs[sl])
+        ),
     )
 
 
@@ -178,6 +194,7 @@ def train_residual_recipe(
         normalizer=Normalizer.fit(
             splits["train"].inputs,
             splits["train"].targets,
+            static_inputs=splits["train"].static_inputs,
             center_targets=True,
         ),
     )

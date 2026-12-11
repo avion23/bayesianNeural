@@ -8,18 +8,18 @@ import numpy as np
 import pytest
 import torch
 
-from bayesian_neural.calibration import (
+from bayesian_neural.core import RunConfig
+from bayesian_neural.engine import (
     calibrate_intervals,
     conformal_multipliers,
     fit_dispersion_scale,
-)
-from bayesian_neural.config import RunConfig
-from bayesian_neural.data import MarketSeries, prepare_data
-from bayesian_neural.recipe import (
     make_residual_data,
+    predict_split,
+    train_model,
     train_residual_recipe,
 )
-from bayesian_neural.training import _normalized_tensors, predict_split, train_model
+from bayesian_neural.engine.training import _normalized_tensors
+from bayesian_neural.market import MarketSeries, prepare_data
 
 
 def test_calibration_scale_and_finite_sample_conformal_bounds():
@@ -86,9 +86,14 @@ def test_residual_recipe_addback_and_disjoint_validation_calibration():
 
     # Add-back recovers original normalized target units exactly.
     residual = fitted.train_result.data
-    inputs, target = _normalized_tensors(residual.test, residual)
+    inputs, static_inputs, target = _normalized_tensors(residual.test, residual)
     raw_pred = predict_split(
-        fitted.model, inputs, target, config.batch_size, torch.device("cpu")
+        fitted.model,
+        inputs,
+        target,
+        config.batch_size,
+        torch.device("cpu"),
+        static_inputs=static_inputs,
     )
     ratio = residual.normalizer.target_scale / fitted.data.normalizer.target_scale
     np.testing.assert_array_equal(

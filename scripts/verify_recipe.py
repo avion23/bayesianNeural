@@ -17,10 +17,9 @@ if str(ROOT) not in sys.path:
 
 import numpy as np  # noqa: E402
 
-from bayesian_neural.config import RunConfig  # noqa: E402
-from bayesian_neural.data import read_parquet  # noqa: E402
-from bayesian_neural.evaluation import evaluate_predictions  # noqa: E402
-from bayesian_neural.recipe import train_residual_recipe  # noqa: E402
+from bayesian_neural.core import RunConfig  # noqa: E402
+from bayesian_neural.engine import evaluate_predictions, train_residual_recipe  # noqa: E402
+from bayesian_neural.market import read_parquet  # noqa: E402
 
 CONFIG_PATH = ROOT / "config.canonical_vol.json"
 DATA_PATH = ROOT / "data" / "processed" / "btc_training.parquet"
