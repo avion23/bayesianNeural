@@ -367,6 +367,57 @@ def test_native_multistep_adamw_eb_train_epoch_and_sync_parity() -> None:
         trainer.close()
 
 
+@pytest.mark.skipif(not is_native_available(), reason="Native C11 backend unavailable")
+def test_native_trainer_tail_absorption_and_dynamic_capacity_grow() -> None:
+    """Verify train_epoch / train_step succeed when tail absorption exceeds max_batch."""
+    rng = np.random.default_rng(11)
+    model = _seeded_model(
+        window_size=6,
+        num_features=6,
+        num_static=4,
+        hidden_sizes=(16, 8),
+        seed=11,
+    )
+    model.train()
+    # max_batch=batch_size=512 with N=1538 -> final batch absorbs 2 rows (B=514 > 512)
+    trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=512)
+    try:
+        n_rows = 1538
+        win_np = rng.normal(0.0, 1.0, size=(n_rows, 6, 6)).astype(np.float32)
+        stat_np = rng.normal(0.0, 1.0, size=(n_rows, 4)).astype(np.float32)
+        tgt_np = rng.normal(0.0, 1.0, size=(n_rows,)).astype(np.float32)
+        fb, sx, vx = trainer.engine.precompute_inputs(win_np, stat_np)
+        perm = rng.permutation(n_rows).astype(np.int32)
+
+        tot, dat, kl = trainer.train_epoch(
+            fb,
+            sx,
+            vx,
+            tgt_np,
+            batch_size=512,
+            permutation=perm,
+            loss_mode="elbo_gaussian",
+            kl_scale=1e-4,
+            lr=1e-3,
+        )
+        assert np.isfinite(tot) and np.isfinite(dat) and np.isfinite(kl)
+        assert trainer.max_batch >= 514
+
+        # Also verify direct train_step with B > current max_batch grows dynamically
+        n_big = 600
+        tot2, dat2, kl2 = trainer.train_step(
+            fb[:n_big],
+            None if sx is None else sx[:n_big],
+            None if vx is None else vx[:n_big],
+            tgt_np[:n_big],
+            apply_step=False,
+        )
+        assert np.isfinite(tot2) and np.isfinite(dat2) and np.isfinite(kl2)
+        assert trainer.max_batch >= n_big
+    finally:
+        trainer.close()
+
+
 def test_speed_benchmark_cli_smoke(tmp_path) -> None:
     from benchmarks import speed as speed_bench
 
