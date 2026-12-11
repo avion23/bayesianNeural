@@ -202,6 +202,19 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.npfp_forward.restype = c_i32
 
+    lib.npfp_forward_precomputed.argtypes = [
+        c_void_p,
+        c_i32,
+        c_f32_p,
+        c_f32_p,
+        c_f32_p,
+        c_f32_p,
+        c_f32_p,
+        c_f32_p,
+        c_f32_p,
+    ]
+    lib.npfp_forward_precomputed.restype = c_i32
+
     lib.npfp_precompute_inputs.argtypes = [
         c_void_p,
         c_i32,
@@ -264,8 +277,33 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.npfp_train_step.restype = c_i32
 
+    lib.npfp_trainer_train_epoch.argtypes = [
+        c_void_p,
+        c_i32,
+        c_i32,
+        c_i32_p,
+        c_f32_p,
+        c_f32_p,
+        c_f32_p,
+        c_f32_p,
+        c_i32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_f32,
+        c_f64_p,
+        c_f64_p,
+        c_f64_p,
+    ]
+    lib.npfp_trainer_train_epoch.restype = c_i32
+
     lib.npfp_trainer_eb_update.argtypes = [c_void_p, c_f32]
     lib.npfp_trainer_eb_update.restype = None
+
+    lib.npfp_trainer_get_prior_std.argtypes = [c_void_p, c_i32]
+    lib.npfp_trainer_get_prior_std.restype = c_f32
     return lib
 
 
@@ -572,6 +610,64 @@ class NativePfpEngine:
             out_total=out_tot,
             window_variance=window_variance,
             static_variance=static_variance,
+        )
+        return NativeOutput(out_mean, out_ale, out_epi, out_tot)
+
+    def predict_precomputed_into(
+        self,
+        flat_bounded: np.ndarray,
+        summary_x: np.ndarray | None = None,
+        vov_x: np.ndarray | None = None,
+        *,
+        out_mean: np.ndarray,
+        out_aleatoric: np.ndarray,
+        out_epistemic: np.ndarray,
+        out_total: np.ndarray,
+    ) -> None:
+        """Zero-allocation forward pass on precomputed input features."""
+        fb = _as_f32_c(flat_bounded)
+        if fb.ndim != 2 or fb.shape[1] != self.in_width:
+            raise ValueError(
+                f"expected flat_bounded [B, {self.in_width}], got {fb.shape}"
+            )
+        batch = int(fb.shape[0])
+        sx = None if summary_x is None else _as_f32_c(summary_x)
+        vx = None if vov_x is None else _as_f32_c(vov_x)
+        rc = self._lib.npfp_forward_precomputed(
+            self.handle,
+            batch,
+            _f32_ptr(fb),
+            _f32_ptr(sx),
+            _f32_ptr(vx),
+            _f32_ptr(out_mean),
+            _f32_ptr(out_aleatoric),
+            _f32_ptr(out_epistemic),
+            _f32_ptr(out_total),
+        )
+        if rc != 0:
+            raise RuntimeError(f"npfp_forward_precomputed failed with code {rc}")
+
+    def predict_precomputed(
+        self,
+        flat_bounded: np.ndarray,
+        summary_x: np.ndarray | None = None,
+        vov_x: np.ndarray | None = None,
+    ) -> NativeOutput:
+        """Run analytical PFP forward inference from precomputed input features."""
+        fb = _as_f32_c(flat_bounded)
+        batch = int(fb.shape[0])
+        out_mean = np.empty(batch, dtype=np.float32)
+        out_ale = np.empty(batch, dtype=np.float32)
+        out_epi = np.empty(batch, dtype=np.float32)
+        out_tot = np.empty(batch, dtype=np.float32)
+        self.predict_precomputed_into(
+            fb,
+            summary_x,
+            vov_x,
+            out_mean=out_mean,
+            out_aleatoric=out_ale,
+            out_epistemic=out_epi,
+            out_total=out_tot,
         )
         return NativeOutput(out_mean, out_ale, out_epi, out_tot)
 
@@ -907,6 +1003,155 @@ class NativePfpTrainer:
 
     def eb_update(self, beta: float = 1.0) -> None:
         self._lib.npfp_trainer_eb_update(self.handle, float(beta))
+
+    def train_epoch(
+        self,
+        flat_bounded: np.ndarray,
+        summary_x: np.ndarray | None,
+        vov_x: np.ndarray | None,
+        targets: np.ndarray,
+        *,
+        batch_size: int,
+        permutation: np.ndarray | None = None,
+        loss_mode: str = "elbo_gaussian",
+        student_t_df: float = 4.5,
+        kl_scale: float = 0.0,
+        lr: float = 1e-3,
+        skip_mu_lr_scale: float = 1.0,
+        rho_lr_scale: float = 1.0,
+        grad_clip: float = 10.0,
+    ) -> tuple[float, float, float]:
+        """Run one fused C11 epoch gathering mini-batches by permutation in-place."""
+        mode_map = {
+            "elbo_gaussian": 0,
+            "elbo_crps": 1,
+            "elbo_student_t": 2,
+        }
+        if loss_mode not in mode_map:
+            raise ValueError(f"Unsupported loss_mode: {loss_mode}")
+        fb = _as_f32_c(flat_bounded)
+        sx = None if summary_x is None else _as_f32_c(summary_x)
+        vx = None if vov_x is None else _as_f32_c(vov_x)
+        tgt = _as_f32_c(targets).reshape(-1)
+        n_rows = int(fb.shape[0])
+        if permutation is not None:
+            perm_arr = np.ascontiguousarray(permutation, dtype=np.int32).reshape(-1)
+            if perm_arr.shape[0] != n_rows:
+                raise ValueError(
+                    f"permutation length {perm_arr.shape[0]} != {n_rows}"
+                )
+            perm_ptr = perm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        else:
+            perm_ptr = ctypes.POINTER(ctypes.c_int32)()
+
+        tot_l = ctypes.c_double(0.0)
+        dat_l = ctypes.c_double(0.0)
+        kl_l = ctypes.c_double(0.0)
+        rc = self._lib.npfp_trainer_train_epoch(
+            self.handle,
+            n_rows,
+            int(batch_size),
+            perm_ptr,
+            _f32_ptr(fb),
+            _f32_ptr(sx),
+            _f32_ptr(vx),
+            _f32_ptr(tgt),
+            mode_map[loss_mode],
+            float(student_t_df),
+            float(kl_scale),
+            float(lr),
+            float(skip_mu_lr_scale),
+            float(rho_lr_scale),
+            float(grad_clip),
+            ctypes.byref(tot_l),
+            ctypes.byref(dat_l),
+            ctypes.byref(kl_l),
+        )
+        if rc != 0:
+            raise FloatingPointError(f"npfp_trainer_train_epoch failed with code {rc}")
+        return float(tot_l.value), float(dat_l.value), float(kl_l.value)
+
+    def snapshot_weights(self) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        """Capture current trainable weights from C arena."""
+        snap: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        null_p = ctypes.POINTER(ctypes.c_float)()
+        specs: list[tuple[int, int, int]] = [
+            (idx, outf, inf)
+            for idx, (inf, outf) in enumerate(
+                zip(self.engine.layer_widths[:-1], self.engine.layer_widths[1:])
+            )
+        ]
+        if self.engine.use_summary_skip:
+            specs.append((-1, 2, self.engine.summary_dim))
+            specs.append((-2, 1, self.engine.vov_dim))
+        for idx, outf, inf in specs:
+            w_mu = np.empty((outf, inf), dtype=np.float32)
+            w_rho = np.empty((outf, inf), dtype=np.float32)
+            b_mu = np.empty(outf, dtype=np.float32)
+            b_rho = np.empty(outf, dtype=np.float32)
+            self._lib.npfp_trainer_get_layer_params(
+                self.handle,
+                idx,
+                _f32_ptr(w_mu),
+                _f32_ptr(w_rho),
+                _f32_ptr(b_mu),
+                _f32_ptr(b_rho),
+                null_p,
+                null_p,
+                null_p,
+                null_p,
+            )
+            snap[idx] = (w_mu, w_rho, b_mu, b_rho)
+        return snap
+
+    def restore_weights(
+        self,
+        snap: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+        *,
+        sync_engine: bool = True,
+    ) -> None:
+        """Restore previously captured weights into trainer (and optionally engine)."""
+        for idx, (w_mu, w_rho, b_mu, b_rho) in snap.items():
+            self._lib.npfp_trainer_set_layer_params(
+                self.handle,
+                idx,
+                _f32_ptr(w_mu),
+                _f32_ptr(w_rho),
+                _f32_ptr(b_mu),
+                _f32_ptr(b_rho),
+            )
+        if sync_engine:
+            self.sync_to_engine()
+
+    def sync_to_pytorch_model(self, model: Any) -> None:
+        """Copy trained weights and EB prior_std back into a PyTorch BayesianReturnModel."""
+        import torch
+
+        snap = self.snapshot_weights()
+        with torch.no_grad():
+            for idx, layer in enumerate(model.bnn_layers):
+                w_mu, w_rho, b_mu, b_rho = snap[idx]
+                layer.weight_mu.copy_(torch.from_numpy(w_mu))
+                layer.weight_rho.copy_(torch.from_numpy(w_rho))
+                layer.bias_mu.copy_(torch.from_numpy(b_mu))
+                layer.bias_rho.copy_(torch.from_numpy(b_rho))
+                ps = float(self._lib.npfp_trainer_get_prior_std(self.handle, idx))
+                if ps > 0.0:
+                    layer.prior_std.fill_(ps)
+                    layer._sync_prior_buffers()
+                layer._clear_caches()
+            if self.engine.use_summary_skip and model.summary_skip is not None:
+                for idx, layer in ((-1, model.summary_skip), (-2, model.vov_head)):
+                    w_mu, w_rho, b_mu, b_rho = snap[idx]
+                    layer.weight_mu.copy_(torch.from_numpy(w_mu))
+                    layer.weight_rho.copy_(torch.from_numpy(w_rho))
+                    layer.bias_mu.copy_(torch.from_numpy(b_mu))
+                    layer.bias_rho.copy_(torch.from_numpy(b_rho))
+                    ps = float(self._lib.npfp_trainer_get_prior_std(self.handle, idx))
+                    if ps > 0.0:
+                        layer.prior_std.fill_(ps)
+                        layer._sync_prior_buffers()
+                    layer._clear_caches()
 
 
 __all__ = [

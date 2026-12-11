@@ -25,6 +25,7 @@
 #if defined(__APPLE__)
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #endif
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -32,6 +33,7 @@
 #endif
 
 #define NPFP_MAX_LAYERS 16
+#define NPFP_MAX_WORKERS 8
 #define NPFP_INPUT_CLIP 10.0f
 #define NPFP_INV_CLIP 0.1f
 #define NPFP_LOG_VAR_MIN (-6.0f)
@@ -39,8 +41,25 @@
 #define NPFP_LOG_VAR_RANGE 10.0f
 #define NPFP_EPS 1.0e-4f
 #define NPFP_TILE_B 32
-#define NPFP_BIV_TILE 256
+#define NPFP_BIV_TILE 16
 #define NPFP_ALIGN 64
+
+static inline int32_t npfp_num_workers(int32_t work_items, int32_t min_per_worker, int32_t max_w) {
+#if defined(__APPLE__)
+    if (work_items < 2 * min_per_worker || max_w <= 1) {
+        return 1;
+    }
+    int32_t w = work_items / min_per_worker;
+    if (w > max_w) w = max_w;
+    if (w > NPFP_MAX_WORKERS) w = NPFP_MAX_WORKERS;
+    return w > 1 ? w : 1;
+#else
+    (void)work_items;
+    (void)min_per_worker;
+    (void)max_w;
+    return 1;
+#endif
+}
 
 /* Exact 11-node Gauss-Hermite standard-normal rule: z = sqrt(2)*x_i, w = w_i/sqrt(pi) */
 static const float NPFP_GH11_Z[11] = {
@@ -174,6 +193,105 @@ static inline void vec_log1pf(float *dst, const float *src, int n) {
     vvlog1pf(dst, src, &n);
 #else
     for (int i = 0; i < n; ++i) dst[i] = log1pf(src[i]);
+#endif
+}
+
+static inline void vec_sqf(float *dst, const float *src, size_t n) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    if (n <= 8192u) {
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            float32x4_t v0 = vld1q_f32(src + i);
+            float32x4_t v1 = vld1q_f32(src + i + 4);
+            vst1q_f32(dst + i, vmulq_f32(v0, v0));
+            vst1q_f32(dst + i + 4, vmulq_f32(v1, v1));
+        }
+        for (; i < n; ++i) dst[i] = src[i] * src[i];
+        return;
+    }
+#endif
+#if defined(__APPLE__)
+    vDSP_vsq(src, 1, dst, 1, (vDSP_Length)n);
+#else
+    for (size_t i = 0; i < n; ++i) dst[i] = src[i] * src[i];
+#endif
+}
+
+/* C[M, N] = beta * C[M, N] + A[K, M]^T @ B[K, N] (Trans, NoTrans) */
+static void matmul_tn(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B_mat, int ldb,
+    float beta,
+    float *C, int ldc
+) {
+#if defined(__APPLE__)
+    cblas_sgemm(
+        CblasRowMajor, CblasTrans, CblasNoTrans,
+        M, N, K,
+        1.0f, A, lda,
+        B_mat, ldb,
+        beta, C, ldc
+    );
+#else
+    if (beta == 0.0f) {
+        for (int m = 0; m < M; ++m) {
+            memset(C + (size_t)m * (size_t)ldc, 0, (size_t)N * sizeof(float));
+        }
+    } else if (beta != 1.0f) {
+        for (int m = 0; m < M; ++m) {
+            float *crow = C + (size_t)m * (size_t)ldc;
+            for (int n = 0; n < N; ++n) crow[n] *= beta;
+        }
+    }
+    for (int k = 0; k < K; ++k) {
+        const float *arow = A + (size_t)k * (size_t)lda;
+        const float *brow = B_mat + (size_t)k * (size_t)ldb;
+        for (int m = 0; m < M; ++m) {
+            const float a = arow[m];
+            float *crow = C + (size_t)m * (size_t)ldc;
+            for (int n = 0; n < N; ++n) crow[n] += a * brow[n];
+        }
+    }
+#endif
+}
+
+/* C[M, N] = beta * C[M, N] + A[M, K] @ B[K, N] (NoTrans, NoTrans) */
+static void matmul_nn_beta(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B_mat, int ldb,
+    float beta,
+    float *C, int ldc
+) {
+#if defined(__APPLE__)
+    cblas_sgemm(
+        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+        M, N, K,
+        1.0f, A, lda,
+        B_mat, ldb,
+        beta, C, ldc
+    );
+#else
+    if (beta == 0.0f) {
+        for (int m = 0; m < M; ++m) {
+            memset(C + (size_t)m * (size_t)ldc, 0, (size_t)N * sizeof(float));
+        }
+    } else if (beta != 1.0f) {
+        for (int m = 0; m < M; ++m) {
+            float *crow = C + (size_t)m * (size_t)ldc;
+            for (int n = 0; n < N; ++n) crow[n] *= beta;
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        const float *arow = A + (size_t)m * (size_t)lda;
+        float *crow = C + (size_t)m * (size_t)ldc;
+        for (int k = 0; k < K; ++k) {
+            const float a = arow[k];
+            const float *brow = B_mat + (size_t)k * (size_t)ldb;
+            for (int n = 0; n < N; ++n) crow[n] += a * brow[n];
+        }
+    }
 #endif
 }
 
@@ -505,6 +623,9 @@ typedef struct {
     float *vov_out_mean;
     float *vov_out_var;
     float *gh_buf;
+    size_t tile_win_stride;
+    size_t tile_stat_stride;
+    size_t worker_vf_stride;
     float *tile_win_a;
     float *tile_win_b;
     float *tile_win_c;
@@ -545,13 +666,22 @@ static int alloc_scratch_arena(npfp_engine_t *e, int32_t cap) {
     const size_t vov_d = (size_t)(e->vov_dim > 0 ? e->vov_dim : 1);
     const size_t tile_win_n = (size_t)NPFP_TILE_B * (size_t)(e->window_size * e->num_features);
     const size_t tile_stat_n = (size_t)NPFP_TILE_B * (size_t)(e->num_static > 0 ? e->num_static : 1);
-    size_t vf_n = B * max_h;
+    const size_t tile_win_stride = round_up_64(tile_win_n * sizeof(float)) / sizeof(float);
+    const size_t tile_stat_stride = round_up_64(tile_stat_n * sizeof(float)) / sizeof(float);
+
+    const size_t chunk_b = (B + NPFP_MAX_WORKERS - 1u) / NPFP_MAX_WORKERS;
+    size_t vf_n = chunk_b * max_h;
     if ((size_t)(B < NPFP_BIV_TILE ? B : NPFP_BIV_TILE) * utri_m > vf_n) {
         vf_n = (size_t)(B < NPFP_BIV_TILE ? B : NPFP_BIV_TILE) * utri_m;
     }
     if (B * 11u > vf_n) {
         vf_n = B * 11u;
     }
+    if (B * max_h > vf_n) {
+        /* When single-threaded (W=1), worker 0 may process up to B rows. */
+        vf_n = B * max_h;
+    }
+    const size_t vf_stride = round_up_64(vf_n * sizeof(float)) / sizeof(float);
 
     size_t total_bytes = 0;
     total_bytes += round_up_64(B * in_w * sizeof(float));     /* flat_bounded */
@@ -576,9 +706,9 @@ static int alloc_scratch_arena(npfp_engine_t *e, int32_t cap) {
     total_bytes += round_up_64(B * 1u * sizeof(float));       /* vov_out_mean */
     total_bytes += round_up_64(B * 1u * sizeof(float));       /* vov_out_var */
     total_bytes += round_up_64(B * 11u * sizeof(float));      /* gh_buf */
-    total_bytes += round_up_64(tile_win_n * sizeof(float)) * 3u;
-    total_bytes += round_up_64(tile_stat_n * sizeof(float)) * 3u;
-    total_bytes += round_up_64(vf_n * sizeof(float)) * 6u;    /* vforce_a..f */
+    total_bytes += tile_win_stride * sizeof(float) * 3u * NPFP_MAX_WORKERS;
+    total_bytes += tile_stat_stride * sizeof(float) * 3u * NPFP_MAX_WORKERS;
+    total_bytes += vf_stride * sizeof(float) * 6u * NPFP_MAX_WORKERS;
 
     void *mem = aligned_alloc64(total_bytes);
     if (mem == NULL) {
@@ -587,9 +717,18 @@ static int alloc_scratch_arena(npfp_engine_t *e, int32_t cap) {
     free(e->scratch_arena);
     e->scratch_arena = mem;
     e->batch_cap = cap;
+    e->tile_win_stride = tile_win_stride;
+    e->tile_stat_stride = tile_stat_stride;
+    e->worker_vf_stride = vf_stride;
 
     uint8_t *p = (uint8_t *)mem;
 #define CARVE(ptr, count) do { (ptr) = (float *)p; p += round_up_64((size_t)(count) * sizeof(float)); } while (0)
+    CARVE(e->tile_win_a, tile_win_stride * NPFP_MAX_WORKERS);
+    CARVE(e->tile_win_b, tile_win_stride * NPFP_MAX_WORKERS);
+    CARVE(e->tile_win_c, tile_win_stride * NPFP_MAX_WORKERS);
+    CARVE(e->tile_stat_a, tile_stat_stride * NPFP_MAX_WORKERS);
+    CARVE(e->tile_stat_b, tile_stat_stride * NPFP_MAX_WORKERS);
+    CARVE(e->tile_stat_c, tile_stat_stride * NPFP_MAX_WORKERS);
     CARVE(e->flat_bounded, B * in_w);
     CARVE(e->work_sq, B * max_lin);
     CARVE(e->act_mean_a, B * max_h);
@@ -612,18 +751,12 @@ static int alloc_scratch_arena(npfp_engine_t *e, int32_t cap) {
     CARVE(e->vov_out_mean, B);
     CARVE(e->vov_out_var, B);
     CARVE(e->gh_buf, B * 11u);
-    CARVE(e->tile_win_a, tile_win_n);
-    CARVE(e->tile_win_b, tile_win_n);
-    CARVE(e->tile_win_c, tile_win_n);
-    CARVE(e->tile_stat_a, tile_stat_n);
-    CARVE(e->tile_stat_b, tile_stat_n);
-    CARVE(e->tile_stat_c, tile_stat_n);
-    CARVE(e->vforce_a, vf_n);
-    CARVE(e->vforce_b, vf_n);
-    CARVE(e->vforce_c, vf_n);
-    CARVE(e->vforce_d, vf_n);
-    CARVE(e->vforce_e, vf_n);
-    CARVE(e->vforce_f, vf_n);
+    CARVE(e->vforce_a, vf_stride * NPFP_MAX_WORKERS);
+    CARVE(e->vforce_b, vf_stride * NPFP_MAX_WORKERS);
+    CARVE(e->vforce_c, vf_stride * NPFP_MAX_WORKERS);
+    CARVE(e->vforce_d, vf_stride * NPFP_MAX_WORKERS);
+    CARVE(e->vforce_e, vf_stride * NPFP_MAX_WORKERS);
+    CARVE(e->vforce_f, vf_stride * NPFP_MAX_WORKERS);
 #undef CARVE
     return 0;
 }
@@ -635,14 +768,14 @@ static int alloc_var_scratch(npfp_engine_t *e, int32_t cap) {
     const size_t B = (size_t)cap;
     const size_t in_w = (size_t)e->in_width;
     const size_t sum_d = (size_t)(e->summary_dim > 0 ? e->summary_dim : 1);
-    const size_t tile_win_n = (size_t)NPFP_TILE_B * (size_t)(e->window_size * e->num_features);
-    const size_t tile_stat_n = (size_t)NPFP_TILE_B * (size_t)(e->num_static > 0 ? e->num_static : 1);
+    const size_t tile_win_stride = e->tile_win_stride;
+    const size_t tile_stat_stride = e->tile_stat_stride;
 
     size_t total_bytes = 0;
     total_bytes += round_up_64(B * in_w * sizeof(float));
     total_bytes += round_up_64(B * sum_d * sizeof(float)) * 2u;
-    total_bytes += round_up_64(tile_win_n * sizeof(float));
-    total_bytes += round_up_64(tile_stat_n * sizeof(float));
+    total_bytes += tile_win_stride * sizeof(float) * NPFP_MAX_WORKERS;
+    total_bytes += tile_stat_stride * sizeof(float) * NPFP_MAX_WORKERS;
 
     void *mem = aligned_alloc64(total_bytes);
     if (mem == NULL) {
@@ -656,7 +789,7 @@ static int alloc_var_scratch(npfp_engine_t *e, int32_t cap) {
     e->flat_var_in = (float *)p; p += round_up_64(B * in_w * sizeof(float));
     e->summary_var_raw = (float *)p; p += round_up_64(B * sum_d * sizeof(float));
     e->summary_var_x = (float *)p; p += round_up_64(B * sum_d * sizeof(float));
-    e->tile_wvar = (float *)p; p += round_up_64(tile_win_n * sizeof(float));
+    e->tile_wvar = (float *)p; p += tile_win_stride * sizeof(float) * NPFP_MAX_WORKERS;
     e->tile_svar = (float *)p;
     return 0;
 }
@@ -904,10 +1037,12 @@ void npfp_engine_finalize_weights(npfp_engine_t *e) {
     }
 }
 
-/* L1-tiled input preprocessing: bound inputs + summary_raw + vov_x. */
-static void preprocess_inputs_tiled(
+/* L1-tiled input preprocessing worker over batch slice [b_start, b_end). */
+static void preprocess_inputs_worker(
     npfp_engine_t *e,
-    int32_t B,
+    int32_t b_start,
+    int32_t b_end,
+    size_t worker_id,
     const float *win,
     const float *stat,
     const float *win_var,
@@ -923,13 +1058,18 @@ static void preprocess_inputs_tiled(
     const int has_var = (win_var != NULL || stat_var != NULL);
     const float inv_s = (S > 0) ? (1.0f / (float)S) : 0.0f;
 
-    for (int32_t b0 = 0; b0 < B; b0 += NPFP_TILE_B) {
-        const int32_t nb = (b0 + NPFP_TILE_B <= B) ? NPFP_TILE_B : (B - b0);
+    float *wa = e->tile_win_a + worker_id * e->tile_win_stride;
+    float *wb = e->tile_win_b + worker_id * e->tile_win_stride;
+    float *wc = e->tile_win_c + worker_id * e->tile_win_stride;
+    float *sa = e->tile_stat_a + worker_id * e->tile_stat_stride;
+    float *sb = e->tile_stat_b + worker_id * e->tile_stat_stride;
+    float *sc = e->tile_stat_c + worker_id * e->tile_stat_stride;
+    float *wvar_buf = has_var ? (e->tile_wvar + worker_id * e->tile_win_stride) : NULL;
+
+    for (int32_t b0 = b_start; b0 < b_end; b0 += NPFP_TILE_B) {
+        const int32_t nb = (b0 + NPFP_TILE_B <= b_end) ? NPFP_TILE_B : (b_end - b0);
         const int n_win = nb * WD;
         const float *w_src = win + (size_t)b0 * (size_t)WD;
-        float *wa = e->tile_win_a;
-        float *wb = e->tile_win_b;
-        float *wc = e->tile_win_c;
 
         for (int i = 0; i < n_win; ++i) {
             wa[i] = w_src[i] * NPFP_INV_CLIP;
@@ -941,7 +1081,6 @@ static void preprocess_inputs_tiled(
 
         if (has_var && win_var != NULL) {
             const float *wv_src = win_var + (size_t)b0 * (size_t)WD;
-            float *wvar_buf = e->tile_wvar;
             for (int i = 0; i < n_win; ++i) {
                 float tv = fmaxf(wv_src[i], 0.0f);
                 float th = wb[i];
@@ -990,7 +1129,6 @@ static void preprocess_inputs_tiled(
 
                 float s_sum[16] = {0}, s_sq[16] = {0};
                 float v_asum[16] = {0}, v_sq[16] = {0}, v_amax[16] = {0};
-                /* Handle D <= 16 cleanly on stack; fallback loop if D > 16 */
                 if (D <= 16) {
                     for (int32_t w = 0; w < W; ++w) {
                         const float *tc_w = tc_r + (size_t)w * (size_t)D;
@@ -1018,9 +1156,9 @@ static void preprocess_inputs_tiled(
                         }
                     }
                     for (int32_t d = 0; d < D; ++d) {
-                        sr[d]         = s_sum[d] * inv_w;
-                        sr[D + d]     = 0.5f * logf(s_sq[d] * inv_w + NPFP_EPS);
-                        sr[2 * D + d] = NPFP_INPUT_CLIP * tc_last[d];
+                        sr[d]         = s_sum[d] * inv_w - e->summary_mean[d];
+                        sr[D + d]     = 0.5f * logf(s_sq[d] * inv_w + NPFP_EPS) - e->summary_mean[D + d];
+                        sr[2 * D + d] = NPFP_INPUT_CLIP * tc_last[d] - e->summary_mean[2 * D + d];
                         vx[d]         = logf(v_dev_sq[d] * inv_w + NPFP_EPS);
                         vx[D + d]     = v_amax[d] - sqrtf(v_sq[d] * inv_w + NPFP_EPS);
                     }
@@ -1043,9 +1181,9 @@ static void preprocess_inputs_tiled(
                             float diff = fabsf(fb_r[(size_t)w * (size_t)D + d]) - am;
                             vdsq += diff * diff;
                         }
-                        sr[d]         = ss * inv_w;
-                        sr[D + d]     = 0.5f * logf(ssq * inv_w + NPFP_EPS);
-                        sr[2 * D + d] = NPFP_INPUT_CLIP * tc_r[(size_t)(W - 1) * (size_t)D + d];
+                        sr[d]         = ss * inv_w - e->summary_mean[d];
+                        sr[D + d]     = 0.5f * logf(ssq * inv_w + NPFP_EPS) - e->summary_mean[D + d];
+                        sr[2 * D + d] = NPFP_INPUT_CLIP * tc_r[(size_t)(W - 1) * (size_t)D + d] - e->summary_mean[2 * D + d];
                         vx[d]         = logf(vdsq * inv_w + NPFP_EPS);
                         vx[D + d]     = vm - sqrtf(vsq * inv_w + NPFP_EPS);
                     }
@@ -1084,9 +1222,6 @@ static void preprocess_inputs_tiled(
         if (S > 0 && stat != NULL) {
             const int n_st = nb * S;
             const float *s_src = stat + (size_t)b0 * (size_t)S;
-            float *sa = e->tile_stat_a;
-            float *sb = e->tile_stat_b;
-            float *sc = e->tile_stat_c;
 
             for (int i = 0; i < n_st; ++i) {
                 sa[i] = s_src[i] * NPFP_INV_CLIP;
@@ -1130,13 +1265,14 @@ static void preprocess_inputs_tiled(
                 if (e->use_summary_skip) {
                     const float *sc_r = sc + (size_t)r * (size_t)S;
                     float *sr_s = e->summary_raw + (size_t)b * (size_t)e->summary_dim + 3 * D;
+                    const float *sm_s = e->summary_mean + 3 * D;
                     float *vx_s = e->vov_x + (size_t)b * (size_t)e->vov_dim + 2 * D;
 
                     float rv_sum = 0.0f;
                     for (int32_t s = 0; s < S; ++s) {
                         float sv = NPFP_INPUT_CLIP * sc_r[s];
-                        sr_s[s]     = sv;
-                        sr_s[S + s] = 0.5f * logf(sv * sv + NPFP_EPS);
+                        sr_s[s]     = sv - sm_s[s];
+                        sr_s[S + s] = 0.5f * logf(sv * sv + NPFP_EPS) - sm_s[S + s];
                         rv_sum += fb_s[s];
                     }
                     float rv_mean = rv_sum * inv_s;
@@ -1172,15 +1308,37 @@ static void preprocess_inputs_tiled(
             }
         }
     }
+}
+
+/* L1-tiled input preprocessing: bound inputs + summary_raw + vov_x (GCD multi-core for B >= 64). */
+static void preprocess_inputs_tiled(
+    npfp_engine_t *e,
+    int32_t B,
+    const float *win,
+    const float *stat,
+    const float *win_var,
+    const float *stat_var
+) {
+    const int32_t WD = e->window_size * e->num_features;
+    const int32_t nw = npfp_num_workers(B * WD, 8192, NPFP_MAX_WORKERS);
+    if (nw <= 1) {
+        preprocess_inputs_worker(e, 0, B, 0, win, stat, win_var, stat_var);
+    } else {
+#if defined(__APPLE__)
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_apply((size_t)nw, q, ^(size_t w) {
+            int32_t b0 = (int32_t)((w * (size_t)B) / (size_t)nw);
+            int32_t b1 = (int32_t)(((w + 1u) * (size_t)B) / (size_t)nw);
+            if (b1 > b0) {
+                preprocess_inputs_worker(e, b0, b1, w, win, stat, win_var, stat_var);
+            }
+        });
+#endif
+    }
 
     if (e->use_summary_skip) {
         const int32_t sd = e->summary_dim;
-        for (int32_t b = 0; b < B; ++b) {
-            float *sr = e->summary_raw + (size_t)b * (size_t)sd;
-            for (int32_t i = 0; i < sd; ++i) {
-                sr[i] -= e->summary_mean[i];
-            }
-        }
+        const int has_var = (win_var != NULL || stat_var != NULL);
         matmul_nn(B, sd, sd, e->summary_raw, e->summary_whiten, e->summary_x);
         if (has_var) {
             matmul_nn(B, sd, sd, e->summary_var_raw, e->summary_whiten_sq, e->summary_var_x);
@@ -1188,10 +1346,12 @@ static void preprocess_inputs_tiled(
     }
 }
 
-/* 1D NPN activation moments, optionally caching 1D intermediates for upper-tri bivariate. */
-static void npn_1d_forward(
+/* 1D NPN activation moments worker over batch slice [b_start, b_end). */
+static void npn_1d_worker(
     npfp_engine_t *e,
-    int32_t B,
+    int32_t b_start,
+    int32_t b_end,
+    size_t worker_id,
     int32_t width,
     const float *mean_in,
     const float *var_in,
@@ -1199,23 +1359,30 @@ static void npn_1d_forward(
     float *var_out,
     int save_for_biv
 ) {
-    const int n = B * width;
+    const size_t off = (size_t)b_start * (size_t)width;
+    const int n = (b_end - b_start) * width;
     const float r = e->npn_r;
     const float q = e->npn_q;
     const float tau = e->npn_tau;
     const float alpha = e->stein_alpha;
     const float log_q_sq = e->log_q_sq;
 
-    float *smean = e->vforce_a;
-    float *clamped_v = e->vforce_b;
-    float *exp_arg = e->vforce_c;
-    float *log_arg = e->vforce_d;
-    float *log1p_arg = e->vforce_e;
-    float *expm1_arg = e->vforce_f;
+    const float *mi = mean_in + off;
+    const float *vi = var_in + off;
+    float *mo = mean_out + off;
+    float *vo = var_out + off;
+
+    const size_t vf_off = worker_id * e->worker_vf_stride;
+    float *smean = e->vforce_a + vf_off;
+    float *clamped_v = e->vforce_b + vf_off;
+    float *exp_arg = e->vforce_c + vf_off;
+    float *log_arg = e->vforce_d + vf_off;
+    float *log1p_arg = e->vforce_e + vf_off;
+    float *expm1_arg = e->vforce_f + vf_off;
 
     for (int i = 0; i < n; ++i) {
-        float sm = clampf(mean_in[i], -1.0e10f, 1.0e10f);
-        float cv = fmaxf(var_in[i], 0.0f);
+        float sm = clampf(mi[i], -1.0e10f, 1.0e10f);
+        float cv = fmaxf(vi[i], 0.0f);
         float tv = tau * cv;
         float inv_one = 1.0f / (1.0f + tv);
         float d2 = 1.0f + 2.0f * tv;
@@ -1228,115 +1395,191 @@ static void npn_1d_forward(
         exp_arg[i] = -0.5f * tmsq * inv_one;
         log_arg[i] = d2;
         log1p_arg[i] = tv * tv_inv_two;
-        /* Temporarily store tau_msq * inv_one * tv_inv_two in mean_out */
-        mean_out[i] = tmsq * inv_one * tv_inv_two;
-        /* Temporarily store -tmsq * inv_two in var_out */
-        var_out[i] = -tmsq * inv_two;
+        mo[i] = tmsq * inv_one * tv_inv_two;
+        vo[i] = -tmsq * inv_two;
     }
 
     vec_expf(exp_arg, exp_arg, n);
     vec_logf(log_arg, log_arg, n);
     vec_log1pf(log1p_arg, log1p_arg, n);
 
-    for (int i = 0; i < n; ++i) {
-        float cv = clamped_v[i];
-        float tv = tau * cv;
-        float d1 = 1.0f + tv;
-        float inv_one = 1.0f / d1;
-        float e1d = sqrtf(inv_one) * exp_arg[i];
-        float expected_exp = q * e1d;
-        float log_second = log_q_sq - 0.5f * log_arg[i] + var_out[i];
-        float log_ratio = 0.5f * log1p_arg[i] + mean_out[i];
-        /* Clamp arguments for safe exp/expm1 */
-        expm1_arg[i] = -fmaxf(log_ratio, 0.0f);
-        log_arg[i] = log_second;
-
-        if (save_for_biv) {
+    if (save_for_biv) {
+        float *b_sm = e->npn_smean + off;
+        float *b_v = e->npn_v + off;
+        float *b_d = e->npn_d + off;
+        float *b_msqd = e->npn_mu_sq_d + off;
+        float *b_e1d = e->npn_e1d + off;
+        float *b_evp = e->npn_evp + off;
+        for (int i = 0; i < n; ++i) {
+            float cv = clamped_v[i];
             float sm = smean[i];
-            e->npn_smean[i] = sm;
-            e->npn_v[i] = cv;
-            e->npn_d[i] = d1;
-            e->npn_mu_sq_d[i] = (sm * sm) * inv_one;
-            e->npn_e1d[i] = e1d;
-            e->npn_evp[i] = (q * tau) * sm * inv_one * e1d;
+            float d1 = 1.0f + tau * cv;
+            float inv_one = 1.0f / d1;
+            float e1d = sqrtf(inv_one) * exp_arg[i];
+            float expected_exp = q * e1d;
+            float log_second = log_q_sq - 0.5f * log_arg[i] + vo[i];
+            float log_ratio = 0.5f * log1p_arg[i] + mo[i];
+            expm1_arg[i] = -fmaxf(log_ratio, 0.0f);
+            log_arg[i] = log_second;
+            b_sm[i] = sm;
+            b_v[i] = cv;
+            b_d[i] = d1;
+            b_msqd[i] = (sm * sm) * inv_one;
+            b_e1d[i] = e1d;
+            b_evp[i] = (q * tau) * sm * inv_one * e1d;
+            mo[i] = expected_exp;
         }
-        /* Stash expected_exp in mean_out temporarily */
-        mean_out[i] = expected_exp;
+    } else {
+        for (int i = 0; i < n; ++i) {
+            float cv = clamped_v[i];
+            float d1 = 1.0f + tau * cv;
+            float e1d = sqrtf(1.0f / d1) * exp_arg[i];
+            float log_second = log_q_sq - 0.5f * log_arg[i] + vo[i];
+            float log_ratio = 0.5f * log1p_arg[i] + mo[i];
+            expm1_arg[i] = -fmaxf(log_ratio, 0.0f);
+            log_arg[i] = log_second;
+            mo[i] = q * e1d;
+        }
     }
 
     vec_expf(log_arg, log_arg, n);
     vec_expm1f(expm1_arg, expm1_arg, n);
 
-    for (int i = 0; i < n; ++i) {
-        float sm = smean[i];
-        float cv = clamped_v[i];
-        float expected_exp = mean_out[i];
-        float om = r - expected_exp;
-        float ov = fmaxf(log_arg[i] * (-expm1_arg[i]), 0.0f);
-        if (alpha != 0.0f) {
+    if (alpha != 0.0f) {
+        const float alpha_sq = alpha * alpha;
+        const float two_alpha = 2.0f * alpha;
+        for (int i = 0; i < n; ++i) {
+            float sm = smean[i];
+            float cv = clamped_v[i];
+            float expected_exp = mo[i];
+            float om = r - expected_exp + alpha * sm;
+            float ov = fmaxf(log_arg[i] * (-expm1_arg[i]), 0.0f);
             float e_vp = tau * sm / (1.0f + tau * cv) * expected_exp;
-            om += alpha * sm;
-            ov = fmaxf(ov + (alpha * alpha) * cv + (2.0f * alpha) * cv * e_vp, 0.0f);
+            ov = fmaxf(ov + alpha_sq * cv + two_alpha * cv * e_vp, 0.0f);
+            mo[i] = om;
+            vo[i] = ov;
         }
-        mean_out[i] = om;
-        var_out[i] = ov;
+    } else {
+        for (int i = 0; i < n; ++i) {
+            mo[i] = r - mo[i];
+            vo[i] = fmaxf(log_arg[i] * (-expm1_arg[i]), 0.0f);
+        }
     }
 }
 
-/* L2-tiled upper-triangular bivariate Weierstrass covariance over [B, M]. */
-static void npn_offdiag_utri_forward(npfp_engine_t *e, int32_t B) {
+static void npn_1d_forward(
+    npfp_engine_t *e,
+    int32_t B,
+    int32_t width,
+    const float *mean_in,
+    const float *var_in,
+    float *mean_out,
+    float *var_out,
+    int save_for_biv
+) {
+    const int32_t nw = npfp_num_workers(B * width, 8192, NPFP_MAX_WORKERS);
+    if (nw <= 1) {
+        npn_1d_worker(e, 0, B, 0, width, mean_in, var_in, mean_out, var_out, save_for_biv);
+        return;
+    }
+#if defined(__APPLE__)
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply((size_t)nw, q, ^(size_t w) {
+        int32_t b0 = (int32_t)((w * (size_t)B) / (size_t)nw);
+        int32_t b1 = (int32_t)(((w + 1u) * (size_t)B) / (size_t)nw);
+        if (b1 > b0) {
+            npn_1d_worker(e, b0, b1, w, width, mean_in, var_in, mean_out, var_out, save_for_biv);
+        }
+    });
+#endif
+}
+
+/* L2-tiled upper-triangular bivariate Weierstrass covariance worker over [b_start, b_end). */
+static void npn_offdiag_utri_worker(
+    npfp_engine_t *e,
+    int32_t b_start,
+    int32_t b_end,
+    size_t worker_id
+) {
     const int32_t Dp = e->pen_width;
     const int32_t M = e->pen_utri_pairs;
     const float tau = e->npn_tau;
+    const float half_tau = 0.5f * tau;
     const float tau_sq = tau * tau;
     const float q_sq = e->npn_q * e->npn_q;
     const float alpha = e->stein_alpha;
     const float alpha_sq = alpha * alpha;
     const float one_minus_eps = 1.0f - 1.0e-7f;
-    const int32_t *ui = e->utri_i;
-    const int32_t *uj = e->utri_j;
 
-    for (int32_t b0 = 0; b0 < B; b0 += NPFP_BIV_TILE) {
-        const int32_t nb = (b0 + NPFP_BIV_TILE <= B) ? NPFP_BIV_TILE : (B - b0);
+    const size_t vf_off = worker_id * e->worker_vf_stride;
+    float *neg_ratio = e->vforce_a + vf_off;
+    float *delta_lin = e->vforce_b + vf_off;
+    float *scale_buf = e->vforce_c + vf_off;
+    float *stein_buf = e->vforce_d + vf_off;
+    float *log1p_out = e->vforce_e + vf_off;
+    float *delta_buf = e->vforce_f + vf_off;
+
+    for (int32_t b0 = b_start; b0 < b_end; b0 += NPFP_BIV_TILE) {
+        const int32_t nb = (b0 + NPFP_BIV_TILE <= b_end) ? NPFP_BIV_TILE : (b_end - b0);
         const int n = nb * M;
 
-        float *neg_ratio = e->vforce_a;
-        float *delta_lin = e->vforce_b;
-        float *scale_buf = e->vforce_c;
-        float *stein_buf = e->vforce_d;
-        float *log1p_out = e->vforce_e;
-        float *delta_buf = e->vforce_f;
-
-        for (int32_t r = 0; r < nb; ++r) {
-            const int32_t b = b0 + r;
-            const float *d = e->npn_d + (size_t)b * (size_t)Dp;
-            const float *v = e->npn_v + (size_t)b * (size_t)Dp;
-            const float *sm = e->npn_smean + (size_t)b * (size_t)Dp;
-            const float *msqd = e->npn_mu_sq_d + (size_t)b * (size_t)Dp;
-            const float *e1d = e->npn_e1d + (size_t)b * (size_t)Dp;
-            const float *evp = e->npn_evp + (size_t)b * (size_t)Dp;
-            const float *cz = e->cov_z_utri + (size_t)b * (size_t)M;
-            const size_t off = (size_t)r * (size_t)M;
-
-            for (int32_t p = 0; p < M; ++p) {
-                const int32_t i = ui[p];
-                const int32_t j = uj[p];
-                const float cij = cz[p];
-                const float d_prod = d[i] * d[j];
-                const float max_c_sq = v[i] * v[j];
-                const float tau_c = tau * cij;
-                const float tau_c_sq = fminf(tau_c * tau_c, tau_sq * max_c_sq);
-                const float ratio_c = fminf(tau_c_sq / d_prod, one_minus_eps);
-                const float det = fmaxf(d_prod - tau_c_sq, 1.0f);
-                const float mu_prod = sm[i] * sm[j];
-                const float mu_sq_sum = msqd[i] + msqd[j];
-
-                neg_ratio[off + p] = -ratio_c;
-                delta_lin[off + p] = (0.5f * tau / det) * (2.0f * tau_c * mu_prod - tau_c_sq * mu_sq_sum);
-                scale_buf[off + p] = q_sq * e1d[i] * e1d[j];
-                stein_buf[off + p] = (alpha != 0.0f)
-                    ? (alpha_sq * cij + alpha * cij * (evp[i] + evp[j]))
-                    : 0.0f;
+        if (alpha != 0.0f) {
+            for (int32_t r = 0; r < nb; ++r) {
+                const int32_t b = b0 + r;
+                const float *d = e->npn_d + (size_t)b * (size_t)Dp;
+                const float *v = e->npn_v + (size_t)b * (size_t)Dp;
+                const float *sm = e->npn_smean + (size_t)b * (size_t)Dp;
+                const float *msqd = e->npn_mu_sq_d + (size_t)b * (size_t)Dp;
+                const float *e1d = e->npn_e1d + (size_t)b * (size_t)Dp;
+                const float *evp = e->npn_evp + (size_t)b * (size_t)Dp;
+                const float *cz = e->cov_z_utri + (size_t)b * (size_t)M;
+                const size_t off = (size_t)r * (size_t)M;
+                int32_t p = 0;
+                for (int32_t i = 0; i < Dp; ++i) {
+                    const float di = d[i], vi = v[i], smi = sm[i];
+                    const float msqdi = msqd[i], qe1i = q_sq * e1d[i], evpi = evp[i];
+                    for (int32_t j = i + 1; j < Dp; ++j, ++p) {
+                        const float cij = cz[p];
+                        const float d_prod = di * d[j];
+                        const float tau_c = tau * cij;
+                        const float tau_c_sq = fminf(tau_c * tau_c, tau_sq * (vi * v[j]));
+                        const float ratio_c = fminf(tau_c_sq / d_prod, one_minus_eps);
+                        const float det = fmaxf(d_prod - tau_c_sq, 1.0f);
+                        const size_t idx = off + (size_t)p;
+                        neg_ratio[idx] = -ratio_c;
+                        delta_lin[idx] = (half_tau / det) * (2.0f * tau_c * (smi * sm[j]) - tau_c_sq * (msqdi + msqd[j]));
+                        scale_buf[idx] = qe1i * e1d[j];
+                        stein_buf[idx] = alpha_sq * cij + alpha * cij * (evpi + evp[j]);
+                    }
+                }
+            }
+        } else {
+            for (int32_t r = 0; r < nb; ++r) {
+                const int32_t b = b0 + r;
+                const float *d = e->npn_d + (size_t)b * (size_t)Dp;
+                const float *v = e->npn_v + (size_t)b * (size_t)Dp;
+                const float *sm = e->npn_smean + (size_t)b * (size_t)Dp;
+                const float *msqd = e->npn_mu_sq_d + (size_t)b * (size_t)Dp;
+                const float *e1d = e->npn_e1d + (size_t)b * (size_t)Dp;
+                const float *cz = e->cov_z_utri + (size_t)b * (size_t)M;
+                const size_t off = (size_t)r * (size_t)M;
+                int32_t p = 0;
+                for (int32_t i = 0; i < Dp; ++i) {
+                    const float di = d[i], vi = v[i], smi = sm[i];
+                    const float msqdi = msqd[i], qe1i = q_sq * e1d[i];
+                    for (int32_t j = i + 1; j < Dp; ++j, ++p) {
+                        const float cij = cz[p];
+                        const float d_prod = di * d[j];
+                        const float tau_c = tau * cij;
+                        const float tau_c_sq = fminf(tau_c * tau_c, tau_sq * (vi * v[j]));
+                        const float ratio_c = fminf(tau_c_sq / d_prod, one_minus_eps);
+                        const float det = fmaxf(d_prod - tau_c_sq, 1.0f);
+                        const size_t idx = off + (size_t)p;
+                        neg_ratio[idx] = -ratio_c;
+                        delta_lin[idx] = (half_tau / det) * (2.0f * tau_c * (smi * sm[j]) - tau_c_sq * (msqdi + msqd[j]));
+                        scale_buf[idx] = qe1i * e1d[j];
+                    }
+                }
             }
         }
 
@@ -1347,10 +1590,35 @@ static void npn_offdiag_utri_forward(npfp_engine_t *e, int32_t B) {
         vec_expm1f(delta_buf, delta_buf, n);
 
         float *dst = e->cov_h_utri + (size_t)b0 * (size_t)M;
-        for (int i = 0; i < n; ++i) {
-            dst[i] = scale_buf[i] * delta_buf[i] + stein_buf[i];
+        if (alpha != 0.0f) {
+            for (int i = 0; i < n; ++i) {
+                dst[i] = scale_buf[i] * delta_buf[i] + stein_buf[i];
+            }
+        } else {
+            for (int i = 0; i < n; ++i) {
+                dst[i] = scale_buf[i] * delta_buf[i];
+            }
         }
     }
+}
+
+static void npn_offdiag_utri_forward(npfp_engine_t *e, int32_t B) {
+    const int32_t M = e->pen_utri_pairs;
+    const int32_t nw = npfp_num_workers(B * M, 16384, NPFP_MAX_WORKERS);
+    if (nw <= 1) {
+        npn_offdiag_utri_worker(e, 0, B, 0);
+        return;
+    }
+#if defined(__APPLE__)
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply((size_t)nw, q, ^(size_t w) {
+        int32_t b0 = (int32_t)((w * (size_t)B) / (size_t)nw);
+        int32_t b1 = (int32_t)(((w + 1u) * (size_t)B) / (size_t)nw);
+        if (b1 > b0) {
+            npn_offdiag_utri_worker(e, b0, b1, w);
+        }
+    });
+#endif
 }
 
 /* Forward pass from already-prepared flat_bounded / summary_x / vov_x. */
@@ -1383,9 +1651,7 @@ static void forward_from_parts(
         const int32_t outf = L->out_features;
 
         const size_t n_in = (size_t)B * (size_t)inf;
-        for (size_t i = 0; i < n_in; ++i) {
-            e->work_sq[i] = cur_x[i] * cur_x[i];
-        }
+        vec_sqf(e->work_sq, cur_x, n_in);
 
         float *next_m = mean_bufs[buf_idx];
         float *next_v = var_bufs[buf_idx];
@@ -1432,9 +1698,7 @@ static void forward_from_parts(
     if (e->use_summary_skip && sum_x != NULL) {
         const int32_t sd = e->summary_dim;
         const size_t n_sum = (size_t)B * (size_t)sd;
-        for (size_t i = 0; i < n_sum; ++i) {
-            e->work_sq[i] = sum_x[i] * sum_x[i];
-        }
+        vec_sqf(e->work_sq, sum_x, n_sum);
         linear_moments(
             B, 2, sd,
             sum_x, e->work_sq, sum_var_x,
@@ -1452,9 +1716,7 @@ static void forward_from_parts(
     if (e->use_summary_skip && vx != NULL) {
         const int32_t vd = e->vov_dim;
         const size_t n_vov = (size_t)B * (size_t)vd;
-        for (size_t i = 0; i < n_vov; ++i) {
-            e->work_sq[i] = vx[i] * vx[i];
-        }
+        vec_sqf(e->work_sq, vx, n_vov);
         linear_moments(
             B, 1, vd,
             vx, e->work_sq, NULL,
@@ -1563,6 +1825,38 @@ int npfp_forward(
     return 0;
 }
 
+/* Public precomputed inference entry point (zero allocation when B <= batch_cap). */
+int npfp_forward_precomputed(
+    npfp_engine_t *e,
+    int32_t B,
+    const float *flat_bounded,
+    const float *summary_x,
+    const float *vov_x,
+    float *out_mean,
+    float *out_aleatoric,
+    float *out_epistemic,
+    float *out_total
+) {
+    if (e == NULL || B <= 0 || flat_bounded == NULL ||
+        out_mean == NULL || out_aleatoric == NULL ||
+        out_epistemic == NULL || out_total == NULL) {
+        return -1;
+    }
+    if (B > e->batch_cap) {
+        if (alloc_scratch_arena(e, B) != 0) return -1;
+    }
+    forward_from_parts(
+        e, B,
+        flat_bounded,
+        NULL,
+        e->use_summary_skip ? summary_x : NULL,
+        NULL,
+        e->use_summary_skip ? vov_x : NULL,
+        out_mean, out_aleatoric, out_epistemic, out_total
+    );
+    return 0;
+}
+
 /* Public precompute helper for training datasets (transforms [N, W, D] + [N, S] once). */
 int npfp_precompute_inputs(
     npfp_engine_t *e,
@@ -1649,6 +1943,9 @@ typedef struct {
     float *z_var[NPFP_MAX_LAYERS];
     float *h_mean[NPFP_MAX_LAYERS];
     float *h_var[NPFP_MAX_LAYERS];
+    float *npn_ee[NPFP_MAX_LAYERS];
+    float *npn_sec[NPFP_MAX_LAYERS];
+    float *npn_ov_base[NPFP_MAX_LAYERS];
     /* Saved 1D NPN backward sensitivities wrt z_mean, z_var */
     float *npn_dz_m[NPFP_MAX_LAYERS];
     float *npn_dz_v[NPFP_MAX_LAYERS];
@@ -1665,13 +1962,11 @@ typedef struct {
     float *npn_evp;
     float *biv_dcz;
     float *biv_dcov_h;
-    float *biv_di_m;
-    float *biv_di_v;
-    float *biv_dj_m;
-    float *biv_dj_v;
+    float *biv_expm1_d;
+    uint8_t *biv_flags;
     float *d_p_utri;
     float *d_w_out_utri;
-    /* Backward activation scratch */
+    /* Backward activation scratch & per-worker vForce buffers */
     float *d_act_m_a;
     float *d_act_m_b;
     float *d_act_v_a;
@@ -1687,6 +1982,18 @@ typedef struct {
     float *in_sq;
     float *d_w_var_tmp;
     float *d_w_m2_tmp;
+    size_t tr_vf_stride;
+    float *tr_vf_a;
+    float *tr_vf_b;
+    float *tr_vf_c;
+    float *tr_vf_d;
+    float *tr_vf_e;
+    float *tr_vf_f;
+    /* Pre-allocated epoch mini-batch gather buffers */
+    float *ep_fb;
+    float *ep_sx;
+    float *ep_vx;
+    float *ep_tgt;
 } npfp_trainer_t;
 
 void npfp_trainer_destroy(npfp_trainer_t *t) {
@@ -1807,19 +2114,35 @@ npfp_trainer_t *npfp_trainer_create(
     const size_t utri_m = (size_t)(eng->pen_utri_pairs > 0 ? eng->pen_utri_pairs : 1);
     const size_t pen_in = (size_t)eng->layer_widths[eng->penultimate_idx];
     size_t max_w_sz = (size_t)eng->max_linear_in * max_h;
+    size_t max_p_sz = 1;
     for (int l = 0; l < eng->num_layers; ++l) {
         size_t sz = (size_t)eng->layers[l].in_features * (size_t)eng->layers[l].out_features;
         if (sz > max_w_sz) max_w_sz = sz;
+        if (sz > max_p_sz) max_p_sz = sz;
     }
+    const size_t sd_sz = (size_t)(eng->summary_dim > 0 ? eng->summary_dim : 1);
+    const size_t vd_sz = (size_t)(eng->vov_dim > 0 ? eng->vov_dim : 1);
+    if (2u * sd_sz > max_p_sz) max_p_sz = 2u * sd_sz;
+    if (vd_sz > max_p_sz) max_p_sz = vd_sz;
+
+    size_t tr_vf_n = B * max_h;
+    if ((size_t)(B < NPFP_BIV_TILE ? B : NPFP_BIV_TILE) * utri_m > tr_vf_n) {
+        tr_vf_n = (size_t)(B < NPFP_BIV_TILE ? B : NPFP_BIV_TILE) * utri_m;
+    }
+    if (B * 11u > tr_vf_n) tr_vf_n = B * 11u;
+    if (max_p_sz > tr_vf_n) tr_vf_n = max_p_sz;
+    const size_t tr_vf_stride = round_up_64(tr_vf_n * sizeof(float)) / sizeof(float);
+    t->tr_vf_stride = tr_vf_stride;
 
     size_t a_bytes = 0;
     for (int l = 0; l < eng->num_layers; ++l) {
         size_t outf = (size_t)eng->layers[l].out_features;
-        a_bytes += round_up_64(B * outf * sizeof(float)) * 6u; /* z_m, z_v, h_m, h_v, dz_m, dz_v */
+        a_bytes += round_up_64(B * outf * sizeof(float)) * 9u; /* z_m, z_v, h_m, h_v, ee, sec, ov_base, dz_m, dz_v */
     }
     a_bytes += round_up_64(utri_m * pen_in * sizeof(float)) * 2u; /* p_utri, d_p_utri */
     a_bytes += round_up_64(2u * utri_m * sizeof(float)) * 2u;     /* w_out_utri, d_w_out_utri */
-    a_bytes += round_up_64(B * utri_m * sizeof(float)) * 4u;      /* cov_z, cov_h, biv_dcz, biv_dcov_h */
+    a_bytes += round_up_64(B * utri_m * sizeof(float)) * 5u;      /* cov_z, cov_h, biv_dcz, biv_dcov_h, expm1_d */
+    a_bytes += round_up_64(B * utri_m * sizeof(uint8_t));         /* biv_flags */
     a_bytes += round_up_64(B * pen_w * sizeof(float)) * 6u;       /* smean, v, d, msqd, e1d, evp */
     a_bytes += round_up_64(B * max_h * sizeof(float)) * 4u;       /* d_act_m/v a/b */
     a_bytes += round_up_64(B * 2u * sizeof(float)) * 4u;          /* d_out_m2/v2, skip_m/v */
@@ -1827,6 +2150,11 @@ npfp_trainer_t *npfp_trainer_create(
     a_bytes += round_up_64(B * 11u * sizeof(float)) * 2u;         /* gh_sig, gh_exp */
     a_bytes += round_up_64(B * (size_t)eng->max_linear_in * sizeof(float)); /* in_sq */
     a_bytes += round_up_64(max_w_sz * sizeof(float)) * 2u;        /* d_w_var_tmp, d_w_m2_tmp */
+    a_bytes += tr_vf_stride * sizeof(float) * 6u * NPFP_MAX_WORKERS;
+    a_bytes += round_up_64(B * (size_t)eng->in_width * sizeof(float)); /* ep_fb */
+    a_bytes += round_up_64(B * sd_sz * sizeof(float));                 /* ep_sx */
+    a_bytes += round_up_64(B * vd_sz * sizeof(float));                 /* ep_vx */
+    a_bytes += round_up_64(B * sizeof(float));                         /* ep_tgt */
 
     t->act_arena = aligned_alloc64(a_bytes);
     if (t->act_arena == NULL) {
@@ -1841,6 +2169,9 @@ npfp_trainer_t *npfp_trainer_create(
         ACARVE(t->z_var[l], n);
         ACARVE(t->h_mean[l], n);
         ACARVE(t->h_var[l], n);
+        ACARVE(t->npn_ee[l], n);
+        ACARVE(t->npn_sec[l], n);
+        ACARVE(t->npn_ov_base[l], n);
         ACARVE(t->npn_dz_m[l], n);
         ACARVE(t->npn_dz_v[l], n);
     }
@@ -1852,6 +2183,8 @@ npfp_trainer_t *npfp_trainer_create(
     ACARVE(t->cov_h_utri, B * utri_m);
     ACARVE(t->biv_dcz, B * utri_m);
     ACARVE(t->biv_dcov_h, B * utri_m);
+    ACARVE(t->biv_expm1_d, B * utri_m);
+    t->biv_flags = (uint8_t *)ap; ap += round_up_64(B * utri_m * sizeof(uint8_t));
     ACARVE(t->npn_smean, B * pen_w);
     ACARVE(t->npn_v, B * pen_w);
     ACARVE(t->npn_d, B * pen_w);
@@ -1873,6 +2206,16 @@ npfp_trainer_t *npfp_trainer_create(
     ACARVE(t->in_sq, B * (size_t)eng->max_linear_in);
     ACARVE(t->d_w_var_tmp, max_w_sz);
     ACARVE(t->d_w_m2_tmp, max_w_sz);
+    ACARVE(t->tr_vf_a, tr_vf_stride * NPFP_MAX_WORKERS);
+    ACARVE(t->tr_vf_b, tr_vf_stride * NPFP_MAX_WORKERS);
+    ACARVE(t->tr_vf_c, tr_vf_stride * NPFP_MAX_WORKERS);
+    ACARVE(t->tr_vf_d, tr_vf_stride * NPFP_MAX_WORKERS);
+    ACARVE(t->tr_vf_e, tr_vf_stride * NPFP_MAX_WORKERS);
+    ACARVE(t->tr_vf_f, tr_vf_stride * NPFP_MAX_WORKERS);
+    ACARVE(t->ep_fb, B * (size_t)eng->in_width);
+    ACARVE(t->ep_sx, B * sd_sz);
+    ACARVE(t->ep_vx, B * vd_sz);
+    ACARVE(t->ep_tgt, B);
 #undef ACARVE
     return t;
 }
@@ -1933,34 +2276,69 @@ void npfp_trainer_get_layer_params(
     if (out_grad_b_rho) memcpy(out_grad_b_rho, L->b.grad_rho, (size_t)L->b.size * sizeof(float));
 }
 
-static void refresh_train_param_moments(npfp_param_t *p, float std_floor, int compute_m2) {
+static void refresh_train_param_moments(
+    npfp_param_t *p,
+    float std_floor,
+    int compute_m2,
+    float *tmp_exp,
+    float *tmp_sp
+) {
     const int32_t n = p->size;
+    if (n <= 0) return;
     for (int32_t i = 0; i < n; ++i) {
         float r = p->rho[i];
-        float std = std_floor + fast_softplusf(r);
-        float sig = fast_sigmoidf(r);
-        float var = std * std;
-        p->w_std[i] = std;
-        p->w_sig[i] = sig;
-        p->w_var[i] = var;
-        if (compute_m2) {
+        tmp_exp[i] = (r > 20.0f) ? 0.0f : r;
+    }
+    vec_expf(tmp_exp, tmp_exp, n);
+    vec_log1pf(tmp_sp, tmp_exp, n);
+    if (compute_m2) {
+        for (int32_t i = 0; i < n; ++i) {
+            float r = p->rho[i];
+            float er = tmp_exp[i];
+            float std = std_floor + ((r > 20.0f) ? r : tmp_sp[i]);
+            float sig = (r > 20.0f) ? 1.0f : (er / (1.0f + er));
+            float var = std * std;
             float m = p->mu[i];
+            p->w_std[i] = std;
+            p->w_sig[i] = sig;
+            p->w_var[i] = var;
             p->w_m2[i] = m * m + var;
+        }
+    } else {
+        for (int32_t i = 0; i < n; ++i) {
+            float r = p->rho[i];
+            float er = tmp_exp[i];
+            float std = std_floor + ((r > 20.0f) ? r : tmp_sp[i]);
+            float sig = (r > 20.0f) ? 1.0f : (er / (1.0f + er));
+            p->w_std[i] = std;
+            p->w_sig[i] = sig;
+            p->w_var[i] = std * std;
         }
     }
 }
 
-static double accumulate_kl_and_grads(npfp_train_layer_t *L, float kl_scale) {
+static double accumulate_kl_and_grads(
+    npfp_train_layer_t *L,
+    float kl_scale,
+    float *tmp_logw,
+    float *tmp_logb
+) {
     double kl = 0.0;
     const float inv_pv = L->inv_prior_var;
     const float log_pv = L->log_prior_var;
-    for (int32_t i = 0; i < L->w.size; ++i) {
+    const int32_t nw = L->w.size;
+    vec_logf(tmp_logw, L->w.w_var, nw);
+    for (int32_t i = 0; i < nw; ++i) {
         const float mu = L->w.mu[i];
         const float var = L->w.w_var[i];
-        const float std = L->w.w_std[i];
-        const float sig = L->w.w_sig[i];
-        kl += 0.5 * ((double)log_pv - log((double)var) + ((double)var + (double)mu * (double)mu) * (double)inv_pv - 1.0);
-        if (kl_scale != 0.0f) {
+        kl += 0.5 * ((double)log_pv - (double)tmp_logw[i] + ((double)var + (double)mu * (double)mu) * (double)inv_pv - 1.0);
+    }
+    if (kl_scale != 0.0f) {
+        for (int32_t i = 0; i < nw; ++i) {
+            const float mu = L->w.mu[i];
+            const float var = L->w.w_var[i];
+            const float std = L->w.w_std[i];
+            const float sig = L->w.w_sig[i];
             L->w.grad_mu[i] += kl_scale * mu * inv_pv;
             float dkl_dvar = 0.5f * (inv_pv - 1.0f / var);
             L->w.grad_rho[i] += kl_scale * dkl_dvar * 2.0f * std * sig;
@@ -1968,13 +2346,15 @@ static double accumulate_kl_and_grads(npfp_train_layer_t *L, float kl_scale) {
     }
     const float inv_bpv = L->explicit_bias_prior ? L->inv_bias_prior_var : inv_pv;
     const float log_bpv = L->explicit_bias_prior ? L->log_bias_prior_var : log_pv;
-    for (int32_t i = 0; i < L->b.size; ++i) {
+    const int32_t nb = L->b.size;
+    vec_logf(tmp_logb, L->b.w_var, nb);
+    for (int32_t i = 0; i < nb; ++i) {
         const float mu = L->b.mu[i];
         const float var = L->b.w_var[i];
-        const float std = L->b.w_std[i];
-        const float sig = L->b.w_sig[i];
-        kl += 0.5 * ((double)log_bpv - log((double)var) + ((double)var + (double)mu * (double)mu) * (double)inv_bpv - 1.0);
+        kl += 0.5 * ((double)log_bpv - (double)tmp_logb[i] + ((double)var + (double)mu * (double)mu) * (double)inv_bpv - 1.0);
         if (kl_scale != 0.0f) {
+            const float std = L->b.w_std[i];
+            const float sig = L->b.w_sig[i];
             L->b.grad_mu[i] += kl_scale * mu * inv_bpv;
             float dkl_dvar = 0.5f * (inv_bpv - 1.0f / var);
             L->b.grad_rho[i] += kl_scale * dkl_dvar * 2.0f * std * sig;
@@ -2000,43 +2380,42 @@ static void layer_backward(
     const int32_t outf = L->out_features;
     const size_t nw = (size_t)outf * (size_t)inf;
 
-    /* Bias grads: sum over B */
-    for (int32_t j = 0; j < outf; ++j) {
-        float sm = 0.0f, sv = 0.0f;
+    /* Bias grads: cache-sequential accumulation over B */
+    if (outf <= 256) {
+        float sm[256] = {0};
+        float sv[256] = {0};
         for (int32_t b = 0; b < B; ++b) {
-            sm += d_out_m[(size_t)b * (size_t)outf + (size_t)j];
-            sv += d_out_v[(size_t)b * (size_t)outf + (size_t)j];
+            const float *dm_r = d_out_m + (size_t)b * (size_t)outf;
+            const float *dv_r = d_out_v + (size_t)b * (size_t)outf;
+            for (int32_t j = 0; j < outf; ++j) {
+                sm[j] += dm_r[j];
+                sv[j] += dv_r[j];
+            }
         }
-        L->b.grad_mu[j] += sm;
-        L->b.grad_rho[j] += sv * 2.0f * L->b.w_std[j] * L->b.w_sig[j];
+        for (int32_t j = 0; j < outf; ++j) {
+            L->b.grad_mu[j] += sm[j];
+            L->b.grad_rho[j] += sv[j] * 2.0f * L->b.w_std[j] * L->b.w_sig[j];
+        }
+    } else {
+        for (int32_t j = 0; j < outf; ++j) {
+            float sm = 0.0f, sv = 0.0f;
+            for (int32_t b = 0; b < B; ++b) {
+                sm += d_out_m[(size_t)b * (size_t)outf + (size_t)j];
+                sv += d_out_v[(size_t)b * (size_t)outf + (size_t)j];
+            }
+            L->b.grad_mu[j] += sm;
+            L->b.grad_rho[j] += sv * 2.0f * L->b.w_std[j] * L->b.w_sig[j];
+        }
     }
 
     /* grad_mu += d_out_m^T @ x */
-#if defined(__APPLE__)
-    cblas_sgemm(
-        CblasRowMajor, CblasTrans, CblasNoTrans,
-        outf, inf, B,
-        1.0f, d_out_m, outf,
-        x, inf,
-        1.0f, L->w.grad_mu, inf
-    );
+    matmul_tn(outf, inf, B, d_out_m, outf, x, inf, 1.0f, L->w.grad_mu, inf);
     /* d_w_var_tmp = d_out_v^T @ x_sq */
-    cblas_sgemm(
-        CblasRowMajor, CblasTrans, CblasNoTrans,
-        outf, inf, B,
-        1.0f, d_out_v, outf,
-        x_sq, inf,
-        0.0f, d_w_var_tmp, inf
-    );
+    matmul_tn(outf, inf, B, d_out_v, outf, x_sq, inf, 0.0f, d_w_var_tmp, inf);
+
     if (prev_var != NULL) {
         /* d_w_m2_tmp = d_out_v^T @ prev_var */
-        cblas_sgemm(
-            CblasRowMajor, CblasTrans, CblasNoTrans,
-            outf, inf, B,
-            1.0f, d_out_v, outf,
-            prev_var, inf,
-            0.0f, d_w_m2_tmp, inf
-        );
+        matmul_tn(outf, inf, B, d_out_v, outf, prev_var, inf, 0.0f, d_w_m2_tmp, inf);
         for (size_t i = 0; i < nw; ++i) {
             float dm2 = d_w_m2_tmp[i];
             L->w.grad_mu[i] += 2.0f * L->w.mu[i] * dm2;
@@ -2050,46 +2429,477 @@ static void layer_backward(
     }
 
     if (d_x != NULL) {
-        /* d_x = d_out_m @ w_mu + 2 * x * (d_out_v @ w_var) */
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            B, inf, outf,
-            1.0f, d_out_m, outf,
-            L->w.mu, inf,
-            0.0f, d_x, inf
-        );
-        /* Use d_prev_var or scratch? Wait: compute d_x_sq into d_prev_var? No, compute into d_act if prev_var!=NULL */
-        /* Note: if d_prev_var != NULL we compute d_prev_var = d_out_v @ w_m2 first, then d_x += 2*x*(d_out_v @ w_var). */
-        /* Actually we need a [B, inf] temp for d_out_v @ w_var; reuse x_sq buffer since x_sq is no longer needed! */
+        matmul_nn_beta(B, inf, outf, d_out_m, outf, L->w.mu, inf, 0.0f, d_x, inf);
         float *dx_sq_tmp = (float *)x_sq;
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            B, inf, outf,
-            1.0f, d_out_v, outf,
-            L->w.w_var, inf,
-            0.0f, dx_sq_tmp, inf
-        );
+        matmul_nn_beta(B, inf, outf, d_out_v, outf, L->w.w_var, inf, 0.0f, dx_sq_tmp, inf);
         const size_t nbx = (size_t)B * (size_t)inf;
         for (size_t i = 0; i < nbx; ++i) {
             d_x[i] += 2.0f * x[i] * dx_sq_tmp[i];
         }
     }
     if (d_prev_var != NULL && prev_var != NULL) {
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            B, inf, outf,
-            1.0f, d_out_v, outf,
-            L->w.w_m2, inf,
-            0.0f, d_prev_var, inf
-        );
+        matmul_nn_beta(B, inf, outf, d_out_v, outf, L->w.w_m2, inf, 0.0f, d_prev_var, inf);
     }
-#else
-    (void)nw;
-#endif
+}
+
+static void trainer_npn_1d_forward_worker(
+    npfp_trainer_t *t,
+    int32_t l,
+    int32_t b_start,
+    int32_t b_end,
+    size_t worker_id,
+    int32_t width,
+    int is_pen
+) {
+    const npfp_engine_t *e = t->eng;
+    const size_t off = (size_t)b_start * (size_t)width;
+    const int n = (b_end - b_start) * width;
+    const float r = e->npn_r, q = e->npn_q, tau = e->npn_tau, alpha = e->stein_alpha;
+    const float log_q_sq = e->log_q_sq;
+
+    const float *zm = t->z_mean[l] + off;
+    const float *zv = t->z_var[l] + off;
+    float *hm = t->h_mean[l] + off;
+    float *hv = t->h_var[l] + off;
+    float *ee_dst = t->npn_ee[l] + off;
+    float *sec_dst = t->npn_sec[l] + off;
+    float *ovb_dst = t->npn_ov_base[l] + off;
+
+    const size_t vf_off = worker_id * t->tr_vf_stride;
+    float *smean = t->tr_vf_a + vf_off;
+    float *clamped_v = t->tr_vf_b + vf_off;
+    float *exp_arg = t->tr_vf_c + vf_off;
+    float *log_arg = t->tr_vf_d + vf_off;
+    float *log1p_arg = t->tr_vf_e + vf_off;
+    float *expm1_arg = t->tr_vf_f + vf_off;
+
+    for (int i = 0; i < n; ++i) {
+        float sm = clampf(zm[i], -1.0e10f, 1.0e10f);
+        float cv = fmaxf(zv[i], 0.0f);
+        float tv = tau * cv;
+        float inv1 = 1.0f / (1.0f + tv);
+        float d2 = 1.0f + 2.0f * tv;
+        float inv2 = 1.0f / d2;
+        float tmsq = tau * sm * sm;
+        float tv_inv2 = tv * inv2;
+        smean[i] = sm;
+        clamped_v[i] = cv;
+        exp_arg[i] = -0.5f * tmsq * inv1;
+        log_arg[i] = d2;
+        log1p_arg[i] = tv * tv_inv2;
+        hm[i] = tmsq * inv1 * tv_inv2;
+        hv[i] = -tmsq * inv2;
+    }
+
+    vec_expf(exp_arg, exp_arg, n);
+    vec_logf(log_arg, log_arg, n);
+    vec_log1pf(log1p_arg, log1p_arg, n);
+
+    if (is_pen) {
+        float *b_sm = t->npn_smean + off;
+        float *b_v = t->npn_v + off;
+        float *b_d = t->npn_d + off;
+        float *b_msqd = t->npn_mu_sq_d + off;
+        float *b_e1d = t->npn_e1d + off;
+        float *b_evp = t->npn_evp + off;
+        for (int i = 0; i < n; ++i) {
+            float sm = smean[i];
+            float cv = clamped_v[i];
+            float d1 = 1.0f + tau * cv;
+            float inv1 = 1.0f / d1;
+            float e1d = sqrtf(inv1) * exp_arg[i];
+            float ee = q * e1d;
+            float log_sec = log_q_sq - 0.5f * log_arg[i] + hv[i];
+            float log_rat = 0.5f * log1p_arg[i] + hm[i];
+            expm1_arg[i] = -fmaxf(log_rat, 0.0f);
+            log_arg[i] = log_sec;
+            ee_dst[i] = ee;
+            b_sm[i] = sm;
+            b_v[i] = cv;
+            b_d[i] = d1;
+            b_msqd[i] = (sm * sm) * inv1;
+            b_e1d[i] = e1d;
+            b_evp[i] = q * tau * sm * inv1 * e1d;
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            float cv = clamped_v[i];
+            float inv1 = 1.0f / (1.0f + tau * cv);
+            float e1d = sqrtf(inv1) * exp_arg[i];
+            float log_sec = log_q_sq - 0.5f * log_arg[i] + hv[i];
+            float log_rat = 0.5f * log1p_arg[i] + hm[i];
+            expm1_arg[i] = -fmaxf(log_rat, 0.0f);
+            log_arg[i] = log_sec;
+            ee_dst[i] = q * e1d;
+        }
+    }
+
+    vec_expf(log_arg, log_arg, n);
+    vec_expm1f(expm1_arg, expm1_arg, n);
+
+    if (alpha != 0.0f) {
+        const float alpha_sq = alpha * alpha;
+        const float two_alpha = 2.0f * alpha;
+        for (int i = 0; i < n; ++i) {
+            float sm = smean[i];
+            float cv = clamped_v[i];
+            float ee = ee_dst[i];
+            float sec = log_arg[i];
+            float ovb = sec * (-expm1_arg[i]);
+            sec_dst[i] = sec;
+            ovb_dst[i] = ovb;
+            float om = r - ee + alpha * sm;
+            float ov = fmaxf(ovb, 0.0f);
+            float evp = tau * sm / (1.0f + tau * cv) * ee;
+            ov = fmaxf(ov + alpha_sq * cv + two_alpha * cv * evp, 0.0f);
+            hm[i] = om;
+            hv[i] = ov;
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            float ee = ee_dst[i];
+            float sec = log_arg[i];
+            float ovb = sec * (-expm1_arg[i]);
+            sec_dst[i] = sec;
+            ovb_dst[i] = ovb;
+            hm[i] = r - ee;
+            hv[i] = fmaxf(ovb, 0.0f);
+        }
+    }
+}
+
+static void trainer_biv_forward_worker(
+    npfp_trainer_t *t,
+    int32_t b_start,
+    int32_t b_end,
+    size_t worker_id
+) {
+    const npfp_engine_t *e = t->eng;
+    const int32_t pw = e->pen_width;
+    const int32_t M = e->pen_utri_pairs;
+    const float tau = e->npn_tau;
+    const float half_tau = 0.5f * tau;
+    const float tau_sq = tau * tau;
+    const float q_sq = e->npn_q * e->npn_q;
+    const float alpha = e->stein_alpha;
+    const float alpha_sq = alpha * alpha;
+    const float one_minus_eps = 1.0f - 1.0e-7f;
+
+    const size_t vf_off = worker_id * t->tr_vf_stride;
+    float *neg_ratio = t->tr_vf_a + vf_off;
+    float *delta_lin = t->tr_vf_b + vf_off;
+    float *scale_buf = t->tr_vf_c + vf_off;
+    float *stein_buf = t->tr_vf_d + vf_off;
+    float *log1p_out = t->tr_vf_e + vf_off;
+    float *delta_buf = t->tr_vf_f + vf_off;
+
+    for (int32_t b0 = b_start; b0 < b_end; b0 += NPFP_BIV_TILE) {
+        const int32_t nb = (b0 + NPFP_BIV_TILE <= b_end) ? NPFP_BIV_TILE : (b_end - b0);
+        const int n = nb * M;
+        const size_t base_g = (size_t)b0 * (size_t)M;
+
+        for (int32_t r = 0; r < nb; ++r) {
+            const int32_t b = b0 + r;
+            const float *d = t->npn_d + (size_t)b * (size_t)pw;
+            const float *v = t->npn_v + (size_t)b * (size_t)pw;
+            const float *sm = t->npn_smean + (size_t)b * (size_t)pw;
+            const float *msqd = t->npn_mu_sq_d + (size_t)b * (size_t)pw;
+            const float *e1d = t->npn_e1d + (size_t)b * (size_t)pw;
+            const float *evp = t->npn_evp + (size_t)b * (size_t)pw;
+            const float *cz = t->cov_z_utri + (size_t)b * (size_t)M;
+            const size_t off = (size_t)r * (size_t)M;
+            int32_t p = 0;
+            for (int32_t i = 0; i < pw; ++i) {
+                const float di = d[i], vi = v[i], smi = sm[i];
+                const float msqdi = msqd[i], qe1i = q_sq * e1d[i], evpi = evp[i];
+                for (int32_t j = i + 1; j < pw; ++j, ++p) {
+                    const float cij = cz[p];
+                    const float d_prod = di * d[j];
+                    const float c_sq_raw = (tau * cij) * (tau * cij);
+                    const float c_sq_cap = tau_sq * (vi * v[j]);
+                    const int use_raw = (c_sq_raw <= c_sq_cap);
+                    const float tau_c_sq = use_raw ? c_sq_raw : c_sq_cap;
+                    const float ratio_raw = tau_c_sq / d_prod;
+                    const int ratio_unclamped = (ratio_raw < one_minus_eps);
+                    const float ratio_c = ratio_unclamped ? ratio_raw : one_minus_eps;
+                    const float det_raw = d_prod - tau_c_sq;
+                    const int det_unclamped = (det_raw > 1.0f);
+                    const float det = det_unclamped ? det_raw : 1.0f;
+                    const float inv_det = 1.0f / det;
+                    const float num = 2.0f * (tau * cij) * (smi * sm[j]) - tau_c_sq * (msqdi + msqd[j]);
+
+                    const size_t loc = off + (size_t)p;
+                    neg_ratio[loc] = -ratio_c;
+                    delta_lin[loc] = half_tau * inv_det * num;
+                    scale_buf[loc] = qe1i * e1d[j];
+                    stein_buf[loc] = (alpha != 0.0f) ? (alpha_sq * cij + alpha * cij * (evpi + evp[j])) : 0.0f;
+                }
+            }
+        }
+
+        vec_log1pf(log1p_out, neg_ratio, n);
+        uint8_t *flg_dst = t->biv_flags + base_g;
+        for (int i = 0; i < n; ++i) {
+            float delta_raw = -0.5f * log1p_out[i] + delta_lin[i];
+            int delta_unclamped = (delta_raw < 40.0f);
+            delta_buf[i] = delta_unclamped ? delta_raw : 40.0f;
+            flg_dst[i] = (uint8_t)delta_unclamped;
+        }
+        vec_expm1f(delta_buf, delta_buf, n);
+
+        float *ch_dst = t->cov_h_utri + base_g;
+        float *ex_dst = t->biv_expm1_d + base_g;
+        if (alpha != 0.0f) {
+            for (int i = 0; i < n; ++i) {
+                float ex = delta_buf[i];
+                ex_dst[i] = ex;
+                ch_dst[i] = scale_buf[i] * ex + stein_buf[i];
+            }
+        } else {
+            for (int i = 0; i < n; ++i) {
+                float ex = delta_buf[i];
+                ex_dst[i] = ex;
+                ch_dst[i] = scale_buf[i] * ex;
+            }
+        }
+    }
+}
+
+static void trainer_npn_1d_backward_worker(
+    npfp_trainer_t *t,
+    int32_t prev_l,
+    int32_t b_start,
+    int32_t b_end,
+    int32_t pw,
+    const float *next_dm,
+    const float *next_dv
+) {
+    const npfp_engine_t *e = t->eng;
+    const size_t off = (size_t)b_start * (size_t)pw;
+    const int n_act = (b_end - b_start) * pw;
+    const float q = e->npn_q, tau = e->npn_tau, alpha = e->stein_alpha;
+    const float tau_sq = tau * tau;
+    const float alpha_sq = alpha * alpha;
+
+    const float *zm_p = t->z_mean[prev_l] + off;
+    const float *zv_p = t->z_var[prev_l] + off;
+    const float *ee_p = t->npn_ee[prev_l] + off;
+    const float *sec_p = t->npn_sec[prev_l] + off;
+    const float *ovb_p = t->npn_ov_base[prev_l] + off;
+    const float *nhm = next_dm + off;
+    const float *nhv = next_dv + off;
+    float *dz_m = t->npn_dz_m[prev_l] + off;
+    float *dz_v = t->npn_dz_v[prev_l] + off;
+
+    if (alpha != 0.0f) {
+        for (int i = 0; i < n_act; ++i) {
+            const float zm = zm_p[i];
+            const float zv = zv_p[i];
+            const float dhm = nhm[i];
+            const float dhv = nhv[i];
+            const float sm = clampf(zm, -1.0e10f, 1.0e10f);
+            const float dm_mask = (zm >= -1.0e10f && zm <= 1.0e10f) ? 1.0f : 0.0f;
+            const float cv = fmaxf(zv, 0.0f);
+            const float dv_mask = (zv > 0.0f) ? 1.0f : 0.0f;
+            const float tv = tau * cv;
+            const float inv1 = 1.0f / (1.0f + tv);
+            const float inv2 = 1.0f / (1.0f + 2.0f * tv);
+            const float msq = sm * sm;
+            const float ee = ee_p[i];
+            const float sec = sec_p[i];
+            const float ov_base = ovb_p[i];
+
+            const float d_ee_dsm = -tau * sm * inv1 * ee;
+            const float d_ee_dcv = (-0.5f * tau * inv1 + 0.5f * tau_sq * msq * inv1 * inv1) * ee;
+            const float dom_dsm = -d_ee_dsm + alpha;
+            const float dom_dcv = -d_ee_dcv;
+
+            const float d_sec_dsm = -2.0f * tau * sm * inv2 * sec;
+            const float d_sec_dcv = (-tau * inv2 + 2.0f * tau_sq * msq * inv2 * inv2) * sec;
+            float dov_dsm = (ov_base > 0.0f) ? (d_sec_dsm - 2.0f * ee * d_ee_dsm) : 0.0f;
+            float dov_dcv = (ov_base > 0.0f) ? (d_sec_dcv - 2.0f * ee * d_ee_dcv) : 0.0f;
+
+            const float evp = tau * sm * inv1 * ee;
+            const float ov_raw = fmaxf(ov_base, 0.0f) + alpha_sq * cv + 2.0f * alpha * cv * evp;
+            if (ov_raw > 0.0f) {
+                const float devp_dsm = tau * inv1 * (ee + sm * d_ee_dsm);
+                const float devp_dcv = tau * sm * inv1 * (d_ee_dcv - tau * inv1 * ee);
+                dov_dsm += 2.0f * alpha * cv * devp_dsm;
+                dov_dcv += alpha_sq + 2.0f * alpha * (evp + cv * devp_dcv);
+            } else {
+                dov_dsm = 0.0f;
+                dov_dcv = 0.0f;
+            }
+            dz_m[i] = (dhm * dom_dsm + dhv * dov_dsm) * dm_mask;
+            dz_v[i] = (dhm * dom_dcv + dhv * dov_dcv) * dv_mask;
+        }
+    } else {
+        for (int i = 0; i < n_act; ++i) {
+            const float zm = zm_p[i];
+            const float zv = zv_p[i];
+            const float dhm = nhm[i];
+            const float dhv = nhv[i];
+            const float sm = clampf(zm, -1.0e10f, 1.0e10f);
+            const float dm_mask = (zm >= -1.0e10f && zm <= 1.0e10f) ? 1.0f : 0.0f;
+            const float cv = fmaxf(zv, 0.0f);
+            const float dv_mask = (zv > 0.0f) ? 1.0f : 0.0f;
+            const float tv = tau * cv;
+            const float inv1 = 1.0f / (1.0f + tv);
+            const float inv2 = 1.0f / (1.0f + 2.0f * tv);
+            const float msq = sm * sm;
+            const float ee = ee_p[i];
+            const float sec = sec_p[i];
+            const float ov_base = ovb_p[i];
+
+            const float d_ee_dsm = -tau * sm * inv1 * ee;
+            const float d_ee_dcv = (-0.5f * tau * inv1 + 0.5f * tau_sq * msq * inv1 * inv1) * ee;
+            const float d_sec_dsm = -2.0f * tau * sm * inv2 * sec;
+            const float d_sec_dcv = (-tau * inv2 + 2.0f * tau_sq * msq * inv2 * inv2) * sec;
+            const float dov_dsm = (ov_base > 0.0f) ? (d_sec_dsm - 2.0f * ee * d_ee_dsm) : 0.0f;
+            const float dov_dcv = (ov_base > 0.0f) ? (d_sec_dcv - 2.0f * ee * d_ee_dcv) : 0.0f;
+            dz_m[i] = (dhm * (-d_ee_dsm) + dhv * dov_dsm) * dm_mask;
+            dz_v[i] = (dhm * (-d_ee_dcv) + dhv * dov_dcv) * dv_mask;
+        }
+    }
+    (void)q;
+}
+
+static void trainer_biv_backward_worker(
+    npfp_trainer_t *t,
+    int32_t prev_l,
+    int32_t b_start,
+    int32_t b_end
+) {
+    const npfp_engine_t *e = t->eng;
+    const int32_t pw = e->pen_width;
+    const int32_t M_utri = e->pen_utri_pairs;
+    const float q = e->npn_q, tau = e->npn_tau, alpha = e->stein_alpha;
+    const float tau_sq = tau * tau;
+    const float q_sq = q * q;
+    const float alpha_sq = alpha * alpha;
+    const float one_minus_eps = 1.0f - 1.0e-7f;
+
+    for (int32_t b = b_start; b < b_end; ++b) {
+        const float *zm = t->z_mean[prev_l] + (size_t)b * (size_t)pw;
+        const float *zv = t->z_var[prev_l] + (size_t)b * (size_t)pw;
+        const float *d = t->npn_d + (size_t)b * (size_t)pw;
+        const float *v = t->npn_v + (size_t)b * (size_t)pw;
+        const float *sm = t->npn_smean + (size_t)b * (size_t)pw;
+        const float *msqd = t->npn_mu_sq_d + (size_t)b * (size_t)pw;
+        const float *e1d = t->npn_e1d + (size_t)b * (size_t)pw;
+        const float *evp = t->npn_evp + (size_t)b * (size_t)pw;
+        const float *cz = t->cov_z_utri + (size_t)b * (size_t)M_utri;
+        const float *dch = t->biv_dcov_h + (size_t)b * (size_t)M_utri;
+        const float *ex_arr = t->biv_expm1_d + (size_t)b * (size_t)M_utri;
+        const uint8_t *flg_arr = t->biv_flags + (size_t)b * (size_t)M_utri;
+        float *dcz = t->biv_dcz + (size_t)b * (size_t)M_utri;
+        float *dzm_b = t->npn_dz_m[prev_l] + (size_t)b * (size_t)pw;
+        float *dzv_b = t->npn_dz_v[prev_l] + (size_t)b * (size_t)pw;
+
+        float inv_d[128], dm_m[128], dv_m[128];
+        for (int32_t k = 0; k < pw; ++k) {
+            inv_d[k] = 1.0f / d[k];
+            dm_m[k] = (zm[k] >= -1.0e10f && zm[k] <= 1.0e10f) ? 1.0f : 0.0f;
+            dv_m[k] = (zv[k] > 0.0f) ? 1.0f : 0.0f;
+        }
+
+        int32_t p = 0;
+        for (int32_t i = 0; i < pw; ++i) {
+            const float di = d[i], vi = v[i], smi = sm[i], msqdi = msqd[i], e1i = e1d[i], evpi = evp[i];
+            const float inv_di = inv_d[i];
+            const float dm_i_mask = dm_m[i];
+            const float dv_i_mask = dv_m[i];
+            float acc_mi = 0.0f, acc_vi = 0.0f;
+
+            for (int32_t j = i + 1; j < pw; ++j, ++p) {
+                const float g = dch[p];
+                if (g == 0.0f) {
+                    dcz[p] = 0.0f;
+                    continue;
+                }
+                const float dj = d[j], vj = v[j], smj = sm[j], msqdj = msqd[j], e1j = e1d[j];
+                const float cij = cz[p];
+                const float d_prod = di * dj;
+                const float tau_c = tau * cij;
+                const float c_sq_raw = tau_c * tau_c;
+                const float c_sq_cap = tau_sq * vi * vj;
+                const int use_raw = (c_sq_raw <= c_sq_cap);
+                const float tau_c_sq = use_raw ? c_sq_raw : c_sq_cap;
+                const float ratio_raw = tau_c_sq / d_prod;
+                const int ratio_unclamped = (ratio_raw < one_minus_eps);
+                const float ratio_c = ratio_unclamped ? ratio_raw : one_minus_eps;
+                const float det_raw = d_prod - tau_c_sq;
+                const int det_unclamped = (det_raw > 1.0f);
+                const float det = det_unclamped ? det_raw : 1.0f;
+                const float inv_det = 1.0f / det;
+                const float num = 2.0f * tau_c * smi * smj - tau_c_sq * (msqdi + msqdj);
+                const int delta_unclamped = (flg_arr[p] != 0);
+
+                const float expm1_d = ex_arr[p];
+                const float exp_d = expm1_d + 1.0f;
+                const float base_pref = q_sq * e1i * e1j;
+                const float cov_h_biv = base_pref * expm1_d;
+                const float inv_dj = inv_d[j];
+
+                float d_smi = g * cov_h_biv * (-tau * smi * inv_di);
+                float d_smj = g * cov_h_biv * (-tau * smj * inv_dj);
+                float d_vi  = g * cov_h_biv * (0.5f * tau * (msqdi - 1.0f) * inv_di);
+                float d_vj  = g * cov_h_biv * (0.5f * tau * (msqdj - 1.0f) * inv_dj);
+
+                float d_delta = delta_unclamped ? (g * base_pref * exp_d) : 0.0f;
+                float d_ratio = ratio_unclamped ? (d_delta * 0.5f / (1.0f - ratio_c)) : 0.0f;
+                float d_inv_det = d_delta * 0.5f * tau * num;
+                float d_det = det_unclamped ? (-d_inv_det * inv_det * inv_det) : 0.0f;
+                float d_num = d_delta * 0.5f * tau * inv_det;
+
+                float d_tau_c = d_num * 2.0f * smi * smj;
+                float d_tau_c_sq = d_ratio / d_prod - d_det - d_num * (msqdi + msqdj);
+                float d_d_prod = -d_ratio * ratio_raw / d_prod + d_det;
+
+                d_smi += d_num * 2.0f * tau_c * smj;
+                d_smj += d_num * 2.0f * tau_c * smi;
+                float d_msqd = -d_num * tau_c_sq;
+                d_smi += d_msqd * 2.0f * smi * inv_di;
+                d_smj += d_msqd * 2.0f * smj * inv_dj;
+                d_vi  += d_msqd * (-tau * msqdi * inv_di);
+                d_vj  += d_msqd * (-tau * msqdj * inv_dj);
+
+                d_vi += d_d_prod * tau * dj;
+                d_vj += d_d_prod * tau * di;
+
+                float d_cij = tau * d_tau_c;
+                if (use_raw) {
+                    d_cij += d_tau_c_sq * 2.0f * tau_sq * cij;
+                } else {
+                    d_vi += d_tau_c_sq * tau_sq * vj;
+                    d_vj += d_tau_c_sq * tau_sq * vi;
+                }
+
+                if (alpha != 0.0f) {
+                    const float evpj = evp[j];
+                    d_cij += g * (alpha_sq + alpha * (evpi + evpj));
+                    const float d_evpi = g * alpha * cij;
+                    const float d_evpj = g * alpha * cij;
+                    d_smi += d_evpi * q * tau * inv_di * e1i * (1.0f - tau * smi * smi * inv_di);
+                    d_smj += d_evpj * q * tau * inv_dj * e1j * (1.0f - tau * smj * smj * inv_dj);
+                    d_vi  += d_evpi * evpi * (-tau * inv_di + 0.5f * tau * (msqdi - 1.0f) * inv_di);
+                    d_vj  += d_evpj * evpj * (-tau * inv_dj + 0.5f * tau * (msqdj - 1.0f) * inv_dj);
+                }
+
+                dcz[p] = d_cij;
+                acc_mi += d_smi * dm_i_mask;
+                acc_vi += d_vi * dv_i_mask;
+                dzm_b[j] += d_smj * dm_m[j];
+                dzv_b[j] += d_vj * dv_m[j];
+            }
+            dzm_b[i] += acc_mi;
+            dzv_b[i] += acc_vi;
+        }
+    }
 }
 
 /* Fused single mini-batch training step (forward + ELBO + KL + backward + optional AdamW).
- * loss_mode: 0 = elbo_gaussian_nll, 1 = elbo_gaussian_crps, 2 = elbo_student_t_nll (df=4.5).
+ * loss_mode: 0 = elbo_gaussian_nll, 1 = elbo_gaussian_crps, 2 = elbo_student_t_nll.
  * Returns 0 on success, -1 on error / non-finite loss.
  */
 int npfp_train_step(
@@ -2123,18 +2933,18 @@ int npfp_train_step(
 
     /* 1. Refresh parameter variances & zero grads */
     for (int l = 0; l < t->num_layers; ++l) {
-        refresh_train_param_moments(&t->layers[l].w, e->std_floor, l > 0);
-        refresh_train_param_moments(&t->layers[l].b, e->std_floor, 0);
+        refresh_train_param_moments(&t->layers[l].w, e->std_floor, l > 0, t->tr_vf_a, t->tr_vf_b);
+        refresh_train_param_moments(&t->layers[l].b, e->std_floor, 0, t->tr_vf_a, t->tr_vf_b);
         memset(t->layers[l].w.grad_mu, 0, (size_t)t->layers[l].w.size * sizeof(float));
         memset(t->layers[l].w.grad_rho, 0, (size_t)t->layers[l].w.size * sizeof(float));
         memset(t->layers[l].b.grad_mu, 0, (size_t)t->layers[l].b.size * sizeof(float));
         memset(t->layers[l].b.grad_rho, 0, (size_t)t->layers[l].b.size * sizeof(float));
     }
     if (e->use_summary_skip) {
-        refresh_train_param_moments(&t->summary_skip.w, e->std_floor, 0);
-        refresh_train_param_moments(&t->summary_skip.b, e->std_floor, 0);
-        refresh_train_param_moments(&t->vov_head.w, e->std_floor, 0);
-        refresh_train_param_moments(&t->vov_head.b, e->std_floor, 0);
+        refresh_train_param_moments(&t->summary_skip.w, e->std_floor, 0, t->tr_vf_a, t->tr_vf_b);
+        refresh_train_param_moments(&t->summary_skip.b, e->std_floor, 0, t->tr_vf_a, t->tr_vf_b);
+        refresh_train_param_moments(&t->vov_head.w, e->std_floor, 0, t->tr_vf_a, t->tr_vf_b);
+        refresh_train_param_moments(&t->vov_head.b, e->std_floor, 0, t->tr_vf_a, t->tr_vf_b);
         memset(t->summary_skip.w.grad_mu, 0, (size_t)t->summary_skip.w.size * sizeof(float));
         memset(t->summary_skip.w.grad_rho, 0, (size_t)t->summary_skip.w.size * sizeof(float));
         memset(t->summary_skip.b.grad_mu, 0, (size_t)t->summary_skip.b.size * sizeof(float));
@@ -2164,7 +2974,7 @@ int npfp_train_step(
         }
     }
 
-    /* 2. Forward pass saving intermediate activations & 1D NPN sensitivities */
+    /* 2. Forward pass saving intermediate activations & 1D/biv intermediates */
     const float *cur_x = flat_b;
     const float *cur_v = NULL;
     int has_offdiag = 0;
@@ -2173,8 +2983,7 @@ int npfp_train_step(
         npfp_train_layer_t *L = &t->layers[l];
         const int32_t inf = L->in_features;
         const int32_t outf = L->out_features;
-        const size_t n_in = (size_t)B * (size_t)inf;
-        for (size_t i = 0; i < n_in; ++i) t->in_sq[i] = cur_x[i] * cur_x[i];
+        vec_sqf(t->in_sq, cur_x, (size_t)B * (size_t)inf);
 
         linear_moments(
             B, outf, inf,
@@ -2184,93 +2993,40 @@ int npfp_train_step(
         );
 
         if (l < last_idx) {
-            const int n_out = B * outf;
-            const float r = e->npn_r, q = e->npn_q, tau = e->npn_tau, alpha = e->stein_alpha;
-            const float log_q_sq = e->log_q_sq;
             const int is_pen = (l == pen_idx && cur_v != NULL && M_utri > 0);
             if (is_pen) {
                 linear_nt_bias(B, M_utri, inf, cur_v, t->p_utri, NULL, t->cov_z_utri, 0);
             }
-            for (int i = 0; i < n_out; ++i) {
-                float zm = t->z_mean[l][i];
-                float zv = t->z_var[l][i];
-                float sm = clampf(zm, -1.0e10f, 1.0e10f);
-                float dm = (zm >= -1.0e10f && zm <= 1.0e10f) ? 1.0f : 0.0f;
-                float cv = fmaxf(zv, 0.0f);
-                float dv = (zv > 0.0f) ? 1.0f : 0.0f;
-                float tv = tau * cv;
-                float d1 = 1.0f + tv;
-                float inv1 = 1.0f / d1;
-                float d2 = 1.0f + 2.0f * tv;
-                float inv2 = 1.0f / d2;
-                float msq = sm * sm;
-                float e1d = sqrtf(inv1) * expf(-0.5f * tau * msq * inv1);
-                float ee = q * e1d;
-                float log_sec = log_q_sq - 0.5f * logf(d2) - tau * msq * inv2;
-                float log_rat = 0.5f * log1pf(tv * tv * inv2) + tau * msq * inv1 * tv * inv2;
-                float sec = expf(log_sec);
-                float one_m_exp = -expm1f(-fmaxf(log_rat, 0.0f));
-                float exp_neg_rat = expf(-fmaxf(log_rat, 0.0f));
-                float ov_base = fmaxf(sec * one_m_exp, 0.0f);
-
-                /* Cache 1D NPN outputs; backward recomputes exact 1D sensitivities cleanly */
-                float om = r - ee;
-                float ov = ov_base;
-                if (alpha != 0.0f) {
-                    float evp = tau * sm * inv1 * ee;
-                    om += alpha * sm;
-                    ov = fmaxf(ov + alpha * alpha * cv + 2.0f * alpha * cv * evp, 0.0f);
-                }
-                t->h_mean[l][i] = om;
-                t->h_var[l][i] = ov;
-                (void)dm; (void)dv; (void)exp_neg_rat;
-
-                if (is_pen) {
-                    t->npn_smean[i] = sm;
-                    t->npn_v[i] = cv;
-                    t->npn_d[i] = d1;
-                    t->npn_mu_sq_d[i] = msq * inv1;
-                    t->npn_e1d[i] = e1d;
-                    t->npn_evp[i] = q * tau * sm * inv1 * e1d;
-                }
+            const int32_t nw_act = npfp_num_workers(B * outf, 8192, NPFP_MAX_WORKERS);
+            if (nw_act <= 1) {
+                trainer_npn_1d_forward_worker(t, l, 0, B, 0, outf, is_pen);
+            } else {
+#if defined(__APPLE__)
+                dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                dispatch_apply((size_t)nw_act, q, ^(size_t w) {
+                    int32_t b0 = (int32_t)((w * (size_t)B) / (size_t)nw_act);
+                    int32_t b1 = (int32_t)(((w + 1u) * (size_t)B) / (size_t)nw_act);
+                    if (b1 > b0) {
+                        trainer_npn_1d_forward_worker(t, l, b0, b1, w, outf, is_pen);
+                    }
+                });
+#endif
             }
             if (is_pen) {
-                /* Bivariate upper-tri covariance */
-                const int32_t pw = e->pen_width;
-                const float tau_sq = tau * tau;
-                const float q_sq = q * q;
-                const float alpha_sq = alpha * alpha;
-                const float one_minus_eps = 1.0f - 1.0e-7f;
-                for (int32_t b = 0; b < B; ++b) {
-                    const float *d = t->npn_d + (size_t)b * (size_t)pw;
-                    const float *v = t->npn_v + (size_t)b * (size_t)pw;
-                    const float *sm = t->npn_smean + (size_t)b * (size_t)pw;
-                    const float *msqd = t->npn_mu_sq_d + (size_t)b * (size_t)pw;
-                    const float *e1d = t->npn_e1d + (size_t)b * (size_t)pw;
-                    const float *evp = t->npn_evp + (size_t)b * (size_t)pw;
-                    const float *cz = t->cov_z_utri + (size_t)b * (size_t)M_utri;
-                    float *ch = t->cov_h_utri + (size_t)b * (size_t)M_utri;
-                    for (int32_t p = 0; p < M_utri; ++p) {
-                        const int32_t i = e->utri_i[p];
-                        const int32_t j = e->utri_j[p];
-                        const float cij = cz[p];
-                        const float d_prod = d[i] * d[j];
-                        const float max_c_sq = v[i] * v[j];
-                        const float tau_c = tau * cij;
-                        const float tau_c_sq = fminf(tau_c * tau_c, tau_sq * max_c_sq);
-                        const float ratio_c = fminf(tau_c_sq / d_prod, one_minus_eps);
-                        const float det = fmaxf(d_prod - tau_c_sq, 1.0f);
-                        const float delta = fminf(
-                            -0.5f * log1pf(-ratio_c)
-                            + (0.5f * tau / det) * (2.0f * tau_c * sm[i] * sm[j] - tau_c_sq * (msqd[i] + msqd[j])),
-                            40.0f
-                        );
-                        float val = q_sq * e1d[i] * e1d[j] * expm1f(delta);
-                        if (alpha != 0.0f) {
-                            val += alpha_sq * cij + alpha * cij * (evp[i] + evp[j]);
+                const int32_t nw_biv = npfp_num_workers(B * M_utri, 16384, NPFP_MAX_WORKERS);
+                if (nw_biv <= 1) {
+                    trainer_biv_forward_worker(t, 0, B, 0);
+                } else {
+#if defined(__APPLE__)
+                    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                    dispatch_apply((size_t)nw_biv, q, ^(size_t w) {
+                        int32_t b0 = (int32_t)((w * (size_t)B) / (size_t)nw_biv);
+                        int32_t b1 = (int32_t)(((w + 1u) * (size_t)B) / (size_t)nw_biv);
+                        if (b1 > b0) {
+                            trainer_biv_forward_worker(t, b0, b1, w);
                         }
-                        ch[p] = val;
-                    }
+                    });
+#endif
                 }
                 has_offdiag = 1;
             }
@@ -2280,10 +3036,8 @@ int npfp_train_step(
             if (has_offdiag) {
                 linear_nt_bias(B, 2, M_utri, t->cov_h_utri, t->w_out_utri, NULL, t->z_var[l], 1);
             }
-            for (int i = 0; i < B * 2; ++i) {
-                t->h_mean[l][i] = t->z_mean[l][i];
-                t->h_var[l][i] = t->z_var[l][i]; /* keep raw pre-clamp in z_var[last], or mask on z_var[last] > 0 */
-            }
+            memcpy(t->h_mean[l], t->z_mean[l], (size_t)B * 2u * sizeof(float));
+            memcpy(t->h_var[l], t->z_var[l], (size_t)B * 2u * sizeof(float));
         }
     }
 
@@ -2292,7 +3046,7 @@ int npfp_train_step(
 
     if (e->use_summary_skip && sum_x != NULL) {
         const int32_t sd = e->summary_dim;
-        for (size_t i = 0; i < (size_t)B * (size_t)sd; ++i) t->in_sq[i] = sum_x[i] * sum_x[i];
+        vec_sqf(t->in_sq, sum_x, (size_t)B * (size_t)sd);
         linear_moments(
             B, 2, sd, sum_x, t->in_sq, NULL,
             t->summary_skip.w.mu, t->summary_skip.w.w_var, NULL,
@@ -2306,7 +3060,7 @@ int npfp_train_step(
     }
     if (e->use_summary_skip && vx != NULL) {
         const int32_t vd = e->vov_dim;
-        for (size_t i = 0; i < (size_t)B * (size_t)vd; ++i) t->in_sq[i] = vx[i] * vx[i];
+        vec_sqf(t->in_sq, vx, (size_t)B * (size_t)vd);
         linear_moments(
             B, 1, vd, vx, t->in_sq, NULL,
             t->vov_head.w.mu, t->vov_head.w.w_var, NULL,
@@ -2319,7 +3073,7 @@ int npfp_train_step(
         }
     }
 
-    /* 3. GH11 + ELBO loss + head backward */
+    /* 3. Vectorized GH11 + ELBO loss + head backward */
     double data_loss_sum = 0.0;
     const float inv_B = 1.0f / (float)B;
     const float tiny_f = 1.17549435e-38f;
@@ -2328,30 +3082,45 @@ int npfp_train_step(
     const float inv_sqrt_2pi = 0.3989422804014327f;
     const float inv_sqrt_pi = 0.5641895835477563f;
 
+    const int n_gh = B * 11;
+    float *gh_neg = t->tr_vf_a;
+    float *gh_tmp = t->tr_vf_b;
+    for (int32_t b = 0; b < B; ++b) {
+        const float raw_vm = out_m2[(size_t)b * 2u + 1u];
+        const float cvv = fmaxf(out_v2[(size_t)b * 2u + 1u], 0.0f);
+        const float std_v = safe_sqrtf(cvv);
+        float *row = gh_neg + (size_t)b * 11u;
+        for (int k = 0; k < 11; ++k) {
+            row[k] = clampf(-(raw_vm + std_v * NPFP_GH11_Z[k]), -88.0f, 88.0f);
+        }
+    }
+    vec_expf(gh_tmp, gh_neg, n_gh);
+    for (int i = 0; i < n_gh; ++i) {
+        float sig = 1.0f / (1.0f + gh_tmp[i]);
+        t->gh_sig[i] = sig;
+        gh_tmp[i] = NPFP_LOG_VAR_MIN + NPFP_LOG_VAR_RANGE * sig;
+    }
+    vec_expf(t->gh_exp, gh_tmp, n_gh);
+
     for (int32_t b = 0; b < B; ++b) {
         const float mu = out_m2[(size_t)b * 2u];
-        const float raw_vm = out_m2[(size_t)b * 2u + 1u];
         const float raw_epi = out_v2[(size_t)b * 2u];
         const float raw_vv = out_v2[(size_t)b * 2u + 1u];
         const float epi = fmaxf(raw_epi, 0.0f);
         const float cvv = fmaxf(raw_vv, 0.0f);
         const float std_v = safe_sqrtf(cvv);
 
+        const float *sig_row = t->gh_sig + (size_t)b * 11u;
+        const float *exp_row = t->gh_exp + (size_t)b * 11u;
         float ale_sum = 0.0f;
         for (int k = 0; k < 11; ++k) {
-            float sig = fast_sigmoidf(raw_vm + std_v * NPFP_GH11_Z[k]);
-            float lv = NPFP_LOG_VAR_MIN + NPFP_LOG_VAR_RANGE * sig;
-            float ex = expf(lv);
-            t->gh_sig[(size_t)b * 11u + (size_t)k] = sig;
-            t->gh_exp[(size_t)b * 11u + (size_t)k] = ex;
-            ale_sum += ex * NPFP_GH11_W[k];
+            ale_sum += exp_row[k] * NPFP_GH11_W[k];
         }
         const float ale = fmaxf(e->variance_floor + ale_sum, tiny_f);
         const float y = targets[b];
 
         float d_mu = 0.0f, d_ale = 0.0f, d_epi = 0.0f;
         if (loss_mode == 0) {
-            /* elbo_gaussian_nll */
             const float diff = y - mu;
             const float inv_ale = 1.0f / ale;
             const float l_b = 0.5f * (logf(two_pi * ale) + (diff * diff + epi) * inv_ale);
@@ -2360,7 +3129,6 @@ int npfp_train_step(
             d_epi = inv_B * 0.5f * inv_ale;
             d_ale = inv_B * 0.5f * (1.0f - (diff * diff + epi) * inv_ale) * inv_ale;
         } else if (loss_mode == 1) {
-            /* elbo_gaussian_crps */
             const float tot = ale + epi;
             const float ale_std = sqrtf(ale);
             const float tot_std = sqrtf(tot);
@@ -2370,15 +3138,11 @@ int npfp_train_step(
             const float crps_tot = tot_std * (z * (2.0f * cdf - 1.0f) + 2.0f * pdf - inv_sqrt_pi);
             const float l_b = crps_tot + inv_sqrt_pi * (tot_std - ale_std);
             data_loss_sum += (double)l_b;
-            /* d(crps_tot)/d_mu = -(2*cdf - 1) */
             d_mu = inv_B * (1.0f - 2.0f * cdf);
-            /* d(crps_tot)/d_tot_std = 2*pdf - inv_sqrt_pi; d_tot_std/d_tot = 0.5 / tot_std */
-            float d_tot_std = (2.0f * pdf); /* + inv_sqrt_pi from second term cancels -inv_sqrt_pi! */
-            float d_tot = inv_B * 0.5f * d_tot_std / tot_std;
+            float d_tot = inv_B * pdf / tot_std;
             d_epi = d_tot;
             d_ale = d_tot - inv_B * inv_sqrt_pi * (0.5f / ale_std);
         } else {
-            /* elbo_student_t_nll */
             const float df = student_t_df;
             const float scale_sq = ((df - 2.0f) / df) * ale;
             const float epi_std = safe_sqrtf(epi);
@@ -2390,7 +3154,7 @@ int npfp_train_step(
                 float diff = mu_k - y;
                 float denom = df * scale_sq + diff * diff;
                 float coeff = 0.5f * (df + 1.0f) * NPFP_GH7_W[k];
-                l_b += NPFP_GH7_W[k] * 0.5f * (df + 1.0f) * log1pf((diff * diff) / (df * scale_sq));
+                l_b += coeff * log1pf((diff * diff) / (df * scale_sq));
                 float d_diff = coeff * (2.0f * diff / denom);
                 d_mu_acc += d_diff;
                 d_epistd_acc += d_diff * NPFP_GH7_Z[k];
@@ -2402,11 +3166,10 @@ int npfp_train_step(
             d_ale = inv_B * d_scale_sq_acc * ((df - 2.0f) / df);
         }
 
-        /* GH11 backward -> d_out_m2, d_out_v2 */
         float d_raw_vm = 0.0f, d_raw_vv_std = 0.0f;
         for (int k = 0; k < 11; ++k) {
-            float sig = t->gh_sig[(size_t)b * 11u + (size_t)k];
-            float ex = t->gh_exp[(size_t)b * 11u + (size_t)k];
+            float sig = sig_row[k];
+            float ex = exp_row[k];
             float d_arg = d_ale * NPFP_GH11_W[k] * ex * NPFP_LOG_VAR_RANGE * sig * (1.0f - sig);
             d_raw_vm += d_arg;
             d_raw_vv_std += d_arg * NPFP_GH11_Z[k];
@@ -2425,7 +3188,7 @@ int npfp_train_step(
     /* 4. Backward through VoV head & Summary skip */
     if (e->use_summary_skip && vx != NULL) {
         const int32_t vd = e->vov_dim;
-        for (size_t i = 0; i < (size_t)B * (size_t)vd; ++i) t->in_sq[i] = vx[i] * vx[i];
+        vec_sqf(t->in_sq, vx, (size_t)B * (size_t)vd);
         for (int32_t b = 0; b < B; ++b) {
             t->vov_m[b] = t->d_out_m2[(size_t)b * 2u + 1u];
             t->vov_v[b] = t->d_out_v2[(size_t)b * 2u + 1u];
@@ -2434,7 +3197,7 @@ int npfp_train_step(
     }
     if (e->use_summary_skip && sum_x != NULL) {
         const int32_t sd = e->summary_dim;
-        for (size_t i = 0; i < (size_t)B * (size_t)sd; ++i) t->in_sq[i] = sum_x[i] * sum_x[i];
+        vec_sqf(t->in_sq, sum_x, (size_t)B * (size_t)sd);
         layer_backward(B, &t->summary_skip, sum_x, t->in_sq, NULL, t->d_out_m2, t->d_out_v2, NULL, NULL, t->d_w_var_tmp, t->d_w_m2_tmp);
     }
 
@@ -2450,24 +3213,14 @@ int npfp_train_step(
         const int32_t inf = L->in_features;
         const float *x = (l == 0) ? flat_b : t->h_mean[l - 1];
         const float *pv = (l == 0) ? NULL : t->h_var[l - 1];
-        for (size_t i = 0; i < (size_t)B * (size_t)inf; ++i) t->in_sq[i] = x[i] * x[i];
+        vec_sqf(t->in_sq, x, (size_t)B * (size_t)inf);
 
         float *next_dm = (l == 0) ? NULL : dm_bufs[dbuf_idx];
         float *next_dv = (l == 0) ? NULL : dv_bufs[dbuf_idx];
 
         if (l == last_idx && has_offdiag) {
-            /* d_cov_h_utri = d_out_v2 @ w_out_utri ([B, 2] @ [2, M] -> [B, M]) */
             matmul_nn(B, M_utri, 2, cur_dv, t->w_out_utri, t->biv_dcov_h);
-            /* d_w_out_utri = d_out_v2^T @ cov_h_utri ([2, B] @ [B, M] -> [2, M]) */
-#if defined(__APPLE__)
-            cblas_sgemm(
-                CblasRowMajor, CblasTrans, CblasNoTrans,
-                2, M_utri, B,
-                1.0f, cur_dv, 2,
-                t->cov_h_utri, M_utri,
-                0.0f, t->d_w_out_utri, M_utri
-            );
-#endif
+            matmul_tn(2, M_utri, B, cur_dv, 2, t->cov_h_utri, M_utri, 0.0f, t->d_w_out_utri, M_utri);
             const int32_t pw = e->pen_width;
             for (int32_t p = 0; p < M_utri; ++p) {
                 const int32_t i = e->utri_i[p];
@@ -2490,15 +3243,7 @@ int npfp_train_step(
 
         if (l == pen_idx && has_offdiag && next_dv != NULL) {
             const int32_t pen_in = t->layers[l].in_features;
-#if defined(__APPLE__)
-            cblas_sgemm(
-                CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                B, pen_in, M_utri,
-                1.0f, t->biv_dcz, M_utri,
-                t->p_utri, pen_in,
-                1.0f, next_dv, pen_in
-            );
-#endif
+            matmul_nn_beta(B, pen_in, M_utri, t->biv_dcz, M_utri, t->p_utri, pen_in, 1.0f, next_dv, pen_in);
         }
 
         if (l == 0) break;
@@ -2509,176 +3254,38 @@ int npfp_train_step(
         float *dz_m = t->npn_dz_m[prev_l];
         float *dz_v = t->npn_dz_v[prev_l];
 
-        /* 1D NPN backward into dz_m, dz_v */
-        const int n_act = B * pw;
-        const float q = e->npn_q, tau = e->npn_tau, alpha = e->stein_alpha;
-        const float log_q_sq = e->log_q_sq;
-        for (int i = 0; i < n_act; ++i) {
-            const float zm = t->z_mean[prev_l][i];
-            const float zv = t->z_var[prev_l][i];
-            const float dhm = next_dm[i];
-            const float dhv = next_dv[i];
-            const float sm = clampf(zm, -1.0e10f, 1.0e10f);
-            const float dm_mask = (zm >= -1.0e10f && zm <= 1.0e10f) ? 1.0f : 0.0f;
-            const float cv = fmaxf(zv, 0.0f);
-            const float dv_mask = (zv > 0.0f) ? 1.0f : 0.0f;
-            const float tv = tau * cv;
-            const float inv1 = 1.0f / (1.0f + tv);
-            const float d2 = 1.0f + 2.0f * tv;
-            const float inv2 = 1.0f / d2;
-            const float msq = sm * sm;
-            const float ee = q * sqrtf(inv1) * expf(-0.5f * tau * msq * inv1);
-            const float sec = expf(log_q_sq - 0.5f * logf(d2) - tau * msq * inv2);
-            const float log_rat = 0.5f * log1pf(tv * tv * inv2) + tau * msq * inv1 * tv * inv2;
-            const float ov_base = sec * (-expm1f(-fmaxf(log_rat, 0.0f)));
-
-            const float d_ee_dsm = -tau * sm * inv1 * ee;
-            const float d_ee_dcv = -0.5f * tau * inv1 * ee + 0.5f * tau * tau * msq * inv1 * inv1 * ee;
-            float dom_dsm = -d_ee_dsm;
-            float dom_dcv = -d_ee_dcv;
-
-            const float d_sec_dsm = -2.0f * tau * sm * inv2 * sec;
-            const float d_sec_dcv = -tau * inv2 * sec + 2.0f * tau * tau * msq * inv2 * inv2 * sec;
-            float dov_dsm = (ov_base > 0.0f) ? (d_sec_dsm - 2.0f * ee * d_ee_dsm) : 0.0f;
-            float dov_dcv = (ov_base > 0.0f) ? (d_sec_dcv - 2.0f * ee * d_ee_dcv) : 0.0f;
-
-            if (alpha != 0.0f) {
-                const float evp = tau * sm * inv1 * ee;
-                const float ov_raw = fmaxf(ov_base, 0.0f) + alpha * alpha * cv + 2.0f * alpha * cv * evp;
-                dom_dsm += alpha;
-                if (ov_raw > 0.0f) {
-                    const float devp_dsm = tau * inv1 * (ee + sm * d_ee_dsm);
-                    const float devp_dcv = tau * sm * inv1 * (d_ee_dcv - tau * inv1 * ee);
-                    dov_dsm += 2.0f * alpha * cv * devp_dsm;
-                    dov_dcv += alpha * alpha + 2.0f * alpha * (evp + cv * devp_dcv);
-                } else {
-                    dov_dsm = 0.0f;
-                    dov_dcv = 0.0f;
+        const int32_t nw_act_b = npfp_num_workers(B * pw, 16384, NPFP_MAX_WORKERS);
+        if (nw_act_b <= 1) {
+            trainer_npn_1d_backward_worker(t, prev_l, 0, B, pw, next_dm, next_dv);
+        } else {
+#if defined(__APPLE__)
+            dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_apply((size_t)nw_act_b, q, ^(size_t w) {
+                int32_t b0 = (int32_t)((w * (size_t)B) / (size_t)nw_act_b);
+                int32_t b1 = (int32_t)(((w + 1u) * (size_t)B) / (size_t)nw_act_b);
+                if (b1 > b0) {
+                    trainer_npn_1d_backward_worker(t, prev_l, b0, b1, pw, next_dm, next_dv);
                 }
-            }
-            dz_m[i] = (dhm * dom_dsm + dhv * dov_dsm) * dm_mask;
-            dz_v[i] = (dhm * dom_dcv + dhv * dov_dcv) * dv_mask;
+            });
+#endif
         }
 
         /* If prev_l == pen_idx && has_offdiag: backward through bivariate upper-tri covariance! */
         if (prev_l == pen_idx && has_offdiag) {
-            const float tau_sq = tau * tau;
-            const float q_sq = q * q;
-            const float alpha_sq = alpha * alpha;
-            const float one_minus_eps = 1.0f - 1.0e-7f;
-
-            for (int32_t b = 0; b < B; ++b) {
-                const float *zm = t->z_mean[prev_l] + (size_t)b * (size_t)pw;
-                const float *zv = t->z_var[prev_l] + (size_t)b * (size_t)pw;
-                const float *d = t->npn_d + (size_t)b * (size_t)pw;
-                const float *v = t->npn_v + (size_t)b * (size_t)pw;
-                const float *sm = t->npn_smean + (size_t)b * (size_t)pw;
-                const float *msqd = t->npn_mu_sq_d + (size_t)b * (size_t)pw;
-                const float *e1d = t->npn_e1d + (size_t)b * (size_t)pw;
-                const float *evp = t->npn_evp + (size_t)b * (size_t)pw;
-                const float *cz = t->cov_z_utri + (size_t)b * (size_t)M_utri;
-                const float *dch = t->biv_dcov_h + (size_t)b * (size_t)M_utri;
-                float *dcz = t->biv_dcz + (size_t)b * (size_t)M_utri;
-                float *dzm_b = dz_m + (size_t)b * (size_t)pw;
-                float *dzv_b = dz_v + (size_t)b * (size_t)pw;
-
-                for (int32_t p = 0; p < M_utri; ++p) {
-                    const int32_t i = e->utri_i[p];
-                    const int32_t j = e->utri_j[p];
-                    const float g = dch[p];
-                    if (g == 0.0f) { dcz[p] = 0.0f; continue; }
-
-                    const float cij = cz[p];
-                    const float di = d[i], dj = d[j];
-                    const float vi = v[i], vj = v[j];
-                    const float smi = sm[i], smj = sm[j];
-                    const float d_prod = di * dj;
-                    const float max_c_sq = vi * vj;
-                    const float tau_c = tau * cij;
-                    const float c_sq_raw = tau_c * tau_c;
-                    const float c_sq_cap = tau_sq * max_c_sq;
-                    const int use_raw = (c_sq_raw <= c_sq_cap);
-                    const float tau_c_sq = use_raw ? c_sq_raw : c_sq_cap;
-
-                    const float ratio_raw = tau_c_sq / d_prod;
-                    const int ratio_unclamped = (ratio_raw < one_minus_eps);
-                    const float ratio_c = ratio_unclamped ? ratio_raw : one_minus_eps;
-
-                    const float det_raw = d_prod - tau_c_sq;
-                    const int det_unclamped = (det_raw > 1.0f);
-                    const float det = det_unclamped ? det_raw : 1.0f;
-                    const float inv_det = 1.0f / det;
-
-                    const float num = 2.0f * tau_c * smi * smj - tau_c_sq * (msqd[i] + msqd[j]);
-                    const float delta_raw = -0.5f * log1pf(-ratio_c) + 0.5f * tau * inv_det * num;
-                    const int delta_unclamped = (delta_raw < 40.0f);
-                    const float delta = delta_unclamped ? delta_raw : 40.0f;
-
-                    const float expm1_d = expm1f(delta);
-                    const float exp_d = expm1_d + 1.0f;
-                    const float e1i = e1d[i], e1j = e1d[j];
-                    const float base_pref = q_sq * e1i * e1j;
-                    const float cov_h_biv = base_pref * expm1_d;
-
-                    /* d(e1d_i)/d(smi) = -tau * smi / di * e1i; d(e1d_i)/d(vi) = 0.5*tau*(msqd[i]-1)/di * e1i */
-                    const float inv_di = 1.0f / di, inv_dj = 1.0f / dj;
-                    const float dm_i_mask = (zm[i] >= -1.0e10f && zm[i] <= 1.0e10f) ? 1.0f : 0.0f;
-                    const float dm_j_mask = (zm[j] >= -1.0e10f && zm[j] <= 1.0e10f) ? 1.0f : 0.0f;
-                    const float dv_i_mask = (zv[i] > 0.0f) ? 1.0f : 0.0f;
-                    const float dv_j_mask = (zv[j] > 0.0f) ? 1.0f : 0.0f;
-
-                    float d_smi = g * cov_h_biv * (-tau * smi * inv_di);
-                    float d_smj = g * cov_h_biv * (-tau * smj * inv_dj);
-                    float d_vi  = g * cov_h_biv * (0.5f * tau * (msqd[i] - 1.0f) * inv_di);
-                    float d_vj  = g * cov_h_biv * (0.5f * tau * (msqd[j] - 1.0f) * inv_dj);
-
-                    float d_delta = delta_unclamped ? (g * base_pref * exp_d) : 0.0f;
-                    float d_ratio = ratio_unclamped ? (d_delta * 0.5f / (1.0f - ratio_c)) : 0.0f;
-                    float d_inv_det = d_delta * 0.5f * tau * num;
-                    float d_det = det_unclamped ? (-d_inv_det * inv_det * inv_det) : 0.0f;
-                    float d_num = d_delta * 0.5f * tau * inv_det;
-
-                    float d_tau_c = d_num * 2.0f * smi * smj;
-                    float d_tau_c_sq = d_ratio / d_prod - d_det - d_num * (msqd[i] + msqd[j]);
-                    float d_d_prod = -d_ratio * ratio_raw / d_prod + d_det;
-
-                    d_smi += d_num * 2.0f * tau_c * smj;
-                    d_smj += d_num * 2.0f * tau_c * smi;
-                    float d_msqd_i = -d_num * tau_c_sq;
-                    float d_msqd_j = -d_num * tau_c_sq;
-                    d_smi += d_msqd_i * 2.0f * smi * inv_di;
-                    d_smj += d_msqd_j * 2.0f * smj * inv_dj;
-                    d_vi  += d_msqd_i * (-tau * msqd[i] * inv_di);
-                    d_vj  += d_msqd_j * (-tau * msqd[j] * inv_dj);
-
-                    d_vi += d_d_prod * tau * dj;
-                    d_vj += d_d_prod * tau * di;
-
-                    float d_cij = tau * d_tau_c;
-                    if (use_raw) {
-                        d_cij += d_tau_c_sq * 2.0f * tau_sq * cij;
-                    } else {
-                        d_vi += d_tau_c_sq * tau_sq * vj;
-                        d_vj += d_tau_c_sq * tau_sq * vi;
+            const int32_t nw_biv_b = npfp_num_workers(B * M_utri, 16384, NPFP_MAX_WORKERS);
+            if (nw_biv_b <= 1) {
+                trainer_biv_backward_worker(t, prev_l, 0, B);
+            } else {
+#if defined(__APPLE__)
+                dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                dispatch_apply((size_t)nw_biv_b, q, ^(size_t w) {
+                    int32_t b0 = (int32_t)((w * (size_t)B) / (size_t)nw_biv_b);
+                    int32_t b1 = (int32_t)(((w + 1u) * (size_t)B) / (size_t)nw_biv_b);
+                    if (b1 > b0) {
+                        trainer_biv_backward_worker(t, prev_l, b0, b1);
                     }
-
-                    if (alpha != 0.0f) {
-                        d_cij += g * (alpha_sq + alpha * (evp[i] + evp[j]));
-                        float d_evpi = g * alpha * cij;
-                        float d_evpj = g * alpha * cij;
-                        /* evp[i] = q * tau * smi * inv_di * e1i */
-                        d_smi += d_evpi * q * tau * inv_di * e1i * (1.0f - tau * smi * smi * inv_di);
-                        d_smj += d_evpj * q * tau * inv_dj * e1j * (1.0f - tau * smj * smj * inv_dj);
-                        d_vi  += d_evpi * evp[i] * (-tau * inv_di + 0.5f * tau * (msqd[i] - 1.0f) * inv_di);
-                        d_vj  += d_evpj * evp[j] * (-tau * inv_dj + 0.5f * tau * (msqd[j] - 1.0f) * inv_dj);
-                    }
-
-                    dcz[p] = d_cij;
-                    dzm_b[i] += d_smi * dm_i_mask;
-                    dzm_b[j] += d_smj * dm_j_mask;
-                    dzv_b[i] += d_vi * dv_i_mask;
-                    dzv_b[j] += d_vj * dv_j_mask;
-                }
+                });
+#endif
             }
 
             /* Propagate biv_dcz back through cov_z_utri = prev_var @ P_utri^T */
@@ -2686,16 +3293,7 @@ int npfp_train_step(
             const int32_t pen_in = pen->in_features;
             const float *pen_pv = (prev_l == 0) ? NULL : t->h_var[prev_l - 1];
             if (pen_pv != NULL) {
-#if defined(__APPLE__)
-                /* d_p_utri = biv_dcz^T @ pen_pv ([M, B] @ [B, pen_in] -> [M, pen_in]) */
-                cblas_sgemm(
-                    CblasRowMajor, CblasTrans, CblasNoTrans,
-                    M_utri, pen_in, B,
-                    1.0f, t->biv_dcz, M_utri,
-                    pen_pv, pen_in,
-                    0.0f, t->d_p_utri, pen_in
-                );
-                /* Accumulate into pen->w.grad_mu */
+                matmul_tn(M_utri, pen_in, B, t->biv_dcz, M_utri, pen_pv, pen_in, 0.0f, t->d_p_utri, pen_in);
                 for (int32_t p = 0; p < M_utri; ++p) {
                     const int32_t i = e->utri_i[p];
                     const int32_t j = e->utri_j[p];
@@ -2709,13 +3307,6 @@ int npfp_train_step(
                         gj[k] += dp[k] * wi[k];
                     }
                 }
-                /* Add biv_dcz @ p_utri to next_dv? Wait: next_dv is computed by layer_backward(pen)!
-                 * No! On the next iteration l == prev_l, layer_backward writes next_dv = d_z_v @ w_m2.
-                 * Wait: we can accumulate biv_dcz @ p_utri AFTER layer_backward(prev_l), OR pass into a buffer!
-                 * Let's store into t->d_act_v_a/b? Even simpler: right here we haven't overwritten cur_dv yet,
-                 * wait: next iteration overwrites dm_bufs[dbuf_idx ^ 1], so let's add biv_dcz @ p_utri to pen's
-                 * input variance grad at the END of iteration l == prev_l! */
-#endif
             }
         }
 
@@ -2727,11 +3318,11 @@ int npfp_train_step(
     /* 6. Analytical KL loss & gradients */
     double kl_sum = 0.0;
     for (int l = 0; l < t->num_layers; ++l) {
-        kl_sum += accumulate_kl_and_grads(&t->layers[l], kl_scale);
+        kl_sum += accumulate_kl_and_grads(&t->layers[l], kl_scale, t->tr_vf_a, t->tr_vf_b);
     }
     if (e->use_summary_skip) {
-        kl_sum += accumulate_kl_and_grads(&t->summary_skip, kl_scale);
-        kl_sum += accumulate_kl_and_grads(&t->vov_head, kl_scale);
+        kl_sum += accumulate_kl_and_grads(&t->summary_skip, kl_scale, t->tr_vf_a, t->tr_vf_b);
+        kl_sum += accumulate_kl_and_grads(&t->vov_head, kl_scale, t->tr_vf_a, t->tr_vf_b);
     }
 
     const double total_loss = data_loss + (double)kl_scale * kl_sum;
@@ -2780,6 +3371,8 @@ int npfp_train_step(
         t->adam_step += 1;
         const float beta1 = 0.9f;
         const float beta2 = 0.999f;
+        const float one_m_b1 = 1.0f - beta1;
+        const float one_m_b2 = 1.0f - beta2;
         const float eps = 1.0e-8f;
         const float bc1 = 1.0f - powf(beta1, (float)t->adam_step);
         const float bc2 = 1.0f - powf(beta2, (float)t->adam_step);
@@ -2790,23 +3383,134 @@ int npfp_train_step(
             npfp_param_t *pr = plist[p];
             const float step_mu = step_size * mu_scales[p];
             const float step_rho = step_size * rho_lr_scale;
-            for (int32_t i = 0; i < pr->size; ++i) {
+            const int32_t sz = pr->size;
+            for (int32_t i = 0; i < sz; ++i) {
                 float gm = pr->grad_mu[i] * clip_scale;
-                float m1 = beta1 * pr->m_mu[i] + (1.0f - beta1) * gm;
-                float v1 = beta2 * pr->v_mu[i] + (1.0f - beta2) * gm * gm;
+                float m1 = beta1 * pr->m_mu[i] + one_m_b1 * gm;
+                float v1 = beta2 * pr->v_mu[i] + one_m_b2 * gm * gm;
                 pr->m_mu[i] = m1;
                 pr->v_mu[i] = v1;
                 pr->mu[i] -= step_mu * m1 / (sqrtf(v1) * inv_sqrt_bc2 + eps);
 
                 float gr = pr->grad_rho[i] * clip_scale;
-                float m2 = beta1 * pr->m_rho[i] + (1.0f - beta1) * gr;
-                float v2 = beta2 * pr->v_rho[i] + (1.0f - beta2) * gr * gr;
+                float m2 = beta1 * pr->m_rho[i] + one_m_b1 * gr;
+                float v2 = beta2 * pr->v_rho[i] + one_m_b2 * gr * gr;
                 pr->m_rho[i] = m2;
                 pr->v_rho[i] = v2;
                 pr->rho[i] -= step_rho * m2 / (sqrtf(v2) * inv_sqrt_bc2 + eps);
             }
         }
     }
+    return 0;
+}
+
+/* Fused epoch loop: gathers mini-batches by perm directly into pre-allocated L2-resident
+ * buffers (zero per-epoch full-dataset copy) and runs npfp_train_step over _train_ranges.
+ */
+int npfp_trainer_train_epoch(
+    npfp_trainer_t *t,
+    int32_t N,
+    int32_t batch_size,
+    const int32_t *perm, /* may be NULL for sequential */
+    const float *flat_b,
+    const float *sum_x,
+    const float *vx,
+    const float *targets,
+    int32_t loss_mode,
+    float student_t_df,
+    float kl_scale,
+    float lr,
+    float skip_mu_lr_scale,
+    float rho_lr_scale,
+    float grad_clip,
+    double *out_total_loss,
+    double *out_data_loss,
+    double *out_kl_loss
+) {
+    if (t == NULL || N <= 0 || batch_size <= 0 || flat_b == NULL || targets == NULL) {
+        return -1;
+    }
+    const npfp_engine_t *e = t->eng;
+    const int32_t in_w = e->in_width;
+    const int32_t sd = e->summary_dim;
+    const int32_t vd = e->vov_dim;
+    const int has_sx = (e->use_summary_skip && sum_x != NULL);
+    const int has_vx = (e->use_summary_skip && vx != NULL);
+
+    double data_acc = 0.0, kl_acc = 0.0, tot_acc = 0.0;
+    const int32_t min_tail = batch_size / 2;
+    int32_t start = 0;
+
+    while (start < N) {
+        int32_t end = (start + batch_size <= N) ? (start + batch_size) : N;
+        if (N > batch_size && batch_size > 1 && 0 < (N - end) && (N - end) < min_tail) {
+            end = N;
+        }
+        const int32_t B = end - start;
+        if (B > t->max_batch) {
+            return -1;
+        }
+
+        const float *b_fb = NULL;
+        const float *b_sx = NULL;
+        const float *b_vx = NULL;
+        const float *b_tgt = NULL;
+
+        if (perm != NULL) {
+            for (int32_t r = 0; r < B; ++r) {
+                const size_t src_idx = (size_t)perm[start + r];
+                memcpy(
+                    t->ep_fb + (size_t)r * (size_t)in_w,
+                    flat_b + src_idx * (size_t)in_w,
+                    (size_t)in_w * sizeof(float)
+                );
+                if (has_sx) {
+                    memcpy(
+                        t->ep_sx + (size_t)r * (size_t)sd,
+                        sum_x + src_idx * (size_t)sd,
+                        (size_t)sd * sizeof(float)
+                    );
+                }
+                if (has_vx) {
+                    memcpy(
+                        t->ep_vx + (size_t)r * (size_t)vd,
+                        vx + src_idx * (size_t)vd,
+                        (size_t)vd * sizeof(float)
+                    );
+                }
+                t->ep_tgt[r] = targets[src_idx];
+            }
+            b_fb = t->ep_fb;
+            b_sx = has_sx ? t->ep_sx : NULL;
+            b_vx = has_vx ? t->ep_vx : NULL;
+            b_tgt = t->ep_tgt;
+        } else {
+            b_fb = flat_b + (size_t)start * (size_t)in_w;
+            b_sx = has_sx ? (sum_x + (size_t)start * (size_t)sd) : NULL;
+            b_vx = has_vx ? (vx + (size_t)start * (size_t)vd) : NULL;
+            b_tgt = targets + start;
+        }
+
+        double b_tot = 0.0, b_dat = 0.0, b_kl = 0.0;
+        int rc = npfp_train_step(
+            t, B, b_fb, b_sx, b_vx, b_tgt,
+            loss_mode, student_t_df, kl_scale, lr,
+            skip_mu_lr_scale, rho_lr_scale, grad_clip, 1,
+            &b_tot, &b_dat, &b_kl
+        );
+        if (rc != 0) {
+            return rc;
+        }
+        const double w = (double)B / (double)N;
+        data_acc += w * b_dat;
+        kl_acc += w * b_kl;
+        tot_acc += w * b_tot;
+        start = end;
+    }
+
+    if (out_total_loss) *out_total_loss = tot_acc;
+    if (out_data_loss) *out_data_loss = data_acc;
+    if (out_kl_loss) *out_kl_loss = kl_acc;
     return 0;
 }
 
@@ -2841,4 +3545,18 @@ void npfp_trainer_eb_update(npfp_trainer_t *t, float beta) {
         L->inv_prior_var = (float)(1.0 / lambda_new);
         L->log_prior_var = (float)log(lambda_new);
     }
+}
+
+float npfp_trainer_get_prior_std(const npfp_trainer_t *t, int32_t layer_idx) {
+    if (t == NULL) return 0.0f;
+    if (layer_idx >= 0 && layer_idx < t->num_layers) {
+        return t->layers[layer_idx].prior_std;
+    }
+    if (layer_idx == -1 && t->eng->use_summary_skip) {
+        return t->summary_skip.prior_std;
+    }
+    if (layer_idx == -2 && t->eng->use_summary_skip) {
+        return t->vov_head.prior_std;
+    }
+    return 0.0f;
 }
