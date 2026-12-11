@@ -122,6 +122,9 @@ class MlxModelConfig:
         ):
             dyn = int(config.resolved_dynamic_features)
             static = int(config.resolved_static_features)
+        elif hasattr(config, "dynamic_features") and hasattr(config, "static_features"):
+            dyn = int(config.dynamic_features)
+            static = int(config.static_features)
         else:
             static = (
                 len(getattr(config, "rv_horizons", ()))
@@ -265,26 +268,71 @@ def _summary_variance_mx(
     mean_var = mx.mean(clamped_var, axis=1) * w_inv
     msq = mx.mean(mx.square(win_skip), axis=1) + 1e-4
     log_rms_var = (
-        0.25 * w_inv * mx.mean(mx.square(win_skip) * clamped_var, axis=1) / mx.square(msq)
+        w_inv * mx.mean(mx.square(win_skip) * clamped_var, axis=1) / mx.square(msq)
     )
     latest_var = clamped_var[:, -1, :]
-    if (
-        static_skip is not None
-        and typed_static is not None
-        and static_var is not None
-        and static_skip.shape[-1] > 0
-    ):
-        s_deriv_sq = 1.0 / (1.0 + mx.square(typed_static / _INPUT_SOFT_CLIP))
-        s_clamped_var = mx.maximum(static_var, 0.0) * s_deriv_sq
-        s_msq = mx.square(static_skip) + 1e-4
-        s_log_rms_var = (
-            0.25 * (mx.square(static_skip) * s_clamped_var) / mx.square(s_msq)
-        )
+    if static_skip is not None and static_skip.shape[-1] > 0:
+        if typed_static is not None and static_var is not None:
+            s_deriv_sq = 1.0 / (1.0 + mx.square(typed_static / _INPUT_SOFT_CLIP))
+            s_clamped_var = mx.maximum(static_var, 0.0) * s_deriv_sq
+            s_msq = mx.square(static_skip) + 1e-4
+            s_log_rms_var = (
+                mx.square(static_skip) * s_clamped_var
+            ) / mx.square(s_msq)
+        else:
+            s_clamped_var = mx.zeros_like(static_skip)
+            s_log_rms_var = mx.zeros_like(static_skip)
         return mx.concatenate(
             [mean_var, log_rms_var, latest_var, s_clamped_var, s_log_rms_var],
             axis=-1,
         )
     return mx.concatenate([mean_var, log_rms_var, latest_var], axis=-1)
+
+
+def _compute_input_variances_mx(
+    mx: Any,
+    w_arr: Any,
+    s_arr: Any | None,
+    w_var_arr: Any | None,
+    s_var_arr: Any | None,
+    win_skip: Any | None,
+    static_skip: Any | None,
+    summary_whiten: Any | None,
+    *,
+    input_leak: float,
+    use_summary_skip: bool,
+) -> tuple[Any | None, Any | None]:
+    if w_var_arr is None and s_var_arr is None:
+        return None, None
+    batch = w_arr.shape[0]
+    if w_var_arr is not None:
+        clamped_w_var = mx.maximum(w_var_arr, 0.0)
+        sech_sq_w = 1.0 - mx.square(mx.tanh(w_arr / _INPUT_SOFT_CLIP))
+        deriv_w = sech_sq_w + input_leak
+        flat_var_w = (deriv_w * deriv_w * clamped_w_var).reshape(batch, -1)
+    else:
+        clamped_w_var = mx.zeros_like(w_arr)
+        flat_var_w = mx.zeros((batch, w_arr.shape[1] * w_arr.shape[2]), dtype=mx.float32)
+
+    if s_arr is not None:
+        if s_var_arr is not None:
+            sech_sq_s = 1.0 - mx.square(mx.tanh(s_arr / _INPUT_SOFT_CLIP))
+            deriv_s = sech_sq_s + input_leak
+            flat_var_s = deriv_s * deriv_s * mx.maximum(s_var_arr, 0.0)
+        else:
+            flat_var_s = mx.zeros_like(s_arr)
+        flat_var = mx.concatenate([flat_var_w, flat_var_s], axis=-1)
+    else:
+        flat_var = flat_var_w
+
+    summary_var = None
+    if use_summary_skip and win_skip is not None:
+        assert summary_whiten is not None
+        raw_s_var = _summary_variance_mx(
+            mx, w_arr, win_skip, clamped_w_var, s_arr, static_skip, s_var_arr
+        )
+        summary_var = raw_s_var @ (summary_whiten * summary_whiten)
+    return flat_var, summary_var
 
 
 def _vov_features_mx(mx: Any, bounded_win: Any, bounded_static: Any | None) -> Any:
@@ -958,7 +1006,7 @@ class MlxBNN:
             self.summary_whiten = None
 
         penultimate_idx = self.num_bnn_layers - 2
-        if penultimate_idx >= 0 and widths[penultimate_idx + 1] <= 128:
+        if penultimate_idx >= 0 and 1 < widths[penultimate_idx + 1] <= 128:
             d_pen = widths[penultimate_idx + 1]
             ii, jj = np.triu_indices(d_pen, k=1)
             self.utri_idx_i = mx.array(ii.astype(np.int32), dtype=mx.int32)
@@ -1317,8 +1365,10 @@ class MlxBNN:
             vov_x_sq=vov_x_sq,
         )
 
-    def _get_compiled_raw_predict(self, device_key: str, *, has_var: bool) -> Any:
-        cache_key = f"{device_key}_var{int(has_var)}"
+    def _get_compiled_raw_predict(
+        self, device_key: str, *, has_w_var: bool, has_s_var: bool
+    ) -> Any:
+        cache_key = f"{device_key}_w{int(has_w_var)}_s{int(has_s_var)}"
         fn = self._compiled_raw_predict.get(cache_key)
         if fn is not None:
             return fn
@@ -1349,8 +1399,6 @@ class MlxBNN:
                 flat_bounded = flat_win
             flat_bounded_sq = flat_bounded * flat_bounded
 
-            flat_var = None
-            summary_var = None
             if cfg.use_summary_skip:
                 assert summary_mean is not None and summary_whiten is not None
                 win_skip = _skip_source(mx, w_arr)
@@ -1370,31 +1418,18 @@ class MlxBNN:
                 vov_x = None
                 vov_x_sq = None
 
-            if w_var_arr is not None:
-                sech_sq_w = 1.0 - mx.square(mx.tanh(w_arr / _INPUT_SOFT_CLIP))
-                deriv_w = sech_sq_w + cfg.input_leak
-                flat_var_w = (deriv_w * deriv_w * mx.maximum(w_var_arr, 0.0)).reshape(
-                    w_arr.shape[0], -1
-                )
-                if s_arr is not None and s_var_arr is not None:
-                    sech_sq_s = 1.0 - mx.square(mx.tanh(s_arr / _INPUT_SOFT_CLIP))
-                    deriv_s = sech_sq_s + cfg.input_leak
-                    flat_var_s = deriv_s * deriv_s * mx.maximum(s_var_arr, 0.0)
-                    flat_var = mx.concatenate([flat_var_w, flat_var_s], axis=-1)
-                else:
-                    flat_var = flat_var_w
-                if cfg.use_summary_skip and win_skip is not None:
-                    assert summary_whiten is not None
-                    raw_s_var = _summary_variance_mx(
-                        mx,
-                        w_arr,
-                        win_skip,
-                        w_var_arr,
-                        s_arr,
-                        static_skip,
-                        s_var_arr,
-                    )
-                    summary_var = raw_s_var @ (summary_whiten * summary_whiten)
+            flat_var, summary_var = _compute_input_variances_mx(
+                mx,
+                w_arr,
+                s_arr,
+                w_var_arr,
+                s_var_arr,
+                win_skip,
+                static_skip,
+                summary_whiten,
+                input_leak=cfg.input_leak,
+                use_summary_skip=cfg.use_summary_skip,
+            )
 
             return _forward_eval_cached(
                 mx,
@@ -1491,19 +1526,35 @@ class MlxBNN:
                 if isinstance(window_variance, mx.array)
                 else mx.array(np.asarray(window_variance, dtype=np.float32), dtype=mx.float32)
             )
-            if static_variance is not None:
-                s_var_arr = (
-                    static_variance
-                    if isinstance(static_variance, mx.array)
-                    else mx.array(
-                        np.asarray(static_variance, dtype=np.float32), dtype=mx.float32
-                    )
+            if w_var_arr.dtype != mx.float32:
+                w_var_arr = w_var_arr.astype(mx.float32)
+            if tuple(w_var_arr.shape) != tuple(w_arr.shape):
+                raise ValueError(
+                    f"window_variance shape {tuple(w_var_arr.shape)} must match "
+                    f"window_inputs {tuple(w_arr.shape)}"
+                )
+        if static_variance is not None and s_arr is not None:
+            s_var_arr = (
+                static_variance
+                if isinstance(static_variance, mx.array)
+                else mx.array(
+                    np.asarray(static_variance, dtype=np.float32), dtype=mx.float32
+                )
+            )
+            if s_var_arr.dtype != mx.float32:
+                s_var_arr = s_var_arr.astype(mx.float32)
+            if tuple(s_var_arr.shape) != tuple(s_arr.shape):
+                raise ValueError(
+                    f"static_variance shape {tuple(s_var_arr.shape)} must match "
+                    f"static_inputs {tuple(s_arr.shape)}"
                 )
 
         eval_cache = self._get_eval_cache()
         if compiled:
             fn = self._get_compiled_raw_predict(
-                device_key, has_var=(w_var_arr is not None)
+                device_key,
+                has_w_var=(w_var_arr is not None),
+                has_s_var=(s_var_arr is not None),
             )
             with mx.stream(stream):
                 mean, ale, epi, tot = fn(
@@ -1526,8 +1577,6 @@ class MlxBNN:
                     bounded_static = None
                     flat_bounded = flat_win
                 flat_bounded_sq = flat_bounded * flat_bounded
-                flat_var = None
-                summary_var = None
                 if self.config.use_summary_skip:
                     assert self.summary_mean is not None and self.summary_whiten is not None
                     win_skip = _skip_source(mx, w_arr)
@@ -1547,33 +1596,18 @@ class MlxBNN:
                     summary_x_sq = None
                     vov_x = None
                     vov_x_sq = None
-                if w_var_arr is not None:
-                    sech_sq_w = 1.0 - mx.square(mx.tanh(w_arr / _INPUT_SOFT_CLIP))
-                    deriv_w = sech_sq_w + self.config.input_leak
-                    flat_var_w = (deriv_w * deriv_w * mx.maximum(w_var_arr, 0.0)).reshape(
-                        w_arr.shape[0], -1
-                    )
-                    if s_arr is not None and s_var_arr is not None:
-                        sech_sq_s = 1.0 - mx.square(mx.tanh(s_arr / _INPUT_SOFT_CLIP))
-                        deriv_s = sech_sq_s + self.config.input_leak
-                        flat_var_s = deriv_s * deriv_s * mx.maximum(s_var_arr, 0.0)
-                        flat_var = mx.concatenate([flat_var_w, flat_var_s], axis=-1)
-                    else:
-                        flat_var = flat_var_w
-                    if self.config.use_summary_skip and win_skip is not None:
-                        assert self.summary_whiten is not None
-                        raw_s_var = _summary_variance_mx(
-                            mx,
-                            w_arr,
-                            win_skip,
-                            w_var_arr,
-                            s_arr,
-                            static_skip,
-                            s_var_arr,
-                        )
-                        summary_var = raw_s_var @ (
-                            self.summary_whiten * self.summary_whiten
-                        )
+                flat_var, summary_var = _compute_input_variances_mx(
+                    mx,
+                    w_arr,
+                    s_arr,
+                    w_var_arr,
+                    s_var_arr,
+                    win_skip,
+                    static_skip,
+                    self.summary_whiten,
+                    input_leak=self.config.input_leak,
+                    use_summary_skip=self.config.use_summary_skip,
+                )
                 mean, ale, epi, tot = _forward_eval_cached(
                     mx,
                     eval_cache,
