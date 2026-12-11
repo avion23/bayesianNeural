@@ -20,7 +20,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import torch
@@ -33,7 +33,7 @@ from .model import (
     BayesianReturnModel,
     ModelOutput,
 )
-from .probability import _gh_standard_normal_rule, gaussian_nll, inverse_softplus
+from .probability import _gh_standard_normal_rule, gaussian_nll, inverse_softplus, npn_moments
 
 # Pre-warm CPU GH rules outside torch.inference_mode so downstream inference_mode
 # calls (e.g. model.predict) never cache inference tensors into _GH*_CACHE.
@@ -1097,6 +1097,431 @@ def _fit_heteroscedastic_fisher_ridge(
     )
 
 
+def _build_sparse_pls_candidates(
+    x_mat: torch.Tensor,
+    targets: Sequence[tuple[torch.Tensor, int, int]],
+    weights: torch.Tensor,
+    *,
+    shifts: tuple[float, ...] = (0.0, 1.25, -1.25),
+    scale: float = 1.15,
+) -> list[tuple[torch.Tensor, float, float]]:
+    """Build sparse supervised PLS candidate directions with target deflation."""
+    _, n_cols = x_mat.shape
+    x_mean = x_mat.mean(dim=0, keepdim=True)
+    x_std = x_mat.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-2)
+    x_normed = (x_mat - x_mean) / x_std
+    x_weighted = x_normed * weights.unsqueeze(1)
+    inv_std = x_std.squeeze(0)
+
+    cands: list[tuple[torch.Tensor, float, float]] = []
+    for tgt, n_comp, k_sparse in targets:
+        t_res = (tgt - tgt.mean()).clone()
+        k_eff = min(max(k_sparse, 1), n_cols)
+        for _ in range(n_comp):
+            corr = x_weighted.T @ t_res
+            top_idx = torch.topk(corr.abs(), k_eff).indices
+            w_unit = torch.zeros(n_cols, dtype=torch.float64)
+            c_top = corr[top_idx]
+            c_norm = float(c_top.norm().item())
+            if c_norm <= 1e-12:
+                break
+            w_unit[top_idx] = c_top / c_norm
+            pred = x_normed @ w_unit
+            pred_norm = float((pred * pred * weights).sum().item())
+            if pred_norm > 1e-12:
+                proj_coef = float((t_res * pred * weights).sum().item()) / pred_norm
+                t_res = t_res - proj_coef * pred
+            w_raw = w_unit / inv_std
+            if float(w_raw.norm().item()) > 1e-12:
+                for shift in shifts:
+                    cands.append((w_raw, float(shift), float(scale)))
+    return cands
+
+
+def _append_deterministic_swim_candidates(
+    x_mat: torch.Tensor,
+    w_eff: torch.Tensor,
+    b_eff: torch.Tensor,
+    targets: Sequence[torch.Tensor],
+    *,
+    max_row_norm: float,
+    k_sparse: int,
+    pool_size: int = 256,
+    n_anchors: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Append deterministic-SWIM steepness-pair neurons (zero RNG / zero MC)."""
+    n_rows, n_cols = x_mat.shape
+    if n_rows < 4 or n_cols < 1:
+        return w_eff, b_eff
+
+    step = max(1, n_rows // pool_size)
+    idx_pool = torch.arange(0, n_rows, step, dtype=torch.long)[:pool_size]
+    x_pool = x_mat[idx_pool]
+    x_std = x_mat.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-2)
+    xn_pool = (x_pool - x_mat.mean(dim=0, keepdim=True)) / x_std
+
+    n_ext = min(n_anchors, max(1, x_pool.shape[0] // 2))
+    k_eff = min(max(k_sparse, 1), n_cols)
+    extra_w: list[torch.Tensor] = []
+    extra_b: list[float] = []
+
+    for tgt in targets:
+        t_pool = tgt[idx_pool]
+        order = torch.argsort(t_pool)
+        lows = order[:n_ext]
+        highs = order[-n_ext:]
+        for a_i in range(n_ext):
+            ia = int(lows[a_i].item())
+            dx_n = xn_pool[highs] - xn_pool[ia]
+            dist = torch.sqrt(dx_n.square().sum(dim=1).clamp_min(1e-4))
+            steep = (t_pool[highs] - t_pool[ia]).abs() / dist
+            jb = int(highs[int(torch.argmax(steep).item())].item())
+            diff_raw = x_pool[jb] - x_pool[ia]
+            diff_n = xn_pool[jb] - xn_pool[ia]
+            if n_cols > k_eff:
+                keep = torch.topk(diff_n.abs(), k_eff).indices
+                mask_k = torch.zeros(n_cols, dtype=torch.float64)
+                mask_k[keep] = 1.0
+                diff_raw = diff_raw * mask_k
+            d_sq = float(diff_raw.square().sum().item())
+            if d_sq <= 1e-8:
+                continue
+            w_sw = 1.6 * diff_raw / d_sq
+            w_norm = float(w_sw.norm().item())
+            if w_norm > max_row_norm:
+                w_sw = w_sw * (max_row_norm / w_norm)
+            b_sw = -float((w_sw @ x_pool[ia]).item()) + 0.1
+            extra_w.append(w_sw)
+            extra_b.append(b_sw)
+
+    if not extra_w:
+        return w_eff, b_eff
+    return (
+        torch.cat((w_eff, torch.stack(extra_w)), dim=0),
+        torch.cat((b_eff, torch.tensor(extra_b, dtype=torch.float64)), dim=0),
+    )
+
+
+def _gram_omp_select_dual(
+    x_mat: torch.Tensor,
+    raw_cands: Sequence[tuple[torch.Tensor, float, float]],
+    r_target: torch.Tensor,
+    z_target: torch.Tensor,
+    out_dim: int,
+    weights: torch.Tensor,
+    *,
+    alpha: float,
+    max_row_norm: float,
+    use_swim: bool,
+    k_sparse: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scale candidates, optionally append Deterministic-SWIM, and run dual-target Gram-OMP."""
+    _, n_cols = x_mat.shape
+    if not raw_cands:
+        eye_w = torch.eye(min(out_dim, n_cols), n_cols, dtype=torch.float64)
+        raw_list: list[tuple[torch.Tensor, float, float]] = [
+            (eye_w[i], 0.0, 1.15) for i in range(eye_w.shape[0])
+        ]
+    else:
+        raw_list = list(raw_cands)
+
+    w_mat = torch.stack([w for w, _, _ in raw_list])
+    proj = x_mat @ w_mat.T
+    p_mean = proj.mean(dim=0, keepdim=True)
+    p_std = proj.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-2)
+    scales = torch.tensor([sc for _, _, sc in raw_list], dtype=torch.float64).unsqueeze(0)
+    shifts = torch.tensor([sh for _, sh, _ in raw_list], dtype=torch.float64).unsqueeze(0)
+    w_norms = w_mat.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    gains = torch.minimum(scales / p_std, max_row_norm / w_norms.T)
+    w_eff = w_mat * gains.T
+    b_eff = -(gains * p_mean).squeeze(0) + shifts.squeeze(0)
+
+    if use_swim:
+        w_eff, b_eff = _append_deterministic_swim_candidates(
+            x_mat,
+            w_eff,
+            b_eff,
+            (r_target, z_target),
+            max_row_norm=max_row_norm,
+            k_sparse=k_sparse,
+        )
+
+    # Guarantee at least out_dim non-zero candidate rows even on tiny synthetic dims.
+    if w_eff.shape[0] < out_dim:
+        extra_rows: list[torch.Tensor] = []
+        extra_bias: list[float] = []
+        for idx in range(out_dim - w_eff.shape[0]):
+            col = idx % n_cols
+            ew = torch.zeros(n_cols, dtype=torch.float64)
+            ew[col] = min(max_row_norm, 0.25)
+            extra_rows.append(ew)
+            extra_bias.append(0.8 * ((idx % 3) - 1))
+        w_eff = torch.cat((w_eff, torch.stack(extra_rows)), dim=0)
+        b_eff = torch.cat((b_eff, torch.tensor(extra_bias, dtype=torch.float64)), dim=0)
+
+    z_pre = x_mat @ w_eff.T + b_eff.unsqueeze(0)
+    phi, _ = npn_moments(z_pre, None, alpha=alpha)
+    phi_c = phi - phi.mean(dim=0, keepdim=True)
+    sqrt_w = torch.sqrt(weights).unsqueeze(1)
+    phi_w = phi_c * sqrt_w
+    gram = phi_w.T @ phi_w
+    diag_g = torch.diag(gram).clamp_min(1e-12)
+    n_cands = phi.shape[1]
+
+    def _omp(tgt: torch.Tensor, n_pick: int, exclude: set[int]) -> list[int]:
+        tc = (tgt - tgt.mean()) * torch.sqrt(weights)
+        g_vec = phi_w.T @ tc
+        selected: list[int] = []
+        used = set(exclude)
+        for _ in range(n_pick):
+            if selected:
+                idx_s = torch.tensor(selected, dtype=torch.long)
+                g_ss = gram[idx_s][:, idx_s] + 1e-3 * torch.diag(diag_g[idx_s])
+                chol = torch.linalg.cholesky(g_ss)
+                alpha_s = torch.cholesky_solve(g_vec[idx_s].unsqueeze(1), chol).squeeze(1)
+                g_js = gram[:, idx_s]
+                r_all = g_vec - g_js @ alpha_s
+                inv_g = torch.cholesky_solve(g_js.T, chol)
+                rem_norm = (diag_g - (g_js * inv_g.T).sum(dim=1)).clamp_min(1e-8)
+            else:
+                r_all = g_vec
+                rem_norm = diag_g
+            scores = r_all.square() / rem_norm
+            for j in range(n_cands):
+                if j in used or rem_norm[j] < 1e-3 * diag_g[j]:
+                    scores[j] = -1.0
+            best_j = int(torch.argmax(scores).item())
+            if float(scores[best_j].item()) <= 0.0:
+                rem_cands = [(float(rem_norm[j].item()), j) for j in range(n_cands) if j not in used]
+                if not rem_cands:
+                    break
+                best_j = max(rem_cands)[1]
+            selected.append(best_j)
+            used.add(best_j)
+        return selected
+
+    n_mean = (out_dim + 1) // 2
+    n_var = out_dim - n_mean
+    sel_m = _omp(r_target, n_mean, set())
+    sel_v = _omp(z_target, n_var, set(sel_m))
+    sel = sel_m + sel_v
+    return w_eff[sel], b_eff[sel], phi[:, sel]
+
+
+def _program_wsp2_hidden_layer(
+    layer: BayesianLinear,
+    w_sel: torch.Tensor,
+    b_sel: torch.Tensor,
+    *,
+    col_offset: int = 0,
+    snr_target: float = 2.5,
+) -> int:
+    """Write sparse supervised weights and EB-aligned calibrated Laplace rho into a hidden layer."""
+    n_used = int(w_sel.shape[0])
+    in_used = int(w_sel.shape[1])
+    layer.weight_mu.zero_()
+    layer.bias_mu.zero_()
+    layer.weight_mu[:n_used, col_offset : col_offset + in_used].copy_(
+        w_sel.to(dtype=layer.weight_mu.dtype)
+    )
+    layer.bias_mu[:n_used].copy_(b_sel.to(dtype=layer.bias_mu.dtype))
+
+    active_slice = layer.weight_mu[:n_used, col_offset : col_offset + in_used].detach().to(
+        dtype=torch.float64
+    )
+    active_mask = active_slice.abs() > 1e-8
+    n_act = max(int(active_mask.sum().item()), 1)
+    eb_std = math.sqrt(float(active_slice.square().sum().item()) / float(n_act))
+    in_sqrt = math.sqrt(float(max(layer.in_features, 1)))
+    p_cap = 0.38 / in_sqrt
+    p_std = max(min(eb_std, p_cap), 0.015)
+    layer.prior_std.fill_(p_std)
+    layer._sync_prior_buffers()
+
+    inact_std = min(p_std, 0.16 / in_sqrt)
+    active_std = (active_slice.abs() / snr_target).clamp(
+        min=layer.std_floor + 5e-4,
+        max=min(inact_std, 0.020),
+    )
+    std_block = torch.where(active_mask, active_std, torch.full_like(active_slice, inact_std))
+    std_full = torch.full(
+        (layer.out_features, layer.in_features),
+        inact_std,
+        dtype=torch.float64,
+        device=layer.weight_mu.device,
+    )
+    std_full[:n_used, col_offset : col_offset + in_used] = std_block
+    layer.weight_rho.copy_(_std_to_rho(std_full, layer.std_floor).to(dtype=layer.weight_rho.dtype))
+    layer.bias_rho.fill_(_scalar_std_to_rho(min(inact_std, 0.020), layer.std_floor))
+    _program_zero_unused_rows(layer, n_used, tight_std=2e-4)
+    return n_used
+
+
+def _compile_wsp2_hidden_layers(
+    model: BayesianReturnModel,
+    flat_bounded: torch.Tensor,
+    flat_bounded_sq: torch.Tensor,
+    y64: torch.Tensor,
+    r_skip: torch.Tensor,
+    z_var: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    ret_idx: int,
+    high_idx: int | None,
+    low_idx: int | None,
+    max_active_neurons: int | None,
+    use_swim: bool,
+) -> torch.Tensor:
+    """Round 3: Supervised PLS + domain + Deterministic-SWIM + Gram-OMP hidden compilation."""
+    num_bnn = len(model.bnn_layers)
+    win_size = model.window_size
+    n_dyn = model.num_features
+    n_stat = model.num_static_features
+
+    cur_act = flat_bounded
+    cur_var: torch.Tensor | None = None
+    cur_in_used = flat_bounded.shape[1]
+
+    for l_idx in range(num_bnn - 1):
+        layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
+        h_l = layer_l.out_features
+        cap_l = h_l if max_active_neurons is None else min(h_l, max_active_neurons)
+
+        if l_idx == 0:
+            x_in = flat_bounded.to(dtype=torch.float64)
+            n_rows, in_dim = x_in.shape
+            k_pls = min(16, max(4, n_rows // 30))
+            raw_cands = _build_sparse_pls_candidates(
+                x_in,
+                [(y64, 4, k_pls), (r_skip, 8, k_pls), (z_var, 6, k_pls), (r_skip.abs(), 4, k_pls)],
+                weights,
+                shifts=(0.0, 1.25, -1.25),
+                scale=1.15,
+            )
+            # Sparse domain shocks & multi-scale volatility/leverage contrasts.
+            w_short = max(2, win_size // 6)
+            short_w = torch.zeros(in_dim, dtype=torch.float64)
+            early_w = torch.zeros(in_dim, dtype=torch.float64)
+            for t in range(w_short):
+                early_w[t * n_dyn + ret_idx] = 1.0 / float(w_short)
+            for t in range(win_size - w_short, win_size):
+                short_w[t * n_dyn + ret_idx] = 1.0 / float(w_short)
+            raw_cands.append((short_w, 0.0, 1.2))
+            raw_cands.append((early_w, 0.0, 1.2))
+            raw_cands.append((short_w - early_w, 0.0, 1.2))
+            for lag in range(min(4, win_size)):
+                t_bar = win_size - 1 - lag
+                bw = torch.zeros(in_dim, dtype=torch.float64)
+                bw[t_bar * n_dyn + ret_idx] = 1.0
+                raw_cands.append((bw, 0.0, 1.2))
+                raw_cands.append((bw, 1.2, 1.2))
+                if high_idx is not None and low_idx is not None:
+                    rw = torch.zeros(in_dim, dtype=torch.float64)
+                    rw[t_bar * n_dyn + high_idx] = 1.0
+                    rw[t_bar * n_dyn + low_idx] = -1.0
+                    raw_cands.append((rw, 0.0, 1.2))
+                    raw_cands.append((rw, 1.2, 1.2))
+            for t_early in range(min(4, max(0, win_size - 4))):
+                eb_w = torch.zeros(in_dim, dtype=torch.float64)
+                eb_w[t_early * n_dyn + ret_idx] = 1.0
+                raw_cands.append((eb_w, 0.0, 1.2))
+            if n_stat > 0:
+                s_off = win_size * n_dyn
+                for i in range(min(n_stat, 8)):
+                    for j in range(i + 1, min(n_stat, 12)):
+                        cw = torch.zeros(in_dim, dtype=torch.float64)
+                        cw[s_off + i] = 1.0
+                        cw[s_off + j] = -1.0
+                        raw_cands.append((cw, 0.0, 1.15))
+                        raw_cands.append((cw, 1.25, 1.15))
+
+            w_sel, b_sel, _ = _gram_omp_select_dual(
+                x_in,
+                raw_cands,
+                r_skip,
+                z_var,
+                cap_l,
+                weights,
+                alpha=model.stein_alpha,
+                max_row_norm=0.45 if n_stat == 0 else 0.25,
+                use_swim=use_swim,
+                k_sparse=k_pls,
+            )
+            cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel, b_sel)
+            z_mean, z_v = layer_l.forward_moments(cur_act, None, input_sq=flat_bounded_sq)
+            cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
+            continue
+
+        h_prev = cur_act[:, :cur_in_used].to(dtype=torch.float64)
+        h_centered = h_prev - h_prev.mean(dim=0, keepdim=True)
+        h_weighted = h_centered * weights.unsqueeze(1)
+        k_top = min(8, cur_in_used)
+        top_r = torch.topk((h_weighted.T @ (r_skip - r_skip.mean())).abs(), k_top).indices.tolist()
+        top_z = torch.topk((h_weighted.T @ (z_var - z_var.mean())).abs(), k_top).indices.tolist()
+        top_y = torch.topk(
+            (h_weighted.T @ (y64 - y64.mean())).abs(), min(6, cur_in_used)
+        ).indices.tolist()
+
+        raw_cands_l: list[tuple[torch.Tensor, float, float]] = []
+        for ki in set(top_r + top_z + top_y):
+            ew = torch.zeros(cur_in_used, dtype=torch.float64)
+            ew[ki] = 1.0
+            for sh in (0.0, 1.1, -1.1):
+                raw_cands_l.append((ew, sh, 1.15))
+        for ia in top_y[:4]:
+            for ib in top_r[:4]:
+                if ia != ib:
+                    pw = torch.zeros(cur_in_used, dtype=torch.float64)
+                    pw[ia] = 1.0 / math.sqrt(2.0)
+                    pw[ib] = 1.0 / math.sqrt(2.0)
+                    mw = torch.zeros(cur_in_used, dtype=torch.float64)
+                    mw[ia] = 1.0 / math.sqrt(2.0)
+                    mw[ib] = -1.0 / math.sqrt(2.0)
+                    raw_cands_l.append((pw, 0.8, 1.2))
+                    raw_cands_l.append((mw, -0.8, 1.2))
+        raw_cands_l.extend(
+            _build_sparse_pls_candidates(
+                h_prev,
+                [(r_skip, 6, 10), (z_var, 6, 10)],
+                weights,
+                shifts=(0.0, 1.1, -1.1),
+                scale=1.15,
+            )
+        )
+
+        w_sel_l, b_sel_l, _ = _gram_omp_select_dual(
+            h_prev,
+            raw_cands_l,
+            r_skip,
+            z_var,
+            cap_l,
+            weights,
+            alpha=model.stein_alpha,
+            max_row_norm=0.35,
+            use_swim=use_swim,
+            k_sparse=10,
+        )
+        cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel_l, b_sel_l)
+        z_mean, z_v = layer_l.forward_moments(cur_act, cur_var)
+        cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
+
+    return cur_act.to(dtype=torch.float64)
+
+
+def _align_head_eb_priors(model: BayesianReturnModel) -> None:
+    """Align per-layer prior_std of active head modules via Empirical Bayes."""
+    heads: list[BayesianLinear] = [cast(BayesianLinear, model.bnn_layers[-1])]
+    if model.summary_skip is not None:
+        heads.append(model.summary_skip)
+    if model.vov_head is not None:
+        heads.append(model.vov_head)
+    for head in heads:
+        w_mu = head.weight_mu.detach().to(dtype=torch.float64)
+        w_std, _ = head.posterior_std()
+        eb_var = float((w_mu.square() + w_std.to(dtype=torch.float64).square()).mean().item())
+        head.prior_std.fill_(max(math.sqrt(eb_var), 0.05))
+
+
 @torch.no_grad()
 def compile_analytical_weights(
     window_x: torch.Tensor | np.ndarray,
@@ -1117,9 +1542,12 @@ def compile_analytical_weights(
     variance_floor: float = 1e-6,
     stein_alpha: float = 0.10,
     input_leak: float = 0.05,
+    method: Literal["wsp2", "wsp1"] = "wsp2",
+    use_swim: bool = True,
 ) -> BayesianReturnModel:
-    """WSP-1: Compile weights analytically via closed-form Bayesian Ridge, SVD/domain
-    Stein-Weierstrass circuits, and heteroscedastic Fisher scoring (zero backprop)."""
+    """Compile weights analytically via WSP-2 (supervised PLS+OMP+SWIM + EB) or WSP-1."""
+    if method not in ("wsp1", "wsp2"):
+        raise ValueError(f"method must be 'wsp1' or 'wsp2', got {method!r}")
     if (
         (mean_ridge is not None and mean_ridge <= 0.0)
         or (mlp_ridge is not None and mlp_ridge <= 0.0)
@@ -1197,227 +1625,242 @@ def compile_analytical_weights(
         mu_skip = torch.zeros_like(y64)
 
     r_skip = y64 - mu_skip
-
-    # 2. Deterministic domain-structured + orthogonalized basis circuits in bnn_layers[0..L-2].
-    D = mcfg.dynamic_features
-    S = mcfg.static_features
-    W = mcfg.window_size
-    flat_b = pre.flat_bounded.to(dtype=torch.float64)
-    n_samples, in_dim = flat_b.shape
-
-    x_mean = flat_b.mean(dim=0, keepdim=True)
-    x_std_vec = flat_b.std(dim=0, unbiased=False).clamp_min(1e-2)
-    x_normed = (flat_b - x_mean) / x_std_vec
-
-    raw_candidates: list[tuple[torch.Tensor, float, float]] = []
-
-    def _add_basis(raw_w: torch.Tensor, shift: float, scale: float) -> None:
-        raw_candidates.append((raw_w.to(dtype=torch.float64), float(shift), float(scale)))
-
-    # Domain multi-scale window contrasts & shocks.
-    w_short = max(2, W // 6)
-    w_mid = max(w_short + 1, W // 2)
-    short_w = torch.zeros(in_dim, dtype=torch.float64)
-    mid_w = torch.zeros(in_dim, dtype=torch.float64)
-    full_w = torch.zeros(in_dim, dtype=torch.float64)
-    for t in range(W):
-        full_w[t * D + ret_idx] = 1.0 / float(W)
-        if t >= W - w_mid:
-            mid_w[t * D + ret_idx] = 1.0 / float(w_mid)
-        if t >= W - w_short:
-            short_w[t * D + ret_idx] = 1.0 / float(w_short)
-
-    for shift in (0.0, 1.25, -1.25):
-        _add_basis(short_w, shift, 1.4)
-    _add_basis(short_w - mid_w, 0.0, 1.5)
-    _add_basis(short_w - full_w, 1.2, 1.5)
-    _add_basis(-short_w, 1.4, 1.5)
-
-    # Recent and early bar shocks across primary return and high/low range.
-    for lag in range(min(4, W)):
-        t = W - 1 - lag
-        bar_w = torch.zeros(in_dim, dtype=torch.float64)
-        bar_w[t * D + ret_idx] = 1.0
-        _add_basis(bar_w, 0.0, 1.5)
-        if lag == 0:
-            _add_basis(bar_w, 1.1, 1.4)
-    for t_early in range(min(2, max(0, W - 4))):
-        eb_w = torch.zeros(in_dim, dtype=torch.float64)
-        eb_w[t_early * D + ret_idx] = 1.0
-        _add_basis(eb_w, 0.0, 1.5)
-
-    if high_idx is not None and low_idx is not None:
-        rng_w = torch.zeros(in_dim, dtype=torch.float64)
-        for t in range(W - w_short, W):
-            rng_w[t * D + high_idx] = 1.0 / float(w_short)
-            rng_w[t * D + low_idx] = -1.0 / float(w_short)
-        _add_basis(rng_w, 0.0, 1.5)
-        _add_basis(rng_w, 1.2, 1.5)
-
-    # Static lag contrasts & GK/RV/semivariance interactions.
-    if S > 0:
-        s_off = W * D
-        for i in range(S):
-            sw = torch.zeros(in_dim, dtype=torch.float64)
-            sw[s_off + i] = 1.0
-            _add_basis(sw, 0.0, 1.2)
-            _add_basis(sw, 1.2, 1.3)
-        for i in range(S):
-            for j in range(i + 1, S):
-                cw = torch.zeros(in_dim, dtype=torch.float64)
-                cw[s_off + i] = 1.0
-                cw[s_off + j] = -1.0
-                _add_basis(cw, 0.0, 1.5)
-                _add_basis(cw, 1.25, 1.4)
-
-    # Orthogonalized SVD channels across standardized inputs + domain channel means (zero leakage).
-    channel_dirs_normed: list[torch.Tensor] = []
-    for d in range(D):
-        if d != ret_idx:
-            dw = torch.zeros(in_dim, dtype=torch.float64)
-            for t in range(W - w_short, W):
-                dw[t * D + d] = 1.0 / float(w_short)
-            channel_dirs_normed.append(dw * x_std_vec)
-
-    layer0 = cast(BayesianLinear, model.bnn_layers[0])
-    h0 = layer0.out_features
-    cap0 = h0 if max_active_neurons is None else min(h0, max_active_neurons)
-
-    svd_dirs = _canonical_svd_directions(x_normed, max_dirs=max(cap0, 8))
-    all_ortho_normed = _gram_schmidt_directions(
-        channel_dirs_normed + [svd_dirs[i] for i in range(svd_dirs.shape[0])]
-    )
-    for idx_o, u_norm in enumerate(all_ortho_normed):
-        w_raw = u_norm / x_std_vec
-        shift = 0.0 if idx_o % 3 == 0 else (1.1 if idx_o % 3 == 1 else -1.1)
-        scale = 1.5 if idx_o < 4 else 1.25
-        _add_basis(w_raw, shift, scale)
-        if idx_o < 6:
-            _add_basis(w_raw, 0.8 if idx_o % 2 == 0 else -0.8, 1.8)
-
-    # Program layer0 up to cap0 neurons.
-    n_used0 = min(cap0, len(raw_candidates))
-    layer0.weight_mu.zero_()
-    layer0.bias_mu.zero_()
-    active_mask0 = torch.zeros_like(layer0.weight_mu, dtype=torch.bool)
-    for row in range(n_used0):
-        raw_w, shift, scale = raw_candidates[row]
-        proj = flat_b @ raw_w
-        p_mean = float(proj.mean().item())
-        p_std = max(float(proj.std(unbiased=False).item()), 1e-2)
-        gain = scale / p_std
-        w_scaled = (gain * raw_w).to(dtype=layer0.weight_mu.dtype)
-        layer0.weight_mu[row].copy_(w_scaled)
-        layer0.bias_mu[row] = float(-gain * p_mean + shift)
-        active_mask0[row] = w_scaled.abs() > 0.0
-
-    # Keep hidden layer variance small so analytical NPN moments remain crisp.
-    active_std0 = min(0.015, 0.15 / math.sqrt(float(max(in_dim, 1) * max(n_samples, 1))))
-    _set_layer_rho_from_active_mask(
-        layer0,
-        active_mask0,
-        active_std=max(active_std0, 5e-4),
-        inactive_std=2e-4,
-        bias_std=max(active_std0, 5e-4),
-    )
-    _program_zero_unused_rows(layer0, n_used0, tight_std=2e-4)
-
-    # Program intermediate hidden layers (bnn_layers[1..L-2]) deterministically.
     num_bnn = len(model.bnn_layers)
-    cur_in_used = n_used0
-    cur_act = pre.flat_bounded
-    cur_var: torch.Tensor | None = None
-    for l_idx in range(num_bnn - 1):
-        layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
-        if l_idx == 0:
-            z_mean, z_var = layer_l.forward_moments(cur_act, None, input_sq=pre.flat_bounded_sq)
-            cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
-            continue
 
-        h_prev = cur_act[:, :cur_in_used].to(dtype=torch.float64)
-        h_l = layer_l.out_features
-        cap_l = h_l if max_active_neurons is None else min(h_l, max_active_neurons)
+    if method == "wsp2":
+        z_var_init = torch.log(r_skip.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
+        unit_weights = torch.ones_like(y64)
+        h_pen = _compile_wsp2_hidden_layers(
+            model,
+            pre.flat_bounded,
+            pre.flat_bounded_sq,
+            y64,
+            r_skip,
+            z_var_init,
+            unit_weights,
+            ret_idx=ret_idx,
+            high_idx=high_idx,
+            low_idx=low_idx,
+            max_active_neurons=max_active_neurons,
+            use_swim=use_swim,
+        )
+    else:
+        # 2. WSP-1: Deterministic domain-structured + orthogonalized basis circuits.
+        D = mcfg.dynamic_features
+        S = mcfg.static_features
+        W = mcfg.window_size
+        flat_b = pre.flat_bounded.to(dtype=torch.float64)
+        n_samples, in_dim = flat_b.shape
 
-        h_mean_vec = h_prev.mean(dim=0, keepdim=True)
-        h_std_vec = h_prev.std(dim=0, unbiased=False).clamp_min(1e-2)
-        h_normed = (h_prev - h_mean_vec) / h_std_vec
+        x_mean = flat_b.mean(dim=0, keepdim=True)
+        x_std_vec = flat_b.std(dim=0, unbiased=False).clamp_min(1e-2)
+        x_normed = (flat_b - x_mean) / x_std_vec
 
-        cands_l: list[tuple[torch.Tensor, float, float]] = []
+        raw_candidates: list[tuple[torch.Tensor, float, float]] = []
 
-        # (i) Direct pass-through of highest-variance / informative layer-(l-1) features.
-        col_spread = h_prev.std(dim=0, unbiased=False)
-        top_order = torch.argsort(col_spread, descending=True).tolist()
-        for k in top_order[: max(1, cap_l // 3)]:
-            ew = torch.zeros(cur_in_used, dtype=torch.float64)
-            ew[k] = 1.0
-            cands_l.append((ew, 0.0, 1.25))
+        def _add_basis(raw_w: torch.Tensor, shift: float, scale: float) -> None:
+            raw_candidates.append((raw_w.to(dtype=torch.float64), float(shift), float(scale)))
 
-        # (ii) Pairwise bilinear interaction circuits across top active neurons.
-        n_pair_src = min(len(top_order), 6)
-        for a_i in range(n_pair_src):
-            for b_i in range(a_i + 1, n_pair_src):
-                ia, ib = top_order[a_i], top_order[b_i]
-                plus_w = torch.zeros(cur_in_used, dtype=torch.float64)
-                plus_w[ia] = 1.0 / math.sqrt(2.0)
-                plus_w[ib] = 1.0 / math.sqrt(2.0)
-                minus_w = torch.zeros(cur_in_used, dtype=torch.float64)
-                minus_w[ia] = 1.0 / math.sqrt(2.0)
-                minus_w[ib] = -1.0 / math.sqrt(2.0)
-                cands_l.append((plus_w, 0.5, 1.3))
-                cands_l.append((minus_w, -0.5, 1.3))
+        w_short = max(2, W // 6)
+        w_mid = max(w_short + 1, W // 2)
+        short_w = torch.zeros(in_dim, dtype=torch.float64)
+        mid_w = torch.zeros(in_dim, dtype=torch.float64)
+        full_w = torch.zeros(in_dim, dtype=torch.float64)
+        for t in range(W):
+            full_w[t * D + ret_idx] = 1.0 / float(W)
+            if t >= W - w_mid:
+                mid_w[t * D + ret_idx] = 1.0 / float(w_mid)
+            if t >= W - w_short:
+                short_w[t * D + ret_idx] = 1.0 / float(w_short)
 
-        # (iii) Orthogonalized SVD channels on h_normed.
-        svd_l = _canonical_svd_directions(h_normed, max_dirs=cap_l)
-        ortho_l = _gram_schmidt_directions([svd_l[i] for i in range(svd_l.shape[0])])
-        for idx_o, u_norm in enumerate(ortho_l):
-            w_raw = u_norm / h_std_vec.squeeze(0)
-            shift = 0.0 if idx_o % 2 == 0 else (1.0 if idx_o % 4 == 1 else -1.0)
-            cands_l.append((w_raw, shift, 1.35))
+        for shift in (0.0, 1.25, -1.25):
+            _add_basis(short_w, shift, 1.4)
+        _add_basis(short_w - mid_w, 0.0, 1.5)
+        _add_basis(short_w - full_w, 1.2, 1.5)
+        _add_basis(-short_w, 1.4, 1.5)
 
-        n_used_l = min(cap_l, len(cands_l))
-        layer_l.weight_mu.zero_()
-        layer_l.bias_mu.zero_()
-        mask_l = torch.zeros_like(layer_l.weight_mu, dtype=torch.bool)
-        for row in range(n_used_l):
-            raw_w, shift, scale = cands_l[row]
-            proj = h_prev @ raw_w
+        for lag in range(min(4, W)):
+            t = W - 1 - lag
+            bar_w = torch.zeros(in_dim, dtype=torch.float64)
+            bar_w[t * D + ret_idx] = 1.0
+            _add_basis(bar_w, 0.0, 1.5)
+            if lag == 0:
+                _add_basis(bar_w, 1.1, 1.4)
+        for t_early in range(min(2, max(0, W - 4))):
+            eb_w = torch.zeros(in_dim, dtype=torch.float64)
+            eb_w[t_early * D + ret_idx] = 1.0
+            _add_basis(eb_w, 0.0, 1.5)
+
+        if high_idx is not None and low_idx is not None:
+            rng_w = torch.zeros(in_dim, dtype=torch.float64)
+            for t in range(W - w_short, W):
+                rng_w[t * D + high_idx] = 1.0 / float(w_short)
+                rng_w[t * D + low_idx] = -1.0 / float(w_short)
+            _add_basis(rng_w, 0.0, 1.5)
+            _add_basis(rng_w, 1.2, 1.5)
+
+        if S > 0:
+            s_off = W * D
+            for i in range(S):
+                sw = torch.zeros(in_dim, dtype=torch.float64)
+                sw[s_off + i] = 1.0
+                _add_basis(sw, 0.0, 1.2)
+                _add_basis(sw, 1.2, 1.3)
+            for i in range(S):
+                for j in range(i + 1, S):
+                    cw = torch.zeros(in_dim, dtype=torch.float64)
+                    cw[s_off + i] = 1.0
+                    cw[s_off + j] = -1.0
+                    _add_basis(cw, 0.0, 1.5)
+                    _add_basis(cw, 1.25, 1.4)
+
+        channel_dirs_normed: list[torch.Tensor] = []
+        for d in range(D):
+            if d != ret_idx:
+                dw = torch.zeros(in_dim, dtype=torch.float64)
+                for t in range(W - w_short, W):
+                    dw[t * D + d] = 1.0 / float(w_short)
+                channel_dirs_normed.append(dw * x_std_vec)
+
+        layer0 = cast(BayesianLinear, model.bnn_layers[0])
+        h0 = layer0.out_features
+        cap0 = h0 if max_active_neurons is None else min(h0, max_active_neurons)
+
+        svd_dirs = _canonical_svd_directions(x_normed, max_dirs=max(cap0, 8))
+        all_ortho_normed = _gram_schmidt_directions(
+            channel_dirs_normed + [svd_dirs[i] for i in range(svd_dirs.shape[0])]
+        )
+        for idx_o, u_norm in enumerate(all_ortho_normed):
+            w_raw = u_norm / x_std_vec
+            shift = 0.0 if idx_o % 3 == 0 else (1.1 if idx_o % 3 == 1 else -1.1)
+            scale = 1.5 if idx_o < 4 else 1.25
+            _add_basis(w_raw, shift, scale)
+            if idx_o < 6:
+                _add_basis(w_raw, 0.8 if idx_o % 2 == 0 else -0.8, 1.8)
+
+        n_used0 = min(cap0, len(raw_candidates))
+        layer0.weight_mu.zero_()
+        layer0.bias_mu.zero_()
+        active_mask0 = torch.zeros_like(layer0.weight_mu, dtype=torch.bool)
+        for row in range(n_used0):
+            raw_w, shift, scale = raw_candidates[row]
+            proj = flat_b @ raw_w
             p_mean = float(proj.mean().item())
             p_std = max(float(proj.std(unbiased=False).item()), 1e-2)
             gain = scale / p_std
-            w_scaled = (gain * raw_w).to(dtype=layer_l.weight_mu.dtype)
-            layer_l.weight_mu[row, :cur_in_used].copy_(w_scaled)
-            layer_l.bias_mu[row] = float(-gain * p_mean + shift)
-            mask_l[row, :cur_in_used] = w_scaled.abs() > 0.0
+            w_scaled = (gain * raw_w).to(dtype=layer0.weight_mu.dtype)
+            layer0.weight_mu[row].copy_(w_scaled)
+            layer0.bias_mu[row] = float(-gain * p_mean + shift)
+            active_mask0[row] = w_scaled.abs() > 0.0
 
-        active_std_l = min(0.015, 0.15 / math.sqrt(float(max(cur_in_used, 1) * max(n_samples, 1))))
+        active_std0 = min(0.015, 0.15 / math.sqrt(float(max(in_dim, 1) * max(n_samples, 1))))
         _set_layer_rho_from_active_mask(
-            layer_l,
-            mask_l,
-            active_std=max(active_std_l, 5e-4),
+            layer0,
+            active_mask0,
+            active_std=max(active_std0, 5e-4),
             inactive_std=2e-4,
-            bias_std=max(active_std_l, 5e-4),
+            bias_std=max(active_std0, 5e-4),
         )
-        _program_zero_unused_rows(layer_l, n_used_l, tight_std=2e-4)
-        cur_in_used = n_used_l
-        z_mean, z_var = layer_l.forward_moments(cur_act, cur_var)
-        cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
+        _program_zero_unused_rows(layer0, n_used0, tight_std=2e-4)
 
-    # 3. ONE no-grad analytical forward pass through bnn_layers[:-1] to extract H [N, W2].
-    h_val = pre.flat_bounded
-    h_var: torch.Tensor | None = None
-    for idx in range(num_bnn - 1):
-        layer_m = cast(BayesianLinear, model.bnn_layers[idx])
-        h_val, h_var = layer_m.forward_moments(
-            h_val,
-            h_var,
-            input_sq=pre.flat_bounded_sq if idx == 0 else None,
-        )
-        h_val, h_var = model.activation.forward_moments(h_val, h_var)
-    h_pen = h_val.to(dtype=torch.float64)
+        cur_in_used = n_used0
+        cur_act = pre.flat_bounded
+        cur_var: torch.Tensor | None = None
+        for l_idx in range(num_bnn - 1):
+            layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
+            if l_idx == 0:
+                z_mean, z_var = layer_l.forward_moments(
+                    cur_act, None, input_sq=pre.flat_bounded_sq
+                )
+                cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
+                continue
+
+            h_prev = cur_act[:, :cur_in_used].to(dtype=torch.float64)
+            h_l = layer_l.out_features
+            cap_l = h_l if max_active_neurons is None else min(h_l, max_active_neurons)
+
+            h_mean_vec = h_prev.mean(dim=0, keepdim=True)
+            h_std_vec = h_prev.std(dim=0, unbiased=False).clamp_min(1e-2)
+            h_normed = (h_prev - h_mean_vec) / h_std_vec
+
+            cands_l: list[tuple[torch.Tensor, float, float]] = []
+            col_spread = h_prev.std(dim=0, unbiased=False)
+            top_order = torch.argsort(col_spread, descending=True).tolist()
+            for k in top_order[: max(1, cap_l // 3)]:
+                ew = torch.zeros(cur_in_used, dtype=torch.float64)
+                ew[k] = 1.0
+                cands_l.append((ew, 0.0, 1.25))
+
+            n_pair_src = min(len(top_order), 6)
+            for a_i in range(n_pair_src):
+                for b_i in range(a_i + 1, n_pair_src):
+                    ia, ib = top_order[a_i], top_order[b_i]
+                    plus_w = torch.zeros(cur_in_used, dtype=torch.float64)
+                    plus_w[ia] = 1.0 / math.sqrt(2.0)
+                    plus_w[ib] = 1.0 / math.sqrt(2.0)
+                    minus_w = torch.zeros(cur_in_used, dtype=torch.float64)
+                    minus_w[ia] = 1.0 / math.sqrt(2.0)
+                    minus_w[ib] = -1.0 / math.sqrt(2.0)
+                    cands_l.append((plus_w, 0.5, 1.3))
+                    cands_l.append((minus_w, -0.5, 1.3))
+
+            svd_l = _canonical_svd_directions(h_normed, max_dirs=cap_l)
+            ortho_l = _gram_schmidt_directions([svd_l[i] for i in range(svd_l.shape[0])])
+            for idx_o, u_norm in enumerate(ortho_l):
+                w_raw = u_norm / h_std_vec.squeeze(0)
+                shift = 0.0 if idx_o % 2 == 0 else (1.0 if idx_o % 4 == 1 else -1.0)
+                cands_l.append((w_raw, shift, 1.35))
+
+            n_used_l = min(cap_l, len(cands_l))
+            layer_l.weight_mu.zero_()
+            layer_l.bias_mu.zero_()
+            mask_l = torch.zeros_like(layer_l.weight_mu, dtype=torch.bool)
+            for row in range(n_used_l):
+                raw_w, shift, scale = cands_l[row]
+                proj = h_prev @ raw_w
+                p_mean = float(proj.mean().item())
+                p_std = max(float(proj.std(unbiased=False).item()), 1e-2)
+                gain = scale / p_std
+                w_scaled = (gain * raw_w).to(dtype=layer_l.weight_mu.dtype)
+                layer_l.weight_mu[row, :cur_in_used].copy_(w_scaled)
+                layer_l.bias_mu[row] = float(-gain * p_mean + shift)
+                mask_l[row, :cur_in_used] = w_scaled.abs() > 0.0
+
+            active_std_l = min(
+                0.015, 0.15 / math.sqrt(float(max(cur_in_used, 1) * max(n_samples, 1)))
+            )
+            _set_layer_rho_from_active_mask(
+                layer_l,
+                mask_l,
+                active_std=max(active_std_l, 5e-4),
+                inactive_std=2e-4,
+                bias_std=max(active_std_l, 5e-4),
+            )
+            _program_zero_unused_rows(layer_l, n_used_l, tight_std=2e-4)
+            cur_in_used = n_used_l
+            z_mean, z_var = layer_l.forward_moments(cur_act, cur_var)
+            cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
+
+        h_val = pre.flat_bounded
+        h_var: torch.Tensor | None = None
+        for idx in range(num_bnn - 1):
+            layer_m = cast(BayesianLinear, model.bnn_layers[idx])
+            h_val, h_var = layer_m.forward_moments(
+                h_val,
+                h_var,
+                input_sq=pre.flat_bounded_sq if idx == 0 else None,
+            )
+            h_val, h_var = model.activation.forward_moments(h_val, h_var)
+        h_pen = h_val.to(dtype=torch.float64)
 
     # 4. Solve closed-form Bayesian Ridge for bnn_layers[-1] row 0 on skip residuals r_skip.
     out_layer = cast(BayesianLinear, model.bnn_layers[-1])
-    lam_mlp = _select_ridge_gcv(h_pen, r_skip) if mlp_ridge is None else float(mlp_ridge)
+    if mlp_ridge is not None:
+        lam_mlp = float(mlp_ridge)
+    elif method == "wsp2":
+        lam_mlp = _select_ridge_gcv(h_pen, r_skip, candidates=(2.0, 8.0, 25.0, 80.0, 250.0, 1000.0))
+    else:
+        lam_mlp = _select_ridge_gcv(h_pen, r_skip)
     w_out0, b_out0, std_w_out0, std_b_out0 = _solve_bayesian_ridge(
         h_pen,
         r_skip,
@@ -1497,6 +1940,9 @@ def compile_analytical_weights(
     else:
         out_layer.bias_mu[1] = b_v
         out_layer.bias_rho[1] = _scalar_std_to_rho(std_b_v, out_layer.std_floor)
+
+    if method == "wsp2":
+        _align_head_eb_priors(model)
 
     _sync_model(model)
     model.validate()
