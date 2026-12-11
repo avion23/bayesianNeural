@@ -64,10 +64,15 @@ def is_mlx_available() -> bool:
     return True
 
 
-def _resolve_stream(mx: Any, device: str) -> Any:
+def _resolve_stream(mx: Any, device: str, *, batch_size: int | None = None) -> Any:
     if device == "cpu":
         return mx.cpu
-    if device in ("gpu", "auto", "mlx"):
+    if device in ("gpu", "mlx"):
+        return mx.gpu if mx.metal.is_available() else mx.cpu
+    if device == "auto":
+        # Small batches are launch-latency bound on Metal; CPU/AMX wins for B <= 8.
+        if batch_size is not None and batch_size <= 8:
+            return mx.cpu
         return mx.gpu if mx.metal.is_available() else mx.cpu
     raise ValueError(f"unsupported MLX device selector: {device!r}")
 
@@ -105,6 +110,10 @@ class MlxModelConfig:
     @property
     def layer0_width(self) -> int:
         return self.window_size * self.num_features + self.num_static_features
+
+    @property
+    def effective_width0(self) -> int:
+        return self.window_size * (self.num_features + self.num_static_features)
 
     @property
     def summary_dim(self) -> int:
@@ -400,7 +409,7 @@ def _npn_moments_mx(
     return out_mean, out_var
 
 
-def _npn_offdiag_covariance_utri_mx(
+def _npn_moments_and_offdiag_utri_mx(
     mx: Any,
     mean: Any,
     diag_variance: Any,
@@ -408,47 +417,70 @@ def _npn_offdiag_covariance_utri_mx(
     idx_i: Any,
     idx_j: Any,
     *,
+    r: float = 1.0,
     q: float = 2.0,
     tau: float = 1.0,
     alpha: float = 0.0,
-) -> Any:
-    """Upper-triangular bivariate Weierstrass + Stein off-diagonal covariance [B, M]."""
+) -> tuple[Any, Any, Any]:
+    """Fused 1D Stein-Weierstrass moments and upper-triangular off-diagonal covariances."""
     stable_mean = mx.clip(mean, -1.0e10, 1.0e10)
     v = mx.maximum(diag_variance, 0.0)
-    d = 1.0 + (tau * v if tau != 1.0 else v)
+    tau_v = tau * v if tau != 1.0 else v
+    mean_sq = stable_mean * stable_mean
+    tau_mean_sq = tau * mean_sq if tau != 1.0 else mean_sq
+    d = 1.0 + tau_v
     inv_d = 1.0 / d
-    mu_sq_over_d = (stable_mean * stable_mean) * inv_d
+    denom_two = 1.0 + 2.0 * tau_v
+    inv_two = 1.0 / denom_two
+
+    mu_sq_over_d = mean_sq * inv_d
     e_1d = mx.sqrt(inv_d) * mx.exp(-0.5 * (tau * mu_sq_over_d if tau != 1.0 else mu_sq_over_d))
+    expected_exp = q * e_1d
+    out_mean = r - expected_exp
 
-    d_i, d_j = d[:, idx_i], d[:, idx_j]
-    v_i, v_j = v[:, idx_i], v[:, idx_j]
-    m_i, m_j = stable_mean[:, idx_i], stable_mean[:, idx_j]
-    msd_i, msd_j = mu_sq_over_d[:, idx_i], mu_sq_over_d[:, idx_j]
-    e_i, e_j = e_1d[:, idx_i], e_1d[:, idx_j]
+    log_ratio = (
+        0.5 * mx.log1p(tau_v * tau_v * inv_two)
+        + tau_mean_sq * inv_d * tau_v * inv_two
+    )
+    out_var = mx.maximum(
+        (q * q)
+        * mx.rsqrt(denom_two)
+        * mx.exp(-tau_mean_sq * inv_two)
+        * (-mx.expm1(-log_ratio)),
+        0.0,
+    )
+    if alpha != 0.0:
+        e_vprime_1d = (tau * stable_mean if tau != 1.0 else stable_mean) * inv_d * expected_exp
+        out_mean = out_mean + alpha * stable_mean
+        out_var = mx.maximum(
+            out_var + (alpha * alpha) * v + (2.0 * alpha) * v * e_vprime_1d,
+            0.0,
+        )
 
-    d_prod = d_i * d_j
-    max_c_sq = v_i * v_j
+    d_prod = d[:, idx_i] * d[:, idx_j]
+    max_c_sq = v[:, idx_i] * v[:, idx_j]
     tau_c = tau * cov_z_utri if tau != 1.0 else cov_z_utri
     tau_c_sq = mx.minimum(tau_c * tau_c, (tau * tau) * max_c_sq)
     ratio_c = mx.minimum(tau_c_sq / d_prod, 1.0 - 1e-7)
     det = mx.maximum(d_prod - tau_c_sq, 1.0)
-
-    mu_prod = m_i * m_j
-    mu_sq_sum = msd_i + msd_j
     delta = mx.minimum(
         -0.5 * mx.log1p(-ratio_c)
-        + (0.5 * tau / det) * (2.0 * tau_c * mu_prod - tau_c_sq * mu_sq_sum),
+        + (0.5 * tau / det)
+        * (
+            2.0 * tau_c * (stable_mean[:, idx_i] * stable_mean[:, idx_j])
+            - tau_c_sq * (mu_sq_over_d[:, idx_i] + mu_sq_over_d[:, idx_j])
+        ),
         40.0,
     )
-    cov_utri = (q * q) * (e_i * e_j) * mx.expm1(delta)
+    cov_utri = (q * q) * (e_1d[:, idx_i] * e_1d[:, idx_j]) * mx.expm1(delta)
     if alpha != 0.0:
-        e_vprime = (q * tau) * stable_mean * inv_d * e_1d
+        e_vprime = ((q * tau) if tau != 1.0 else q) * stable_mean * inv_d * e_1d
         cov_utri = (
             cov_utri
             + (alpha * alpha) * cov_z_utri
             + alpha * cov_z_utri * (e_vprime[:, idx_i] + e_vprime[:, idx_j])
         )
-    return cov_utri
+    return out_mean, out_var, cov_utri
 
 
 def _lognormal_aleatoric_moments_mx(
@@ -637,10 +669,11 @@ def _linear_moments(
     return out_mean, mx.maximum(out_var, 0.0)
 
 
-def _forward_precomputed_train(
+def _forward_precomputed_train_seq(
     mx: Any,
-    params: dict[str, Any],
-    priors: dict[str, Any],
+    param_seq: Sequence[Any],
+    prior_seq: Sequence[Any],
+    prior_mean_seq: Sequence[Any | None],
     flat_bounded: Any,
     flat_bounded_sq: Any,
     summary_x: Any | None,
@@ -659,6 +692,7 @@ def _forward_precomputed_train(
     w11_nodes: Any,
     compute_kl: bool,
 ) -> tuple[Any, Any, Any, Any]:
+    """Tuple-indexed analytical forward + KL avoiding dict traversal in compiled steps."""
     value = flat_bounded
     value_sq = flat_bounded_sq
     variance: Any | None = None
@@ -668,11 +702,11 @@ def _forward_precomputed_train(
     total_kl = mx.array(0.0, dtype=mx.float32)
 
     for idx in range(num_bnn_layers):
-        prefix = f"bnn_{idx}"
-        w_mu = params[f"{prefix}_w_mu"]
-        w_rho = params[f"{prefix}_w_rho"]
-        b_mu = params[f"{prefix}_b_mu"]
-        b_rho = params[f"{prefix}_b_rho"]
+        p_off = idx * 4
+        w_mu = param_seq[p_off]
+        w_rho = param_seq[p_off + 1]
+        b_mu = param_seq[p_off + 2]
+        b_rho = param_seq[p_off + 3]
         w_var, b_var, layer_kl = _layer_moments_and_kl(
             mx,
             w_mu,
@@ -680,11 +714,11 @@ def _forward_precomputed_train(
             b_mu,
             b_rho,
             std_floor=std_floor,
-            inv_w_prior_var=priors[f"{prefix}_inv_w"],
-            log_w_prior_var=priors[f"{prefix}_log_w"],
-            inv_b_prior_var=priors[f"{prefix}_inv_b"],
-            log_b_prior_var=priors[f"{prefix}_log_b"],
-            w_prior_mean=priors.get(f"{prefix}_w_prior_mean"),
+            inv_w_prior_var=prior_seq[p_off],
+            log_w_prior_var=prior_seq[p_off + 1],
+            inv_b_prior_var=prior_seq[p_off + 2],
+            log_b_prior_var=prior_seq[p_off + 3],
+            w_prior_mean=prior_mean_seq[idx],
             compute_kl=compute_kl,
         )
         total_kl = total_kl + layer_kl
@@ -701,20 +735,22 @@ def _forward_precomputed_train(
             ):
                 p_utri = w_mu[utri_idx_i] * w_mu[utri_idx_j]
                 cov_z_utri = mx.maximum(prev_var, 0.0) @ p_utri.T
-                offdiag_cov_utri = _npn_offdiag_covariance_utri_mx(
+                value, variance, offdiag_cov_utri = _npn_moments_and_offdiag_utri_mx(
                     mx,
                     value,
                     variance,
                     cov_z_utri,
                     utri_idx_i,
                     utri_idx_j,
+                    r=1.0,
                     q=2.0,
                     tau=1.0,
                     alpha=stein_alpha,
                 )
-            value, variance = _npn_moments_mx(
-                mx, value, variance, r=1.0, q=2.0, tau=1.0, alpha=stein_alpha
-            )
+            else:
+                value, variance = _npn_moments_mx(
+                    mx, value, variance, r=1.0, q=2.0, tau=1.0, alpha=stein_alpha
+                )
             value_sq = value * value
         elif (
             offdiag_cov_utri is not None
@@ -728,10 +764,11 @@ def _forward_precomputed_train(
     assert variance is not None
 
     if use_summary_skip and summary_x is not None and summary_x_sq is not None:
-        sw_mu = params["skip_w_mu"]
-        sw_rho = params["skip_w_rho"]
-        sb_mu = params["skip_b_mu"]
-        sb_rho = params["skip_b_rho"]
+        s_off = num_bnn_layers * 4
+        sw_mu = param_seq[s_off]
+        sw_rho = param_seq[s_off + 1]
+        sb_mu = param_seq[s_off + 2]
+        sb_rho = param_seq[s_off + 3]
         sw_var, sb_var, s_kl = _layer_moments_and_kl(
             mx,
             sw_mu,
@@ -739,11 +776,11 @@ def _forward_precomputed_train(
             sb_mu,
             sb_rho,
             std_floor=std_floor,
-            inv_w_prior_var=priors["skip_inv_w"],
-            log_w_prior_var=priors["skip_log_w"],
-            inv_b_prior_var=priors["skip_inv_b"],
-            log_b_prior_var=priors["skip_log_b"],
-            w_prior_mean=None,
+            inv_w_prior_var=prior_seq[s_off],
+            log_w_prior_var=prior_seq[s_off + 1],
+            inv_b_prior_var=prior_seq[s_off + 2],
+            log_b_prior_var=prior_seq[s_off + 3],
+            w_prior_mean=prior_mean_seq[num_bnn_layers],
             compute_kl=compute_kl,
         )
         total_kl = total_kl + s_kl
@@ -759,10 +796,11 @@ def _forward_precomputed_train(
     raw_var_variance = variance[:, 1]
 
     if use_summary_skip and vov_x is not None and vov_x_sq is not None:
-        vw_mu = params["vov_w_mu"]
-        vw_rho = params["vov_w_rho"]
-        vb_mu = params["vov_b_mu"]
-        vb_rho = params["vov_b_rho"]
+        v_off = (num_bnn_layers + 1) * 4
+        vw_mu = param_seq[v_off]
+        vw_rho = param_seq[v_off + 1]
+        vb_mu = param_seq[v_off + 2]
+        vb_rho = param_seq[v_off + 3]
         vw_var, vb_var, v_kl = _layer_moments_and_kl(
             mx,
             vw_mu,
@@ -770,11 +808,11 @@ def _forward_precomputed_train(
             vb_mu,
             vb_rho,
             std_floor=std_floor,
-            inv_w_prior_var=priors["vov_inv_w"],
-            log_w_prior_var=priors["vov_log_w"],
-            inv_b_prior_var=priors["vov_inv_b"],
-            log_b_prior_var=priors["vov_log_b"],
-            w_prior_mean=None,
+            inv_w_prior_var=prior_seq[v_off],
+            log_w_prior_var=prior_seq[v_off + 1],
+            inv_b_prior_var=prior_seq[v_off + 2],
+            log_b_prior_var=prior_seq[v_off + 3],
+            w_prior_mean=prior_mean_seq[num_bnn_layers + 1],
             compute_kl=compute_kl,
         )
         total_kl = total_kl + v_kl
@@ -797,9 +835,79 @@ def _forward_precomputed_train(
     return mean_col, aleatoric, epistemic, total_kl
 
 
-def _forward_eval_cached(
+def _forward_precomputed_train(
     mx: Any,
-    eval_cache: dict[str, Any],
+    params: dict[str, Any],
+    priors: dict[str, Any],
+    flat_bounded: Any,
+    flat_bounded_sq: Any,
+    summary_x: Any | None,
+    summary_x_sq: Any | None,
+    vov_x: Any | None,
+    vov_x_sq: Any | None,
+    *,
+    num_bnn_layers: int,
+    use_summary_skip: bool,
+    std_floor: float,
+    variance_floor: float,
+    stein_alpha: float,
+    utri_idx_i: Any | None,
+    utri_idx_j: Any | None,
+    z11_nodes: Any,
+    w11_nodes: Any,
+    compute_kl: bool,
+) -> tuple[Any, Any, Any, Any]:
+    prefixes = [f"bnn_{idx}" for idx in range(num_bnn_layers)]
+    if use_summary_skip:
+        prefixes.extend(["skip", "vov"])
+    param_seq: list[Any] = []
+    prior_seq: list[Any] = []
+    prior_mean_seq: list[Any | None] = []
+    for prefix in prefixes:
+        param_seq.extend(
+            (
+                params[f"{prefix}_w_mu"],
+                params[f"{prefix}_w_rho"],
+                params[f"{prefix}_b_mu"],
+                params[f"{prefix}_b_rho"],
+            )
+        )
+        prior_seq.extend(
+            (
+                priors[f"{prefix}_inv_w"],
+                priors[f"{prefix}_log_w"],
+                priors[f"{prefix}_inv_b"],
+                priors[f"{prefix}_log_b"],
+            )
+        )
+        prior_mean_seq.append(priors.get(f"{prefix}_w_prior_mean"))
+    return _forward_precomputed_train_seq(
+        mx,
+        param_seq,
+        prior_seq,
+        prior_mean_seq,
+        flat_bounded,
+        flat_bounded_sq,
+        summary_x,
+        summary_x_sq,
+        vov_x,
+        vov_x_sq,
+        num_bnn_layers=num_bnn_layers,
+        use_summary_skip=use_summary_skip,
+        std_floor=std_floor,
+        variance_floor=variance_floor,
+        stein_alpha=stein_alpha,
+        utri_idx_i=utri_idx_i,
+        utri_idx_j=utri_idx_j,
+        z11_nodes=z11_nodes,
+        w11_nodes=w11_nodes,
+        compute_kl=compute_kl,
+    )
+
+
+def _forward_eval_cached_tuple(
+    mx: Any,
+    cache_tup: Sequence[Any],
     flat_bounded: Any,
     flat_bounded_sq: Any,
     summary_x: Any | None,
@@ -824,19 +932,21 @@ def _forward_eval_cached(
     last_idx = num_bnn_layers - 1
     penultimate_idx = last_idx - 1
     offdiag_cov_utri: Any | None = None
+    has_utri = utri_idx_i is not None and utri_idx_j is not None
+    utri_base = (num_bnn_layers + (2 if use_summary_skip else 0)) * 5
 
     for idx in range(num_bnn_layers):
-        prefix = f"bnn_{idx}"
-        w_mu = eval_cache[f"{prefix}_w_mu"]
-        b_mu = eval_cache[f"{prefix}_b_mu"]
-        w_var = eval_cache[f"{prefix}_w_var"]
-        b_var = eval_cache[f"{prefix}_b_var"]
+        off = idx * 5
+        w_mu = cache_tup[off]
+        b_mu = cache_tup[off + 1]
+        w_var = cache_tup[off + 2]
+        b_var = cache_tup[off + 3]
         prev_var = variance
         out_mean = value @ w_mu.T + b_mu
         if variance is None:
             out_var = value_sq @ w_var.T + b_var
         else:
-            second_moment = eval_cache[f"{prefix}_second_moment"]
+            second_moment = cache_tup[off + 4]
             out_var = (
                 mx.maximum(variance, 0.0) @ second_moment.T
                 + value_sq @ w_var.T
@@ -846,50 +956,44 @@ def _forward_eval_cached(
         variance = mx.maximum(out_var, 0.0)
 
         if idx < last_idx:
-            if (
-                idx == penultimate_idx
-                and prev_var is not None
-                and utri_idx_i is not None
-                and utri_idx_j is not None
-            ):
-                p_utri = eval_cache["p_utri"]
+            if idx == penultimate_idx and prev_var is not None and has_utri:
+                p_utri = cache_tup[utri_base]
                 cov_z_utri = mx.maximum(prev_var, 0.0) @ p_utri.T
-                offdiag_cov_utri = _npn_offdiag_covariance_utri_mx(
+                value, variance, offdiag_cov_utri = _npn_moments_and_offdiag_utri_mx(
                     mx,
                     value,
                     variance,
                     cov_z_utri,
                     utri_idx_i,
                     utri_idx_j,
+                    r=1.0,
                     q=2.0,
                     tau=1.0,
                     alpha=stein_alpha,
                 )
-            value, variance = _npn_moments_mx(
-                mx, value, variance, r=1.0, q=2.0, tau=1.0, alpha=stein_alpha
-            )
+            else:
+                value, variance = _npn_moments_mx(
+                    mx, value, variance, r=1.0, q=2.0, tau=1.0, alpha=stein_alpha
+                )
             value_sq = value * value
-        elif (
-            offdiag_cov_utri is not None
-            and utri_idx_i is not None
-            and utri_idx_j is not None
-        ):
-            w_out_utri = eval_cache["w_out_utri"]
+        elif offdiag_cov_utri is not None and has_utri:
+            w_out_utri = cache_tup[utri_base + 1]
             offdiag_out_var = 2.0 * (offdiag_cov_utri @ w_out_utri.T)
             variance = mx.maximum(variance + offdiag_out_var, 0.0)
 
     assert variance is not None
 
     if use_summary_skip and summary_x is not None and summary_x_sq is not None:
-        sw_mu = eval_cache["skip_w_mu"]
-        sb_mu = eval_cache["skip_b_mu"]
-        sw_var = eval_cache["skip_w_var"]
-        sb_var = eval_cache["skip_b_var"]
+        s_off = num_bnn_layers * 5
+        sw_mu = cache_tup[s_off]
+        sb_mu = cache_tup[s_off + 1]
+        sw_var = cache_tup[s_off + 2]
+        sb_var = cache_tup[s_off + 3]
         s_mean = summary_x @ sw_mu.T + sb_mu
         if summary_var is None:
             s_var = summary_x_sq @ sw_var.T + sb_var
         else:
-            s_sec = eval_cache["skip_second_moment"]
+            s_sec = cache_tup[s_off + 4]
             s_var = (
                 mx.maximum(summary_var, 0.0) @ s_sec.T
                 + summary_x_sq @ sw_var.T
@@ -904,10 +1008,11 @@ def _forward_eval_cached(
     raw_var_variance = variance[:, 1]
 
     if use_summary_skip and vov_x is not None and vov_x_sq is not None:
-        vw_mu = eval_cache["vov_w_mu"]
-        vb_mu = eval_cache["vov_b_mu"]
-        vw_var = eval_cache["vov_w_var"]
-        vb_var = eval_cache["vov_b_var"]
+        v_off = (num_bnn_layers + 1) * 5
+        vw_mu = cache_tup[v_off]
+        vb_mu = cache_tup[v_off + 1]
+        vw_var = cache_tup[v_off + 2]
+        vb_var = cache_tup[v_off + 3]
         v_mean = vov_x @ vw_mu.T + vb_mu
         v_var = vov_x_sq @ vw_var.T + vb_var
         raw_var_mean = raw_var_mean + v_mean[:, 0]
@@ -960,10 +1065,11 @@ class MlxBNN:
         for idx in range(self.num_bnn_layers):
             in_f, out_f = widths[idx], widths[idx + 1]
             is_out = idx == self.num_bnn_layers - 1
+            prior_fan_in = config.effective_width0 if idx == 0 else in_f
             layer_prior_std = (
                 float(config.prior_std)
                 if is_out
-                else min(float(config.prior_std) * 2.0, 1.0 / math.sqrt(in_f))
+                else min(float(config.prior_std) * 2.0, 1.0 / math.sqrt(prior_fan_in))
             )
             prefix = f"bnn_{idx}"
             self._init_layer(
@@ -1021,9 +1127,11 @@ class MlxBNN:
         self._w7_nodes = mx.array(_GH7_PROB_NP, dtype=mx.float32)
 
         self._eval_cache: dict[str, Any] | None = None
+        self._eval_cache_tuple: tuple[Any, ...] | None = None
         self._compiled_raw_predict: dict[str, Any] = {}
         self._compiled_precomputed_predict: dict[str, Any] = {}
-        self._compiled_train_steps: dict[tuple[str, float, float, bool], Any] = {}
+        self._compiled_train_steps: dict[tuple[str, float, float, bool, str], Any] = {}
+        self._compiled_tuple_train_steps: dict[tuple[str, float, float, bool, str], Any] = {}
 
     def _init_layer(
         self,
@@ -1084,6 +1192,28 @@ class MlxBNN:
 
     def invalidate_eval_cache(self) -> None:
         self._eval_cache = None
+        self._eval_cache_tuple = None
+
+    def _get_eval_cache_tuple(self) -> tuple[Any, ...]:
+        if self._eval_cache_tuple is not None:
+            return self._eval_cache_tuple
+        cache = self._get_eval_cache()
+        items: list[Any] = []
+        for prefix in self._layer_keys:
+            items.extend(
+                (
+                    cache[f"{prefix}_w_mu"],
+                    cache[f"{prefix}_b_mu"],
+                    cache[f"{prefix}_w_var"],
+                    cache[f"{prefix}_b_var"],
+                    cache[f"{prefix}_second_moment"],
+                )
+            )
+        if self.utri_idx_i is not None and self.utri_idx_j is not None:
+            items.extend((cache["p_utri"], cache["w_out_utri"]))
+        tup = tuple(items)
+        self._eval_cache_tuple = tup
+        return tup
 
     def _get_eval_cache(self) -> dict[str, Any]:
         if self._eval_cache is not None:
@@ -1381,7 +1511,7 @@ class MlxBNN:
         w11 = self._w11_nodes
 
         def _predict_raw(
-            eval_cache: dict[str, Any],
+            cache_tup: tuple[Any, ...],
             w_arr: Any,
             s_arr: Any | None,
             summary_mean: Any | None,
@@ -1431,9 +1561,9 @@ class MlxBNN:
                 use_summary_skip=cfg.use_summary_skip,
             )
 
-            return _forward_eval_cached(
+            return _forward_eval_cached_tuple(
                 mx,
-                eval_cache,
+                cache_tup,
                 flat_bounded,
                 flat_bounded_sq,
                 summary_x,
@@ -1452,7 +1582,20 @@ class MlxBNN:
                 w11_nodes=w11,
             )
 
-        compiled = mx.compile(_predict_raw)
+        def _predict_raw_no_var(
+            cache_tup: tuple[Any, ...],
+            w_arr: Any,
+            s_arr: Any | None,
+            summary_mean: Any | None,
+            summary_whiten: Any | None,
+        ) -> tuple[Any, Any, Any, Any]:
+            return _predict_raw(
+                cache_tup, w_arr, s_arr, summary_mean, summary_whiten, None, None
+            )
+
+        compiled = mx.compile(
+            _predict_raw if (has_w_var or has_s_var) else _predict_raw_no_var
+        )
         self._compiled_raw_predict[cache_key] = compiled
         return compiled
 
@@ -1469,7 +1612,7 @@ class MlxBNN:
         w11 = self._w11_nodes
 
         def _predict_pre(
-            eval_cache: dict[str, Any],
+            cache_tup: tuple[Any, ...],
             flat_bounded: Any,
             flat_bounded_sq: Any,
             summary_x: Any | None,
@@ -1477,9 +1620,9 @@ class MlxBNN:
             vov_x: Any | None,
             vov_x_sq: Any | None,
         ) -> tuple[Any, Any, Any, Any]:
-            return _forward_eval_cached(
+            return _forward_eval_cached_tuple(
                 mx,
-                eval_cache,
+                cache_tup,
                 flat_bounded,
                 flat_bounded_sq,
                 summary_x,
@@ -1515,9 +1658,9 @@ class MlxBNN:
     ) -> MlxModelOutput:
         """Run analytical Stein-Weierstrass forward inference."""
         mx = self.mx
-        stream = _resolve_stream(mx, device)
-        device_key = "cpu" if stream == mx.cpu else "gpu"
         w_arr, s_arr = self._validate_inputs_np_or_mx(window_inputs, static_inputs)
+        stream = _resolve_stream(mx, device, batch_size=int(w_arr.shape[0]))
+        device_key = "cpu" if stream == mx.cpu else "gpu"
         w_var_arr = None
         s_var_arr = None
         if window_variance is not None:
@@ -1549,23 +1692,34 @@ class MlxBNN:
                     f"static_inputs {tuple(s_arr.shape)}"
                 )
 
-        eval_cache = self._get_eval_cache()
+        cache_tup = self._get_eval_cache_tuple()
         if compiled:
+            has_wv = w_var_arr is not None
+            has_sv = s_var_arr is not None
             fn = self._get_compiled_raw_predict(
                 device_key,
-                has_w_var=(w_var_arr is not None),
-                has_s_var=(s_var_arr is not None),
+                has_w_var=has_wv,
+                has_s_var=has_sv,
             )
             with mx.stream(stream):
-                mean, ale, epi, tot = fn(
-                    eval_cache,
-                    w_arr,
-                    s_arr,
-                    self.summary_mean,
-                    self.summary_whiten,
-                    w_var_arr,
-                    s_var_arr,
-                )
+                if has_wv or has_sv:
+                    mean, ale, epi, tot = fn(
+                        cache_tup,
+                        w_arr,
+                        s_arr,
+                        self.summary_mean,
+                        self.summary_whiten,
+                        w_var_arr,
+                        s_var_arr,
+                    )
+                else:
+                    mean, ale, epi, tot = fn(
+                        cache_tup,
+                        w_arr,
+                        s_arr,
+                        self.summary_mean,
+                        self.summary_whiten,
+                    )
         else:
             with mx.stream(stream):
                 bounded_win = _bound_inputs(mx, w_arr, self.config.input_leak)
@@ -1608,9 +1762,9 @@ class MlxBNN:
                     input_leak=self.config.input_leak,
                     use_summary_skip=self.config.use_summary_skip,
                 )
-                mean, ale, epi, tot = _forward_eval_cached(
+                mean, ale, epi, tot = _forward_eval_cached_tuple(
                     mx,
-                    eval_cache,
+                    cache_tup,
                     flat_bounded,
                     flat_bounded_sq,
                     summary_x,
@@ -1641,13 +1795,15 @@ class MlxBNN:
     ) -> MlxModelOutput:
         """Compiled inference on already-precomputed arrays."""
         mx = self.mx
-        stream = _resolve_stream(mx, device)
+        stream = _resolve_stream(
+            mx, device, batch_size=int(precomputed.flat_bounded.shape[0])
+        )
         device_key = "cpu" if stream == mx.cpu else "gpu"
-        eval_cache = self._get_eval_cache()
+        cache_tup = self._get_eval_cache_tuple()
         fn = self._get_compiled_precomputed_predict(device_key)
         with mx.stream(stream):
             mean, ale, epi, tot = fn(
-                eval_cache,
+                cache_tup,
                 precomputed.flat_bounded,
                 precomputed.flat_bounded_sq,
                 precomputed.summary_x,
@@ -1669,23 +1825,28 @@ class MlxBNN:
         """Predict an entire split in batches, returning NumPy float32 arrays."""
         mx = self.mx
         total = int(precomputed.flat_bounded.shape[0])
+        stream = _resolve_stream(mx, device, batch_size=total)
+        device_resolved = "cpu" if stream == mx.cpu else "gpu"
         means: list[Any] = []
         ales: list[Any] = []
         epis: list[Any] = []
         tots: list[Any] = []
-        for start in range(0, total, batch_size):
-            end = min(total, start + batch_size)
-            out = self.predict_precomputed(
-                precomputed.slice_batch(start, end), device=device, sync=False
-            )
-            means.append(out.mean)
-            ales.append(out.aleatoric_variance)
-            epis.append(out.epistemic_variance)
-            tots.append(out.total_variance)
-        cat_mean = means[0] if len(means) == 1 else mx.concatenate(means, axis=0)
-        cat_ale = ales[0] if len(ales) == 1 else mx.concatenate(ales, axis=0)
-        cat_epi = epis[0] if len(epis) == 1 else mx.concatenate(epis, axis=0)
-        cat_tot = tots[0] if len(tots) == 1 else mx.concatenate(tots, axis=0)
+        with mx.stream(stream):
+            for start in range(0, total, batch_size):
+                end = min(total, start + batch_size)
+                out = self.predict_precomputed(
+                    precomputed.slice_batch(start, end),
+                    device=device_resolved,
+                    sync=False,
+                )
+                means.append(out.mean)
+                ales.append(out.aleatoric_variance)
+                epis.append(out.epistemic_variance)
+                tots.append(out.total_variance)
+            cat_mean = means[0] if len(means) == 1 else mx.concatenate(means, axis=0)
+            cat_ale = ales[0] if len(ales) == 1 else mx.concatenate(ales, axis=0)
+            cat_epi = epis[0] if len(epis) == 1 else mx.concatenate(epis, axis=0)
+            cat_tot = tots[0] if len(tots) == 1 else mx.concatenate(tots, axis=0)
         mx.eval(cat_mean, cat_ale, cat_epi, cat_tot)
         return (
             np.array(cat_mean, dtype=np.float32),
@@ -1997,6 +2158,224 @@ class MlxBNN:
         self._compiled_train_steps[cache_key] = compiled
         return compiled
 
+    def _param_key_order(self) -> tuple[str, ...]:
+        keys: list[str] = []
+        for prefix in self._layer_keys:
+            keys.extend(
+                (f"{prefix}_w_mu", f"{prefix}_w_rho", f"{prefix}_b_mu", f"{prefix}_b_rho")
+            )
+        return tuple(keys)
+
+    def _prior_tuple_and_means(self) -> tuple[tuple[Any, ...], tuple[Any | None, ...]]:
+        pr_list: list[Any] = []
+        pm_list: list[Any | None] = []
+        for prefix in self._layer_keys:
+            pr_list.extend(
+                (
+                    self.priors[f"{prefix}_inv_w"],
+                    self.priors[f"{prefix}_log_w"],
+                    self.priors[f"{prefix}_inv_b"],
+                    self.priors[f"{prefix}_log_b"],
+                )
+            )
+            pm_list.append(self.priors.get(f"{prefix}_w_prior_mean"))
+        return tuple(pr_list), tuple(pm_list)
+
+    def _get_compiled_tuple_train_step(
+        self,
+        *,
+        loss_mode: str,
+        student_t_df: float,
+        gradient_clip: float,
+        compute_kl: bool,
+        has_prior_means: bool,
+        device_key: str,
+    ) -> Any:
+        cache_key = (
+            loss_mode,
+            float(student_t_df),
+            float(gradient_clip),
+            compute_kl,
+            has_prior_means,
+            device_key,
+        )
+        fn = self._compiled_tuple_train_steps.get(cache_key)
+        if fn is not None:
+            return fn
+
+        mx = self.mx
+        cfg = self.config
+        num_layers = self.num_bnn_layers
+        utri_i = self.utri_idx_i
+        utri_j = self.utri_idx_j
+        z11 = self._z11_nodes
+        w11 = self._w11_nodes
+        z7 = self._z7_nodes
+        w7 = self._w7_nodes
+        param_keys = self._param_key_order()
+        n_params = len(param_keys)
+        lr_scales = tuple(_layer_lr_scale(k) for k in param_keys)
+        beta1 = 0.9
+        beta2 = 0.999
+        eps = 1e-8
+        empty_pm = tuple(None for _ in self._layer_keys)
+
+        def _step_core(
+            param_tup: tuple[Any, ...],
+            prior_tup: tuple[Any, ...],
+            prior_mean_tup: tuple[Any | None, ...],
+            m_tup: tuple[Any, ...],
+            v_tup: tuple[Any, ...],
+            b1_pow: Any,
+            b2_pow: Any,
+            lr: Any,
+            beta_over_eff: Any,
+            flat_bounded: Any,
+            flat_bounded_sq: Any,
+            summary_x: Any | None,
+            summary_x_sq: Any | None,
+            vov_x: Any | None,
+            vov_x_sq: Any | None,
+            target: Any,
+        ) -> tuple[
+            tuple[Any, ...],
+            tuple[Any, ...],
+            tuple[Any, ...],
+            Any,
+            Any,
+            Any,
+            Any,
+            Any,
+        ]:
+            def _loss_inner(p_tup: tuple[Any, ...]) -> tuple[Any, tuple[Any, Any]]:
+                mean, ale, epi, kl = _forward_precomputed_train_seq(
+                    mx,
+                    p_tup,
+                    prior_tup,
+                    prior_mean_tup,
+                    flat_bounded,
+                    flat_bounded_sq,
+                    summary_x,
+                    summary_x_sq,
+                    vov_x,
+                    vov_x_sq,
+                    num_bnn_layers=num_layers,
+                    use_summary_skip=cfg.use_summary_skip,
+                    std_floor=cfg.std_floor,
+                    variance_floor=cfg.variance_floor,
+                    stein_alpha=cfg.stein_alpha,
+                    utri_idx_i=utri_i,
+                    utri_idx_j=utri_j,
+                    z11_nodes=z11,
+                    w11_nodes=w11,
+                    compute_kl=compute_kl,
+                )
+                nll = _elbo_loss_mx(
+                    mx,
+                    mean,
+                    ale,
+                    epi,
+                    target,
+                    loss_mode=loss_mode,
+                    student_t_df=student_t_df,
+                    z7=z7,
+                    w7=w7,
+                )
+                obj = nll + beta_over_eff * kl if compute_kl else nll
+                return obj, (nll, kl)
+
+            (obj, (nll, kl)), grads = mx.value_and_grad(_loss_inner)(param_tup)
+            if gradient_clip > 0.0:
+                total_sq = mx.array(0.0, dtype=mx.float32)
+                for g in grads:
+                    total_sq = total_sq + mx.sum(g * g)
+                clip_coef = mx.minimum(
+                    gradient_clip / (mx.sqrt(total_sq) + 1e-6), 1.0
+                )
+            else:
+                clip_coef = None
+
+            next_b1_pow = b1_pow * beta1
+            next_b2_pow = b2_pow * beta2
+            bias_corr1 = 1.0 - next_b1_pow
+            bias_corr2_sqrt = mx.sqrt(1.0 - next_b2_pow)
+
+            new_p: list[Any] = []
+            new_m: list[Any] = []
+            new_v: list[Any] = []
+            for idx in range(n_params):
+                g = grads[idx] * clip_coef if clip_coef is not None else grads[idx]
+                m_k = beta1 * m_tup[idx] + (1.0 - beta1) * g
+                v_k = beta2 * v_tup[idx] + (1.0 - beta2) * (g * g)
+                step_size = (lr * lr_scales[idx]) / bias_corr1
+                denom = (mx.sqrt(v_k) / bias_corr2_sqrt) + eps
+                new_p.append(param_tup[idx] - step_size * (m_k / denom))
+                new_m.append(m_k)
+                new_v.append(v_k)
+
+            return (
+                tuple(new_p),
+                tuple(new_m),
+                tuple(new_v),
+                next_b1_pow,
+                next_b2_pow,
+                nll,
+                kl,
+                obj,
+            )
+
+        if has_prior_means:
+            compiled = mx.compile(_step_core)
+        else:
+            def _step_no_pm(
+                param_tup: tuple[Any, ...],
+                prior_tup: tuple[Any, ...],
+                m_tup: tuple[Any, ...],
+                v_tup: tuple[Any, ...],
+                b1_pow: Any,
+                b2_pow: Any,
+                lr: Any,
+                beta_over_eff: Any,
+                flat_bounded: Any,
+                flat_bounded_sq: Any,
+                summary_x: Any | None,
+                summary_x_sq: Any | None,
+                vov_x: Any | None,
+                vov_x_sq: Any | None,
+                target: Any,
+            ) -> tuple[
+                tuple[Any, ...],
+                tuple[Any, ...],
+                tuple[Any, ...],
+                Any,
+                Any,
+                Any,
+                Any,
+                Any,
+            ]:
+                return _step_core(
+                    param_tup,
+                    prior_tup,
+                    empty_pm,
+                    m_tup,
+                    v_tup,
+                    b1_pow,
+                    b2_pow,
+                    lr,
+                    beta_over_eff,
+                    flat_bounded,
+                    flat_bounded_sq,
+                    summary_x,
+                    summary_x_sq,
+                    vov_x,
+                    vov_x_sq,
+                    target,
+                )
+
+            compiled = mx.compile(_step_no_pm)
+        self._compiled_tuple_train_steps[cache_key] = compiled
+        return compiled
+
 
 def _train_ranges(count: int, size: int) -> Iterable[tuple[int, int]]:
     """Mini-batch ranges merging any tiny trailing remainder (< size // 2)."""
@@ -2083,6 +2462,63 @@ def _eval_split_metrics(
     }
 
 
+def _score_selection_mx(
+    model: MlxBNN,
+    pre_sel: MlxPrecomputedInputs,
+    dev_sel_target: Any,
+    eval_batch_size: int,
+    *,
+    loss_mode: str,
+    student_t_df: float,
+    device: str,
+) -> tuple[float, float]:
+    """Compute validation NLL and loss-matched selection score directly on MLX device."""
+    mx = model.mx
+    total = int(pre_sel.flat_bounded.shape[0])
+    stream = _resolve_stream(mx, device, batch_size=total)
+    device_resolved = "cpu" if stream == mx.cpu else "gpu"
+    nll_sum = mx.array(0.0, dtype=mx.float32)
+    sel_sum = mx.array(0.0, dtype=mx.float32)
+    df = float(student_t_df)
+    t_log_norm = (
+        math.lgamma(0.5 * (df + 1.0))
+        - math.lgamma(0.5 * df)
+        - 0.5 * math.log(math.pi * df)
+    )
+    with mx.stream(stream):
+        for start in range(0, total, eval_batch_size):
+            end = min(total, start + eval_batch_size)
+            out = model.predict_precomputed(
+                pre_sel.slice_batch(start, end), device=device_resolved, sync=False
+            )
+            tgt = dev_sel_target[start:end]
+            safe_var = mx.maximum(out.total_variance, _F32_TINY)
+            diff = tgt - out.mean
+            diff_sq = diff * diff
+            batch_nll = 0.5 * (_LOG_TWO_PI + mx.log(safe_var) + diff_sq / safe_var)
+            nll_sum = nll_sum + mx.sum(batch_nll)
+            if loss_mode == "elbo_gaussian":
+                sel_sum = sel_sum + mx.sum(batch_nll)
+            elif loss_mode == "elbo_student_t":
+                scale_sq = ((df - 2.0) / df) * safe_var
+                batch_t = (
+                    -t_log_norm
+                    + 0.5 * mx.log(scale_sq)
+                    + 0.5 * (df + 1.0) * mx.log1p(diff_sq / (df * scale_sq))
+                )
+                sel_sum = sel_sum + mx.sum(batch_t)
+            else:
+                tot_std = mx.sqrt(safe_var)
+                z = diff / tot_std
+                normal_pdf = mx.exp(-0.5 * z * z) * _INV_SQRT_2PI
+                erf_term = mx.erf(z * _INV_SQRT_2)
+                batch_crps = tot_std * (z * erf_term + 2.0 * normal_pdf - _INV_SQRT_PI)
+                sel_sum = sel_sum + mx.sum(batch_crps)
+    mx.eval(nll_sum, sel_sum)
+    inv_total = 1.0 / float(total)
+    return float(nll_sum.item()) * inv_total, float(sel_sum.item()) * inv_total
+
+
 def train_mlx(
     *,
     train_win: np.ndarray,
@@ -2112,7 +2548,7 @@ def train_mlx(
     selection_val_tail_fraction: float = 1.0,
     seed: int = 0,
     device: str = "auto",
-    eval_every_batches: int = 32,
+    eval_every_batches: int = 8,
 ) -> MlxTrainingResult:
     """End-to-end compiled MLX training + validation selection + test evaluation."""
     mx = _require_mlx()
@@ -2140,9 +2576,17 @@ def train_mlx(
         dev_train_target = mx.array(
             np.asarray(train_target, dtype=np.float32).reshape(-1), dtype=mx.float32
         )
-    mx.eval(dev_train_target)
+        dev_sel_target = mx.array(sel_target_np, dtype=mx.float32)
+    mx.eval(dev_train_target, dev_sel_target)
 
-    opt_state = model._init_adamw_state()
+    param_keys = model._param_key_order()
+    p_tup = tuple(model.params[k] for k in param_keys)
+    m_tup = tuple(mx.zeros_like(v) for v in p_tup)
+    v_tup = tuple(mx.zeros_like(v) for v in p_tup)
+    b1_pow = mx.array(1.0, dtype=mx.float32)
+    b2_pow = mx.array(1.0, dtype=mx.float32)
+    mx.eval(*p_tup, *m_tup, *v_tup, b1_pow, b2_pow)
+
     total_examples = len(train_target)
     resolved_stride = train_stride or horizon
     stride_ratio = min(1.0, resolved_stride / float(horizon))
@@ -2163,6 +2607,7 @@ def train_mlx(
     eval_elapsed = 0.0
     epochs_ran = 0
     batch_ranges = list(_train_ranges(total_examples, batch_size))
+    eval_batch_size = max(batch_size, 4096)
 
     for epoch in range(1, epochs + 1):
         epochs_ran = epoch
@@ -2181,20 +2626,23 @@ def train_mlx(
             else kl_weight
         )
         compute_kl = beta != 0.0
-        step_fn = model._get_compiled_train_step(
+        prior_tup, prior_mean_tup = model._prior_tuple_and_means()
+        has_prior_means = any(pm is not None for pm in prior_mean_tup)
+        step_fn = model._get_compiled_tuple_train_step(
             loss_mode=loss_mode,
             student_t_df=student_t_df,
             gradient_clip=gradient_clip,
             compute_kl=compute_kl,
+            has_prior_means=has_prior_means,
             device_key=device_key,
         )
 
         with mx.stream(stream):
             if total_examples > batch_size:
-                perm_np = np.random.default_rng(
-                    seed + _SHUFFLE_EPOCH_STRIDE * epoch
-                ).permutation(total_examples)
-                perm_mx = mx.array(perm_np.astype(np.int32), dtype=mx.int32)
+                perm_mx = mx.random.permutation(
+                    total_examples,
+                    key=mx.random.key(seed + _SHUFFLE_EPOCH_STRIDE * epoch),
+                )
                 epoch_pre = pre_train.gather(perm_mx)
                 epoch_tgt = dev_train_target[perm_mx]
             else:
@@ -2212,20 +2660,43 @@ def train_mlx(
                 weight = (end - start) / float(total_examples)
                 batch_pre = epoch_pre.slice_batch(start, end)
                 batch_tgt = epoch_tgt[start:end]
-                model.params, opt_state, b_nll, b_kl, b_obj = step_fn(
-                    model.params,
-                    model.priors,
-                    opt_state,
-                    lr_arr,
-                    beta_eff_arr,
-                    batch_pre.flat_bounded,
-                    batch_pre.flat_bounded_sq,
-                    batch_pre.summary_x,
-                    batch_pre.summary_x_sq,
-                    batch_pre.vov_x,
-                    batch_pre.vov_x_sq,
-                    batch_tgt,
-                )
+                if has_prior_means:
+                    p_tup, m_tup, v_tup, b1_pow, b2_pow, b_nll, b_kl, b_obj = step_fn(
+                        p_tup,
+                        prior_tup,
+                        prior_mean_tup,
+                        m_tup,
+                        v_tup,
+                        b1_pow,
+                        b2_pow,
+                        lr_arr,
+                        beta_eff_arr,
+                        batch_pre.flat_bounded,
+                        batch_pre.flat_bounded_sq,
+                        batch_pre.summary_x,
+                        batch_pre.summary_x_sq,
+                        batch_pre.vov_x,
+                        batch_pre.vov_x_sq,
+                        batch_tgt,
+                    )
+                else:
+                    p_tup, m_tup, v_tup, b1_pow, b2_pow, b_nll, b_kl, b_obj = step_fn(
+                        p_tup,
+                        prior_tup,
+                        m_tup,
+                        v_tup,
+                        b1_pow,
+                        b2_pow,
+                        lr_arr,
+                        beta_eff_arr,
+                        batch_pre.flat_bounded,
+                        batch_pre.flat_bounded_sq,
+                        batch_pre.summary_x,
+                        batch_pre.summary_x_sq,
+                        batch_pre.vov_x,
+                        batch_pre.vov_x_sq,
+                        batch_tgt,
+                    )
                 nll_accum = nll_accum + b_nll * weight
                 kl_accum = kl_accum + b_kl * weight
                 obj_accum = obj_accum + b_obj * weight
@@ -2234,21 +2705,24 @@ def train_mlx(
                         nll_accum,
                         kl_accum,
                         obj_accum,
-                        *model.params.values(),
-                        opt_state["step"],
-                        *opt_state["m"].values(),
-                        *opt_state["v"].values(),
+                        b1_pow,
+                        b2_pow,
+                        *p_tup,
+                        *m_tup,
+                        *v_tup,
                     )
 
         mx.eval(
             nll_accum,
             kl_accum,
             obj_accum,
-            *model.params.values(),
-            opt_state["step"],
-            *opt_state["m"].values(),
-            *opt_state["v"].values(),
+            b1_pow,
+            b2_pow,
+            *p_tup,
+            *m_tup,
+            *v_tup,
         )
+        model.params = dict(zip(param_keys, p_tup))
         train_nll = float(nll_accum.item())
         kl_val = float(kl_accum.item())
         obj_val = float(obj_accum.item())
@@ -2261,18 +2735,15 @@ def train_mlx(
         train_elapsed += time.perf_counter() - t_ep0
 
         t_ev0 = time.perf_counter()
-        sel_mean, _, _, sel_tot = model.predict_split(
-            pre_sel, batch_size, device=device
+        sel_nll, sel_score = _score_selection_mx(
+            model,
+            pre_sel,
+            dev_sel_target,
+            eval_batch_size,
+            loss_mode=loss_mode,
+            student_t_df=student_t_df,
+            device=device,
         )
-        sel_nll = _predictive_nll_np(sel_mean, sel_tot, sel_target_np)
-        if loss_mode == "elbo_gaussian":
-            sel_score = sel_nll
-        elif loss_mode == "elbo_student_t":
-            sel_score = _predictive_student_t_nll_np(
-                sel_mean, sel_tot, sel_target_np, student_t_df
-            )
-        else:
-            sel_score = _predictive_crps_np(sel_mean, sel_tot, sel_target_np)
         if not math.isfinite(sel_score):
             raise FloatingPointError(f"non-finite selection score at epoch {epoch}")
         eval_elapsed += time.perf_counter() - t_ev0
@@ -2316,8 +2787,8 @@ def train_mlx(
         else model.precompute_inputs(val_win, val_static, device=device)
     )
     pre_test = model.precompute_inputs(test_win, test_static, device=device)
-    val_preds = model.predict_split(pre_val, batch_size, device=device)
-    test_preds = model.predict_split(pre_test, batch_size, device=device)
+    val_preds = model.predict_split(pre_val, eval_batch_size, device=device)
+    test_preds = model.predict_split(pre_test, eval_batch_size, device=device)
     val_metrics = _eval_split_metrics(
         *val_preds, np.asarray(val_target, dtype=np.float32).reshape(-1)
     )
