@@ -47,8 +47,7 @@ def _conformal_coverage(
 ) -> dict[float, float]:
     abs_err = np.abs(np.asarray(target, dtype=np.float64) - mu)
     return {
-        float(level): float(np.mean(abs_err <= mult * sigma))
-        for level, mult in multipliers.items()
+        float(level): float(np.mean(abs_err <= mult * sigma)) for level, mult in multipliers.items()
     }
 
 
@@ -102,12 +101,8 @@ def main() -> int:
             result.calibration.sigma,
             result.calibration.multipliers,
         )
-        cov_errors = {
-            level: abs(coverages[level] - level) for level in CONFORMAL_TOLERANCES
-        }
-        cov_ok = all(
-            cov_errors[level] <= tol for level, tol in CONFORMAL_TOLERANCES.items()
-        )
+        cov_errors = {level: abs(coverages[level] - level) for level in CONFORMAL_TOLERANCES}
+        cov_ok = all(cov_errors[level] <= tol for level, tol in CONFORMAL_TOLERANCES.items())
         for level, tol in CONFORMAL_TOLERANCES.items():
             assert cov_errors[level] <= tol, (
                 f"seed {seed} conformal {int(level * 100)}% coverage "
@@ -143,8 +138,7 @@ def main() -> int:
             "rv6_nll": ols_nll,
             "calibration_scale": float(result.calibration.scale),
             "conformal_coverages": {
-                str(int(level * 100)): coverages[level]
-                for level in sorted(CONFORMAL_TOLERANCES)
+                str(int(level * 100)): coverages[level] for level in sorted(CONFORMAL_TOLERANCES)
             },
             "conformal_tolerances": {
                 str(int(level * 100)): CONFORMAL_TOLERANCES[level]
@@ -156,9 +150,7 @@ def main() -> int:
     if args.json_out is not None:
         out_path = Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps({"seeds": seed_records, "all_pass": all_pass}, indent=2)
-        )
+        out_path.write_text(json.dumps({"seeds": seed_records, "all_pass": all_pass}, indent=2))
     return 0 if all_pass else 1
 
 

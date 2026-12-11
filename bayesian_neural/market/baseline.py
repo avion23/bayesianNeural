@@ -32,9 +32,7 @@ _DEFAULT_RIDGE_ALPHAS: tuple[float, ...] = (
 )
 
 
-def _gaussian_nll_const_var(
-    mean: np.ndarray | float, variance: float, target: np.ndarray
-) -> float:
+def _gaussian_nll_const_var(mean: np.ndarray | float, variance: float, target: np.ndarray) -> float:
     values = np.asarray(target, dtype=np.float64).reshape(-1)
     safe_var = max(float(variance), np.finfo(np.float64).tiny)
     diff = values - mean
@@ -45,9 +43,7 @@ def _ols_predict(features: np.ndarray, coefficients: np.ndarray) -> np.ndarray:
     return float(coefficients[0]) + features @ coefficients[1:]
 
 
-def _fit_ols_on_design(
-    features: np.ndarray, targets: np.ndarray
-) -> tuple[np.ndarray, float]:
+def _fit_ols_on_design(features: np.ndarray, targets: np.ndarray) -> tuple[np.ndarray, float]:
     values = np.asarray(targets, dtype=np.float64).reshape(-1)
     if len(values) != len(features) or not np.isfinite(values).all():
         raise ValueError("targets must be finite and match the anchor count")
@@ -104,14 +100,10 @@ def multi_scale_log_rv_features(
         raise ValueError("close prices must be finite, positive, and span the features")
     rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
     if len(rows) == 0 or np.any(rows < 0) or np.any(rows >= len(prices)):
-        raise ValueError(
-            "anchors must be non-empty bar indices inside the close series"
-        )
+        raise ValueError("anchors must be non-empty bar indices inside the close series")
     with np.errstate(divide="raise", invalid="raise"):
         returns = np.diff(np.log(prices))
-    prefix = np.concatenate(
-        (np.zeros(1, dtype=np.float64), np.cumsum(returns * returns))
-    )
+    prefix = np.concatenate((np.zeros(1, dtype=np.float64), np.cumsum(returns * returns)))
     out = np.empty((len(rows), len(horizons)), dtype=np.float64)
     for idx, horizon in enumerate(horizons):
         start = np.maximum(rows - horizon, 0)
@@ -164,9 +156,7 @@ class HarRvOls:
         return _ols_predict(features, self.coefficients)
 
     def nll(self, close: np.ndarray, anchors: np.ndarray, target: np.ndarray) -> float:
-        return _gaussian_nll_const_var(
-            self.predict(close, anchors), self.residual_variance, target
-        )
+        return _gaussian_nll_const_var(self.predict(close, anchors), self.residual_variance, target)
 
     def crps(self, close: np.ndarray, anchors: np.ndarray, target: np.ndarray) -> float:
         values = np.asarray(target, dtype=np.float64)
@@ -198,10 +188,7 @@ class RvOls:
         if not horizons or any(horizon <= 0 for horizon in horizons):
             raise ValueError("horizons_bars must be non-empty and positive")
         coefficients = np.asarray(self.coefficients, dtype=np.float64).reshape(-1)
-        if (
-            len(coefficients) != 1 + len(horizons)
-            or not np.isfinite(coefficients).all()
-        ):
+        if len(coefficients) != 1 + len(horizons) or not np.isfinite(coefficients).all():
             raise ValueError("coefficients must be finite with one entry per feature")
         if not np.isfinite(self.residual_variance) or self.residual_variance <= 0.0:
             raise ValueError("residual_variance must be positive and finite")
@@ -216,9 +203,7 @@ class RvOls:
         return _ols_predict(features, self.coefficients)
 
     def nll(self, close: np.ndarray, anchors: np.ndarray, target: np.ndarray) -> float:
-        return _gaussian_nll_const_var(
-            self.predict(close, anchors), self.residual_variance, target
-        )
+        return _gaussian_nll_const_var(self.predict(close, anchors), self.residual_variance, target)
 
     def crps(self, close: np.ndarray, anchors: np.ndarray, target: np.ndarray) -> float:
         values = np.asarray(target, dtype=np.float64)
@@ -257,9 +242,7 @@ def fit_rv_ols(
     targets: np.ndarray,
 ) -> RvOls:
     horizons = tuple(int(horizon) for horizon in horizons_bars)
-    features = multi_scale_log_rv_features(
-        close, horizons_bars=horizons, anchors=anchors
-    )
+    features = multi_scale_log_rv_features(close, horizons_bars=horizons, anchors=anchors)
     coefficients, residual_variance = _fit_ols_on_design(features, targets)
     return RvOls(horizons, coefficients, residual_variance)
 
@@ -281,9 +264,7 @@ def _resolve_multiscale_feature_names(
     if feature_names is not None:
         names = tuple(str(name) for name in feature_names)
         if len(names) != num_features or any(not name for name in names):
-            raise ValueError(
-                f"feature_names must contain {num_features} non-empty names"
-            )
+            raise ValueError(f"feature_names must contain {num_features} non-empty names")
         return names
     if rv_horizons or gk_horizons or semivariance_horizons:
         names = (
@@ -331,12 +312,8 @@ class MultiscaleVolLinear:
             raise ValueError("ridge_alpha must be non-negative and finite")
         rv_h = _validate_horizon_tuple(self.rv_horizons, "rv_horizons")
         gk_h = _validate_horizon_tuple(self.gk_horizons, "gk_horizons")
-        sv_h = _validate_horizon_tuple(
-            self.semivariance_horizons, "semivariance_horizons"
-        )
-        if (rv_h or gk_h or sv_h) and (
-            len(rv_h) + len(gk_h) + len(sv_h) != len(names)
-        ):
+        sv_h = _validate_horizon_tuple(self.semivariance_horizons, "semivariance_horizons")
+        if (rv_h or gk_h or sv_h) and (len(rv_h) + len(gk_h) + len(sv_h) != len(names)):
             raise ValueError("horizon metadata length must match feature_names")
         interval = None if self.interval_ns is None else int(self.interval_ns)
         if interval is not None and interval <= 0:
@@ -431,9 +408,7 @@ class MultiscaleVolLinear:
         values = np.asarray(target, dtype=np.float64).reshape(-1)
         mean = self.predict(features, anchors, interval_ns=interval_ns)
         return float(
-            gaussian_crps_numpy(
-                mean, np.full_like(values, self.residual_std), values
-            ).mean()
+            gaussian_crps_numpy(mean, np.full_like(values, self.residual_std), values).mean()
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -564,9 +539,7 @@ def fit_multiscale_vol_ridge(
     x, y, x_mean, y_mean, safe_scale, s, vt, ut_y = _svd_decompose_centered(
         features, targets, standardize=standardize
     )
-    names = _resolve_multiscale_feature_names(
-        x.shape[1], feature_names, rv_h, gk_h, sv_h
-    )
+    names = _resolve_multiscale_feature_names(x.shape[1], feature_names, rv_h, gk_h, sv_h)
     weights, bias, residual_std = _solve_from_svd(
         x, y, x_mean, y_mean, safe_scale, s, vt, ut_y, alpha=float(alpha)
     )
@@ -613,9 +586,7 @@ def select_multiscale_vol_ridge(
         raise ValueError("validation features and targets must match training feature width")
     if not np.isfinite(vx).all() or not np.isfinite(vy).all():
         raise ValueError("validation features and targets must be finite")
-    names = _resolve_multiscale_feature_names(
-        x.shape[1], feature_names, rv_h, gk_h, sv_h
-    )
+    names = _resolve_multiscale_feature_names(x.shape[1], feature_names, rv_h, gk_h, sv_h)
 
     best_model: MultiscaleVolLinear | None = None
     best_mse = math.inf

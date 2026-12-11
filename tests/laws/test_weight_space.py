@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,6 @@ import torch
 
 from bayesian_neural.core import (
     FEATURE_NAMES,
-    BayesianReturnModel,
     RunConfig,
     gaussian_nll,
 )
@@ -93,7 +93,9 @@ def _make_nonlinear_heteroscedastic_dataset(
             + 0.35 * (1.0 - np.exp(-0.8 * recent_energy))
             - 0.25 * recent_mean
         )
-        log_noise_std = -1.35 + 0.35 * np.tanh(short_long_diff) + 0.25 * np.log(recent_energy + 0.05)
+        log_noise_std = (
+            -1.35 + 0.35 * np.tanh(short_long_diff) + 0.25 * np.log(recent_energy + 0.05)
+        )
     else:
         short_energy = np.mean(win[:, -4:, ret_ch] ** 2, axis=1)
         early_energy = np.mean(win[:, :4, ret_ch] ** 2, axis=1)
@@ -167,6 +169,7 @@ def test_runtime_zero_backward_guard_and_deterministic_repeatability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """WSP-0, WSP-1, and WSP-Patch never invoke Tensor.backward and are bit-identical across seeds."""
+
     def _forbid_backward(*args, **kwargs):
         raise AssertionError("WSP must never call Tensor.backward()")
 
@@ -207,11 +210,11 @@ def test_runtime_zero_backward_guard_and_deterministic_repeatability(
     )
     mp_b, _ = patch_model_weights(m0_b, ds["val_win"], ds["val_y"], ds["val_static"])
 
-    for p_a, p_b in zip(m0_a.parameters(), m0_b.parameters()):
+    for p_a, p_b in zip(m0_a.parameters(), m0_b.parameters(), strict=True):
         torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
-    for p_a, p_b in zip(m1_a.parameters(), m1_b.parameters()):
+    for p_a, p_b in zip(m1_a.parameters(), m1_b.parameters(), strict=True):
         torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
-    for p_a, p_b in zip(mp_a.parameters(), mp_b.parameters()):
+    for p_a, p_b in zip(mp_a.parameters(), mp_b.parameters(), strict=True):
         torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
 
 
@@ -259,7 +262,7 @@ def test_wsp0_domain_prior_valid_ood_monotonic_and_target_free(num_static: int) 
             None if anchor_s is None else anchor_s + scale * dir_s,
         )
         epis.append(float(pred.epistemic_variance.item()))
-    assert all(b > a for a, b in zip(epis, epis[1:])), f"non-monotonic OOD epistemic: {epis}"
+    assert all(b > a for a, b in itertools.pairwise(epis)), f"non-monotonic OOD epistemic: {epis}"
 
     # VoV slopes must be strictly positive on return vov/jump channels.
     audit = audit_model_weights(model, feature_names=FEATURE_NAMES, static_names=static_names)
@@ -376,7 +379,9 @@ def test_wsp1_max_active_neurons_and_no_summary_skip() -> None:
 
 def test_audit_model_weights_invariants_and_dead_neuron_detection() -> None:
     """audit_model_weights accurately measures parameter counts, SVD rank, SNR quantiles, and KL."""
-    ds = _make_nonlinear_heteroscedastic_dataset(n_train=120, n_val=40, n_test=40, num_static=4, seed=5)
+    ds = _make_nonlinear_heteroscedastic_dataset(
+        n_train=120, n_val=40, n_test=40, num_static=4, seed=5
+    )
     model = compile_analytical_weights(
         ds["train_win"],
         ds["train_y"],
@@ -424,7 +429,7 @@ def test_wsp_patch_fixes_bias_miscalibration_and_prunes_dead_neurons(
         num_static=num_static,
         seed=77 + num_static,
     )
-    model = compile_analytical_weights(
+    compile_analytical_weights(
         ds["train_win"],
         ds["train_y"],
         ds["train_static"],
@@ -481,7 +486,7 @@ def test_wsp_patch_fixes_bias_miscalibration_and_prunes_dead_neurons(
     assert isinstance(patch_report, WeightPatchReport)
 
     # Original model must remain untouched (deep-copied).
-    for p_now, p_snap in zip(corrupted.parameters(), corrupted_snapshot):
+    for p_now, p_snap in zip(corrupted.parameters(), corrupted_snapshot, strict=True):
         torch.testing.assert_close(p_now, p_snap, rtol=0.0, atol=0.0)
 
     assert patch_report.pruned_neurons >= 6

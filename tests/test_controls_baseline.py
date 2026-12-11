@@ -39,9 +39,7 @@ def test_multiscale_vol_linear_exact_ols_and_collinear_svd() -> None:
     true_b = -2.4
     y = true_b + x @ true_w
 
-    model = fit_multiscale_vol_linear(
-        x, y, feature_names=("f0", "f1", "f2", "f3")
-    )
+    model = fit_multiscale_vol_linear(x, y, feature_names=("f0", "f1", "f2", "f3"))
     assert isinstance(model, MultiscaleVolLinear)
     assert model.ridge_alpha == 0.0
     assert model.feature_names == ("f0", "f1", "f2", "f3")
@@ -140,7 +138,11 @@ def test_multiscale_vol_linear_market_prediction_and_validation() -> None:
         interval_ns=interval_ns,
     )
     rng = np.random.default_rng(9)
-    y = -10.0 + feats @ np.array([0.3, 0.2, 0.25, 0.15, 0.1]) + rng.normal(scale=0.05, size=len(anchors))
+    y = (
+        -10.0
+        + feats @ np.array([0.3, 0.2, 0.25, 0.15, 0.1])
+        + rng.normal(scale=0.05, size=len(anchors))
+    )
 
     model = fit_multiscale_vol_ridge(
         feats,
@@ -158,9 +160,7 @@ def test_multiscale_vol_linear_market_prediction_and_validation() -> None:
         "log_gk_20",
         "log_semivar_10",
     )
-    np.testing.assert_allclose(
-        model.predict(market, anchors), model.predict(feats), rtol=1e-12
-    )
+    np.testing.assert_allclose(model.predict(market, anchors), model.predict(feats), rtol=1e-12)
     as_dict = model.to_dict()
     assert as_dict["ridge_alpha"] == 0.5
     assert as_dict["rv_horizons"] == [5, 20]

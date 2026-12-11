@@ -7,13 +7,14 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
 from ..core import BayesianReturnModel, ModelOutput, RunConfig, normal_quantile
 from ..market import (
+    InferenceWindow,
     MarketSeries,
     Normalizer,
     latest_window,
@@ -21,6 +22,9 @@ from ..market import (
     window_feature_names_for_config,
 )
 from .training import TrainingResult, build_model, resolve_device
+
+if TYPE_CHECKING:
+    from ..pricing.position import DecisionPolicy, PositionAssessment, PositionSpec
 
 SCHEMA_VERSION = 8
 MODEL_TYPE = "diagonal_pfp_gaussian_bnn"
@@ -286,6 +290,28 @@ class BayesianPredictor:
             result["probability_up"] = probability_up
             result["probability_down"] = 1.0 - probability_up
         return result
+
+    @torch.inference_mode()
+    def predict_position(
+        self,
+        window_or_series: MarketSeries | InferenceWindow,
+        *,
+        position: PositionSpec | None = None,
+        policy: DecisionPolicy | None = None,
+        vol_predictor: BayesianPredictor | None = None,
+        vol_window: InferenceWindow | None = None,
+    ) -> PositionAssessment:
+        """Assess a trading position using this return predictor and an optional vol predictor."""
+        from .paired_training import predict_position_from_predictor
+
+        return predict_position_from_predictor(
+            self,
+            vol_predictor,
+            window_or_series,
+            position=position,
+            policy=policy,
+            vol_window=vol_window,
+        )
 
 
 __all__ = [

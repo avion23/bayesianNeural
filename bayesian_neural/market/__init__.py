@@ -2,13 +2,17 @@
 
 from .baseline import (
     HarRvOls,
+    MultiscaleVolLinear,
     RvOls,
     UnconditionalGaussian,
     fit_har_rv,
+    fit_multiscale_vol_linear,
+    fit_multiscale_vol_ridge,
     fit_rv_ols,
     fit_unconditional_gaussian,
     har_rv_features,
     multi_scale_log_rv_features,
+    select_multiscale_vol_ridge,
 )
 from .data import (
     DYNAMIC_FEATURES,
@@ -39,6 +43,7 @@ __all__ = [
     "HarRvOls",
     "InferenceWindow",
     "MarketSeries",
+    "MultiscaleVolLinear",
     "Normalizer",
     "PreparedData",
     "RV_VARIANCE_FLOOR",
@@ -47,6 +52,8 @@ __all__ = [
     "compute_features",
     "feature_names_for_config",
     "fit_har_rv",
+    "fit_multiscale_vol_linear",
+    "fit_multiscale_vol_ridge",
     "fit_rv_ols",
     "fit_unconditional_gaussian",
     "har_rv_features",
@@ -58,6 +65,7 @@ __all__ = [
     "prepare_data",
     "read_parquet",
     "realized_vol_targets",
+    "select_multiscale_vol_ridge",
     "static_feature_names_for_config",
     "window_feature_names_for_config",
 ]

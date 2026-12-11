@@ -171,7 +171,12 @@ def test_native_forward_parity_deterministic_uncertain_and_precomputed() -> None
                     c_u = engine.predict_numpy(
                         win_np, stat_np, window_variance=wvar, static_variance=svar
                     )
-                    for field in ("mean", "aleatoric_variance", "epistemic_variance", "total_variance"):
+                    for field in (
+                        "mean",
+                        "aleatoric_variance",
+                        "epistemic_variance",
+                        "total_variance",
+                    ):
                         np.testing.assert_allclose(
                             getattr(c_u, field),
                             getattr(pt_u, field).numpy(),
@@ -306,9 +311,15 @@ def test_native_multistep_adamw_eb_train_epoch_and_sync_parity() -> None:
             idx_t = torch.from_numpy(perm[start:end]).long()
             opt.zero_grad(set_to_none=True)
             om = model.forward_precomputed(pre_pt.slice_batch(idx_t))
-            loss = elbo_gaussian_nll(
-                om.mean, om.aleatoric_variance, om.epistemic_variance, torch.from_numpy(tgt_np[perm[start:end]])
-            ) + 1e-4 * model.kl_divergence()
+            loss = (
+                elbo_gaussian_nll(
+                    om.mean,
+                    om.aleatoric_variance,
+                    om.epistemic_variance,
+                    torch.from_numpy(tgt_np[perm[start:end]]),
+                )
+                + 1e-4 * model.kl_divergence()
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
             opt.step()
@@ -349,7 +360,9 @@ def test_native_multistep_adamw_eb_train_epoch_and_sync_parity() -> None:
         trainer.sync_to_pytorch_model(cloned)
         cloned.summary_mean.copy_(model.summary_mean)
         cloned.summary_whiten.copy_(model.summary_whiten)
-        torch.testing.assert_close(cloned.kl_divergence(), model.kl_divergence(), rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            cloned.kl_divergence(), model.kl_divergence(), rtol=1e-4, atol=1e-4
+        )
     finally:
         trainer.close()
 
@@ -393,3 +406,49 @@ def test_speed_benchmark_cli_smoke(tmp_path) -> None:
         ]
     )
     assert rc2 == 0 and save_b.exists()
+
+
+def test_train_model_backend_dispatch_and_parity() -> None:
+    from bayesian_neural.core import RunConfig
+    from bayesian_neural.engine import train_model
+    from bayesian_neural.market import MarketSeries, prepare_data
+
+    rng = np.random.default_rng(17)
+    n_bars = 320
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.004, size=n_bars)))
+    open_ = np.roll(close, 1)
+    open_[0] = 100.0
+    high = np.maximum(open_, close) * (1.0 + rng.uniform(0.0005, 0.002, size=n_bars))
+    low = np.minimum(open_, close) * (1.0 - rng.uniform(0.0005, 0.002, size=n_bars))
+    vol = rng.uniform(5.0, 50.0, size=n_bars)
+    ts = np.arange(n_bars, dtype=np.int64) * 60_000_000_000
+    market = MarketSeries(ts, open_, high, low, close, vol)
+
+    cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(4, 12),
+        hidden_sizes=(16, 8),
+        epochs=4,
+        min_epochs=2,
+        patience=4,
+        batch_size=32,
+        seed=9,
+    )
+    data = prepare_data(market, cfg)
+    res_torch = train_model(cfg, data, close=market.close, backend="torch")
+    res_auto = train_model(cfg, data, close=market.close, backend="auto")
+    assert res_torch.best_epoch >= 2
+    assert np.isfinite(res_torch.test.metrics["predictive_nll_normalized"])
+    assert np.isfinite(res_auto.test.metrics["predictive_nll_normalized"])
+
+    if is_native_available():
+        res_native = train_model(cfg, data, close=market.close, backend="native")
+        assert res_native.best_epoch == res_torch.best_epoch
+        assert res_native.test.metrics["predictive_nll_normalized"] == pytest.approx(
+            res_torch.test.metrics["predictive_nll_normalized"], abs=2e-3
+        )
+    else:
+        with pytest.raises(BackendUnavailableError):
+            train_model(cfg, data, close=market.close, backend="native")

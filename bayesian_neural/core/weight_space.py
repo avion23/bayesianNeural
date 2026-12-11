@@ -24,7 +24,6 @@ from typing import cast
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from .config import FEATURE_NAMES, ModelConfig, RunConfig
 from .model import (
@@ -134,9 +133,7 @@ def _validate_target_vector(
     elif target.ndim != 1:
         raise ValueError(f"target y must be 1D [N] or [N, 1], got {tuple(target.shape)}")
     if target.shape[0] != expected_len:
-        raise ValueError(
-            f"target length {target.shape[0]} does not match examples {expected_len}"
-        )
+        raise ValueError(f"target length {target.shape[0]} does not match examples {expected_len}")
     if not torch.isfinite(target).all():
         raise ValueError("target y must be finite")
     return target
@@ -250,9 +247,7 @@ def _infer_feature_names(
     if feature_names is not None:
         names = list(feature_names)
         if len(names) != num_features:
-            raise ValueError(
-                f"expected {num_features} feature_names, got {len(names)}"
-            )
+            raise ValueError(f"expected {num_features} feature_names, got {len(names)}")
         return names
     names = list(FEATURE_NAMES)
     if num_features > len(names):
@@ -268,9 +263,7 @@ def _infer_static_names(
     if static_names is not None:
         names = list(static_names)
         if len(names) != num_static:
-            raise ValueError(
-                f"expected {num_static} static_names, got {len(names)}"
-            )
+            raise ValueError(f"expected {num_static} static_names, got {len(names)}")
         return names
     if isinstance(config, RunConfig) and config.resolved_static_features == num_static:
         return [
@@ -439,13 +432,9 @@ def audit_model_weights(
     win_len = model.window_size
     n_feat = model.num_features
     input_names = [
-        f"{feat_names[d]}@t-{win_len - 1 - t}"
-        for t in range(win_len)
-        for d in range(n_feat)
+        f"{feat_names[d]}@t-{win_len - 1 - t}" for t in range(win_len) for d in range(n_feat)
     ] + list(stat_names)
-    in_ranked = [
-        (input_names[i], float(col_norms[i].item())) for i in range(len(input_names))
-    ]
+    in_ranked = [(input_names[i], float(col_norms[i].item())) for i in range(len(input_names))]
     in_ranked.sort(key=lambda item: item[1], reverse=True)
     top_inputs = tuple(in_ranked[:top_k])
 
@@ -553,9 +542,7 @@ def compile_domain_prior_weights(
     if horizon_bars <= 0:
         raise ValueError("horizon_bars must be positive")
     win_t = _as_float_tensor(window_x, dtype=torch.float32)
-    static_t = (
-        None if static_x is None else _as_float_tensor(static_x, dtype=torch.float32)
-    )
+    static_t = None if static_x is None else _as_float_tensor(static_x, dtype=torch.float32)
     if not torch.isfinite(win_t).all() or (
         static_t is not None and not torch.isfinite(static_t).all()
     ):
@@ -631,7 +618,7 @@ def compile_domain_prior_weights(
                     dtype=torch.float64,
                 )
                 decays = decays / decays.sum()
-                for (s_i, _), wt in zip(rv_indices, decays.tolist()):
+                for (s_i, _), wt in zip(rv_indices, decays.tolist(), strict=True):
                     w0_raw[static_base + s_i] = 0.55 * wt
                     w1_raw[static_base + s_i] = 0.18 * wt
             if gk_indices:
@@ -640,7 +627,7 @@ def compile_domain_prior_weights(
                     dtype=torch.float64,
                 )
                 decays = decays / decays.sum()
-                for (s_i, _), wt in zip(gk_indices, decays.tolist()):
+                for (s_i, _), wt in zip(gk_indices, decays.tolist(), strict=True):
                     w0_raw[static_base + s_i] = 0.25 * wt
                     w1_raw[static_base + s_i] = 0.10 * wt
             if sv_indices:
@@ -649,7 +636,7 @@ def compile_domain_prior_weights(
                     dtype=torch.float64,
                 )
                 decays = decays / decays.sum()
-                for (s_i, _), wt in zip(sv_indices, decays.tolist()):
+                for (s_i, _), wt in zip(sv_indices, decays.tolist(), strict=True):
                     w0_raw[static_base + s_i] = 0.15 * wt
                     w1_raw[static_base + s_i] = 0.12 * wt
             if dt_indices:
@@ -661,7 +648,7 @@ def compile_domain_prior_weights(
                     dtype=torch.float64,
                 )
                 decays = decays / decays.sum()
-                for s_i, wt in zip(other_indices, decays.tolist()):
+                for s_i, wt in zip(other_indices, decays.tolist(), strict=True):
                     w0_raw[static_base + s_i] = 0.70 * wt
                     w1_raw[static_base + s_i] = 0.20 * wt
 
@@ -752,12 +739,12 @@ def compile_domain_prior_weights(
     if S > 0:
         s_off = W * D
         rv_pos = [
-            i for i, n in enumerate(stat_names)
-            if "rv" in n.lower() and "semivar" not in n.lower()
+            i for i, n in enumerate(stat_names) if "rv" in n.lower() and "semivar" not in n.lower()
         ]
         gk_pos = [i for i, n in enumerate(stat_names) if "gk" in n.lower()]
         sv_pos = [
-            i for i, n in enumerate(stat_names)
+            i
+            for i, n in enumerate(stat_names)
             if "semivar" in n.lower() or "downside" in n.lower() or "neg" in n.lower()
         ]
         if len(rv_pos) >= 2:
@@ -792,7 +779,7 @@ def compile_domain_prior_weights(
         _add_normalized_circuit(ext_w, shift=-1.6, scale=1.4, tag="extreme")
     else:
         # Extreme return regime saturator from standardized window energy direction.
-        ext_w = (feat_mean * 0.0)
+        ext_w = feat_mean * 0.0
         for t in range(W):
             ext_w[t * D + ret_idx] = 1.0 / float(W)
         _add_normalized_circuit(ext_w / feat_std.mean(), shift=1.6, scale=1.4, tag="extreme")
@@ -889,7 +876,7 @@ def compile_domain_prior_weights(
             vov_w[D + high_idx] = 0.10
             vov_w[D + low_idx] = 0.10
         if S > 0:
-            vov_w[2 * D] = 0.18      # static_rv_std
+            vov_w[2 * D] = 0.18  # static_rv_std
             vov_w[2 * D + 1] = 0.12  # static_rv_slope
             vov_w[2 * D + 2] = 0.12  # static_rv_max
 
@@ -968,7 +955,9 @@ def _solve_bayesian_ridge(
     ones = torch.ones((n_rows, 1), dtype=torch.float64, device=x64.device)
     design = torch.cat((x64, ones), dim=1)
 
-    pen = torch.full((n_cols + 1,), float(max(weight_ridge, 1e-8)), dtype=torch.float64, device=x64.device)
+    pen = torch.full(
+        (n_cols + 1,), float(max(weight_ridge, 1e-8)), dtype=torch.float64, device=x64.device
+    )
     pen[-1] = float(max(bias_ridge, 1e-8))
 
     gram = design.T @ design
@@ -1053,7 +1042,9 @@ def _fit_heteroscedastic_fisher_ridge(
     )
     theta = torch.cat((w0, torch.tensor([b0], dtype=torch.float64, device=x64.device)))
 
-    pen = torch.full((n_cols + 1,), float(max(weight_ridge, 1e-6)), dtype=torch.float64, device=x64.device)
+    pen = torch.full(
+        (n_cols + 1,), float(max(weight_ridge, 1e-6)), dtype=torch.float64, device=x64.device
+    )
     pen[-1] = float(max(bias_ridge, 1e-6))
 
     def _penalized_nll(th: torch.Tensor) -> tuple[float, torch.Tensor, torch.Tensor]:
@@ -1129,17 +1120,17 @@ def compile_analytical_weights(
 ) -> BayesianReturnModel:
     """WSP-1: Compile weights analytically via closed-form Bayesian Ridge, SVD/domain
     Stein-Weierstrass circuits, and heteroscedastic Fisher scoring (zero backprop)."""
-    if (mean_ridge is not None and mean_ridge <= 0.0) or (
-        mlp_ridge is not None and mlp_ridge <= 0.0
-    ) or vov_ridge <= 0.0:
+    if (
+        (mean_ridge is not None and mean_ridge <= 0.0)
+        or (mlp_ridge is not None and mlp_ridge <= 0.0)
+        or vov_ridge <= 0.0
+    ):
         raise ValueError("ridge penalties must be positive")
     if max_active_neurons is not None and max_active_neurons <= 0:
         raise ValueError("max_active_neurons must be positive")
 
     win_t = _as_float_tensor(window_x, dtype=torch.float32)
-    static_t = (
-        None if static_x is None else _as_float_tensor(static_x, dtype=torch.float32)
-    )
+    static_t = None if static_x is None else _as_float_tensor(static_x, dtype=torch.float32)
     if not torch.isfinite(win_t).all() or (
         static_t is not None and not torch.isfinite(static_t).all()
     ):
@@ -1162,7 +1153,7 @@ def compile_analytical_weights(
     model.eval()
 
     feat_names = _infer_feature_names(mcfg.dynamic_features, feature_names)
-    stat_names = _infer_static_names(mcfg.static_features, static_names, config)
+    _infer_static_names(mcfg.static_features, static_names, config)
     ret_idx, high_idx, low_idx = _find_return_feature_indices(feat_names)
 
     model.fit_summary_whitening(win_t, static_t)
@@ -1377,9 +1368,7 @@ def compile_analytical_weights(
 
         # (iii) Orthogonalized SVD channels on h_normed.
         svd_l = _canonical_svd_directions(h_normed, max_dirs=cap_l)
-        ortho_l = _gram_schmidt_directions(
-            [svd_l[i] for i in range(svd_l.shape[0])]
-        )
+        ortho_l = _gram_schmidt_directions([svd_l[i] for i in range(svd_l.shape[0])])
         for idx_o, u_norm in enumerate(ortho_l):
             w_raw = u_norm / h_std_vec.squeeze(0)
             shift = 0.0 if idx_o % 2 == 0 else (1.0 if idx_o % 4 == 1 else -1.0)
@@ -1575,9 +1564,7 @@ def patch_model_weights(
 
     win_t = _as_float_tensor(val_window_x, dtype=dtype, device=device)
     static_t = (
-        None
-        if val_static_x is None
-        else _as_float_tensor(val_static_x, dtype=dtype, device=device)
+        None if val_static_x is None else _as_float_tensor(val_static_x, dtype=dtype, device=device)
     )
     y_t = _validate_target_vector(val_y, win_t.shape[0], dtype=torch.float64, device=device)
 
@@ -1655,9 +1642,7 @@ def patch_model_weights(
         if patched.vov_head is not None:
             typed_win = win_t
             bounded_win = patched._bound_inputs(typed_win)
-            bounded_static = (
-                None if static_t is None else patched._bound_inputs(static_t)
-            )
+            bounded_static = None if static_t is None else patched._bound_inputs(static_t)
             vov_x = patched._vov_features(bounded_win, bounded_static).to(dtype=torch.float64)
             vov_head = patched.vov_head
             w_orig = vov_head.weight_mu[0].detach().to(dtype=torch.float64).clone()
@@ -1698,9 +1683,7 @@ def patch_model_weights(
                 grad_data = (0.5 / float(n_val)) * (design.T @ (r_i * (1.0 - e_sq / tot)))
                 grad = grad_data + (pen / float(n_val)) * (theta - theta_orig)
                 fisher_w = ((0.5 / float(n_val)) * r_i.square()).clamp_min(1e-7)
-                h_gn = (design * fisher_w.unsqueeze(-1)).T @ design + torch.diag(
-                    pen / float(n_val)
-                )
+                h_gn = (design * fisher_w.unsqueeze(-1)).T @ design + torch.diag(pen / float(n_val))
                 chol = torch.linalg.cholesky(h_gn)
                 delta = torch.cholesky_solve(grad.unsqueeze(-1), chol).squeeze(-1)
 
@@ -1781,7 +1764,7 @@ def patch_model_weights(
 
     modified_count = sum(
         int(((new_p.detach() - old_p).abs() > 1e-12).sum().item())
-        for old_p, new_p in zip(orig_params, patched.parameters())
+        for old_p, new_p in zip(orig_params, patched.parameters(), strict=True)
     )
 
     report = WeightPatchReport(

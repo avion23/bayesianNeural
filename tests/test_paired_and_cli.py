@@ -30,6 +30,8 @@ from bayesian_neural.engine import (
 )
 from bayesian_neural.engine.calibration import asymmetric_conformal_multipliers
 from bayesian_neural.engine.paired_training import (
+    assess_paired_model_position,
+    joint_output_to_return_forecast,
     predict_position_from_predictor,
     train_paired_model,
 )
@@ -81,7 +83,7 @@ def test_joint_forecast_output_and_to_return_forecast_adapter() -> None:
     assert out.total_std == pytest.approx(math.sqrt(expected_ale + epi))
     assert out.log_sigma_std == pytest.approx(0.5 * vol_std)
 
-    fc = out.to_return_forecast()
+    fc = joint_output_to_return_forecast(out)
     assert fc.horizon == horizon
     assert fc.mean == pytest.approx(0.0025)
     assert fc.epistemic_variance == pytest.approx(epi)
@@ -96,15 +98,15 @@ def test_joint_forecast_output_and_to_return_forecast_adapter() -> None:
         vol_log_var_mean=torch.tensor([vol_mean, vol_mean + 0.2]),
         vol_log_var_std=torch.tensor([vol_std, 0.0]),
     )
-    fc1 = batched.to_return_forecast(horizon=15, index=1)
+    fc1 = joint_output_to_return_forecast(batched, horizon=15, index=1)
     assert fc1.mean == pytest.approx(-0.002)
     assert fc1.aleatoric_variance == pytest.approx(expected_ale * 1.5)
     assert fc1.log_sigma_std == pytest.approx(0.0)
 
     with pytest.raises(ValueError, match="horizon mismatch"):
-        out.to_return_forecast(horizon=5)
+        joint_output_to_return_forecast(out, horizon=5)
     with pytest.raises(ValueError, match="horizon is required"):
-        batched.to_return_forecast()
+        joint_output_to_return_forecast(batched)
     with pytest.raises(ValueError, match="non-negative"):
         JointForecastOutput(0.0, -1e-5, 0.0, 1e-5, -10.0, 0.1)
 
@@ -153,9 +155,7 @@ def test_paired_model_analytical_forward_ltv_and_assess_position() -> None:
         out_a.return_aleatoric_variance + out_a.return_epistemic_variance,
         out_a.return_total_variance,
     )
-    expected_ale = 15.0 * torch.exp(
-        out_a.vol_log_var_mean + 0.5 * out_a.vol_log_var_std.square()
-    )
+    expected_ale = 15.0 * torch.exp(out_a.vol_log_var_mean + 0.5 * out_a.vol_log_var_std.square())
     torch.testing.assert_close(out_a.return_aleatoric_variance, expected_ale)
 
     out_single = paired.forward_joint(win_x[:1], None, vol_static_x=vol_static[:1])
@@ -168,11 +168,15 @@ def test_paired_model_analytical_forward_ltv_and_assess_position() -> None:
             fee_bps=5.0,
             horizon=15,
         )
-        assessed = paired.assess_position(
-            win_x[0], None, position=pos, vol_static_x=vol_static[0]
+        assessed = assess_paired_model_position(
+            paired, win_x[0], None, position=pos, vol_static_x=vol_static[0]
         )
-        direct_single = assess_position(pos, out_single.to_return_forecast(horizon=15, index=0))
-        direct_batch = assess_position(pos, out_a.to_return_forecast(horizon=15, index=0))
+        direct_single = assess_position(
+            pos, joint_output_to_return_forecast(out_single, horizon=15, index=0)
+        )
+        direct_batch = assess_position(
+            pos, joint_output_to_return_forecast(out_a, horizon=15, index=0)
+        )
         assert assessed == direct_single
         assert assessed.expected_net_pnl == pytest.approx(
             direct_batch.expected_net_pnl, rel=1e-5, abs=1e-6
@@ -182,7 +186,8 @@ def test_paired_model_analytical_forward_ltv_and_assess_position() -> None:
         )
 
     with pytest.raises(ValueError, match="batch size 1"):
-        paired.assess_position(
+        assess_paired_model_position(
+            paired,
             win_x,
             None,
             position=PositionSpec(PositionSide.FLAT, 1.0, 100.0, 100.0, horizon=15),
@@ -251,16 +256,20 @@ def test_train_paired_model_and_predict_position_from_predictor(tmp_path: Path) 
     from_predictors = predict_position_from_predictor(
         ret_predictor, vol_predictor, market, position=pos, policy=policy
     )
+    via_method = ret_predictor.predict_position(
+        market, position=pos, policy=policy, vol_predictor=vol_predictor
+    )
     assert from_predictors == paired_assessment
+    assert via_method == paired_assessment
 
     # Single return predictor fallback works without a volatility predictor.
     ret_only = predict_position_from_predictor(
         ret_predictor, None, market, position=pos, policy=policy
     )
+    assert ret_predictor.predict_position(market, position=pos, policy=policy) == ret_only
     assert math.isfinite(ret_only.expected_net_pnl)
-    assert (
-        ret_only.aleatoric_pnl_variance + ret_only.epistemic_pnl_variance
-        == pytest.approx(ret_only.total_pnl_variance, rel=1e-12)
+    assert ret_only.aleatoric_pnl_variance + ret_only.epistemic_pnl_variance == pytest.approx(
+        ret_only.total_pnl_variance, rel=1e-12
     )
 
     # InferenceWindow path also works cleanly when configs share static features.
@@ -275,9 +284,7 @@ def test_train_paired_model_and_predict_position_from_predictor(tmp_path: Path) 
         predict_position_from_predictor(vol_predictor, None, market, position=pos)
     wrong_h_pos = PositionSpec(PositionSide.FLAT, 1.0, 100.0, 100.0, horizon=15)
     with pytest.raises(ValueError, match="horizon mismatch"):
-        predict_position_from_predictor(
-            ret_predictor, vol_predictor, market, position=wrong_h_pos
-        )
+        predict_position_from_predictor(ret_predictor, vol_predictor, market, position=wrong_h_pos)
 
 
 def test_asymmetric_conformal_multipliers_skewed_coverage_and_validation() -> None:
@@ -297,12 +304,8 @@ def test_asymmetric_conformal_multipliers_skewed_coverage_and_validation() -> No
         assert covered >= level - 0.02
 
     # Custom tail allocation shifts lower vs upper quantiles monotonically.
-    left_heavy = asymmetric_conformal_multipliers(
-        cal_z, levels=(0.8,), lower_tail_share=0.25
-    )[0.8]
-    right_heavy = asymmetric_conformal_multipliers(
-        cal_z, levels=(0.8,), lower_tail_share=0.75
-    )[0.8]
+    left_heavy = asymmetric_conformal_multipliers(cal_z, levels=(0.8,), lower_tail_share=0.25)[0.8]
+    right_heavy = asymmetric_conformal_multipliers(cal_z, levels=(0.8,), lower_tail_share=0.75)[0.8]
     assert left_heavy[0] >= right_heavy[0]
     assert left_heavy[1] <= right_heavy[1]
 
@@ -411,9 +414,8 @@ def test_cli_help_and_position_and_fair_value_execution(
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["signal"] in ("HOLD", "EXIT", "ABSTAIN")
-    assert (
-        payload["aleatoric_pnl_variance"] + payload["epistemic_pnl_variance"]
-        == pytest.approx(payload["total_pnl_variance"], rel=1e-12)
+    assert payload["aleatoric_pnl_variance"] + payload["epistemic_pnl_variance"] == pytest.approx(
+        payload["total_pnl_variance"], rel=1e-12
     )
 
     rc_text = cli_main(

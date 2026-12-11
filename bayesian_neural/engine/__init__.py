@@ -3,6 +3,7 @@
 from .calibration import (
     CalibratedIntervals,
     apply_dispersion_scale,
+    asymmetric_conformal_multipliers,
     calibrate_intervals,
     conformal_multipliers,
     fit_center_offset,
@@ -22,6 +23,14 @@ from .evaluation import (
     predictive_crps,
     predictive_nll,
     predictive_student_t_nll,
+)
+from .paired_training import (
+    PairedTrainingResult,
+    assess_paired_model_position,
+    forecast_from_predictors,
+    joint_output_to_return_forecast,
+    predict_position_from_predictor,
+    train_paired_model,
 )
 from .pnl_evaluation import (
     EvalDecisionPolicy,
@@ -95,6 +104,7 @@ __all__ = [
     "MANIFEST_FILENAME",
     "MODEL_TYPE",
     "PROGRESS_FORMAT_VERSION",
+    "PairedTrainingResult",
     "PersistCompleted",
     "PersistSnapshot",
     "PnLEvaluationResult",
@@ -115,6 +125,8 @@ __all__ = [
     "TrainingResult",
     "TrainingSnapshot",
     "apply_dispersion_scale",
+    "assess_paired_model_position",
+    "asymmetric_conformal_multipliers",
     "build_model",
     "build_run_identity",
     "calibrate_intervals",
@@ -131,11 +143,14 @@ __all__ = [
     "fit_center_offset",
     "fit_dispersion_scale",
     "fit_rv6_residualizer",
+    "forecast_from_predictors",
     "identity_digest",
+    "joint_output_to_return_forecast",
     "kl_weight_for_epoch",
     "load_checkpoint_payload",
     "lr_for_epoch",
     "make_residual_data",
+    "predict_position_from_predictor",
     "predict_split",
     "predictive_crps",
     "predictive_nll",
@@ -149,5 +164,6 @@ __all__ = [
     "step",
     "train_epoch",
     "train_model",
+    "train_paired_model",
     "train_residual_recipe",
 ]

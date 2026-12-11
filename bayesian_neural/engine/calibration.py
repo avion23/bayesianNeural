@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 import numpy as np
 
@@ -46,9 +46,7 @@ def fit_dispersion_scale(z: Iterable[float], tail_fraction: float = 1.0) -> floa
     return max(mean_square, float(np.finfo(np.float64).tiny))
 
 
-def fit_center_offset(
-    residuals: Iterable[float], tail_fraction: float = 1.0
-) -> float:
+def fit_center_offset(residuals: Iterable[float], tail_fraction: float = 1.0) -> float:
     """Fit additive mean offset ``mean(y - mu)`` on trailing validation residuals."""
     array = _validated_vector(residuals, "residuals")
     fraction = float(tail_fraction)
@@ -106,9 +104,7 @@ def asymmetric_conformal_multipliers(
     """
     share = float(lower_tail_share)
     if not np.isfinite(share) or not 0.0 < share < 1.0:
-        raise ValueError(
-            f"lower_tail_share must be finite and in (0, 1), got {lower_tail_share!r}"
-        )
+        raise ValueError(f"lower_tail_share must be finite and in (0, 1), got {lower_tail_share!r}")
     array = _validated_vector(z, "z")
     lower_scores = np.sort(-array)
     upper_scores = np.sort(array)
@@ -160,8 +156,7 @@ def calibrate_intervals(
     z_vector = _validated_vector(z, "z")
     if center.shape != spread.shape:
         raise ValueError(
-            "mu and sigma must have the same shape, got "
-            f"{center.shape} vs {spread.shape}"
+            f"mu and sigma must have the same shape, got {center.shape} vs {spread.shape}"
         )
     scale = fit_dispersion_scale(z_vector, tail_fraction=tail_fraction)
     multipliers = conformal_multipliers(z_vector / np.sqrt(scale), levels=levels)

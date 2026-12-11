@@ -1,5 +1,13 @@
 """Core configuration, probability primitives, and analytical BNN model."""
 
+from .backend import (
+    BackendName,
+    BackendUnavailableError,
+    ResolvedBackend,
+    available_backends,
+    is_backend_available,
+    resolve_backend,
+)
 from .config import (
     DYNAMIC_FEATURES,
     FEATURE_NAMES,
@@ -24,6 +32,11 @@ from .model import (
     NPNActivation,
     PrecomputedInputs,
 )
+from .paired import (
+    JointForecastOutput,
+    PairedReturnVolatilityModel,
+    joint_output_from_model_outputs,
+)
 from .probability import (
     elbo_gaussian_crps,
     elbo_gaussian_nll,
@@ -42,8 +55,19 @@ from .probability import (
     spiegelhalter_sigmoid_moment,
     spiegelhalter_sigmoid_moments,
 )
+from .weight_space import (
+    LayerWeightAudit,
+    WeightAuditReport,
+    WeightPatchReport,
+    audit_model_weights,
+    compile_analytical_weights,
+    compile_domain_prior_weights,
+    patch_model_weights,
+)
 
 __all__ = [
+    "BackendName",
+    "BackendUnavailableError",
     "BayesianLinear",
     "BayesianReturnModel",
     "ClampStats",
@@ -51,18 +75,28 @@ __all__ = [
     "DataConfig",
     "DeviceName",
     "FEATURE_NAMES",
+    "JointForecastOutput",
     "LOG_VARIANCE_MAX",
     "LOG_VARIANCE_MIN",
     "LOG_VARIANCE_RANGE",
+    "LayerWeightAudit",
     "LossMode",
     "ModelConfig",
     "ModelOutput",
     "NPNActivation",
+    "PairedReturnVolatilityModel",
     "PrecomputedInputs",
+    "ResolvedBackend",
     "RunConfig",
     "RuntimeConfig",
     "TargetMode",
     "TrainConfig",
+    "WeightAuditReport",
+    "WeightPatchReport",
+    "audit_model_weights",
+    "available_backends",
+    "compile_analytical_weights",
+    "compile_domain_prior_weights",
     "elbo_gaussian_crps",
     "elbo_gaussian_nll",
     "elbo_student_t_nll",
@@ -71,6 +105,8 @@ __all__ = [
     "gaussian_log_prob",
     "gaussian_nll",
     "inverse_softplus",
+    "is_backend_available",
+    "joint_output_from_model_outputs",
     "lognormal_aleatoric_moments",
     "normal_quantile",
     "npn_moments",
@@ -78,6 +114,8 @@ __all__ = [
     "npn_moments_diagnostic",
     "npn_offdiag_covariance",
     "override_config",
+    "patch_model_weights",
+    "resolve_backend",
     "spiegelhalter_sigmoid_moment",
     "spiegelhalter_sigmoid_moments",
 ]

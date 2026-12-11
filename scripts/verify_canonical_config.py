@@ -42,17 +42,13 @@ DEFAULT_CONFIG_PATH = REPO_ROOT / "config.canonical_vol.json"
 DEFAULT_DATA_PATH = Path(
     "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/data/processed/btc_training.parquet"
 )
-P21_HORIZONS = (
-    5, 30, 100, 120, 150, 300, 400, 500, 800, 1300, 2000, 12000, 18000, 20000, 24000
-)
+P21_HORIZONS = (5, 30, 100, 120, 150, 300, 400, 500, 800, 1300, 2000, 12000, 18000, 20000, 24000)
 _LOG_TWO_PI = math.log(2.0 * math.pi)
 
 
 def _read_csv_market(path: Path) -> MarketSeries:
     frame = pl.read_csv(path, try_parse_dates=True)
-    ts = next(
-        c for c in ("timestamp_ns", "timestamp", "time", "open_time") if c in frame.columns
-    )
+    ts = next(c for c in ("timestamp_ns", "timestamp", "time", "open_time") if c in frame.columns)
     if frame[ts].dtype == pl.String:
         frame = frame.with_columns(pl.col(ts).str.to_datetime(time_unit="us"))
     cols = (ts, "open", "high", "low", "close", "volume")
@@ -181,12 +177,8 @@ def _evaluate_asset(
     va_y = d.normalizer.normalize_targets(d.validation.targets)
     te_y = d.normalizer.normalize_targets(d.test.targets)
 
-    rv6 = fit_rv_ols(
-        mkt.close, horizons_bars=RV6_HORIZONS, anchors=d.train.end_bar, targets=tr_y
-    )
-    p21 = fit_rv_ols(
-        mkt.close, horizons_bars=P21_HORIZONS, anchors=d.train.end_bar, targets=tr_y
-    )
+    rv6 = fit_rv_ols(mkt.close, horizons_bars=RV6_HORIZONS, anchors=d.train.end_bar, targets=tr_y)
+    p21 = fit_rv_ols(mkt.close, horizons_bars=P21_HORIZONS, anchors=d.train.end_bar, targets=tr_y)
     matched_ols, matched_ridge, va_x, te_x = _fit_matched_controls(d, canonical)
 
     rv6_test = _regression_metrics(
@@ -207,12 +199,8 @@ def _evaluate_asset(
         te_y,
         scale,
     )
-    ols_val = _regression_metrics(
-        matched_ols.predict(va_x), matched_ols.residual_std, va_y, scale
-    )
-    ols_test = _regression_metrics(
-        matched_ols.predict(te_x), matched_ols.residual_std, te_y, scale
-    )
+    ols_val = _regression_metrics(matched_ols.predict(va_x), matched_ols.residual_std, va_y, scale)
+    ols_test = _regression_metrics(matched_ols.predict(te_x), matched_ols.residual_std, te_y, scale)
     ridge_val = _regression_metrics(
         matched_ridge.predict(va_x), matched_ridge.residual_std, va_y, scale
     )
@@ -321,9 +309,7 @@ def main() -> int:
     )
     for name, path, fmt in optional_assets:
         if path.exists():
-            assets[name] = (
-                read_parquet(path) if fmt == "parquet" else _read_csv_market(path)
-            )
+            assets[name] = read_parquet(path) if fmt == "parquet" else _read_csv_market(path)
 
     all_pass = True
     print(

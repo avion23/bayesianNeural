@@ -9,13 +9,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from ..pricing.position import (
-    DecisionPolicy,
-    PositionAssessment,
-    PositionSpec,
-    ReturnForecast,
-    assess_position as assess_position_math,
-)
 from .model import BayesianReturnModel, ModelOutput
 
 _LOG_ALE_MIN = -80.0
@@ -101,9 +94,7 @@ class JointForecastOutput:
 
     def __post_init__(self) -> None:
         if self.horizon is not None:
-            object.__setattr__(
-                self, "horizon", _require_positive_int(self.horizon, "horizon")
-            )
+            object.__setattr__(self, "horizon", _require_positive_int(self.horizon, "horizon"))
         fields = (
             ("return_mean", self.return_mean, False),
             ("return_aleatoric_variance", self.return_aleatoric_variance, True),
@@ -152,52 +143,6 @@ class JointForecastOutput:
     def log_sigma_std(self) -> torch.Tensor | float:
         return 0.5 * self.vol_log_var_std
 
-    def to_return_forecast(
-        self,
-        horizon: int | None = None,
-        *,
-        index: int = 0,
-    ) -> ReturnForecast:
-        """Convert one element into a ``ReturnForecast`` for position pricing.
-
-        ``return_aleatoric_variance`` stores ``E[sigma_H^2] = H * exp(mu_V + 0.5 * sigma_V^2)``
-        in raw log-return units; ``ReturnForecast.aleatoric_variance`` receives the
-        corresponding median ``exp(-0.5 * sigma_V^2) * return_aleatoric_variance`` so
-        that ``ReturnForecast``'s GH16 log-normal volatility quadrature recovers
-        the exact same expected aleatoric variance and higher PnL moments.
-        """
-        if horizon is None:
-            if self.horizon is None:
-                raise ValueError("horizon is required when JointForecastOutput.horizon is None")
-            resolved_horizon = self.horizon
-        else:
-            resolved_horizon = _require_positive_int(horizon, "horizon")
-            if self.horizon is not None and resolved_horizon != self.horizon:
-                raise ValueError(
-                    f"horizon mismatch: output={self.horizon} vs requested={resolved_horizon}"
-                )
-
-        ret_mean = _extract_scalar(self.return_mean, index, "return_mean")
-        ret_ale = _extract_scalar(
-            self.return_aleatoric_variance, index, "return_aleatoric_variance"
-        )
-        ret_epi = _extract_scalar(
-            self.return_epistemic_variance, index, "return_epistemic_variance"
-        )
-        vol_std = _extract_scalar(self.vol_log_var_std, index, "vol_log_var_std")
-        median_ale = (
-            ret_ale * math.exp(-0.5 * vol_std * vol_std)
-            if vol_std > 0.0
-            else ret_ale
-        )
-        return ReturnForecast(
-            mean=ret_mean,
-            aleatoric_variance=median_ale,
-            epistemic_variance=ret_epi,
-            horizon=resolved_horizon,
-            log_sigma_std=0.5 * vol_std,
-        )
-
 
 def joint_output_from_model_outputs(
     return_output: ModelOutput,
@@ -217,17 +162,13 @@ def joint_output_from_model_outputs(
     vol_center = _require_finite_float(vol_target_center, "vol_target_center")
 
     ret_mean = return_output.mean.to(dtype=torch.float64) * ret_scale + ret_center
-    ret_epi_var = (
-        return_output.epistemic_variance.to(dtype=torch.float64).clamp_min(0.0)
-        * (ret_scale * ret_scale)
+    ret_epi_var = return_output.epistemic_variance.to(dtype=torch.float64).clamp_min(0.0) * (
+        ret_scale * ret_scale
     )
 
-    vol_log_var_mean = (
-        vol_output.mean.to(dtype=torch.float64) * vol_scale + vol_center
-    )
-    vol_log_var_var = (
-        vol_output.total_variance.to(dtype=torch.float64).clamp_min(0.0)
-        * (vol_scale * vol_scale)
+    vol_log_var_mean = vol_output.mean.to(dtype=torch.float64) * vol_scale + vol_center
+    vol_log_var_var = vol_output.total_variance.to(dtype=torch.float64).clamp_min(0.0) * (
+        vol_scale * vol_scale
     )
     vol_log_var_std = torch.sqrt(vol_log_var_var)
 
@@ -235,9 +176,7 @@ def joint_output_from_model_outputs(
     # and V ~ N(mu_V, sigma_V^2):
     #   E[Var(R | M, V)] = H * exp(mu_V + 0.5 * sigma_V^2)
     #   Var(E[R | M, V]) = Var(M) = sigma_epi^2
-    log_ale_arg = (vol_log_var_mean + 0.5 * vol_log_var_var).clamp(
-        _LOG_ALE_MIN, _LOG_ALE_MAX
-    )
+    log_ale_arg = (vol_log_var_mean + 0.5 * vol_log_var_var).clamp(_LOG_ALE_MIN, _LOG_ALE_MAX)
     ret_ale_var = float(resolved_horizon) * torch.exp(log_ale_arg)
     ret_tot_var = ret_ale_var + ret_epi_var
 
@@ -281,12 +220,8 @@ class PairedReturnVolatilityModel(nn.Module):
         self.return_target_center = _require_finite_float(
             return_target_center, "return_target_center"
         )
-        self.vol_target_scale = _require_positive_float(
-            vol_target_scale, "vol_target_scale"
-        )
-        self.vol_target_center = _require_finite_float(
-            vol_target_center, "vol_target_center"
-        )
+        self.vol_target_scale = _require_positive_float(vol_target_scale, "vol_target_scale")
+        self.vol_target_center = _require_finite_float(vol_target_center, "vol_target_center")
 
     def forward_joint(
         self,
@@ -322,9 +257,7 @@ class PairedReturnVolatilityModel(nn.Module):
         if vol_window_x is None:
             v_win, v_static_default = ret_win, ret_static
         else:
-            v_win, v_static_default = _as_batched_window(
-                vol_window_x, vol_static_x, "vol_window_x"
-            )
+            v_win, v_static_default = _as_batched_window(vol_window_x, vol_static_x, "vol_window_x")
 
         if vol_static_x is not None:
             if window_x.ndim == 2 and vol_window_x is None and vol_static_x.ndim == 1:
@@ -368,54 +301,6 @@ class PairedReturnVolatilityModel(nn.Module):
             vol_static_x=vol_static_x,
             horizon=horizon,
         )
-
-    @torch.inference_mode()
-    def assess_position(
-        self,
-        window_x: torch.Tensor,
-        static_x: torch.Tensor | None = None,
-        *,
-        position: PositionSpec,
-        policy: DecisionPolicy = DecisionPolicy(),
-        vol_window_x: torch.Tensor | None = None,
-        vol_static_x: torch.Tensor | None = None,
-    ) -> PositionAssessment:
-        """Assess one position via analytical moment propagation and GH16 log-normal PnL."""
-        ret_win, ret_static = _as_batched_window(window_x, static_x, "window_x")
-        if ret_win.shape[0] != 1:
-            raise ValueError(
-                f"assess_position requires batch size 1, got {ret_win.shape[0]}"
-            )
-        if vol_window_x is not None:
-            v_win, v_stat = _as_batched_window(vol_window_x, vol_static_x, "vol_window_x")
-            if v_win.shape[0] != 1:
-                raise ValueError(
-                    f"assess_position requires vol_window_x batch size 1, got {v_win.shape[0]}"
-                )
-        else:
-            v_win = None
-            v_stat = (
-                vol_static_x.unsqueeze(0)
-                if vol_static_x is not None and vol_static_x.ndim == 1
-                else vol_static_x
-            )
-
-        forecast_horizon = self.horizon if self._explicit_horizon else position.horizon
-        was_training = self.training
-        self.eval()
-        try:
-            joint = self.forward_joint(
-                ret_win,
-                ret_static,
-                vol_window_x=v_win,
-                vol_static_x=v_stat,
-                horizon=forecast_horizon,
-            )
-        finally:
-            self.train(was_training)
-
-        forecast = joint.to_return_forecast(horizon=forecast_horizon, index=0)
-        return assess_position_math(position, forecast, policy)
 
     def validate(self) -> None:
         self.return_model.validate()

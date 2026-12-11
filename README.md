@@ -52,11 +52,19 @@ KMP_DUPLICATE_LIB_OK=TRUE python3.13 -m bayesian_neural.fair_value \
 ```python
 import bayesian_neural as bnn
 
-market = bnn.read_parquet("data/processed/btc_training.parquet", exchange="binance", symbol="BTC_USDT")
+market = bnn.read_parquet(
+    "data/processed/btc_training.parquet", exchange="binance", symbol="BTC_USDT"
+)
 config = bnn.RunConfig(window_size=61, horizon=15, rv_horizons=(5, 15, 60, 240, 1440))
 data = bnn.prepare_data(market, config)
 result = bnn.train_model(config, data, close=market.close)
-quote = bnn.fair_value(strike=100_000.0, current_price=100_050.0, minutes_remaining=7.0, sigma_15m=0.0022, log_sigma_std=0.30)
+quote = bnn.fair_value(
+    strike=100_000.0,
+    current_price=100_050.0,
+    minutes_remaining=7.0,
+    sigma_15m=0.0022,
+    log_sigma_std=0.30,
+)
 ```
 
 ## Verified Benchmarks

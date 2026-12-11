@@ -35,18 +35,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import numpy as np
-import polars as pl
-import torch
-from scipy.stats import spearmanr
+import numpy as np  # noqa: E402
+import polars as pl  # noqa: E402
+import torch  # noqa: E402
+from scipy.stats import spearmanr  # noqa: E402
 
-from bayesian_neural.core import (
+from bayesian_neural.core import (  # noqa: E402
     BayesianLinear,
     BayesianReturnModel,
     RunConfig,
     override_config,
 )
-from bayesian_neural.engine import (
+from bayesian_neural.engine import (  # noqa: E402
     BayesianPredictor,
     EvaluationResult,
     PredictionArrays,
@@ -63,12 +63,12 @@ from bayesian_neural.engine import (
     train_epoch,
     train_model,
 )
-from bayesian_neural.engine.training import (
+from bayesian_neural.engine.training import (  # noqa: E402
     _EB_BURNIN_EPOCHS,
     _optimizer,
     _score_selection_on_device,
 )
-from bayesian_neural.market import (
+from bayesian_neural.market import (  # noqa: E402
     MarketSeries,
     PreparedData,
     fit_har_rv,
@@ -106,9 +106,7 @@ def load_market_series(
     if suffix == ".csv":
         frame = pl.read_csv(data_path, try_parse_dates=True)
         ts = next(
-            c
-            for c in ("timestamp_ns", "timestamp", "time", "open_time")
-            if c in frame.columns
+            c for c in ("timestamp_ns", "timestamp", "time", "open_time") if c in frame.columns
         )
         if frame[ts].dtype == pl.String:
             frame = frame.with_columns(pl.col(ts).str.to_datetime(time_unit="us"))
@@ -198,7 +196,9 @@ def _svd_stats(weight_mu: torch.Tensor) -> dict[str, Any]:
     shannon_rank = float(np.exp(-np.sum(p * np.log(p))))
     energy = s * s
     total_energy = float(np.sum(energy))
-    participation_ratio = float((total_energy * total_energy) / max(float(np.sum(energy * energy)), 1e-30))
+    participation_ratio = float(
+        (total_energy * total_energy) / max(float(np.sum(energy * energy)), 1e-30)
+    )
     cum_energy = np.cumsum(energy) / max(total_energy, 1e-30)
     rank_95 = int(np.searchsorted(cum_energy, 0.95) + 1)
     rank_99 = int(np.searchsorted(cum_energy, 0.99) + 1)
@@ -327,12 +327,7 @@ def forensic_weight_audit(
                     col_l2 = torch.linalg.vector_norm(next_w_mu, dim=0).numpy()
                     col_max_snr = np.max((next_w_mu.abs() / next_w_std).numpy(), axis=0)
                     outgoing_dead_count = int(
-                        np.sum(
-                            dead_snr_mask
-                            | dead_l2_mask
-                            | (col_max_snr < 1.0)
-                            | (col_l2 < 1e-2)
-                        )
+                        np.sum(dead_snr_mask | dead_l2_mask | (col_max_snr < 1.0) | (col_l2 < 1e-2))
                     )
 
                 w_frob = float(torch.linalg.matrix_norm(w_mu, ord="fro").item())
@@ -342,9 +337,7 @@ def forensic_weight_audit(
 
                 entry: dict[str, Any] = {
                     "shape": [int(w_mu.shape[0]), int(w_mu.shape[1])],
-                    "param_count": int(
-                        sum(p.numel() for p in layer.parameters())
-                    ),
+                    "param_count": int(sum(p.numel() for p in layer.parameters())),
                     "prior_std": float(layer.prior_std.item()),
                     "bias_prior_std": float(layer.bias_prior_std),
                     "has_custom_prior_mean": layer.weight_prior_mean is not None,
@@ -444,12 +437,8 @@ def forensic_weight_audit(
 
         skip_entry = layers_report.get("summary_skip")
         vov_entry = layers_report.get("vov_head")
-        skip_frob = (
-            skip_entry["norms"]["weight_mu_frobenius"] if skip_entry is not None else 0.0
-        )
-        vov_frob = (
-            vov_entry["norms"]["weight_mu_frobenius"] if vov_entry is not None else 0.0
-        )
+        skip_frob = skip_entry["norms"]["weight_mu_frobenius"] if skip_entry is not None else 0.0
+        vov_frob = vov_entry["norms"]["weight_mu_frobenius"] if vov_entry is not None else 0.0
         mlp_frob = math.sqrt(mlp_weight_sq_sum)
 
         skip_vs_mlp: dict[str, Any] = {
@@ -458,9 +447,7 @@ def forensic_weight_audit(
             "mlp_kl": mlp_kl_sum,
             "mlp_param_count": mlp_param_count,
             "skip_weight_frobenius": skip_frob,
-            "skip_kl": (
-                skip_entry["kl_divergence"]["total"] if skip_entry is not None else 0.0
-            ),
+            "skip_kl": (skip_entry["kl_divergence"]["total"] if skip_entry is not None else 0.0),
             "skip_param_count": skip_entry["param_count"] if skip_entry is not None else 0,
             "vov_weight_frobenius": vov_frob,
             "vov_kl": vov_entry["kl_divergence"]["total"] if vov_entry is not None else 0.0,
@@ -537,9 +524,7 @@ def forensic_weight_audit(
             "skip_vs_mlp": skip_vs_mlp,
             "layers": layers_report,
             "vov_head": (
-                layers_report["vov_head"]["vov_parameters"]
-                if "vov_head" in layers_report
-                else None
+                layers_report["vov_head"]["vov_parameters"] if "vov_head" in layers_report else None
             ),
         }
     finally:
@@ -577,12 +562,8 @@ def _compute_ood_epistemic_ratios(
             device,
             static_inputs=static_sub,
         )
-        mean_in_epi = float(
-            np.mean(np.sqrt(np.maximum(base_preds.epistemic_variance, 0.0)))
-        )
-        median_in_epi = float(
-            np.median(np.sqrt(np.maximum(base_preds.epistemic_variance, 0.0)))
-        )
+        mean_in_epi = float(np.mean(np.sqrt(np.maximum(base_preds.epistemic_variance, 0.0))))
+        median_in_epi = float(np.median(np.sqrt(np.maximum(base_preds.epistemic_variance, 0.0))))
         mean_in_tot = float(np.mean(np.sqrt(np.maximum(base_preds.total_variance, 0.0))))
 
     result: dict[str, float] = {}
@@ -607,9 +588,7 @@ def _compute_ood_epistemic_ratios(
         result[f"ood_epistemic_std_median_ratio_{tag}"] = float(
             np.median(ood_epi_std) / max(median_in_epi, 1e-12)
         )
-        result[f"ood_total_std_ratio_{tag}"] = float(
-            np.mean(ood_tot_std) / max(mean_in_tot, 1e-12)
-        )
+        result[f"ood_total_std_ratio_{tag}"] = float(np.mean(ood_tot_std) / max(mean_in_tot, 1e-12))
     return result
 
 
@@ -621,9 +600,7 @@ def _call_with_signature_adapter(
     sig = inspect.signature(fn)
     kwargs: dict[str, Any] = {}
     positional: list[Any] = []
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     for name, param in sig.parameters.items():
         if param.kind in (
             inspect.Parameter.VAR_POSITIONAL,
@@ -653,8 +630,10 @@ def _extract_model_from_wsp_result(
     fallback_model: BayesianReturnModel | None = None,
 ) -> tuple[BayesianReturnModel, dict[str, Any] | None]:
     """Unpack a model (or state_dict / result object / tuple) returned by weight_space APIs."""
-    if isinstance(result, tuple) and len(result) >= 1 and isinstance(
-        result[0], BayesianReturnModel
+    if (
+        isinstance(result, tuple)
+        and len(result) >= 1
+        and isinstance(result[0], BayesianReturnModel)
     ):
         meta = {"report": _to_jsonable(result[1])} if len(result) > 1 else None
         return result[0], meta
@@ -808,9 +787,9 @@ def _evaluate_model_arm(
     test_alea_raw = np.asarray(test_preds.aleatoric_variance, dtype=np.float64) * (
         target_scale * target_scale
     )
-    test_epi_raw = np.asarray(
-        np.maximum(test_preds.epistemic_variance, 0.0), dtype=np.float64
-    ) * (target_scale * target_scale)
+    test_epi_raw = np.asarray(np.maximum(test_preds.epistemic_variance, 0.0), dtype=np.float64) * (
+        target_scale * target_scale
+    )
 
     var_cal_raw = evaluate_variance_calibration(
         test_loc_raw,
@@ -836,9 +815,7 @@ def _evaluate_model_arm(
         )
     )
     alea_share = float(
-        np.mean(
-            test_preds.aleatoric_variance / np.maximum(test_preds.total_variance, 1e-24)
-        )
+        np.mean(test_preds.aleatoric_variance / np.maximum(test_preds.total_variance, 1e-24))
     )
     norm_rmse = float(np.sqrt(np.mean((test_preds.target - test_preds.location) ** 2)))
     r2_raw = _r2_score(test_tgt_raw, test_loc_raw)
@@ -967,9 +944,7 @@ def finetune_from_compiled(
     previous_threads = torch.get_num_threads()
     torch.use_deterministic_algorithms(True, warn_only=(device.type == "mps"))
     target_threads = (
-        ft_config.num_threads
-        if ft_config.num_threads > 0
-        else min(4, os.cpu_count() or 1)
+        ft_config.num_threads if ft_config.num_threads > 0 else min(4, os.cpu_count() or 1)
     )
     if previous_threads != target_threads:
         torch.set_num_threads(target_threads)
@@ -982,9 +957,7 @@ def finetune_from_compiled(
 
         tail_count = len(val_target)
         if ft_config.selection_val_tail_fraction < 1.0:
-            tail_count = math.ceil(
-                ft_config.selection_val_tail_fraction * tail_count
-            )
+            tail_count = math.ceil(ft_config.selection_val_tail_fraction * tail_count)
         sel_offset = len(val_win) - tail_count
         sel_win = val_win[sel_offset:]
         sel_static = None if val_static is None else val_static[sel_offset:]
@@ -1068,11 +1041,7 @@ def finetune_from_compiled(
             ft_config.batch_size,
             device,
             static_inputs=val_static,
-            precomputed=(
-                precomputed_sel
-                if ft_config.selection_val_tail_fraction >= 1.0
-                else None
-            ),
+            precomputed=(precomputed_sel if ft_config.selection_val_tail_fraction >= 1.0 else None),
         )
         test_preds = predict_split(
             model,
@@ -1082,12 +1051,8 @@ def finetune_from_compiled(
             device,
             static_inputs=test_static,
         )
-        val_res = evaluate_predictions(
-            val_preds, data.normalizer, ft_config, baseline=baseline
-        )
-        test_res = evaluate_predictions(
-            test_preds, data.normalizer, ft_config, baseline=baseline
-        )
+        val_res = evaluate_predictions(val_preds, data.normalizer, ft_config, baseline=baseline)
+        test_res = evaluate_predictions(test_preds, data.normalizer, ft_config, baseline=baseline)
         har_res: EvaluationResult | None = None
         if ft_config.target_mode == "log_realized_volatility" and close is not None:
             har_model = fit_har_rv(
@@ -1124,9 +1089,7 @@ def finetune_from_compiled(
     finally:
         if torch.get_num_threads() != previous_threads:
             torch.set_num_threads(previous_threads)
-        torch.use_deterministic_algorithms(
-            previous_determinism, warn_only=previous_warn_only
-        )
+        torch.use_deterministic_algorithms(previous_determinism, warn_only=previous_warn_only)
 
 
 def _load_learned_from_checkpoint(
@@ -1209,9 +1172,7 @@ def run_benchmark(
             "epochs_run": len(learned_res.history),
             "train_duration_seconds": learned_res.duration_seconds,
             "har_baseline": (
-                None
-                if learned_res.har_baseline is None
-                else learned_res.har_baseline.metrics
+                None if learned_res.har_baseline is None else learned_res.har_baseline.metrics
             ),
         }
 
@@ -1224,9 +1185,7 @@ def run_benchmark(
         "total_kl_divergence": learned_raw_audit["total_kl_divergence"],
         "counts": learned_raw_audit["counts"],
         "skip_vs_mlp": {
-            k: v
-            for k, v in learned_raw_audit["skip_vs_mlp"].items()
-            if k != "signal_contribution"
+            k: v for k, v in learned_raw_audit["skip_vs_mlp"].items() if k != "signal_contribution"
         },
     }
 
@@ -1404,9 +1363,7 @@ def run_benchmark(
             },
         )
         patch_elapsed = time.perf_counter() - t0
-        patched_model, patch_meta = _extract_model_from_wsp_result(
-            patch_raw, base_patched
-        )
+        patched_model, patch_meta = _extract_model_from_wsp_result(patch_raw, base_patched)
         arms["Learned + WSP-Patch"] = _evaluate_model_arm(
             "Learned + WSP-Patch",
             patched_model,

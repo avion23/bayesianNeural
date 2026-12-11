@@ -89,15 +89,9 @@ def predictive_student_t_nll(
         np.asarray(predictions.target, dtype=np.float64)
         - np.asarray(predictions.location, dtype=np.float64)
     ) ** 2
-    log_norm = (
-        math.lgamma(0.5 * (df + 1.0))
-        - math.lgamma(0.5 * df)
-        - 0.5 * math.log(math.pi * df)
-    )
+    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
     nll = (
-        -log_norm
-        + 0.5 * np.log(scale_sq)
-        + 0.5 * (df + 1.0) * np.log1p(diff_sq / (df * scale_sq))
+        -log_norm + 0.5 * np.log(scale_sq) + 0.5 * (df + 1.0) * np.log1p(diff_sq / (df * scale_sq))
     )
     return float(np.mean(nll))
 
@@ -127,9 +121,7 @@ def _direction_calibration_error(
             error += (
                 len(group)
                 / len(order)
-                * abs(
-                    float(np.mean(probability[group])) - float(np.mean(event[group]))
-                )
+                * abs(float(np.mean(probability[group])) - float(np.mean(event[group])))
             )
     return float(error)
 
@@ -147,12 +139,8 @@ def evaluate_predictions(
     is_vol_mode = config.target_mode == "log_realized_volatility"
 
     target_scale = normalizer.target_scale
-    location = np.asarray(
-        normalizer.denormalize_targets(predictions.location), dtype=np.float64
-    )
-    target = np.asarray(
-        normalizer.denormalize_targets(predictions.target), dtype=np.float64
-    )
+    location = np.asarray(normalizer.denormalize_targets(predictions.location), dtype=np.float64)
+    target = np.asarray(normalizer.denormalize_targets(predictions.target), dtype=np.float64)
     total_std = np.sqrt(predictions.total_variance) * target_scale
     error = target - location
     absolute_error = np.abs(error)
@@ -167,9 +155,7 @@ def evaluate_predictions(
         directional_log_loss: float | None = None
         brier: float | None = None
         calibration_ece: float | None = None
-        directional_note: str | None = (
-            "undefined for log_realized_volatility target_mode"
-        )
+        directional_note: str | None = "undefined for log_realized_volatility target_mode"
     else:
         probability_up = ndtr(location / total_std)
         mean_probability_up = float(np.mean(probability_up))
@@ -196,9 +182,7 @@ def evaluate_predictions(
     pit_ks = float(kstest(pit, "uniform").statistic)
     quantiles = location[None, :] + total_std[None, :] * _QUANTILE_Z
     calibration_rmse = float(
-        np.sqrt(
-            np.mean((np.mean(target[None, :] <= quantiles, axis=1) - _QUANTILE_LEVELS) ** 2)
-        )
+        np.sqrt(np.mean((np.mean(target[None, :] <= quantiles, axis=1) - _QUANTILE_LEVELS) ** 2))
     )
 
     interval_metrics: dict[str, float] = {}
@@ -251,9 +235,7 @@ def evaluate_predictions(
             np.mean(np.sqrt(predictions.aleatoric_variance) * target_scale)
         ),
         "mean_epistemic_std_raw": float(
-            np.mean(
-                np.sqrt(np.maximum(predictions.epistemic_variance, 0.0)) * target_scale
-            )
+            np.mean(np.sqrt(np.maximum(predictions.epistemic_variance, 0.0)) * target_scale)
         ),
         "mean_total_std_raw": float(np.mean(total_std)),
         **interval_metrics,
@@ -270,18 +252,14 @@ def evaluate_predictions(
         realized_vol = horizon_scale * np.exp(np.clip(0.5 * target, -300.0, 300.0))
         pred_log_var = location + 0.5 * total_var_raw
         log_ratio = target - pred_log_var
-        qlike_variance = float(
-            np.mean(np.exp(np.clip(log_ratio, -300.0, 300.0)) - log_ratio - 1.0)
-        )
+        qlike_variance = float(np.mean(np.exp(np.clip(log_ratio, -300.0, 300.0)) - log_ratio - 1.0))
         metrics.update(
             {
                 "mean_predicted_volatility_median": float(np.mean(pred_vol_median)),
                 "mean_predicted_volatility_mean": float(np.mean(pred_vol_mean)),
                 "mean_realized_volatility": float(np.mean(realized_vol)),
                 "volatility_mae_raw": float(np.mean(np.abs(pred_vol_mean - realized_vol))),
-                "volatility_rmse_raw": float(
-                    np.sqrt(np.mean((pred_vol_mean - realized_vol) ** 2))
-                ),
+                "volatility_rmse_raw": float(np.sqrt(np.mean((pred_vol_mean - realized_vol) ** 2))),
                 "log_sigma_std_mean": float(np.mean(0.5 * total_std)),
                 "qlike_variance": qlike_variance,
             }

@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from ..core import (
+    BackendName,
     BayesianReturnModel,
     PrecomputedInputs,
     RunConfig,
@@ -23,7 +24,9 @@ from ..core import (
     elbo_gaussian_nll,
     elbo_student_t_nll,
     gaussian_crps,
+    gaussian_crps_numpy,
     gaussian_nll,
+    resolve_backend,
 )
 from ..market import (
     ExampleSplit,
@@ -497,6 +500,171 @@ def _progress_store(value: ProgressStore | str | Path | None) -> ProgressStore |
     return ProgressStore(value)
 
 
+def _score_selection_numpy(
+    mean: np.ndarray,
+    total_var: np.ndarray,
+    target: np.ndarray,
+    config: RunConfig,
+) -> tuple[float, float]:
+    """Compute loss-matched (val_nll, selection_score) from numpy predictions."""
+    safe_var = np.maximum(np.asarray(total_var, dtype=np.float64), np.finfo(np.float64).tiny)
+    mean_64 = np.asarray(mean, dtype=np.float64)
+    tgt_64 = np.asarray(target, dtype=np.float64)
+    diff_sq = np.square(tgt_64 - mean_64)
+    val_nll = float(np.mean(0.5 * (_LOG_TWO_PI + np.log(safe_var) + diff_sq / safe_var)))
+    if config.loss_mode == "elbo_gaussian":
+        sel_score = val_nll
+    elif config.loss_mode == "elbo_student_t":
+        df = float(config.student_t_df)
+        t_log_norm = (
+            math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
+        )
+        scale_sq = ((df - 2.0) / df) * safe_var
+        sel_score = float(
+            np.mean(
+                -t_log_norm
+                + 0.5 * np.log(scale_sq)
+                + 0.5 * (df + 1.0) * np.log1p(diff_sq / (df * scale_sq))
+            )
+        )
+    elif config.loss_mode == "elbo_crps":
+        sel_score = float(np.mean(gaussian_crps_numpy(mean_64, np.sqrt(safe_var), tgt_64)))
+    else:
+        raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
+    if not math.isfinite(val_nll) or not math.isfinite(sel_score):
+        raise FloatingPointError(
+            f"non-finite validation selection score: nll={val_nll}, sel={sel_score}"
+        )
+    return val_nll, sel_score
+
+
+def _native_training_supported(
+    config: RunConfig,
+    device: torch.device,
+    *,
+    progress: ProgressStore | str | Path | None,
+    resume: bool,
+    progress_callback: Callable[[dict[str, Any]], None] | None,
+    concept_priors: Mapping[int, torch.Tensor] | None,
+    concept_prior_stds: Mapping[int, torch.Tensor] | None,
+) -> bool:
+    return (
+        device.type == "cpu"
+        and progress is None
+        and not resume
+        and progress_callback is None
+        and concept_priors is None
+        and concept_prior_stds is None
+        and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
+    )
+
+
+def _train_native_loop(
+    model: BayesianReturnModel,
+    config: RunConfig,
+    train_win: torch.Tensor,
+    train_static: torch.Tensor | None,
+    train_target: torch.Tensor,
+    sel_win: torch.Tensor,
+    sel_static: torch.Tensor | None,
+    sel_target: torch.Tensor,
+) -> tuple[list[dict[str, float | str]], int]:
+    from ..core.native_backend import NativePfpTrainer
+
+    win_tr = np.ascontiguousarray(train_win.numpy(), dtype=np.float32)
+    stat_tr = (
+        None
+        if train_static is None
+        else np.ascontiguousarray(train_static.numpy(), dtype=np.float32)
+    )
+    y_tr = np.ascontiguousarray(train_target.numpy(), dtype=np.float32)
+    win_sel = np.ascontiguousarray(sel_win.numpy(), dtype=np.float32)
+    stat_sel = (
+        None if sel_static is None else np.ascontiguousarray(sel_static.numpy(), dtype=np.float32)
+    )
+    y_sel = np.ascontiguousarray(sel_target.numpy(), dtype=np.float64)
+
+    trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=max(config.batch_size, 1))
+    history: list[dict[str, float | str]] = []
+    best_snap = None
+    best_metric = float("inf")
+    best_epoch = 0
+    stale = 0
+    try:
+        tr_fb, tr_sx, tr_vx = trainer.engine.precompute_inputs(win_tr, stat_tr)
+        sel_fb, sel_sx, sel_vx = trainer.engine.precompute_inputs(win_sel, stat_sel)
+        n_train = len(y_tr)
+        effective_examples = float(max(1, n_train))
+        for epoch in range(1, config.epochs + 1):
+            epoch_lr = lr_for_epoch(config, epoch)
+            beta = kl_weight_for_epoch(config, epoch)
+            kl_scale = beta / effective_examples
+            if n_train > config.batch_size:
+                gen = torch.Generator()
+                gen.manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE * int(epoch))
+                perm: np.ndarray | None = (
+                    torch.randperm(n_train, generator=gen).numpy().astype(np.int32)
+                )
+            else:
+                perm = None
+
+            total_obj, train_nll, kl_value = trainer.train_epoch(
+                tr_fb,
+                tr_sx,
+                tr_vx,
+                y_tr,
+                batch_size=config.batch_size,
+                permutation=perm,
+                loss_mode=config.loss_mode,
+                student_t_df=config.student_t_df,
+                kl_scale=kl_scale,
+                lr=epoch_lr,
+                skip_mu_lr_scale=3.0,
+                rho_lr_scale=2.0,
+                grad_clip=config.gradient_clip,
+            )
+            if config.eb_enabled and epoch >= _EB_BURNIN_EPOCHS:
+                trainer.eb_update(beta=max(beta, 0.05))
+            trainer.sync_to_engine()
+            sel_out = trainer.engine.predict_precomputed(sel_fb, sel_sx, sel_vx)
+            selection_nll, selection_score = _score_selection_numpy(
+                sel_out.mean, sel_out.total_variance, y_sel, config
+            )
+            row: dict[str, float | str] = {
+                "stage": "training",
+                "epoch": float(epoch),
+                "train_nll": float(train_nll),
+                "objective": float(total_obj),
+                "kl": float(kl_value),
+                "kl_weight": float(beta),
+                "validation_nll": selection_nll,
+                "selection_metric": selection_score,
+                "learning_rate": float(epoch_lr),
+                "log_variance_clamp_fraction": 0.0,
+                "variance_floor_clamp_fraction": 0.0,
+            }
+            history.append(row)
+            if epoch >= config.min_epochs:
+                if selection_score < best_metric:
+                    best_metric = selection_score
+                    best_epoch = epoch
+                    stale = 0
+                    best_snap = trainer.snapshot_weights()
+                else:
+                    stale += 1
+            if epoch >= config.min_epochs and stale >= config.patience:
+                break
+
+        if best_snap is not None:
+            trainer.restore_weights(best_snap, sync_engine=False)
+        elif best_epoch == 0:
+            best_epoch = len(history)
+        trainer.sync_to_pytorch_model(model)
+        return history, best_epoch
+    finally:
+        trainer.close()
+
+
 def train_model(
     config: RunConfig,
     data: PreparedData,
@@ -508,8 +676,10 @@ def train_model(
     run_identity: Mapping[str, Any] | None = None,
     concept_priors: Mapping[int, torch.Tensor] | None = None,
     concept_prior_stds: Mapping[int, torch.Tensor] | None = None,
+    backend: BackendName = "torch",
 ) -> TrainingResult:
     """Train one model, select by validation loss-matched score, then test once."""
+    resolved_backend = resolve_backend(backend)
     store = _progress_store(progress)
     if resume and store is None:
         raise ValueError("resume requires a progress store")
@@ -632,7 +802,35 @@ def train_model(
         precomputed_train = model.precompute_inputs(dev_train_win, dev_train_static)
         precomputed_sel = model.precompute_inputs(dev_sel_win, dev_sel_static)
 
-        last_epoch = start_epoch - 1
+        if resolved_backend == "native" and _native_training_supported(
+            config,
+            device,
+            progress=progress,
+            resume=resume,
+            progress_callback=progress_callback,
+            concept_priors=concept_priors,
+            concept_prior_stds=concept_prior_stds,
+        ):
+            history, best_epoch = _train_native_loop(
+                model,
+                config,
+                train_win,
+                train_static,
+                train_target,
+                sel_win,
+                sel_static,
+                sel_target,
+            )
+            best_state = clone_state_dict(model.state_dict())
+            phase = "final"
+            start_epoch = config.epochs + 1
+            last_epoch = best_epoch
+        elif resolved_backend == "native" and backend != "auto":
+            raise ValueError(
+                "backend='native' requires device='cpu' without resume/progress/concept_priors"
+            )
+        else:
+            last_epoch = start_epoch - 1
         if phase != "final" and (stale < config.patience or last_epoch < config.min_epochs):
             for epoch in range(start_epoch, config.epochs + 1):
                 step_started = time.perf_counter()
@@ -732,12 +930,13 @@ def train_model(
                 if epoch >= config.min_epochs and stale >= config.patience:
                     break
 
-        eval_started = time.perf_counter()
         if best_state is None:
             best_state = clone_state_dict(model.state_dict())
             if best_epoch == 0:
                 best_epoch = max(0, last_epoch)
         model.load_state_dict(best_state, strict=True)
+
+        eval_started = time.perf_counter()
         validation_predictions = predict_split(
             model,
             val_win,

@@ -131,9 +131,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     raw_sha256 = sha256_file(args.data)
     if args.resume:
         if not progress.manifest_path.exists():
-            raise ProgressError(
-                "--resume requires progress.json in the output directory"
-            )
+            raise ProgressError("--resume requires progress.json in the output directory")
     else:
         if (output / "checkpoint.pt").exists():
             raise ProgressError(
@@ -188,13 +186,9 @@ def cmd_fair_value(args: argparse.Namespace) -> int:
             raise ValueError(
                 "fair-value --checkpoint must use target_mode='log_realized_volatility'"
             )
-        market = _read_market_series(
-            args.data, exchange=args.exchange, symbol=args.symbol
-        )
+        market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
         pred = predictor.predict_market(market)
-        current = (
-            float(market.close[-1]) if args.current is None else float(args.current)
-        )
+        current = float(market.close[-1]) if args.current is None else float(args.current)
         assert pred["predicted_volatility_median"] is not None
         assert pred["log_sigma_std"] is not None
         sigma15 = (
@@ -242,9 +236,7 @@ def cmd_position(args: argparse.Namespace) -> int:
 
     market: MarketSeries | None = None
     if args.data is not None:
-        market = _read_market_series(
-            args.data, exchange=args.exchange, symbol=args.symbol
-        )
+        market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
 
     current_price = (
         float(args.current_price)
@@ -253,9 +245,7 @@ def cmd_position(args: argparse.Namespace) -> int:
     )
     if current_price is None:
         raise ValueError("--current-price is required when --data is not provided")
-    entry_price = (
-        current_price if args.entry_price is None else float(args.entry_price)
-    )
+    entry_price = current_price if args.entry_price is None else float(args.entry_price)
 
     if ckpt_path is not None:
         if market is None:
@@ -267,11 +257,7 @@ def cmd_position(args: argparse.Namespace) -> int:
                 if args.vol_checkpoint is not None
                 else None
             )
-            horizon = (
-                primary.config.horizon
-                if args.horizon is None
-                else int(args.horizon)
-            )
+            horizon = primary.config.horizon if args.horizon is None else int(args.horizon)
             forecast = forecast_from_predictors(primary, vol_predictor, market)
         else:
             if args.vol_checkpoint is not None:
@@ -288,11 +274,7 @@ def cmd_position(args: argparse.Namespace) -> int:
             assert vol_pred["predicted_volatility_median"] is not None
             assert vol_pred["log_sigma_std"] is not None
             median_vol = float(vol_pred["predicted_volatility_median"])
-            horizon = (
-                primary.config.horizon
-                if args.horizon is None
-                else int(args.horizon)
-            )
+            horizon = primary.config.horizon if args.horizon is None else int(args.horizon)
             forecast = ReturnForecast(
                 mean=float(args.mean),
                 aleatoric_variance=median_vol * median_vol,
@@ -309,24 +291,16 @@ def cmd_position(args: argparse.Namespace) -> int:
             )
         vol_predictor = BayesianPredictor.load(args.vol_checkpoint, args.device)
         if vol_predictor.config.target_mode != "log_realized_volatility":
-            raise ValueError(
-                "--vol-checkpoint must use target_mode='log_realized_volatility'"
-            )
+            raise ValueError("--vol-checkpoint must use target_mode='log_realized_volatility'")
         vol_pred = vol_predictor.predict_market(market)
         assert vol_pred["predicted_volatility_median"] is not None
         assert vol_pred["log_sigma_std"] is not None
         median_vol = float(vol_pred["predicted_volatility_median"])
-        horizon = (
-            vol_predictor.config.horizon
-            if args.horizon is None
-            else int(args.horizon)
-        )
+        horizon = vol_predictor.config.horizon if args.horizon is None else int(args.horizon)
         forecast = ReturnForecast(
             mean=float(args.mean),
             aleatoric_variance=median_vol * median_vol,
-            epistemic_variance=(
-                0.0 if args.epistemic_var is None else float(args.epistemic_var)
-            ),
+            epistemic_variance=(0.0 if args.epistemic_var is None else float(args.epistemic_var)),
             horizon=vol_predictor.config.horizon,
             log_sigma_std=float(vol_pred["log_sigma_std"]),
         )
@@ -339,13 +313,9 @@ def cmd_position(args: argparse.Namespace) -> int:
         forecast = ReturnForecast(
             mean=float(args.mean),
             aleatoric_variance=float(args.aleatoric_var),
-            epistemic_variance=(
-                0.0 if args.epistemic_var is None else float(args.epistemic_var)
-            ),
+            epistemic_variance=(0.0 if args.epistemic_var is None else float(args.epistemic_var)),
             horizon=horizon,
-            log_sigma_std=(
-                0.0 if args.log_sigma_std is None else float(args.log_sigma_std)
-            ),
+            log_sigma_std=(0.0 if args.log_sigma_std is None else float(args.log_sigma_std)),
         )
 
     position = PositionSpec(
@@ -422,9 +392,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict.add_argument("--data", required=True)
     predict.add_argument("--exchange")
     predict.add_argument("--symbol")
-    predict.add_argument(
-        "--device", default="cpu", choices=("auto", "cpu", "cuda", "mps")
-    )
+    predict.add_argument("--device", default="cpu", choices=("auto", "cpu", "cuda", "mps"))
     predict.set_defaults(function=cmd_predict)
 
     fv = subparsers.add_parser("fair-value")
@@ -439,9 +407,7 @@ def build_parser() -> argparse.ArgumentParser:
     fv.add_argument("--data")
     fv.add_argument("--exchange")
     fv.add_argument("--symbol")
-    fv.add_argument(
-        "--device", default="cpu", choices=("auto", "cpu", "cuda", "mps")
-    )
+    fv.add_argument("--device", default="cpu", choices=("auto", "cpu", "cuda", "mps"))
     fv.add_argument("--json", action="store_true")
     fv.set_defaults(function=cmd_fair_value)
 
@@ -452,9 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
     pos.add_argument("--data")
     pos.add_argument("--exchange")
     pos.add_argument("--symbol")
-    pos.add_argument(
-        "--device", default="cpu", choices=("auto", "cpu", "cuda", "mps")
-    )
+    pos.add_argument("--device", default="cpu", choices=("auto", "cpu", "cuda", "mps"))
     pos.add_argument(
         "--side",
         type=lambda value: value.lower(),

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from ..core import ModelOutput, RunConfig, override_config
 from ..core.paired import (
     JointForecastOutput,
     PairedReturnVolatilityModel,
+    _as_batched_window,
+    _extract_scalar,
+    _require_positive_int,
     joint_output_from_model_outputs,
 )
 from ..market import InferenceWindow, MarketSeries, PreparedData, latest_window, prepare_data
@@ -57,12 +62,8 @@ class PairedTrainingResult:
                 f"return={len(ret_split)} vs vol={len(vol_split)}"
             )
 
-        ret_win, ret_static, ret_target = _normalized_tensors(
-            ret_split, self.return_result.data
-        )
-        vol_win, vol_static, vol_target = _normalized_tensors(
-            vol_split, self.vol_result.data
-        )
+        ret_win, ret_static, ret_target = _normalized_tensors(ret_split, self.return_result.data)
+        vol_win, vol_static, vol_target = _normalized_tensors(vol_split, self.vol_result.data)
         ret_device = next(self.return_result.model.parameters()).device
         vol_device = next(self.vol_result.model.parameters()).device
 
@@ -109,10 +110,11 @@ class PairedTrainingResult:
         window_or_series: MarketSeries | InferenceWindow,
         *,
         position: PositionSpec | None = None,
-        policy: DecisionPolicy = DecisionPolicy(),
+        policy: DecisionPolicy | None = None,
         vol_window: InferenceWindow | None = None,
     ) -> PositionAssessment:
         """Assess a position on the latest market window or supplied InferenceWindow."""
+        resolved_policy = DecisionPolicy() if policy is None else policy
         ret_predictor = BayesianPredictor(
             model=self.return_result.model,
             config=self.return_config,
@@ -132,9 +134,96 @@ class PairedTrainingResult:
             vol_predictor,
             window_or_series,
             position=position,
-            policy=policy,
+            policy=resolved_policy,
             vol_window=vol_window,
         )
+
+
+def joint_output_to_return_forecast(
+    joint: JointForecastOutput,
+    horizon: int | None = None,
+    *,
+    index: int = 0,
+) -> ReturnForecast:
+    """Convert one element of ``JointForecastOutput`` into a ``ReturnForecast``.
+
+    ``return_aleatoric_variance`` stores ``E[sigma_H^2] = H * exp(mu_V + 0.5 * sigma_V^2)``
+    in raw log-return units; ``ReturnForecast.aleatoric_variance`` receives the
+    corresponding median ``exp(-0.5 * sigma_V^2) * return_aleatoric_variance`` so
+    that ``ReturnForecast``'s GH16 log-normal volatility quadrature recovers
+    the exact same expected aleatoric variance and higher PnL moments.
+    """
+    if horizon is None:
+        if joint.horizon is None:
+            raise ValueError("horizon is required when JointForecastOutput.horizon is None")
+        resolved_horizon = joint.horizon
+    else:
+        resolved_horizon = _require_positive_int(horizon, "horizon")
+        if joint.horizon is not None and resolved_horizon != joint.horizon:
+            raise ValueError(
+                f"horizon mismatch: output={joint.horizon} vs requested={resolved_horizon}"
+            )
+
+    ret_mean = _extract_scalar(joint.return_mean, index, "return_mean")
+    ret_ale = _extract_scalar(joint.return_aleatoric_variance, index, "return_aleatoric_variance")
+    ret_epi = _extract_scalar(joint.return_epistemic_variance, index, "return_epistemic_variance")
+    vol_std = _extract_scalar(joint.vol_log_var_std, index, "vol_log_var_std")
+    median_ale = ret_ale * math.exp(-0.5 * vol_std * vol_std) if vol_std > 0.0 else ret_ale
+    return ReturnForecast(
+        mean=ret_mean,
+        aleatoric_variance=median_ale,
+        epistemic_variance=ret_epi,
+        horizon=resolved_horizon,
+        log_sigma_std=0.5 * vol_std,
+    )
+
+
+@torch.inference_mode()
+def assess_paired_model_position(
+    paired_model: PairedReturnVolatilityModel,
+    window_x: torch.Tensor,
+    static_x: torch.Tensor | None = None,
+    *,
+    position: PositionSpec,
+    policy: DecisionPolicy | None = None,
+    vol_window_x: torch.Tensor | None = None,
+    vol_static_x: torch.Tensor | None = None,
+) -> PositionAssessment:
+    """Assess one position from a ``PairedReturnVolatilityModel`` without MC sampling."""
+    resolved_policy = DecisionPolicy() if policy is None else policy
+    ret_win, ret_static = _as_batched_window(window_x, static_x, "window_x")
+    if ret_win.shape[0] != 1:
+        raise ValueError(f"assess_position requires batch size 1, got {ret_win.shape[0]}")
+    if vol_window_x is not None:
+        v_win, v_stat = _as_batched_window(vol_window_x, vol_static_x, "vol_window_x")
+        if v_win.shape[0] != 1:
+            raise ValueError(
+                f"assess_position requires vol_window_x batch size 1, got {v_win.shape[0]}"
+            )
+    else:
+        v_win = None
+        v_stat = (
+            vol_static_x.unsqueeze(0)
+            if vol_static_x is not None and vol_static_x.ndim == 1
+            else vol_static_x
+        )
+
+    forecast_horizon = paired_model.horizon if paired_model._explicit_horizon else position.horizon
+    was_training = paired_model.training
+    paired_model.eval()
+    try:
+        joint = paired_model.forward_joint(
+            ret_win,
+            ret_static,
+            vol_window_x=v_win,
+            vol_static_x=v_stat,
+            horizon=forecast_horizon,
+        )
+    finally:
+        paired_model.train(was_training)
+
+    forecast = joint_output_to_return_forecast(joint, horizon=forecast_horizon, index=0)
+    return assess_position(position, forecast, resolved_policy)
 
 
 def train_paired_model(
@@ -169,12 +258,8 @@ def train_paired_model(
             f"vol_config={resolved_vol_config.horizon}"
         )
 
-    ret_prepared = (
-        prepare_data(market, return_config) if return_data is None else return_data
-    )
-    vol_prepared = (
-        prepare_data(market, resolved_vol_config) if vol_data is None else vol_data
-    )
+    ret_prepared = prepare_data(market, return_config) if return_data is None else return_data
+    vol_prepared = prepare_data(market, resolved_vol_config) if vol_data is None else vol_data
 
     return_result = train_model(
         return_config,
@@ -262,15 +347,15 @@ def forecast_from_predictors(
             f"got {type(window_or_series).__name__}"
         )
 
-    norm_ret_win, norm_ret_static = _normalize_window_for_predictor(
-        return_predictor, ret_win
-    )
+    norm_ret_win, norm_ret_static = _normalize_window_for_predictor(return_predictor, ret_win)
     ret_out = return_predictor.predict_normalized(norm_ret_win, norm_ret_static)
 
     if vol_predictor_or_none is None:
         scale = return_predictor.normalizer.target_scale
         mean = float(
-            return_predictor.normalizer.denormalize_targets(float(ret_out.mean[0]))
+            return_predictor.normalizer.denormalize_targets(
+                np.asarray([float(ret_out.mean[0])], dtype=np.float64)
+            )[0]
         )
         ale_var = float(ret_out.aleatoric_variance[0]) * (scale * scale)
         epi_var = float(ret_out.epistemic_variance[0]) * (scale * scale)
@@ -293,9 +378,7 @@ def forecast_from_predictors(
     else:
         v_win = ret_win
 
-    norm_vol_win, norm_vol_static = _normalize_window_for_predictor(
-        vol_predictor_or_none, v_win
-    )
+    norm_vol_win, norm_vol_static = _normalize_window_for_predictor(vol_predictor_or_none, v_win)
     vol_out = vol_predictor_or_none.predict_normalized(norm_vol_win, norm_vol_static)
 
     joint = joint_output_from_model_outputs(
@@ -307,7 +390,7 @@ def forecast_from_predictors(
         vol_target_scale=vol_predictor_or_none.normalizer.target_scale,
         vol_target_center=vol_predictor_or_none.normalizer.target_center,
     )
-    return joint.to_return_forecast(horizon=return_predictor.config.horizon, index=0)
+    return joint_output_to_return_forecast(joint, horizon=return_predictor.config.horizon, index=0)
 
 
 def predict_position_from_predictor(
@@ -316,15 +399,14 @@ def predict_position_from_predictor(
     window_or_series: MarketSeries | InferenceWindow,
     *,
     position: PositionSpec | None = None,
-    policy: DecisionPolicy = DecisionPolicy(),
+    policy: DecisionPolicy | None = None,
     vol_window: InferenceWindow | None = None,
 ) -> PositionAssessment:
     """Assess a position using a return predictor and optional volatility predictor."""
+    resolved_policy = DecisionPolicy() if policy is None else policy
     if position is None:
         if not isinstance(window_or_series, MarketSeries):
-            raise ValueError(
-                "position is required when window_or_series is not a MarketSeries"
-            )
+            raise ValueError("position is required when window_or_series is not a MarketSeries")
         last_close = float(window_or_series.close[-1])
         resolved_position = PositionSpec(
             side=PositionSide.FLAT,
@@ -342,12 +424,14 @@ def predict_position_from_predictor(
         window_or_series,
         vol_window=vol_window,
     )
-    return assess_position(resolved_position, forecast, policy)
+    return assess_position(resolved_position, forecast, resolved_policy)
 
 
 __all__ = [
     "PairedTrainingResult",
+    "assess_paired_model_position",
     "forecast_from_predictors",
+    "joint_output_to_return_forecast",
     "predict_position_from_predictor",
     "train_paired_model",
 ]

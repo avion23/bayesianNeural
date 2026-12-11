@@ -191,9 +191,7 @@ def _mc_sample_forward(
             vb = v_layer.bias_mu + vb_std * torch.randn_like(v_layer.bias_mu)
             var_shift = F.linear(vov_x, vw, vb).squeeze(-1)
         means.append(h[:, 0])
-        log_var = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * torch.sigmoid(
-            h[:, 1] + var_shift
-        )
+        log_var = LOG_VARIANCE_MIN + LOG_VARIANCE_RANGE * torch.sigmoid(h[:, 1] + var_shift)
         aleatorics.append(model.variance_floor + torch.exp(log_var))
     stacked_means = torch.stack(means, dim=0)
     stacked_ale = torch.stack(aleatorics, dim=0)
@@ -221,7 +219,11 @@ def run_epoch(
         trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=config.batch_size * 2)
         try:
             win_np = np.ascontiguousarray(inputs.numpy(), dtype=np.float32)
-            stat_np = None if static_inputs is None else np.ascontiguousarray(static_inputs.numpy(), dtype=np.float32)
+            stat_np = (
+                None
+                if static_inputs is None
+                else np.ascontiguousarray(static_inputs.numpy(), dtype=np.float32)
+            )
             tgt_np = np.ascontiguousarray(target.numpy(), dtype=np.float32)
             fb, sx, vx = trainer.engine.precompute_inputs(win_np, stat_np)
             n_rows = len(tgt_np)
@@ -292,20 +294,35 @@ def run_full(
         from bayesian_neural.core.native_backend import NativePfpTrainer
 
         start = time.perf_counter()
-        win_tr = np.ascontiguousarray(prepared.normalizer.normalize_inputs(prepared.train.inputs), dtype=np.float32)
+        win_tr = np.ascontiguousarray(
+            prepared.normalizer.normalize_inputs(prepared.train.inputs), dtype=np.float32
+        )
         stat_tr = (
-            np.ascontiguousarray(prepared.normalizer.normalize_static(prepared.train.static_inputs), dtype=np.float32)
-            if prepared.train.static_inputs is not None and prepared.train.static_inputs.shape[1] > 0
+            np.ascontiguousarray(
+                prepared.normalizer.normalize_static(prepared.train.static_inputs), dtype=np.float32
+            )
+            if prepared.train.static_inputs is not None
+            and prepared.train.static_inputs.shape[1] > 0
             else None
         )
-        y_tr = np.ascontiguousarray(prepared.normalizer.normalize_targets(prepared.train.targets), dtype=np.float32)
-        win_val = np.ascontiguousarray(prepared.normalizer.normalize_inputs(prepared.validation.inputs), dtype=np.float32)
+        y_tr = np.ascontiguousarray(
+            prepared.normalizer.normalize_targets(prepared.train.targets), dtype=np.float32
+        )
+        win_val = np.ascontiguousarray(
+            prepared.normalizer.normalize_inputs(prepared.validation.inputs), dtype=np.float32
+        )
         stat_val = (
-            np.ascontiguousarray(prepared.normalizer.normalize_static(prepared.validation.static_inputs), dtype=np.float32)
-            if prepared.validation.static_inputs is not None and prepared.validation.static_inputs.shape[1] > 0
+            np.ascontiguousarray(
+                prepared.normalizer.normalize_static(prepared.validation.static_inputs),
+                dtype=np.float32,
+            )
+            if prepared.validation.static_inputs is not None
+            and prepared.validation.static_inputs.shape[1] > 0
             else None
         )
-        y_val = np.ascontiguousarray(prepared.normalizer.normalize_targets(prepared.validation.targets), dtype=np.float32)
+        y_val = np.ascontiguousarray(
+            prepared.normalizer.normalize_targets(prepared.validation.targets), dtype=np.float32
+        )
 
         torch.manual_seed(config.seed)
         model = build_model(config)
@@ -463,7 +480,12 @@ def _bench_inference_batch(
     if include_mc:
         mc_reps = 5 if rows >= 1024 else 10
         with torch.no_grad():
-            _mc_sample_forward(model, win_t[: min(64, rows)], 5, None if stat_t is None else stat_t[: min(64, rows)])
+            _mc_sample_forward(
+                model,
+                win_t[: min(64, rows)],
+                5,
+                None if stat_t is None else stat_t[: min(64, rows)],
+            )
             t1 = time.perf_counter()
             for _ in range(mc_reps):
                 _mc_sample_forward(model, win_t, 20, stat_t)
@@ -535,13 +557,19 @@ def run_breakdown(
 
     t_prep0 = time.perf_counter()
     prepared = prepare_data(synthetic_market(bars), config)
-    win_tr = np.ascontiguousarray(prepared.normalizer.normalize_inputs(prepared.train.inputs), dtype=np.float32)
+    win_tr = np.ascontiguousarray(
+        prepared.normalizer.normalize_inputs(prepared.train.inputs), dtype=np.float32
+    )
     stat_tr = (
-        np.ascontiguousarray(prepared.normalizer.normalize_static(prepared.train.static_inputs), dtype=np.float32)
+        np.ascontiguousarray(
+            prepared.normalizer.normalize_static(prepared.train.static_inputs), dtype=np.float32
+        )
         if prepared.train.static_inputs is not None and prepared.train.static_inputs.shape[1] > 0
         else None
     )
-    y_tr = np.ascontiguousarray(prepared.normalizer.normalize_targets(prepared.train.targets), dtype=np.float32)
+    y_tr = np.ascontiguousarray(
+        prepared.normalizer.normalize_targets(prepared.train.targets), dtype=np.float32
+    )
     prep_s = time.perf_counter() - t_prep0
 
     torch.manual_seed(config.seed)
@@ -637,9 +665,17 @@ def run_breakdown(
         engine = NativePfpEngine.from_pytorch_model(model, initial_batch_cap=max(batches))
         try:
             for b in batches:
-                w = np.ascontiguousarray(rng.normal(0.0, 1.0, size=(b, config.window_size, config.resolved_dynamic_features)), dtype=np.float32)
+                w = np.ascontiguousarray(
+                    rng.normal(
+                        0.0, 1.0, size=(b, config.window_size, config.resolved_dynamic_features)
+                    ),
+                    dtype=np.float32,
+                )
                 s = (
-                    np.ascontiguousarray(rng.normal(0.0, 1.0, size=(b, config.resolved_static_features)), dtype=np.float32)
+                    np.ascontiguousarray(
+                        rng.normal(0.0, 1.0, size=(b, config.resolved_static_features)),
+                        dtype=np.float32,
+                    )
                     if config.resolved_static_features > 0
                     else None
                 )
@@ -649,17 +685,29 @@ def run_breakdown(
                 ot = np.empty(b, dtype=np.float32)
                 iters = 300 if b <= 16 else (80 if b <= 256 else 20)
                 warmup = 20 if b <= 16 else 5
-                pre_ms = _time_fn_ms(lambda: engine.precompute_inputs(w, s), warmup=warmup, iters=iters)
+                pre_ms = _time_fn_ms(
+                    lambda w=w, s=s: engine.precompute_inputs(w, s),
+                    warmup=warmup,
+                    iters=iters,
+                )
                 fb, sx, vx = engine.precompute_inputs(w, s)
                 fwd_ms = _time_fn_ms(
-                    lambda: engine.predict_precomputed_into(
-                        fb, sx, vx, out_mean=om, out_aleatoric=oa, out_epistemic=oe, out_total=ot
+                    lambda fb=fb, sx=sx, vx=vx, om=om, oa=oa, oe=oe, ot=ot: (
+                        engine.predict_precomputed_into(
+                            fb,
+                            sx,
+                            vx,
+                            out_mean=om,
+                            out_aleatoric=oa,
+                            out_epistemic=oe,
+                            out_total=ot,
+                        )
                     ),
                     warmup=warmup,
                     iters=iters,
                 )
                 e2e_ms = _time_fn_ms(
-                    lambda: engine.predict_into(
+                    lambda w=w, s=s, om=om, oa=oa, oe=oe, ot=ot: engine.predict_into(
                         w, s, out_mean=om, out_aleatoric=oa, out_epistemic=oe, out_total=ot
                     ),
                     warmup=warmup,
@@ -677,14 +725,30 @@ def run_breakdown(
         model.eval()
         for b in batches:
             w_t = torch.randn(b, config.window_size, config.resolved_dynamic_features)
-            s_t = torch.randn(b, config.resolved_static_features) if config.resolved_static_features > 0 else None
+            s_t = (
+                torch.randn(b, config.resolved_static_features)
+                if config.resolved_static_features > 0
+                else None
+            )
             iters = 200 if b <= 16 else (50 if b <= 256 else 15)
             warmup = 10 if b <= 16 else 3
             with torch.inference_mode():
-                pre_ms = _time_fn_ms(lambda: model.precompute_inputs(w_t, s_t), warmup=warmup, iters=iters)
+                pre_ms = _time_fn_ms(
+                    lambda w_t=w_t, s_t=s_t: model.precompute_inputs(w_t, s_t),
+                    warmup=warmup,
+                    iters=iters,
+                )
                 pre = model.precompute_inputs(w_t, s_t)
-                fwd_ms = _time_fn_ms(lambda: model.forward_precomputed(pre), warmup=warmup, iters=iters)
-                e2e_ms = _time_fn_ms(lambda: model(w_t, s_t), warmup=warmup, iters=iters)
+                fwd_ms = _time_fn_ms(
+                    lambda pre=pre: model.forward_precomputed(pre),
+                    warmup=warmup,
+                    iters=iters,
+                )
+                e2e_ms = _time_fn_ms(
+                    lambda w_t=w_t, s_t=s_t: model(w_t, s_t),
+                    warmup=warmup,
+                    iters=iters,
+                )
             infer_breakdown[str(b)] = {
                 "precompute_p50_ms": pre_ms["p50_ms"],
                 "forward_precomputed_p50_ms": fwd_ms["p50_ms"],
@@ -696,7 +760,8 @@ def run_breakdown(
         "mode": "breakdown",
         "profile": profile,
         "backend": resolved,
-        "input_width": config.window_size * config.resolved_dynamic_features + config.resolved_static_features,
+        "input_width": config.window_size * config.resolved_dynamic_features
+        + config.resolved_static_features,
         "static_features": config.resolved_static_features,
         "train_breakdown": train_breakdown,
         "inference_breakdown": infer_breakdown,
@@ -735,7 +800,12 @@ def _compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> dict[
         if ib_cmp:
             diff["inference_breakdown"] = ib_cmp
     for sub in ("epoch", "full", "inference", "breakdown"):
-        if sub in current and sub in baseline and isinstance(current[sub], dict) and isinstance(baseline[sub], dict):
+        if (
+            sub in current
+            and sub in baseline
+            and isinstance(current[sub], dict)
+            and isinstance(baseline[sub], dict)
+        ):
             sub_cmp = _compare_reports(current[sub], baseline[sub])
             if sub_cmp:
                 diff[sub] = sub_cmp

@@ -52,10 +52,7 @@ def _source_digest() -> str:
 def _default_cache_path() -> Path:
     digest = _source_digest()
     env_dir = os.environ.get("BAYESIAN_NEURAL_CACHE_DIR")
-    if env_dir:
-        base = Path(env_dir)
-    else:
-        base = Path.home() / ".cache" / "bayesian_neural"
+    base = Path(env_dir) if env_dir else Path.home() / ".cache" / "bayesian_neural"
     try:
         base.mkdir(parents=True, exist_ok=True)
         probe = base / ".write_probe"
@@ -93,11 +90,7 @@ def build_native_library(
         raise NativeAvailabilityError(f"Missing C source file: {_C_SOURCE_PATH}")
 
     target = _default_cache_path() if output_path is None else Path(output_path)
-    if (
-        not force
-        and target.exists()
-        and target.stat().st_mtime >= _C_SOURCE_PATH.stat().st_mtime
-    ):
+    if not force and target.exists() and target.stat().st_mtime >= _C_SOURCE_PATH.stat().st_mtime:
         return target
 
     if sys.platform != "darwin" and os.environ.get("BAYESIAN_NEURAL_ENABLE_PORTABLE_C", "0") != "1":
@@ -493,9 +486,7 @@ class NativePfpEngine:
         self._lib.npfp_engine_finalize_weights(self.handle)
 
     @classmethod
-    def from_pytorch_model(
-        cls, model: Any, *, initial_batch_cap: int = 256
-    ) -> "NativePfpEngine":
+    def from_pytorch_model(cls, model: Any, *, initial_batch_cap: int = 256) -> NativePfpEngine:
         """Create and pack a NativePfpEngine from a PyTorch BayesianReturnModel."""
         num_static = int(getattr(model, "num_static_features", 0))
         engine = cls(
@@ -627,9 +618,7 @@ class NativePfpEngine:
         """Zero-allocation forward pass on precomputed input features."""
         fb = _as_f32_c(flat_bounded)
         if fb.ndim != 2 or fb.shape[1] != self.in_width:
-            raise ValueError(
-                f"expected flat_bounded [B, {self.in_width}], got {fb.shape}"
-            )
+            raise ValueError(f"expected flat_bounded [B, {self.in_width}], got {fb.shape}")
         batch = int(fb.shape[0])
         sx = None if summary_x is None else _as_f32_c(summary_x)
         vx = None if vov_x is None else _as_f32_c(vov_x)
@@ -718,15 +707,9 @@ class NativePfpEngine:
                 )
         flat_b = np.empty((batch, self.in_width), dtype=np.float32)
         sum_x = (
-            np.empty((batch, self.summary_dim), dtype=np.float32)
-            if self.use_summary_skip
-            else None
+            np.empty((batch, self.summary_dim), dtype=np.float32) if self.use_summary_skip else None
         )
-        vov_x = (
-            np.empty((batch, self.vov_dim), dtype=np.float32)
-            if self.use_summary_skip
-            else None
-        )
+        vov_x = np.empty((batch, self.vov_dim), dtype=np.float32) if self.use_summary_skip else None
         rc = self._lib.npfp_precompute_inputs(
             self.handle,
             batch,
@@ -758,9 +741,7 @@ class NativePfpTrainer:
         self.max_batch = int(max_batch)
         if len(layer_prior_stds) != engine.num_layers:
             raise ValueError("layer_prior_stds length must match engine.num_layers")
-        ps_arr = (ctypes.c_float * engine.num_layers)(
-            *[float(v) for v in layer_prior_stds]
-        )
+        ps_arr = (ctypes.c_float * engine.num_layers)(*[float(v) for v in layer_prior_stds])
         ptr = self._lib.npfp_trainer_create(
             engine.handle,
             self.max_batch,
@@ -790,21 +771,13 @@ class NativePfpTrainer:
         return ctypes.c_void_p(self._ptr)
 
     @classmethod
-    def from_pytorch_model(
-        cls, model: Any, *, max_batch: int = 512
-    ) -> "NativePfpTrainer":
+    def from_pytorch_model(cls, model: Any, *, max_batch: int = 512) -> NativePfpTrainer:
         engine = NativePfpEngine.from_pytorch_model(model, initial_batch_cap=max_batch)
-        layer_priors = tuple(float(l.prior_std.item()) for l in model.bnn_layers)
+        layer_priors = tuple(float(layer.prior_std.item()) for layer in model.bnn_layers)
         sum_prior = (
-            float(model.summary_skip.prior_std.item())
-            if model.summary_skip is not None
-            else 0.25
+            float(model.summary_skip.prior_std.item()) if model.summary_skip is not None else 0.25
         )
-        vov_prior = (
-            float(model.vov_head.prior_std.item())
-            if model.vov_head is not None
-            else 0.25
-        )
+        vov_prior = float(model.vov_head.prior_std.item()) if model.vov_head is not None else 0.25
         trainer = cls(
             engine,
             max_batch=max_batch,
@@ -875,7 +848,7 @@ class NativePfpTrainer:
     def sync_to_engine(self) -> None:
         """Copy trained weights from trainer back into the inference engine."""
         for idx, (inf, outf) in enumerate(
-            zip(self.engine.layer_widths[:-1], self.engine.layer_widths[1:])
+            zip(self.engine.layer_widths[:-1], self.engine.layer_widths[1:], strict=True)
         ):
             w_mu = np.empty((outf, inf), dtype=np.float32)
             w_rho = np.empty((outf, inf), dtype=np.float32)
@@ -1037,9 +1010,7 @@ class NativePfpTrainer:
         if permutation is not None:
             perm_arr = np.ascontiguousarray(permutation, dtype=np.int32).reshape(-1)
             if perm_arr.shape[0] != n_rows:
-                raise ValueError(
-                    f"permutation length {perm_arr.shape[0]} != {n_rows}"
-                )
+                raise ValueError(f"permutation length {perm_arr.shape[0]} != {n_rows}")
             perm_ptr = perm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
         else:
             perm_ptr = ctypes.POINTER(ctypes.c_int32)()
@@ -1078,7 +1049,7 @@ class NativePfpTrainer:
         specs: list[tuple[int, int, int]] = [
             (idx, outf, inf)
             for idx, (inf, outf) in enumerate(
-                zip(self.engine.layer_widths[:-1], self.engine.layer_widths[1:])
+                zip(self.engine.layer_widths[:-1], self.engine.layer_widths[1:], strict=True)
             )
         ]
         if self.engine.use_summary_skip:

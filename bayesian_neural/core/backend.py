@@ -28,10 +28,7 @@ def _probe_torch() -> bool:
 
 
 def _probe_native() -> bool:
-    if (
-        sys.platform != "darwin"
-        and os.environ.get("BAYESIAN_NEURAL_ENABLE_PORTABLE_C", "0") != "1"
-    ):
+    if sys.platform != "darwin" and os.environ.get("BAYESIAN_NEURAL_ENABLE_PORTABLE_C", "0") != "1":
         return False
     try:
         from .native_backend import is_native_available
@@ -72,9 +69,7 @@ def available_backends() -> tuple[ResolvedBackend, ...]:
 def resolve_backend(backend: BackendName | str = "auto") -> ResolvedBackend:
     """Resolve `"auto"` or an explicit backend name with safe CI fallback to `"torch"`."""
     if not isinstance(backend, str) or backend not in _VALID_BACKENDS:
-        raise ValueError(
-            f"Unsupported backend {backend!r}; expected one of {_VALID_BACKENDS}"
-        )
+        raise ValueError(f"Unsupported backend {backend!r}; expected one of {_VALID_BACKENDS}")
     if backend == "auto":
         for candidate in _RESOLUTION_ORDER:
             if is_backend_available(candidate):

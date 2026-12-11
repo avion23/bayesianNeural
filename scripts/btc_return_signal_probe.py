@@ -101,9 +101,7 @@ def _slice_split(split: ExampleSplit, sl: slice) -> ExampleSplit:
         target_end_bar=np.ascontiguousarray(split.target_end_bar[sl]),
         end_time_ns=np.ascontiguousarray(split.end_time_ns[sl]),
         static_inputs=(
-            None
-            if split.static_inputs is None
-            else np.ascontiguousarray(split.static_inputs[sl])
+            None if split.static_inputs is None else np.ascontiguousarray(split.static_inputs[sl])
         ),
     )
 
@@ -115,9 +113,7 @@ def _extract_ridge_features(
     win = data.normalizer.normalize_inputs(split.inputs).astype(np.float64, copy=False)
     assert split.static_inputs is not None
     static = (
-        data.normalizer.normalize_static(split.static_inputs).astype(
-            np.float64, copy=False
-        )
+        data.normalizer.normalize_static(split.static_inputs).astype(np.float64, copy=False)
         if split.static_inputs.shape[1] > 0
         else np.empty((len(split), 0), dtype=np.float64)
     )
@@ -259,9 +255,7 @@ def _return_point_metrics(
         spearman_rho = 0.0
 
     hit_rate_all = float(np.mean(mu * y > 0.0))
-    hit_rate_active = (
-        float(np.mean(mu[nonzero] * y[nonzero] > 0.0)) if n_active > 0 else None
-    )
+    hit_rate_active = float(np.mean(mu[nonzero] * y[nonzero] > 0.0)) if n_active > 0 else None
 
     denom_train = float(np.sum((y - train_mean) ** 2))
     denom_zero = float(np.sum(y * y))
@@ -305,16 +299,10 @@ def _vectorized_pnl_moments(
     exp_mu_nodes = np.exp(mu[:, None] + 0.5 * (ale_nodes + epi[:, None]))
     mean_y = exp_mu_nodes @ weights
     ale_var_y = (
-        np.exp(2.0 * mu[:, None] + 2.0 * epi[:, None] + ale_nodes)
-        * np.expm1(ale_nodes)
+        np.exp(2.0 * mu[:, None] + 2.0 * epi[:, None] + ale_nodes) * np.expm1(ale_nodes)
     ) @ weights
-    epi_m_terms = (
-        np.exp(2.0 * mu[:, None] + ale_nodes + epi[:, None])
-        * np.expm1(epi[:, None])
-    )
-    epi_var_y = (epi_m_terms @ weights) + (
-        (exp_mu_nodes - mean_y[:, None]) ** 2
-    ) @ weights
+    epi_m_terms = np.exp(2.0 * mu[:, None] + ale_nodes + epi[:, None]) * np.expm1(epi[:, None])
+    epi_var_y = (epi_m_terms @ weights) + ((exp_mu_nodes - mean_y[:, None]) ** 2) @ weights
     tot_var_y = np.maximum(ale_var_y + epi_var_y, 1e-24)
 
     direction = np.where(mu > 0.0, 1.0, np.where(mu < 0.0, -1.0, 0.0))
@@ -375,9 +363,7 @@ def _verify_assess_position_parity(
                 abs(res.total_pnl_variance - float(tot_var_y[i])),
             )
     if max_diff > 1e-10:
-        raise RuntimeError(
-            f"Vectorized moments diverged from assess_position: max_diff={max_diff}"
-        )
+        raise RuntimeError(f"Vectorized moments diverged from assess_position: max_diff={max_diff}")
     return float(max_diff)
 
 
@@ -431,13 +417,9 @@ def _assess_position_summary(
             y_prof[j] = 0.0
 
         if res.kelly_fraction > 0.0:
-            net_pnls[j] = res.kelly_fraction * (
-                (1.0 - fee_rate) * exp_r - (1.0 + fee_rate)
-            )
+            net_pnls[j] = res.kelly_fraction * ((1.0 - fee_rate) * exp_r - (1.0 + fee_rate))
         elif res.kelly_fraction < 0.0:
-            net_pnls[j] = (-res.kelly_fraction) * (
-                (1.0 - fee_rate) - (1.0 + fee_rate) * exp_r
-            )
+            net_pnls[j] = (-res.kelly_fraction) * ((1.0 - fee_rate) - (1.0 + fee_rate) * exp_r)
         else:
             net_pnls[j] = 0.0
 
@@ -510,9 +492,7 @@ def _circular_block_bootstrap(
         m = np.mean(samples, axis=1)
         s = np.std(samples, axis=1, ddof=1)
         boot_means[start:end] = m
-        boot_sharpes[start:end] = (
-            np.divide(m, s, out=np.zeros_like(m), where=s > 1e-15) * sqrt_ppy
-        )
+        boot_sharpes[start:end] = np.divide(m, s, out=np.zeros_like(m), where=s > 1e-15) * sqrt_ppy
 
         c_samples = xc_ext[idx]
         mc = np.mean(c_samples, axis=1)
@@ -525,9 +505,7 @@ def _circular_block_bootstrap(
     mean_p_one = float((1 + np.sum(null_means >= obs_mean)) / (n_boot + 1))
     mean_p_two = float((1 + np.sum(np.abs(null_means) >= abs(obs_mean))) / (n_boot + 1))
     sharpe_p_one = float((1 + np.sum(null_sharpes >= obs_sharpe)) / (n_boot + 1))
-    sharpe_p_two = float(
-        (1 + np.sum(np.abs(null_sharpes) >= abs(obs_sharpe))) / (n_boot + 1)
-    )
+    sharpe_p_two = float((1 + np.sum(np.abs(null_sharpes) >= abs(obs_sharpe))) / (n_boot + 1))
 
     return {
         "n": int(n),
@@ -698,7 +676,9 @@ def _evaluate_model_pnl_and_calibration(
     }
 
 
-def _resolve_train_stride(bars: int, train_fraction: float, horizon: int, max_train_samples: int) -> int:
+def _resolve_train_stride(
+    bars: int, train_fraction: float, horizon: int, max_train_samples: int
+) -> int:
     approx_train_bars = int(bars * train_fraction)
     if max_train_samples <= 0 or (approx_train_bars // horizon) <= max_train_samples:
         return horizon
@@ -842,7 +822,9 @@ def _run_horizon(
         ),
         "test": ReturnModelPredictions(
             mean=ridge.predict(x_te),
-            aleatoric_variance=np.full(len(ret_data.test), ridge.residual_variance, dtype=np.float64),
+            aleatoric_variance=np.full(
+                len(ret_data.test), ridge.residual_variance, dtype=np.float64
+            ),
             epistemic_variance=np.zeros(len(ret_data.test), dtype=np.float64),
             log_sigma_std=np.zeros(len(ret_data.test), dtype=np.float64),
         ),
@@ -890,12 +872,8 @@ def _run_horizon(
         )
 
     preds_by_model["BNN_Return_Vol"] = {
-        "val_cal": _safe_bnn_return_vol(
-            ret_vc_mean, ret_vc_epi, vol_vc_mean, vol_vc_tot
-        ),
-        "test": _safe_bnn_return_vol(
-            ret_te_mean, ret_te_epi, vol_te_mean, vol_te_tot
-        ),
+        "val_cal": _safe_bnn_return_vol(ret_vc_mean, ret_vc_epi, vol_vc_mean, vol_vc_tot),
+        "test": _safe_bnn_return_vol(ret_te_mean, ret_te_epi, vol_te_mean, vol_te_tot),
     }
 
     # Evaluate each model on frozen test split.
@@ -964,9 +942,7 @@ def _run_horizon(
             "ret_bnn": {
                 "best_epoch": int(ret_res.best_epoch),
                 "duration_seconds": float(ret_res.duration_seconds),
-                "test_nll_normalized": float(
-                    ret_res.test.metrics["predictive_nll_normalized"]
-                ),
+                "test_nll_normalized": float(ret_res.test.metrics["predictive_nll_normalized"]),
                 "test_nll_vs_uncond": float(
                     ret_res.test.metrics["nll_improvement_vs_unconditional"]
                 ),
@@ -979,9 +955,7 @@ def _run_horizon(
                 "best_epoch": int(vol_res.best_epoch),
                 "duration_seconds": float(vol_res.duration_seconds),
                 "test_correlation": float(vol_res.test.metrics["correlation"]),
-                "test_nll_normalized": float(
-                    vol_res.test.metrics["predictive_nll_normalized"]
-                ),
+                "test_nll_normalized": float(vol_res.test.metrics["predictive_nll_normalized"]),
                 "har_test_correlation": (
                     None
                     if vol_res.har_baseline is None
@@ -1019,17 +993,17 @@ def _apply_holm_bonferroni(horizon_results: list[dict[str, Any]]) -> None:
                     for p_key in p_keys:
                         raw_ps = [
                             float(
-                                hr["models"][model_name][exec_mode]["regimes"][fee_tag][
-                                    "policies"
-                                ][pol_name]["bootstrap"][p_key]
+                                hr["models"][model_name][exec_mode]["regimes"][fee_tag]["policies"][
+                                    pol_name
+                                ]["bootstrap"][p_key]
                             )
                             for hr in horizon_results
                         ]
                         adj_ps = _holm_bonferroni(raw_ps)
-                        for hr, adj in zip(horizon_results, adj_ps):
-                            boot = hr["models"][model_name][exec_mode]["regimes"][
-                                fee_tag
-                            ]["policies"][pol_name]["bootstrap"]
+                        for hr, adj in zip(horizon_results, adj_ps, strict=True):
+                            boot = hr["models"][model_name][exec_mode]["regimes"][fee_tag][
+                                "policies"
+                            ][pol_name]["bootstrap"]
                             boot[f"{p_key}_holm"] = float(adj)
 
 
