@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import math
 from pathlib import Path
 
 import numpy as np
@@ -191,6 +192,15 @@ def test_runtime_zero_backward_guard_and_deterministic_repeatability(
         ds["train_static"],
         hidden_sizes=(24, 12),
         static_names=static_names,
+        method="wsp1",
+    )
+    m2_a = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        hidden_sizes=(24, 12),
+        static_names=static_names,
+        method="wsp2",
     )
     mp_a, _ = patch_model_weights(m0_a, ds["val_win"], ds["val_y"], ds["val_static"])
 
@@ -207,12 +217,23 @@ def test_runtime_zero_backward_guard_and_deterministic_repeatability(
         ds["train_static"],
         hidden_sizes=(24, 12),
         static_names=static_names,
+        method="wsp1",
+    )
+    m2_b = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        hidden_sizes=(24, 12),
+        static_names=static_names,
+        method="wsp2",
     )
     mp_b, _ = patch_model_weights(m0_b, ds["val_win"], ds["val_y"], ds["val_static"])
 
     for p_a, p_b in zip(m0_a.parameters(), m0_b.parameters(), strict=True):
         torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
     for p_a, p_b in zip(m1_a.parameters(), m1_b.parameters(), strict=True):
+        torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
+    for p_a, p_b in zip(m2_a.parameters(), m2_b.parameters(), strict=True):
         torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
     for p_a, p_b in zip(mp_a.parameters(), mp_b.parameters(), strict=True):
         torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
@@ -505,3 +526,72 @@ def test_wsp_patch_fixes_bias_miscalibration_and_prunes_dead_neurons(
         gaussian_nll(out_test_after.mean, out_test_after.total_variance, ds["test_y"]).item()
     )
     assert test_nll_after < test_nll_before - 0.5
+
+
+@pytest.mark.parametrize("use_swim", [True, False])
+def test_wsp2_zero_dead_neurons_high_active_snr_compact_kl_and_ood(use_swim: bool) -> None:
+    """WSP-2 eliminates dead hidden neurons, keeps active SNR >= 1.5, cuts KL, and keeps OOD monotonic."""
+    ds = _make_nonlinear_heteroscedastic_dataset(
+        n_train=320,
+        n_val=120,
+        n_test=160,
+        window_size=12,
+        num_features=6,
+        num_static=4,
+        seed=53,
+    )
+    static_names = ["log_rv_5", "log_gk_5", "log_semivar_15", "log_rv_30"]
+
+    with pytest.raises(ValueError, match="method"):
+        compile_analytical_weights(
+            ds["train_win"],
+            ds["train_y"],
+            ds["train_static"],
+            hidden_sizes=(24, 12),
+            static_names=static_names,
+            method="invalid_method",
+        )
+
+    m_wsp1 = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        hidden_sizes=(24, 12),
+        static_names=static_names,
+        method="wsp1",
+    )
+    m_wsp2 = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        hidden_sizes=(24, 12),
+        static_names=static_names,
+        method="wsp2",
+        use_swim=use_swim,
+    )
+    m_wsp2.validate()
+
+    aud1 = audit_model_weights(m_wsp1)
+    aud2 = audit_model_weights(m_wsp2)
+    assert aud2.hidden_dead_neuron_count == 0
+    assert aud2.total_kl_divergence < 0.25 * aud1.total_kl_divergence
+
+    # Active weights in compiled hidden layers must have well-separated SNR >= 1.5.
+    for layer in m_wsp2.bnn_layers[:-1]:
+        sigma = torch.nn.functional.softplus(layer.weight_rho) + layer.std_floor
+        snr = layer.weight_mu.abs() / sigma.clamp_min(1e-8)
+        active = snr[layer.weight_mu.abs() > 1e-6]
+        assert active.numel() > 0
+        assert float(active.min().item()) >= 1.5
+
+    out_base = m_wsp2.predict(ds["test_win"], ds["test_static"])
+    out_10x = m_wsp2.predict(ds["test_win"] * 10.0, ds["test_static"] * 10.0)
+    out_20x = m_wsp2.predict(ds["test_win"] * 20.0, ds["test_static"] * 20.0)
+    epi_1x = float(out_base.epistemic_variance.mean().item())
+    epi_10x = float(out_10x.epistemic_variance.mean().item())
+    epi_20x = float(out_20x.epistemic_variance.mean().item())
+    assert epi_1x < epi_10x < epi_20x
+
+    test_nll = float(gaussian_nll(out_base.mean, out_base.total_variance, ds["test_y"]).item())
+    assert math.isfinite(test_nll)
+    assert test_nll < 1.2

@@ -1225,6 +1225,7 @@ def run_benchmark(
         for missing_arm in (
             "WSP-0",
             "WSP-1",
+            "WSP-2",
             f"WSP-1 + {finetune_epochs}-epoch Fine-Tune",
             "Learned + WSP-Patch",
         ):
@@ -1291,6 +1292,7 @@ def run_benchmark(
                 "train_target": train_target,
                 "train": data.train,
                 "train_split": data.train,
+                "method": "wsp1",
             },
         )
         wsp1_elapsed = time.perf_counter() - t0
@@ -1306,6 +1308,46 @@ def run_benchmark(
             learned_wsp_audit=learned_wsp_audit,
             learned_raw_audit=learned_raw_summary,
             extra=wsp1_meta,
+        )
+
+        # 3b. WSP-2 (compile_analytical_weights, method="wsp2")
+        base_wsp2 = copy.deepcopy(learned_model)
+        t0 = time.perf_counter()
+        wsp2_raw = _call_with_signature_adapter(
+            wsp_mod.compile_analytical_weights,
+            {
+                "window_x": train_win,
+                "y": train_target,
+                "static_x": train_static,
+                "config": config,
+                "feature_names": feat_names,
+                "static_names": stat_names,
+                "data": data,
+                "normalizer": data.normalizer,
+                "model": base_wsp2,
+                "close": market.close,
+                "train_win": train_win,
+                "train_static": train_static,
+                "train_target": train_target,
+                "train": data.train,
+                "train_split": data.train,
+                "method": "wsp2",
+                "use_swim": True,
+            },
+        )
+        wsp2_elapsed = time.perf_counter() - t0
+        wsp2_model, wsp2_meta = _extract_model_from_wsp_result(wsp2_raw, base_wsp2)
+        arms["WSP-2"] = _evaluate_model_arm(
+            "WSP-2",
+            wsp2_model,
+            config,
+            data,
+            build_seconds=wsp2_elapsed,
+            device=device,
+            weight_space_mod=wsp_mod,
+            learned_wsp_audit=learned_wsp_audit,
+            learned_raw_audit=learned_raw_summary,
+            extra=wsp2_meta,
         )
 
         # 4. WSP-1 + 5-epoch Fine-Tune
