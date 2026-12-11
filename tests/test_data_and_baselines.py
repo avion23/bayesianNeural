@@ -185,3 +185,43 @@ def test_targets_and_ols_baselines():
 
     with pytest.raises(ValueError):
         fit_rv_ols(market.close, horizons_bars=(), anchors=anchors, targets=y)
+
+
+def test_partition_normalizer_and_parallel_pipeline_parity(monkeypatch: pytest.MonkeyPatch):
+    from bayesian_neural.market import data as mdata
+
+    for n in range(1, 20):
+        vec = np.linspace(-2.5, 4.5, n, dtype=np.float32)
+        q25, med, q75 = np.quantile(vec, (0.25, 0.50, 0.75))
+        expected_scale = max(float(q75 - q25) / 1.3489795003921634, float(np.std(vec, dtype=np.float64)), 1e-6)
+        got_med, got_scale = mdata._fit_column_stats(vec)
+        assert got_med == pytest.approx(float(med), abs=1e-6)
+        assert got_scale == pytest.approx(expected_scale, abs=1e-6)
+
+    market = _synthetic_market(600, seed=17)
+    cfg = RunConfig(
+        window_size=12,
+        horizon=5,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 20),
+        gk_horizons=(5, 20),
+        semivariance_horizons=(5,),
+    )
+    seq_data = prepare_data(market, cfg)
+    seq_norm_in = seq_data.normalizer.normalize_inputs(seq_data.train.inputs)
+    seq_norm_st = seq_data.normalizer.normalize_static(seq_data.train.static_inputs)
+
+    monkeypatch.setattr(mdata, "_PARALLEL_BARS_THRESHOLD", 100)
+    monkeypatch.setattr(mdata, "_PARALLEL_ELEMS_THRESHOLD", 100)
+    par_data = prepare_data(market, cfg)
+    par_norm_in = par_data.normalizer.normalize_inputs(par_data.train.inputs)
+    par_norm_st = par_data.normalizer.normalize_static(par_data.train.static_inputs)
+
+    np.testing.assert_array_equal(seq_data.train.inputs, par_data.train.inputs)
+    np.testing.assert_array_equal(seq_data.train.static_inputs, par_data.train.static_inputs)
+    np.testing.assert_array_equal(seq_data.train.targets, par_data.train.targets)
+    np.testing.assert_array_equal(seq_data.normalizer.feature_center, par_data.normalizer.feature_center)
+    np.testing.assert_array_equal(seq_data.normalizer.feature_scale, par_data.normalizer.feature_scale)
+    np.testing.assert_allclose(seq_norm_in, par_norm_in, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(seq_norm_st, par_norm_st, rtol=1e-6, atol=1e-7)
+
