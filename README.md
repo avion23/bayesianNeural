@@ -2,16 +2,6 @@
 
 Sampling-free analytical Gaussian Bayesian neural network for financial volatility forecasting, binary contract valuation, and position assessment. Exact input-to-output moment propagation replaces dropout and Monte Carlo sampling with closed-form forward passes ([derivations](docs/mathematics.md)).
 
-```mermaid
-flowchart LR
-  D["OHLCV / tick stream"] --> F["Causal features & purged splits"]
-  F --> T["Diagonal BNN trunk"]
-  F --> S["Whitened linear skip"]
-  T --> H["11-node GH variance head"]
-  S --> H
-  H --> P["Paired return-vol & pricing"]
-```
-
 ## Core Architecture
 
 - **Analytical Probabilistic Forward Pass**: Propagates closed-form diagonal Gaussian moments and penultimate off-diagonal covariance through Stein–Weierstrass activations, a centered ZCA `asinh` linear skip, and a heteroskedastic variance head (`nn.Dropout`-free and sampling-free).
@@ -71,11 +61,13 @@ result = bnn.train_model(config, data, close=market.close, backend="auto")
 # Weight-space inspection & surgical post-training patch
 audit = bnn.audit_model_weights(result.model)
 patched_model, patch_report = bnn.patch_model_weights(
-    result.model, data.validation, data.normalizer
+    result.model,
+    data.normalizer.normalize_inputs(data.validation.inputs),
+    data.normalizer.normalize_targets(data.validation.targets),
+    data.normalizer.normalize_static(data.validation.static_inputs),
 )
 
-# Paired return + volatility composition and position assessment
-paired = bnn.PairedReturnVolatilityModel(return_model, result.model, horizon=15)
+# Position assessment and binary fair value
 assessment = bnn.assess_position(
     bnn.PositionSpec(
         side=bnn.PositionSide.LONG,
@@ -110,9 +102,9 @@ Linear controls receive the exact same 32 (`15m`) or 39 (`9h`) features seen by 
 | Horizon / Asset | BNN Test NLL | Matched OLS NLL | Matched Ridge NLL | BNN Test `r` | Matched OLS `r` | Winner (NLL & `r`) |
 |---|---:|---:|---:|---:|---:|---|
 | **BTC `9h`** (3-seed mean / OLS) | `0.9083` (`0.9079` s0) | **`0.9003`** | **`0.9003`** | `0.7282` | **`0.7321`** | **Matched OLS/Ridge** |
-| **ETH `9h`** (`multi_asset_controls`) | `0.8767` | **`0.8670`** | `0.8674` | `0.6849` | **`0.6900`** | **Matched OLS/Ridge** |
-| **BNB `9h`** (`multi_asset_controls`) | `0.8345` | **`0.8137`** | **`0.8137`** | `0.7926` | **`0.7956`** | **Matched OLS/Ridge** |
-| **DOGE `9h`** (`multi_asset_controls`) | `0.6999` | **`0.6816`** | **`0.6816`** | `0.7548` | **`0.7624`** | **Matched OLS/Ridge** |
+| **ETH `9h`** | `0.8767` | **`0.8670`** | `0.8674` | `0.6849` | **`0.6900`** | **Matched OLS/Ridge** |
+| **BNB `9h`** | `0.8345` | **`0.8137`** | **`0.8137`** | `0.7926` | **`0.7956`** | **Matched OLS/Ridge** |
+| **DOGE `9h`** | `0.6999` | **`0.6816`** | **`0.6816`** | `0.7548` | **`0.7624`** | **Matched OLS/Ridge** |
 | **BTC `15m`** (3-seed mean / OLS) | **`0.7068`** (`0.7074` s0) | `0.7574` | `0.7574` | **`0.8344`** | `0.8193` | **BNN** |
 | **ETH `15m`** (`stride=15` / `stride=60`) | **`0.7067`** / **`0.7128`** | `0.7404` / `0.7414` | `0.7410` / `0.7411` | **`0.7893`** / **`0.7875`** | `0.7795` / `0.7793` | **BNN** |
 | **BNB `15m`** (`stride=15` / `stride=60`) | **`0.7351`** / **`0.7454`** | `0.7741` / `0.7679` | `0.7741` / `0.7677` | **`0.8244`** / **`0.8232`** | `0.8168` / `0.8154` | **BNN** |
@@ -125,17 +117,14 @@ Linear controls receive the exact same 32 (`15m`) or 39 (`9h`) features seen by 
 | Stage / Backend | `15m` Train (184k rows) | `9h` Train (5k rows) | `B=1` Infer `p50` | `B=16` Infer `p50` | `B=256` Infer `p50` | `B=4096` Infer `p50` | Max Rel Err vs PyTorch |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **Before (`7300c00`, PyTorch CPU)** | `85.37 s` | `9.12 s` | `0.3042 ms` | `0.7464 ms` | `4.7861 ms` | `24.5649 ms` | reference |
-| **R1 (PyTorch DoD)** | `114.99 s` (`81.39 s` MPS) | `8.05 s` | `0.2711 ms` | `1.0299 ms` | `4.2993 ms` | `19.2559 ms` | — |
-| **R2 Native C11** | `53.16 s` | `4.13 s` | `0.0248 ms` | `0.1259 ms` | `1.6780 ms` | `29.5968 ms` | — |
-| **R2 MLX GPU** | `24.95 s` (`bs=512`) | `1.79 s` | `0.9380 ms` | `0.9972 ms` | `1.5974 ms` | `3.8788 ms` | `9.18e-6` |
 | **R3 Native C11 (GCD+vForce+NEON)** | **`14.70 s`** (`5.81x`) | **`1.11 s`** (`8.20x`) | **`0.0222 ms`** (`13.72x`) | **`0.1073 ms`** (`6.96x`) | **`0.6542 ms`** (`7.32x`) | `5.7220 ms` (`4.29x`) | `<= 1.09e-6` |
 | **R3 MLX GPU (`mx.compile`)** | `22.85 s` (`3.74x`) | `1.84 s` (`4.95x`) | `0.7521 ms` | `0.8429 ms` | `1.1117 ms` | **`3.5149 ms`** (`1.17M/s`) | `<= 9.18e-6` |
 
 ### 3. Pre-Registered 5-Horizon BTC Return Signal & Position Probe (`scripts/btc_return_signal_probe.py`)
 
 Evaluated across `H ∈ {5, 15, 60, 240, 1440}` min with joint 5-horizon Holm–Bonferroni correction, `1`-bar `open[t+1]` execution delay, and `4 bps` (maker) / `10 bps` (taker) round-trip fees:
-- **Return alpha is null**: `BNN_Return_Vol` out-of-sample $R^2_{\text{OOS}} < 0$ at all 5 horizons (`-0.0043` to `-0.0413`), Pearson `r` in `[-0.0081, +0.0054]` (`p_holm >= 0.309`), and net Sharpe is negative under `4 bps` / `10 bps` fees (`unit_always` Sharpe `-85.14` to `-0.20` at `4 bps`; `kelly_gated` abstains `99.4–99.8%` at `5m`/`15m` and shows no Holm-significant positive Sharpe anywhere, `p_holm >= 0.445`).
-- **Return-volatility variance calibration holds**: across the 5 horizons under `open[t+1]`, `BNN_Return_Vol` achieves Mincer–Zarnowitz slopes **`0.65–1.18`** (`0.6474–1.1834`), ENCE **`0.031–0.134`** (`0.0314–0.1343`), and split-conformal 95% coverage **`0.944–0.953`** (`0.9441–0.9531`).
+- **Return alpha is null**: `BNN_Return_Vol` out-of-sample $R^2_{\text{OOS}} < 0$ at all 5 horizons (`-0.0043` to `-0.0413`), Pearson `r` in `[-0.0081, +0.0054]` (`p_holm >= 0.309`), uniformly negative `unit_always` net Sharpe under `4 bps` / `10 bps` fees (`-85.14` to `-0.20` at `4 bps`), and no Holm-significant positive `kelly_gated` Sharpe anywhere (`99.4–99.8%` abstention at `5m`/`15m`, `p_holm >= 0.445`).
+- **Return-volatility variance calibration holds**: across the 5 horizons under `open[t+1]`, `BNN_Return_Vol` achieves Mincer–Zarnowitz slopes **`0.65–1.18`**, ENCE **`0.031–0.134`**, and split-conformal 95% coverage **`0.944–0.953`**.
 
 ### 4. Weight-Space Programming (`scripts/weight_space_benchmark.py`)
 
