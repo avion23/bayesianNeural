@@ -618,13 +618,17 @@ class BayesianReturnModel(nn.Module):
                         f"got {tuple(tensor.shape)}"
                     )
 
+        effective_width0 = self.window_size * (
+            self.num_features + self.num_static_features
+        )
         layers = []
         for index in range(num_layers):
             is_out = index == num_layers - 1
+            prior_fan_in = effective_width0 if index == 0 else widths[index]
             layer_prior_std = (
                 float(prior_std)
                 if is_out
-                else min(float(prior_std) * 2.0, 1.0 / math.sqrt(widths[index]))
+                else min(float(prior_std) * 2.0, 1.0 / math.sqrt(prior_fan_in))
             )
             layers.append(
                 BayesianLinear(
