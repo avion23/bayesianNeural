@@ -6,7 +6,7 @@ import argparse
 import json
 import math
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, IntEnum
 from typing import Any
 
 import numpy as np
@@ -14,13 +14,22 @@ from scipy.special import ndtr, ndtri
 
 # Precomputed 16-node Gauss-Hermite quadrature nodes/weights for standard normal Z ~ N(0, 1).
 _GH_RAW_NODES, _GH_RAW_WEIGHTS = np.polynomial.hermite.hermgauss(16)
-_GH_Z_NODES = _GH_RAW_NODES * math.sqrt(2.0)
-_GH_WEIGHTS = _GH_RAW_WEIGHTS / math.sqrt(math.pi)
+_GH_Z_NODES = np.ascontiguousarray(_GH_RAW_NODES * math.sqrt(2.0), dtype=np.float64)
+_GH_WEIGHTS = np.ascontiguousarray(_GH_RAW_WEIGHTS / math.sqrt(math.pi), dtype=np.float64)
+_GH_WEIGHTS_INV_SQRT2PI = np.ascontiguousarray(
+    _GH_WEIGHTS / math.sqrt(2.0 * math.pi), dtype=np.float64
+)
 
 _INTERVAL_LEVELS: tuple[tuple[str, float], ...] = (
     ("pnl_interval_50", 0.50),
     ("pnl_interval_80", 0.80),
     ("pnl_interval_95", 0.95),
+)
+_LO_INTERVAL_PROBS = np.array([0.25, 0.10, 0.025], dtype=np.float64)
+_LO_INTERVAL_ZS = np.ascontiguousarray(ndtri(_LO_INTERVAL_PROBS), dtype=np.float64)
+_ALL_INTERVAL_ZS = np.ascontiguousarray(
+    ndtri(np.array([0.25, 0.75, 0.10, 0.90, 0.025, 0.975], dtype=np.float64)),
+    dtype=np.float64,
 )
 
 
@@ -40,6 +49,25 @@ class PositionSignal(Enum):
     HOLD = "HOLD"
     EXIT = "EXIT"
     ABSTAIN = "ABSTAIN"
+
+
+class PositionSignalCode(IntEnum):
+    """Compact integer codes for ``PositionSignal`` in SoA batch assessments."""
+
+    ABSTAIN = 0
+    TRADE_LONG = 1
+    TRADE_SHORT = 2
+    HOLD = 3
+    EXIT = 4
+
+
+_SIGNAL_BY_CODE: tuple[PositionSignal, ...] = (
+    PositionSignal.ABSTAIN,
+    PositionSignal.TRADE_LONG,
+    PositionSignal.TRADE_SHORT,
+    PositionSignal.HOLD,
+    PositionSignal.EXIT,
+)
 
 
 def _require_finite(value: float, name: str) -> float:
@@ -527,6 +555,511 @@ def assess_position(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class PositionBatchAssessment:
+    """Structure-of-Arrays (SoA) batch assessment of position PnL, LTV, and decisions."""
+
+    expected_net_pnl: np.ndarray
+    expected_incremental_pnl: np.ndarray
+    aleatoric_pnl_variance: np.ndarray
+    epistemic_pnl_variance: np.ndarray
+    total_pnl_variance: np.ndarray
+    epistemic_variance_share: np.ndarray
+    probability_profitable: np.ndarray
+    probability_hold_beats_exit: np.ndarray
+    pnl_interval_50: np.ndarray
+    pnl_interval_80: np.ndarray
+    pnl_interval_95: np.ndarray
+    kelly_fraction: np.ndarray
+    signal_codes: np.ndarray
+
+    def __len__(self) -> int:
+        return int(self.expected_net_pnl.shape[0])
+
+    @property
+    def signals(self) -> tuple[PositionSignal, ...]:
+        """Decode integer ``signal_codes`` into a tuple of ``PositionSignal`` values."""
+        return tuple(_SIGNAL_BY_CODE[int(code)] for code in self.signal_codes)
+
+    def signal_at(self, index: int) -> PositionSignal:
+        """Return ``PositionSignal`` at row ``index``."""
+        return _SIGNAL_BY_CODE[int(self.signal_codes[index])]
+
+
+def _as_finite_float_array(
+    value: Any,
+    name: str,
+    n: int | None = None,
+    *,
+    non_negative: bool = False,
+    positive: bool = False,
+    max_exclusive: float | None = None,
+) -> np.ndarray:
+    """Coerce scalar or 1-D input to a validated contiguous ``float64`` array."""
+    if np.ndim(value) == 0:
+        if n is None:
+            raise ValueError(f"{name} must be a 1-D sequence")
+        val = _require_finite(value, name)
+        if non_negative and val < 0.0:
+            raise ValueError(f"{name} must be non-negative, got {value!r}")
+        if positive and val <= 0.0:
+            raise ValueError(f"{name} must be positive, got {value!r}")
+        if max_exclusive is not None and val >= max_exclusive:
+            raise ValueError(f"{name} must be < {max_exclusive:g}, got {value!r}")
+        return np.full(n, val, dtype=np.float64)
+
+    arr = np.asarray(value, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be 1-D, got shape {arr.shape}")
+    if arr.size == 0:
+        raise ValueError(f"{name} must be non-empty")
+    if n is not None and arr.size != n:
+        raise ValueError(f"{name} length {arr.size} does not match expected length {n}")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name} must be finite")
+    if non_negative and np.any(arr < 0.0):
+        raise ValueError(f"{name} must be non-negative")
+    if positive and np.any(arr <= 0.0):
+        raise ValueError(f"{name} must be positive")
+    if max_exclusive is not None and np.any(arr >= max_exclusive):
+        raise ValueError(f"{name} must be < {max_exclusive:g}")
+    return np.ascontiguousarray(arr)
+
+
+def _as_side_array(value: Any, n: int) -> np.ndarray:
+    """Coerce scalar or 1-D ``PositionSide`` / integer values into contiguous ``int8`` codes."""
+    if isinstance(value, PositionSide):
+        return np.full(n, value.value, dtype=np.int8)
+    if np.ndim(value) == 0:
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise ValueError(f"side must be PositionSide or integer in {{-1, 0, 1}}, got {value!r}")
+        code = int(value)
+        if code not in (-1, 0, 1):
+            raise ValueError(f"side must be in {{-1, 0, 1}}, got {value!r}")
+        return np.full(n, code, dtype=np.int8)
+
+    if isinstance(value, np.ndarray):
+        raw = value
+    else:
+        seq = list(value)
+        if len(seq) != n:
+            raise ValueError(f"side length {len(seq)} does not match expected length {n}")
+        if seq and isinstance(seq[0], PositionSide):
+            codes = [item.value if isinstance(item, PositionSide) else -99 for item in seq]
+            if any(code not in (-1, 0, 1) for code in codes):
+                raise ValueError("all side elements must be PositionSide")
+            return np.asarray(codes, dtype=np.int8)
+        raw = np.asarray(seq)
+
+    if raw.ndim != 1 or raw.size != n:
+        raise ValueError(f"side must be 1-D of length {n}, got shape {raw.shape}")
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError(f"side array must have integer dtype, got {raw.dtype}")
+    if not np.all((raw == -1) | (raw == 0) | (raw == 1)):
+        raise ValueError("side values must be in {-1, 0, 1}")
+    return np.ascontiguousarray(raw, dtype=np.int8)
+
+
+def _as_horizon_array(value: Any, name: str, n: int) -> np.ndarray:
+    """Coerce scalar or 1-D positive integer horizon values into contiguous ``int64`` array."""
+    if np.ndim(value) == 0:
+        return np.full(n, _require_positive_int(value, name), dtype=np.int64)
+    arr = np.asarray(value)
+    if arr.ndim != 1 or arr.size != n:
+        raise ValueError(f"{name} must be 1-D of length {n}, got shape {arr.shape}")
+    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"{name} must contain integers, got dtype {arr.dtype}")
+    if np.any(arr < 1):
+        raise ValueError(f"{name} must be positive")
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def _prob_directional_batch(
+    mu: np.ndarray,
+    thresh: np.ndarray,
+    sign: np.ndarray,
+    total_std_nodes: np.ndarray,
+    use_gh16: bool,
+) -> np.ndarray:
+    """Vectorized P(R > thresh) when sign == 1 or P(R < thresh) when sign == -1."""
+    diff = sign * (mu - thresh)
+    if not use_gh16:
+        pos = total_std_nodes > 0.0
+        out = np.empty_like(mu)
+        if np.any(pos):
+            out[pos] = ndtr(diff[pos] / total_std_nodes[pos])
+        if np.any(~pos):
+            d_zero = diff[~pos]
+            out[~pos] = np.where(d_zero > 0.0, 1.0, np.where(d_zero < 0.0, 0.0, 0.5))
+        return out
+
+    # total_std_nodes has shape (N, 16)
+    pos = total_std_nodes > 0.0
+    probs = np.empty_like(total_std_nodes)
+    if np.any(pos):
+        safe_std = np.where(pos, total_std_nodes, 1.0)
+        probs = np.where(pos, ndtr(diff[:, None] / safe_std), 0.0)
+    if np.any(~pos):
+        zero_probs = np.where(diff > 0.0, 1.0, np.where(diff < 0.0, 0.0, 0.5))[:, None]
+        probs = np.where(pos, probs, zero_probs)
+    return probs @ _GH_WEIGHTS
+
+
+def _mixture_return_quantiles(
+    mu: np.ndarray,
+    ale: np.ndarray,
+    epi: np.ndarray,
+    total_std_nodes: np.ndarray,
+) -> np.ndarray:
+    """Compute exact (M, 6) quantiles [25, 75, 10, 90, 2.5, 97.5]% for GH16 mixture rows."""
+    m = mu.shape[0]
+    std_m = total_std_nodes[:, None, :]  # (M, 1, 16)
+    sig_min = np.min(total_std_nodes, axis=1, keepdims=True)
+    sig_max = np.max(total_std_nodes, axis=1, keepdims=True)
+
+    lo_d = sig_max * _LO_INTERVAL_ZS[None, :]
+    hi_d = sig_min * _LO_INTERVAL_ZS[None, :]
+    d = np.clip(np.sqrt(ale + epi)[:, None] * _LO_INTERVAL_ZS[None, :], lo_d, hi_d)
+    done = np.zeros_like(d, dtype=bool)
+
+    for _ in range(56):
+        u = d[:, :, None] / std_m
+        cdf = ndtr(u) @ _GH_WEIGHTS
+        err = cdf - _LO_INTERVAL_PROBS[None, :]
+        neg = err < 0.0
+        lo_d = np.where(neg, d, lo_d)
+        hi_d = np.where(neg, hi_d, d)
+        pdf = (np.exp(-0.5 * u * u) / std_m) @ _GH_WEIGHTS_INV_SQRT2PI
+        safe_pdf = np.where(pdf > 0.0, pdf, 1.0)
+        d_newton = d - err / safe_pdf
+        in_bounds = (pdf > 0.0) & (d_newton >= lo_d) & (d_newton <= hi_d)
+        strict_in = (pdf > 0.0) & (d_newton > lo_d) & (d_newton < hi_d)
+        step_done = (in_bounds & (np.abs(d_newton - d) <= 1e-14 * (1.0 + np.abs(d)))) | (
+            (hi_d - lo_d) <= 1e-14 * (1.0 + np.abs(d))
+        )
+        newly_done = (~done) & step_done
+        d_final = np.where(in_bounds, d_newton, d)
+        d_cand = np.where(strict_in, d_newton, 0.5 * (lo_d + hi_d))
+        d = np.where(done, d, np.where(newly_done, d_final, d_cand))
+        done = done | step_done
+        if np.all(done):
+            break
+
+    q_all = np.empty((m, 6), dtype=np.float64)
+    mu_col = mu[:, None]
+    q_all[:, 0::2] = mu_col + d
+    q_all[:, 1::2] = mu_col - d
+    return q_all
+
+
+def assess_positions_batch(
+    mean: Any,
+    aleatoric_variance: Any,
+    epistemic_variance: Any,
+    *,
+    log_sigma_std: Any = 0.0,
+    side: PositionSide | int | Any = None,
+    size: Any = None,
+    entry_price: Any = None,
+    current_price: Any = None,
+    fee_bps: Any = None,
+    entry_fee_paid: Any = None,
+    horizon: Any = None,
+    forecast_horizon: Any = None,
+    position: PositionSpec | None = None,
+    policy: DecisionPolicy = DecisionPolicy(),
+) -> PositionBatchAssessment:
+    """Vectorized SoA batch assessment matching ``assess_position`` analytically."""
+    if not isinstance(policy, DecisionPolicy):
+        raise ValueError(f"policy must be DecisionPolicy, got {policy!r}")
+
+    if position is not None:
+        if not isinstance(position, PositionSpec):
+            raise ValueError(f"position must be PositionSpec, got {position!r}")
+        if any(
+            x is not None
+            for x in (side, size, entry_price, current_price, fee_bps, entry_fee_paid, horizon)
+        ):
+            raise ValueError("Cannot specify both position and individual position fields")
+        side_val: Any = position.side
+        size_val: Any = position.size
+        entry_val: Any = position.entry_price
+        curr_val: Any = position.current_price
+        fee_val: Any = position.fee_bps
+        entry_fee_val: Any = position.entry_fee_paid
+        horizon_val: Any = position.horizon
+    else:
+        side_val = PositionSide.FLAT if side is None else side
+        size_val = 1.0 if size is None else size
+        entry_val = 1.0 if entry_price is None else entry_price
+        curr_val = 1.0 if current_price is None else current_price
+        fee_val = 0.0 if fee_bps is None else fee_bps
+        entry_fee_val = 0.0 if entry_fee_paid is None else entry_fee_paid
+        horizon_val = 15 if horizon is None else horizon
+
+    mu = _as_finite_float_array(mean, "mean")
+    n = mu.size
+    ale = _as_finite_float_array(aleatoric_variance, "aleatoric_variance", n, non_negative=True)
+    epi = _as_finite_float_array(epistemic_variance, "epistemic_variance", n, non_negative=True)
+    lss = _as_finite_float_array(log_sigma_std, "log_sigma_std", n, non_negative=True)
+
+    side_arr = _as_side_array(side_val, n)
+    size_arr = _as_finite_float_array(size_val, "size", n, non_negative=True)
+    entry_arr = _as_finite_float_array(entry_val, "entry_price", n, positive=True)
+    curr_arr = _as_finite_float_array(curr_val, "current_price", n, positive=True)
+    fee_bps_arr = _as_finite_float_array(
+        fee_val, "fee_bps", n, non_negative=True, max_exclusive=10_000.0
+    )
+    entry_fee_arr = _as_finite_float_array(entry_fee_val, "entry_fee_paid", n, non_negative=True)
+    pos_horizon = _as_horizon_array(horizon_val, "horizon", n)
+    if forecast_horizon is not None:
+        fc_horizon = _as_horizon_array(forecast_horizon, "forecast_horizon", n)
+        mismatch = pos_horizon != fc_horizon
+        if np.any(mismatch):
+            idx = int(np.flatnonzero(mismatch)[0])
+            raise ValueError(
+                f"horizon mismatch: position={int(pos_horizon[idx])} "
+                f"vs forecast={int(fc_horizon[idx])}"
+            )
+    if np.any((side_arr == 0) & (entry_fee_arr > 0.0)):
+        raise ValueError("FLAT position cannot have entry_fee_paid > 0")
+
+    # 1. Exact moments & LTV decomposition of Y = exp(R).
+    has_lss = bool(np.any(lss > 0.0))
+    if has_lss:
+        ale_nodes = ale[:, None] * np.exp(2.0 * lss[:, None] * _GH_Z_NODES[None, :])
+        total_std_nodes = np.sqrt(ale_nodes + epi[:, None])
+        exp_mu_nodes = np.exp(mu[:, None] + 0.5 * (ale_nodes + epi[:, None]))
+        mean_y = exp_mu_nodes @ _GH_WEIGHTS
+        ale_var_y = (
+            np.exp(2.0 * mu[:, None] + 2.0 * epi[:, None] + ale_nodes) * np.expm1(ale_nodes)
+        ) @ _GH_WEIGHTS
+        epi_m_terms = np.exp(2.0 * mu[:, None] + ale_nodes + epi[:, None]) * np.expm1(epi[:, None])
+        epi_var_y = (epi_m_terms @ _GH_WEIGHTS) + (
+            (exp_mu_nodes - mean_y[:, None]) ** 2
+        ) @ _GH_WEIGHTS
+    else:
+        total_std_nodes = np.sqrt(ale + epi)
+        mean_y = np.exp(mu + 0.5 * (ale + epi))
+        ale_var_y = np.exp(2.0 * mu + 2.0 * epi + ale) * np.expm1(ale)
+        epi_var_y = np.exp(2.0 * mu + ale + epi) * np.expm1(epi)
+
+    total_var_y = ale_var_y + epi_var_y
+    if not (
+        np.isfinite(mean_y).all()
+        and np.isfinite(ale_var_y).all()
+        and np.isfinite(epi_var_y).all()
+        and np.isfinite(total_var_y).all()
+    ):
+        raise OverflowError("log-normal PnL moment overflowed float64")
+
+    # 2. Position geometry & expected PnL.
+    fee_rate = fee_bps_arr / 10_000.0
+    notional_now = size_arr * curr_arr
+    notional_entry = size_arr * entry_arr
+
+    is_long = side_arr == 1
+    is_short = side_arr == -1
+    is_flat = side_arr == 0
+
+    direction = np.where(
+        is_long | (is_flat & (mu > 0.0)),
+        1,
+        np.where(is_short | (is_flat & (mu < 0.0)), -1, 0),
+    )
+    increasing_in_r = direction >= 0
+    sign = np.where(increasing_in_r, 1.0, -1.0)
+
+    scale = np.where(
+        increasing_in_r,
+        notional_now * (1.0 - fee_rate),
+        notional_now * (1.0 + fee_rate),
+    )
+    fixed_offset = np.where(
+        is_long,
+        -notional_entry - entry_fee_arr,
+        np.where(
+            is_short,
+            notional_entry - entry_fee_arr,
+            np.where(
+                mu >= 0.0,
+                -notional_now * (1.0 + fee_rate),
+                notional_now * (1.0 - fee_rate),
+            ),
+        ),
+    )
+
+    is_zero_flat = is_flat & (direction == 0)
+    expected_net_pnl = np.where(
+        is_zero_flat,
+        -2.0 * fee_rate * notional_now,
+        np.where(increasing_in_r, scale * mean_y + fixed_offset, fixed_offset - scale * mean_y),
+    )
+    expected_incremental_pnl = np.where(
+        is_long,
+        scale * (mean_y - 1.0),
+        np.where(is_short, scale * (1.0 - mean_y), expected_net_pnl),
+    )
+
+    # 3. PnL variance decomposition & epistemic share.
+    scale_sq = scale * scale
+    ale_pnl_var = np.ascontiguousarray(scale_sq * ale_var_y, dtype=np.float64)
+    epi_pnl_var = np.ascontiguousarray(scale_sq * epi_var_y, dtype=np.float64)
+    tot_pnl_var = np.ascontiguousarray(ale_pnl_var + epi_pnl_var, dtype=np.float64)
+    epistemic_share = np.zeros(n, dtype=np.float64)
+    pos_tot = tot_pnl_var > 0.0
+    if np.any(pos_tot):
+        epistemic_share[pos_tot] = epi_pnl_var[pos_tot] / tot_pnl_var[pos_tot]
+
+    # 4. Exact profitable & hold-vs-exit probabilities.
+    pos_scale = scale > 0.0
+    ratio_num = np.where(is_long, -fixed_offset, fixed_offset)
+    ratio_valid = pos_scale & ((is_long & (ratio_num > 0.0)) | (is_short & (fixed_offset > 0.0)))
+    safe_num = np.where(ratio_valid, ratio_num, 1.0)
+    safe_scale = np.where(ratio_valid, scale, 1.0)
+    thresh_prof = np.where(
+        is_flat,
+        np.where(
+            mu >= 0.0,
+            np.log((1.0 + fee_rate) / (1.0 - fee_rate)),
+            np.log((1.0 - fee_rate) / (1.0 + fee_rate)),
+        ),
+        np.log(safe_num / safe_scale),
+    )
+    prob_prof_raw = _prob_directional_batch(mu, thresh_prof, sign, total_std_nodes, has_lss)
+    prob_profitable = np.where(
+        pos_scale,
+        np.where(is_short & (fixed_offset <= 0.0), 0.0, prob_prof_raw),
+        np.where(is_short & (fixed_offset > 0.0), 1.0, 0.0),
+    )
+
+    prob_hold_raw = _prob_directional_batch(
+        mu, np.zeros(n, dtype=np.float64), sign, total_std_nodes, has_lss
+    )
+    prob_hold_beats_exit = np.where(
+        is_flat,
+        prob_profitable,
+        np.where(pos_scale, prob_hold_raw, 0.0),
+    )
+
+    # 5. Quantile intervals (50%, 80%, 95%).
+    if not has_lss:
+        q_ret = mu[:, None] + total_std_nodes[:, None] * _ALL_INTERVAL_ZS[None, :]
+    else:
+        mix_mask = (lss > 0.0) & (ale > 0.0)
+        q_ret = np.empty((n, 6), dtype=np.float64)
+        if np.any(~mix_mask):
+            homog = ~mix_mask
+            std_h = np.sqrt(ale[homog] + epi[homog])
+            q_ret[homog] = mu[homog, None] + std_h[:, None] * _ALL_INTERVAL_ZS[None, :]
+        if np.any(mix_mask):
+            q_ret[mix_mask] = _mixture_return_quantiles(
+                mu[mix_mask], ale[mix_mask], epi[mix_mask], total_std_nodes[mix_mask]
+            )
+
+    exp_q = np.exp(q_ret)
+    pnl_q = np.where(
+        is_zero_flat[:, None],
+        scale[:, None] * np.expm1(q_ret) - (2.0 * fee_rate * notional_now)[:, None],
+        np.where(
+            increasing_in_r[:, None],
+            scale[:, None] * exp_q + fixed_offset[:, None],
+            fixed_offset[:, None] - scale[:, None] * exp_q,
+        ),
+    )
+    # Swap (lo, hi) columns for SHORT / bearish FLAT where PnL decreases with R.
+    flip = ~increasing_in_r
+    pnl_50 = np.ascontiguousarray(
+        np.where(flip[:, None], pnl_q[:, [1, 0]], pnl_q[:, [0, 1]]), dtype=np.float64
+    )
+    pnl_80 = np.ascontiguousarray(
+        np.where(flip[:, None], pnl_q[:, [3, 2]], pnl_q[:, [2, 3]]), dtype=np.float64
+    )
+    pnl_95 = np.ascontiguousarray(
+        np.where(flip[:, None], pnl_q[:, [5, 4]], pnl_q[:, [4, 5]]), dtype=np.float64
+    )
+
+    # 6. Decision gating.
+    high_epi = epistemic_share > policy.max_epistemic_share
+    flat_trade = (
+        is_flat
+        & (~high_epi)
+        & (direction != 0)
+        & (expected_net_pnl > policy.min_expected_net_pnl)
+        & (prob_profitable >= policy.min_edge_prob)
+    )
+    hold_ok = (
+        (~is_flat)
+        & (~high_epi)
+        & (expected_incremental_pnl > policy.min_expected_net_pnl)
+        & (prob_hold_beats_exit >= policy.min_edge_prob)
+    )
+    signal_codes = np.where(
+        high_epi,
+        PositionSignalCode.ABSTAIN,
+        np.where(
+            is_flat,
+            np.where(
+                flat_trade,
+                np.where(
+                    direction > 0,
+                    PositionSignalCode.TRADE_LONG,
+                    PositionSignalCode.TRADE_SHORT,
+                ),
+                PositionSignalCode.ABSTAIN,
+            ),
+            np.where(hold_ok, PositionSignalCode.HOLD, PositionSignalCode.EXIT),
+        ),
+    ).astype(np.int8, copy=False)
+
+    # 7. Uncertainty-aware fractional Kelly sizing.
+    active = (
+        (
+            (signal_codes == PositionSignalCode.TRADE_LONG)
+            | (signal_codes == PositionSignalCode.TRADE_SHORT)
+            | (signal_codes == PositionSignalCode.HOLD)
+        )
+        & (direction != 0)
+        & (notional_now > 0.0)
+    )
+    zero_var = active & (tot_pnl_var == 0.0)
+    pos_var = active & (tot_pnl_var > 0.0)
+
+    kelly = np.zeros(n, dtype=np.float64)
+    if np.any(zero_var):
+        kelly[zero_var] = np.where(
+            expected_incremental_pnl[zero_var] > 0.0,
+            direction[zero_var].astype(np.float64) * policy.max_kelly_fraction,
+            0.0,
+        )
+    if np.any(pos_var):
+        n_pos = notional_now[pos_var]
+        exp_net_ret = expected_incremental_pnl[pos_var] / n_pos
+        var_net_ret = tot_pnl_var[pos_var] / (n_pos * n_pos)
+        raw_kelly = (
+            direction[pos_var].astype(np.float64)
+            * policy.kelly_multiplier
+            * (exp_net_ret / var_net_ret)
+        )
+        kelly[pos_var] = np.clip(raw_kelly, -policy.max_kelly_fraction, policy.max_kelly_fraction)
+
+    return PositionBatchAssessment(
+        expected_net_pnl=np.ascontiguousarray(expected_net_pnl, dtype=np.float64),
+        expected_incremental_pnl=np.ascontiguousarray(expected_incremental_pnl, dtype=np.float64),
+        aleatoric_pnl_variance=ale_pnl_var,
+        epistemic_pnl_variance=epi_pnl_var,
+        total_pnl_variance=tot_pnl_var,
+        epistemic_variance_share=epistemic_share,
+        probability_profitable=np.ascontiguousarray(prob_profitable, dtype=np.float64),
+        probability_hold_beats_exit=np.ascontiguousarray(prob_hold_beats_exit, dtype=np.float64),
+        pnl_interval_50=pnl_50,
+        pnl_interval_80=pnl_80,
+        pnl_interval_95=pnl_95,
+        kelly_fraction=kelly,
+        signal_codes=np.ascontiguousarray(signal_codes, dtype=np.int8),
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     """Print position assessment from explicitly supplied inputs."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -600,11 +1133,14 @@ def main(argv: list[str] | None = None) -> None:
 __all__ = [
     "DecisionPolicy",
     "PositionAssessment",
+    "PositionBatchAssessment",
     "PositionSide",
     "PositionSignal",
+    "PositionSignalCode",
     "PositionSpec",
     "ReturnForecast",
     "assess_position",
+    "assess_positions_batch",
     "main",
 ]
 
