@@ -126,21 +126,46 @@ def test_purged_splits_gap_rejection_and_train_only_normalizer():
 
 
 def test_data_bug_fixes_interval_from_train_gap_start_and_assume_ns():
-    # (a) Interval inferred from train_boundary only, not validation/test.
-    market = _synthetic_market(200, seed=8)
-    ts = market.timestamp_ns.copy()
-    # Corrupt spacing in validation/test only (bars 140..199); median across whole
-    # series wouldn't move unless majority were shifted, so verify train interval wins.
-    cfg = RunConfig(window_size=6, horizon=4)
-    ts_bad_val = ts.copy()
-    ts_bad_val[140:] = ts[140] + np.arange(60, dtype=np.int64) * 120_000_000_000
+    # (a) Interval inferred from train_boundary only, not validation/test:
+    # Train (bars 0..99) is 60s; majority of overall transitions (bars 130..259 and
+    # 290..359) are 120s so whole-series median would be 120s, while contiguous 60s
+    # islands in validation (100..129) and test (260..289) still produce examples.
+    market = _synthetic_market(360, seed=8)
+    ts = np.empty(360, dtype=np.int64)
+    ts[0] = 0
+    for idx in range(1, 360):
+        step_ns = (
+            60_000_000_000
+            if (idx <= 129 or 260 <= idx <= 289)
+            else 120_000_000_000
+        )
+        ts[idx] = ts[idx - 1] + step_ns
+    cfg = RunConfig(
+        window_size=6, horizon=4, train_fraction=0.28, validation_fraction=0.42
+    )
     m_bad_val = MarketSeries(
-        ts_bad_val, market.open, market.high, market.low, market.close, market.volume
+        ts, market.open, market.high, market.low, market.close, market.volume
     )
     prepared = prepare_data(m_bad_val, cfg)
     assert prepared.expected_interval_ns == 60_000_000_000
 
     # (b) Gap on transition immediately feeding start_bar (start_bar - 1 -> start_bar) is rejected.
+    market_gap = _synthetic_market(200, seed=11)
+    ts_gap = market_gap.timestamp_ns.copy()
+    ts_gap[20:] += 120_000_000_000  # gap at 19 -> 20
+    prep_gap = prepare_data(
+        MarketSeries(
+            ts_gap,
+            market_gap.open,
+            market_gap.high,
+            market_gap.low,
+            market_gap.close,
+            market_gap.volume,
+        ),
+        RunConfig(window_size=6, horizon=4),
+    )
+    assert 20 not in prep_gap.train.start_bar
+
     # (c) timestamp_ns preserves small integer nanoseconds without rescaling.
     small_ns = np.arange(100, dtype=np.int64) * 1_000_000
     m_small = MarketSeries.from_mapping(

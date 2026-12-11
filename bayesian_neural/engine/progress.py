@@ -422,7 +422,8 @@ def _hash_array(digest: Any, value: np.ndarray) -> None:
     array = np.ascontiguousarray(value)
     digest.update(str(array.dtype).encode("ascii"))
     digest.update(repr(array.shape).encode("ascii"))
-    digest.update(memoryview(array).cast("B"))
+    if array.size > 0:
+        digest.update(memoryview(array).cast("B"))
 
 
 def _split_identity(split: ExampleSplit) -> dict[str, Any]:
