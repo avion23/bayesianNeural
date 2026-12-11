@@ -142,7 +142,10 @@ def evaluate_predictions(
     baseline: UnconditionalGaussian | None = None,
 ) -> EvaluationResult:
     """Evaluate a frozen split using pure vectorized NumPy/Cephes ufuncs."""
-    del config
+    if config.target_mode not in ("log_realized_volatility", "horizon_return"):
+        raise ValueError(f"unsupported target_mode: {config.target_mode!r}")
+    is_vol_mode = config.target_mode == "log_realized_volatility"
+
     target_scale = normalizer.target_scale
     location = np.asarray(
         normalizer.denormalize_targets(predictions.location), dtype=np.float64
@@ -153,21 +156,40 @@ def evaluate_predictions(
     total_std = np.sqrt(predictions.total_variance) * target_scale
     error = target - location
     absolute_error = np.abs(error)
-    probability_up = ndtr(location / total_std)
     target_positive_rate = float(np.mean(target > 0.0))
     target_sign_degenerate = bool(np.all(target > 0.0) or np.all(target < 0.0))
-    if target_sign_degenerate:
+
+    directional_metrics_valid = (not is_vol_mode) and (not target_sign_degenerate)
+    if is_vol_mode:
+        mean_probability_up: float | None = None
+        mean_probability_down: float | None = None
+        directional_accuracy: float | None = None
         directional_log_loss: float | None = None
         brier: float | None = None
         calibration_ece: float | None = None
-    else:
-        event = (target > 0.0).astype(np.float64)
-        clipped = np.clip(probability_up, 1e-7, 1.0 - 1e-7)
-        directional_log_loss = float(
-            -np.mean(event * np.log(clipped) + (1.0 - event) * np.log1p(-clipped))
+        directional_note: str | None = (
+            "undefined for log_realized_volatility target_mode"
         )
-        brier = float(np.mean((probability_up - event) ** 2))
-        calibration_ece = _direction_calibration_error(probability_up, event)
+    else:
+        probability_up = ndtr(location / total_std)
+        mean_probability_up = float(np.mean(probability_up))
+        mean_probability_down = float(np.mean(1.0 - probability_up))
+        if target_sign_degenerate:
+            directional_accuracy = None
+            directional_log_loss = None
+            brier = None
+            calibration_ece = None
+            directional_note = "undefined: target has a single sign"
+        else:
+            event = (target > 0.0).astype(np.float64)
+            clipped = np.clip(probability_up, 1e-7, 1.0 - 1e-7)
+            directional_accuracy = float(np.mean(location * target > 0.0))
+            directional_log_loss = float(
+                -np.mean(event * np.log(clipped) + (1.0 - event) * np.log1p(-clipped))
+            )
+            brier = float(np.mean((probability_up - event) ** 2))
+            calibration_ece = _direction_calibration_error(probability_up, event)
+            directional_note = None
 
     standardized = error / total_std
     pit = ndtr(standardized)
@@ -196,11 +218,14 @@ def evaluate_predictions(
         uncertainty_rank = float(np.nan_to_num(cast(float, spearman_result[0])))
 
     final_nll = predictive_nll(predictions)
+    final_student_t_nll = predictive_student_t_nll(predictions, df=config.student_t_df)
     final_crps = predictive_crps(predictions, target_scale)
     mse = float(np.mean(error * error))
     metrics: dict[str, Any] = {
+        "target_mode": config.target_mode,
         "sample_count": int(len(target)),
         "predictive_nll_normalized": final_nll,
+        "predictive_student_t_nll_normalized": final_student_t_nll,
         "gaussian_nll_normalized": final_nll,
         "crps_raw_return": final_crps,
         "gaussian_crps_raw_return": final_crps,
@@ -210,10 +235,8 @@ def evaluate_predictions(
         "correlation": correlation,
         "target_positive_rate": target_positive_rate,
         "target_sign_degenerate": target_sign_degenerate,
-        "directional_metrics_valid": not target_sign_degenerate,
-        "directional_accuracy": (
-            None if target_sign_degenerate else float(np.mean(location * target > 0.0))
-        ),
+        "directional_metrics_valid": directional_metrics_valid,
+        "directional_accuracy": directional_accuracy,
         "directional_log_loss": directional_log_loss,
         "brier_score": brier,
         "direction_calibration_ece": calibration_ece,
@@ -222,8 +245,8 @@ def evaluate_predictions(
         "pit_uniform_ks": pit_ks,
         "quantile_calibration_rmse": calibration_rmse,
         "total_uncertainty_error_spearman": uncertainty_rank,
-        "mean_probability_up": float(np.mean(probability_up)),
-        "mean_probability_down": float(np.mean(1.0 - probability_up)),
+        "mean_probability_up": mean_probability_up,
+        "mean_probability_down": mean_probability_down,
         "mean_aleatoric_std_raw": float(
             np.mean(np.sqrt(predictions.aleatoric_variance) * target_scale)
         ),
@@ -235,8 +258,34 @@ def evaluate_predictions(
         "mean_total_std_raw": float(np.mean(total_std)),
         **interval_metrics,
     }
-    if target_sign_degenerate:
-        metrics["directional_accuracy_note"] = "undefined: target has a single sign"
+    if directional_note is not None:
+        metrics["directional_accuracy_note"] = directional_note
+    if is_vol_mode:
+        total_var_raw = total_std * total_std
+        horizon_scale = math.sqrt(float(config.horizon))
+        pred_vol_median = horizon_scale * np.exp(np.clip(0.5 * location, -300.0, 300.0))
+        pred_vol_mean = horizon_scale * np.exp(
+            np.clip(0.5 * location + 0.125 * total_var_raw, -300.0, 300.0)
+        )
+        realized_vol = horizon_scale * np.exp(np.clip(0.5 * target, -300.0, 300.0))
+        pred_log_var = location + 0.5 * total_var_raw
+        log_ratio = target - pred_log_var
+        qlike_variance = float(
+            np.mean(np.exp(np.clip(log_ratio, -300.0, 300.0)) - log_ratio - 1.0)
+        )
+        metrics.update(
+            {
+                "mean_predicted_volatility_median": float(np.mean(pred_vol_median)),
+                "mean_predicted_volatility_mean": float(np.mean(pred_vol_mean)),
+                "mean_realized_volatility": float(np.mean(realized_vol)),
+                "volatility_mae_raw": float(np.mean(np.abs(pred_vol_mean - realized_vol))),
+                "volatility_rmse_raw": float(
+                    np.sqrt(np.mean((pred_vol_mean - realized_vol) ** 2))
+                ),
+                "log_sigma_std_mean": float(np.mean(0.5 * total_std)),
+                "qlike_variance": qlike_variance,
+            }
+        )
     if baseline is not None:
         baseline_nll = baseline.nll(predictions.target)
         baseline_crps = baseline.crps(predictions.target) * target_scale
