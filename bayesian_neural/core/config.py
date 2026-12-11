@@ -28,6 +28,7 @@ LossMode = Literal[
 ]
 DeviceName = Literal["auto", "cpu", "cuda", "mps"]
 OptimizerName = Literal["adamw", "muon", "ngvi", "muon_ngvi", "soap", "soap_ngvi"]
+InitMethod = Literal["random", "wsp2"]
 
 _TARGET_MODES: tuple[str, ...] = ("log_realized_volatility", "horizon_return")
 _LOSS_MODES: tuple[str, ...] = (
@@ -41,6 +42,7 @@ _LOSS_MODES: tuple[str, ...] = (
 )
 _DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "mps")
 _OPTIMIZERS: tuple[str, ...] = ("adamw", "muon", "ngvi", "muon_ngvi", "soap", "soap_ngvi")
+_INIT_METHODS: tuple[str, ...] = ("random", "wsp2")
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -72,6 +74,8 @@ class DataConfig:
     evaluation_stride: int
     expected_interval_ns: int
     gap_tolerance: float
+    bv_horizons: tuple[int, ...] = ()
+    harq_horizons: tuple[int, ...] = ()
 
     @property
     def resolved_train_stride(self) -> int:
@@ -87,7 +91,13 @@ class DataConfig:
 
     @property
     def resolved_static_features(self) -> int:
-        return len(self.rv_horizons) + len(self.gk_horizons) + len(self.semivariance_horizons)
+        return (
+            len(self.rv_horizons)
+            + len(self.gk_horizons)
+            + len(self.semivariance_horizons)
+            + 3 * len(self.bv_horizons)
+            + 2 * len(self.harq_horizons)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +144,8 @@ class TrainConfig:
     hybrid_crps_weight: float = 0.5
     optimizer: OptimizerName = "adamw"
     muon_lr_scale: float = 1.0
+    init_method: InitMethod = "random"
+    wsp2_use_swim: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,11 +166,14 @@ class RunConfig:
     target_mode: TargetMode = "log_realized_volatility"
     # Zero resolves to DYNAMIC_FEATURES (6); nonzero sets an explicit dynamic feature width.
     input_features: int = 0
-    # Causal trailing close-to-close, Garman-Klass intrabar range, and downside
-    # semivariance log-variance horizons (in bars) provided as static_inputs.
+    # Causal trailing close-to-close, Garman-Klass intrabar range, downside
+    # semivariance, Bipower/Jump variation, and HARQ quarticity horizons (in bars)
+    # provided as static_inputs.
     rv_horizons: tuple[int, ...] = ()
     gk_horizons: tuple[int, ...] = ()
     semivariance_horizons: tuple[int, ...] = ()
+    bv_horizons: tuple[int, ...] = ()
+    harq_horizons: tuple[int, ...] = ()
     # Hidden-layer widths (any positive depth >= 1).
     hidden_sizes: tuple[int, ...] = (64, 32)
     use_summary_skip: bool = True
@@ -208,6 +223,8 @@ class RunConfig:
     hybrid_crps_weight: float = 0.5
     optimizer: OptimizerName = "adamw"
     muon_lr_scale: float = 1.0
+    init_method: InitMethod = "random"
+    wsp2_use_swim: bool = True
 
     def __post_init__(self) -> None:
         for int_field in (
@@ -233,7 +250,13 @@ class RunConfig:
         if self.input_features < 0:
             raise ValueError("input_features must be non-negative")
 
-        for field_name in ("rv_horizons", "gk_horizons", "semivariance_horizons"):
+        for field_name in (
+            "rv_horizons",
+            "gk_horizons",
+            "semivariance_horizons",
+            "bv_horizons",
+            "harq_horizons",
+        ):
             raw = getattr(self, field_name)
             if not isinstance(raw, (tuple, list)):
                 raise ValueError(f"{field_name} must be a sequence of positive integers")
@@ -263,6 +286,10 @@ class RunConfig:
             raise ValueError(f"device must be one of: {', '.join(_DEVICES)}")
         if self.optimizer not in _OPTIMIZERS:
             raise ValueError(f"optimizer must be one of: {', '.join(_OPTIMIZERS)}")
+        if self.init_method not in _INIT_METHODS:
+            raise ValueError(f"init_method must be one of: {', '.join(_INIT_METHODS)}")
+        if not isinstance(self.wsp2_use_swim, bool):
+            raise ValueError("wsp2_use_swim must be a boolean")
 
         for float_field in (
             "stein_alpha",
@@ -390,7 +417,13 @@ class RunConfig:
 
     @property
     def resolved_static_features(self) -> int:
-        return len(self.rv_horizons) + len(self.gk_horizons) + len(self.semivariance_horizons)
+        return (
+            len(self.rv_horizons)
+            + len(self.gk_horizons)
+            + len(self.semivariance_horizons)
+            + 3 * len(self.bv_horizons)
+            + 2 * len(self.harq_horizons)
+        )
 
     @property
     def resolved_input_features(self) -> int:
@@ -406,6 +439,8 @@ class RunConfig:
             rv_horizons=self.rv_horizons,
             gk_horizons=self.gk_horizons,
             semivariance_horizons=self.semivariance_horizons,
+            bv_horizons=self.bv_horizons,
+            harq_horizons=self.harq_horizons,
             train_fraction=self.train_fraction,
             validation_fraction=self.validation_fraction,
             train_stride=self.train_stride,
@@ -456,6 +491,8 @@ class RunConfig:
             hybrid_crps_weight=self.hybrid_crps_weight,
             optimizer=self.optimizer,
             muon_lr_scale=self.muon_lr_scale,
+            init_method=self.init_method,
+            wsp2_use_swim=self.wsp2_use_swim,
         )
 
     @property
@@ -472,6 +509,8 @@ class RunConfig:
         value["rv_horizons"] = list(self.rv_horizons)
         value["gk_horizons"] = list(self.gk_horizons)
         value["semivariance_horizons"] = list(self.semivariance_horizons)
+        value["bv_horizons"] = list(self.bv_horizons)
+        value["harq_horizons"] = list(self.harq_horizons)
         return value
 
     @classmethod
@@ -488,6 +527,8 @@ class RunConfig:
             "rv_horizons",
             "gk_horizons",
             "semivariance_horizons",
+            "bv_horizons",
+            "harq_horizons",
         ):
             if tuple_key in data:
                 raw = data[tuple_key]
@@ -509,6 +550,7 @@ __all__ = [
     "DataConfig",
     "DeviceName",
     "FEATURE_NAMES",
+    "InitMethod",
     "LossMode",
     "ModelConfig",
     "OptimizerName",

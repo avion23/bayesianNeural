@@ -212,3 +212,73 @@ def test_prepared_splits_and_model_predictions_bitwise_causal() -> None:
         ),
     )
     assert not torch.equal(out_orig_lw.mean, out_mut_lw.mean)
+
+
+def test_harq_bv_static_features_and_prepared_splits_bitwise_causal() -> None:
+    """Mutating future bars > t leaves bv_horizons/harq_horizons static inputs bitwise identical."""
+    market = _synthetic_market(360, seed=29)
+    ts = market.timestamp_ns.copy()
+    ts[90:] += 180_000_000_000
+    gapped = MarketSeries(ts, market.open, market.high, market.low, market.close, market.volume)
+
+    cfg = RunConfig(
+        window_size=10,
+        horizon=6,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 15),
+        gk_horizons=(5,),
+        semivariance_horizons=(15,),
+        bv_horizons=(5, 15, 45),
+        harq_horizons=(5, 15),
+        train_fraction=0.50,
+        validation_fraction=0.25,
+        hidden_sizes=(16, 8),
+    )
+    prep_orig = prepare_data(gapped, cfg)
+    anchor_t = int(prep_orig.validation.end_bar[0])
+    mutated = _mutate_after(gapped, anchor_t)
+    prep_mut = prepare_data(mutated, cfg)
+
+    assert prep_orig.train.static_inputs is not None and prep_mut.train.static_inputs is not None
+    assert prep_orig.validation.static_inputs is not None
+    assert prep_mut.validation.static_inputs is not None
+    assert np.array_equal(prep_orig.train.static_inputs, prep_mut.train.static_inputs)
+    assert np.array_equal(prep_orig.normalizer.static_center, prep_mut.normalizer.static_center)
+    assert np.array_equal(prep_orig.normalizer.static_scale, prep_mut.normalizer.static_scale)
+    assert np.array_equal(
+        prep_orig.validation.static_inputs[0], prep_mut.validation.static_inputs[0]
+    )
+
+    anchors = np.arange(30, anchor_t + 1, dtype=np.int64)
+    ms_orig = multiscale_volatility_features(
+        gapped,
+        rv_horizons=cfg.rv_horizons,
+        gk_horizons=cfg.gk_horizons,
+        semivariance_horizons=cfg.semivariance_horizons,
+        bv_horizons=cfg.bv_horizons,
+        harq_horizons=cfg.harq_horizons,
+        anchors=anchors,
+        interval_ns=prep_orig.expected_interval_ns,
+    )
+    ms_mut = multiscale_volatility_features(
+        mutated,
+        rv_horizons=cfg.rv_horizons,
+        gk_horizons=cfg.gk_horizons,
+        semivariance_horizons=cfg.semivariance_horizons,
+        bv_horizons=cfg.bv_horizons,
+        harq_horizons=cfg.harq_horizons,
+        anchors=anchors,
+        interval_ns=prep_orig.expected_interval_ns,
+    )
+    assert np.array_equal(ms_orig, ms_mut)
+
+    lw_orig = latest_window(_slice_prefix(gapped, anchor_t), cfg, prep_orig.expected_interval_ns)
+    lw_mut = latest_window(_slice_prefix(mutated, anchor_t), cfg, prep_orig.expected_interval_ns)
+    assert np.array_equal(lw_orig.static_inputs, lw_mut.static_inputs)
+
+    # Negative control: mutating bar anchor_t itself alters bv_horizons/harq_horizons static inputs.
+    altered_at_t = _mutate_after(gapped, anchor_t - 1)
+    lw_altered = latest_window(
+        _slice_prefix(altered_at_t, anchor_t), cfg, prep_orig.expected_interval_ns
+    )
+    assert not np.array_equal(lw_orig.static_inputs, lw_altered.static_inputs)

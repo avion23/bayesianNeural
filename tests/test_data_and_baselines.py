@@ -5,7 +5,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from bayesian_neural.core import FEATURE_NAMES, RunConfig
+from bayesian_neural.core import (
+    FEATURE_NAMES,
+    DataConfig,
+    InitMethod,
+    ModelConfig,
+    RunConfig,
+    TrainConfig,
+    override_config,
+)
 from bayesian_neural.market import (
     RV_VARIANCE_FLOOR,
     HarRvOls,
@@ -14,12 +22,15 @@ from bayesian_neural.market import (
     compute_features,
     fit_har_rv,
     fit_rv_ols,
+    harq_bv_jump_feature_names,
+    harq_bv_jump_features,
     horizon_return_targets,
     latest_window,
     multi_scale_log_rv_features,
     multiscale_volatility_features,
     prepare_data,
     realized_vol_targets,
+    static_feature_names_for_config,
 )
 
 
@@ -230,3 +241,146 @@ def test_partition_normalizer_and_parallel_pipeline_parity(monkeypatch: pytest.M
     )
     np.testing.assert_allclose(seq_norm_in, par_norm_in, rtol=1e-6, atol=1e-7)
     np.testing.assert_allclose(seq_norm_st, par_norm_st, rtol=1e-6, atol=1e-7)
+
+
+def test_harq_bv_config_schema_roundtrip_and_static_propagation() -> None:
+    assert InitMethod is not None
+    cfg = RunConfig(
+        window_size=12,
+        horizon=6,
+        rv_horizons=(5, 15),
+        gk_horizons=(5,),
+        semivariance_horizons=(15,),
+        bv_horizons=(5, 15, 60),
+        harq_horizons=(5, 15),
+        init_method="wsp2",
+        wsp2_use_swim=False,
+    )
+    expected_static = 2 + 1 + 1 + 3 * 3 + 2 * 2
+    assert cfg.resolved_static_features == expected_static
+    assert isinstance(cfg.data_config, DataConfig)
+    assert cfg.data_config.bv_horizons == (5, 15, 60)
+    assert cfg.data_config.harq_horizons == (5, 15)
+    assert cfg.data_config.resolved_static_features == expected_static
+    assert isinstance(cfg.model_config, ModelConfig)
+    assert cfg.model_config.static_features == expected_static
+    assert isinstance(cfg.train_config, TrainConfig)
+    assert cfg.train_config.init_method == "wsp2"
+    assert cfg.train_config.wsp2_use_swim is False
+
+    expected_names = [
+        "log_rv_5",
+        "log_rv_15",
+        "log_gk_5",
+        "log_semivar_15",
+        *harq_bv_jump_feature_names((5, 15, 60), harq_horizons=(5, 15), include_log_rv=False),
+    ]
+    names = static_feature_names_for_config(cfg)
+    assert names == expected_names
+    assert len(names) == cfg.resolved_static_features
+
+    payload = cfg.to_dict()
+    assert payload["bv_horizons"] == [5, 15, 60]
+    assert payload["harq_horizons"] == [5, 15]
+    assert payload["init_method"] == "wsp2"
+    assert payload["wsp2_use_swim"] is False
+
+    roundtrip = RunConfig.from_dict(payload)
+    assert roundtrip == cfg
+
+    updated = override_config(
+        cfg,
+        bv_horizons=(10, 30),
+        harq_horizons=(10,),
+        init_method="random",
+        wsp2_use_swim=True,
+    )
+    assert updated.bv_horizons == (10, 30)
+    assert updated.harq_horizons == (10,)
+    assert updated.init_method == "random"
+    assert updated.wsp2_use_swim is True
+    assert updated.resolved_static_features == 2 + 1 + 1 + 3 * 2 + 2 * 1
+    assert updated.model_config.static_features == updated.resolved_static_features
+
+    with pytest.raises(ValueError, match="bv_horizons"):
+        RunConfig(bv_horizons=(0, 5))
+    with pytest.raises(ValueError, match="bv_horizons"):
+        RunConfig(bv_horizons=(5, 5))
+    with pytest.raises(ValueError, match="harq_horizons"):
+        RunConfig(harq_horizons=(-1,))
+    with pytest.raises(ValueError, match="harq_horizons"):
+        RunConfig(harq_horizons=(10, 10))
+    with pytest.raises(ValueError, match="init_method"):
+        RunConfig(init_method="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="wsp2_use_swim"):
+        RunConfig(wsp2_use_swim=1)  # type: ignore[arg-type]
+
+
+def test_harq_bv_prepare_data_latest_window_and_parallel_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bayesian_neural.market import data as mdata
+
+    market = _synthetic_market(640, seed=23)
+    ts = market.timestamp_ns.copy()
+    ts[200:] += 180_000_000_000  # gap in train to exercise dt_bars scaling
+    gapped = MarketSeries(ts, market.open, market.high, market.low, market.close, market.volume)
+
+    # Deliberately make bv_horizons/harq_horizons larger than window_size to test latest_window lookback.
+    cfg = RunConfig(
+        window_size=6,
+        horizon=5,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 15),
+        gk_horizons=(5,),
+        semivariance_horizons=(15,),
+        bv_horizons=(5, 15, 40),
+        harq_horizons=(5, 40),
+    )
+    prepared = prepare_data(gapped, cfg)
+    assert prepared.train.static_inputs is not None
+    assert prepared.train.static_inputs.shape[1] == cfg.resolved_static_features
+
+    # Exact parity against standalone baseline harq_bv_jump_features on train anchors.
+    ms_part = multiscale_volatility_features(
+        gapped,
+        rv_horizons=cfg.rv_horizons,
+        gk_horizons=cfg.gk_horizons,
+        semivariance_horizons=cfg.semivariance_horizons,
+        anchors=prepared.train.end_bar,
+        interval_ns=prepared.expected_interval_ns,
+    )
+    harq_part = harq_bv_jump_features(
+        gapped,
+        horizons=cfg.bv_horizons,
+        anchors=prepared.train.end_bar,
+        interval_ns=prepared.expected_interval_ns,
+        harq_horizons=cfg.harq_horizons,
+        include_log_rv=False,
+    )
+    expected_train_static = np.hstack((ms_part, harq_part)).astype(np.float32)
+    np.testing.assert_array_equal(prepared.train.static_inputs, expected_train_static)
+
+    # latest_window tail trimming must match full-series computation at anchor = bars - 1.
+    lw = latest_window(gapped, cfg, prepared.expected_interval_ns)
+    expected_last_static = multiscale_volatility_features(
+        gapped,
+        rv_horizons=cfg.rv_horizons,
+        gk_horizons=cfg.gk_horizons,
+        semivariance_horizons=cfg.semivariance_horizons,
+        bv_horizons=cfg.bv_horizons,
+        harq_horizons=cfg.harq_horizons,
+        anchors=np.array([gapped.bars - 1], dtype=np.int64),
+        interval_ns=prepared.expected_interval_ns,
+    )[0].astype(np.float32)
+    np.testing.assert_array_equal(lw.static_inputs, expected_last_static)
+
+    # Sequential vs parallel execution parity with bv_horizons and harq_horizons enabled.
+    monkeypatch.setattr(mdata, "_PARALLEL_BARS_THRESHOLD", 100)
+    monkeypatch.setattr(mdata, "_PARALLEL_ELEMS_THRESHOLD", 100)
+    par_prepared = prepare_data(gapped, cfg)
+    np.testing.assert_array_equal(prepared.train.static_inputs, par_prepared.train.static_inputs)
+    np.testing.assert_array_equal(
+        prepared.validation.static_inputs, par_prepared.validation.static_inputs
+    )
+    np.testing.assert_array_equal(prepared.test.static_inputs, par_prepared.test.static_inputs)

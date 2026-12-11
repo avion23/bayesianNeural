@@ -13,6 +13,7 @@ from ..core import gaussian_crps_numpy
 from .data import (
     RV_VARIANCE_FLOOR,
     MarketSeries,
+    harq_bv_jump_features_causal,
     infer_interval_ns,
     multiscale_volatility_features,
 )
@@ -613,8 +614,6 @@ def select_multiscale_vol_ridge(
     return best_model
 
 
-_HALF_PI = 0.5 * math.pi
-_RQ_FLOOR = RV_VARIANCE_FLOOR * RV_VARIANCE_FLOOR
 _DEFAULT_HARQ_SHORT_THRESHOLD = 60
 
 
@@ -709,62 +708,15 @@ def harq_bv_jump_features(
     if resolved_interval <= 0:
         raise ValueError("interval_ns must be positive")
 
-    dt_bars = np.maximum(np.diff(market.timestamp_ns) / float(resolved_interval), 1.0)
-    with np.errstate(divide="raise", invalid="raise"):
-        returns = np.diff(np.log(market.close))
-
-    sq_rate = (returns * returns) / dt_bars
-    abs_std_ret = np.abs(returns) / np.sqrt(dt_bars)
-    bv_rate = np.zeros_like(sq_rate)
-    if len(abs_std_ret) > 1:
-        bv_rate[1:] = _HALF_PI * abs_std_ret[1:] * abs_std_ret[:-1]
-    rq_rate = (sq_rate * sq_rate) / 3.0
-
-    zero = np.zeros(1, dtype=np.float64)
-    prefix_rv = np.concatenate((zero, np.cumsum(sq_rate)))
-    prefix_bv = np.concatenate((zero, np.cumsum(bv_rate)))
-    prefix_rq = np.concatenate((zero, np.cumsum(rq_rate)))
-
-    columns: list[np.ndarray] = []
-    rv_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-
-    def _window_rv(h: int) -> tuple[np.ndarray, np.ndarray]:
-        cached = rv_cache.get(h)
-        if cached is not None:
-            return cached
-        start = np.maximum(rows - h, 0)
-        counts = np.maximum(rows - start, 1)
-        mean_rv = (prefix_rv[rows] - prefix_rv[start]) / counts
-        log_rv = np.log(np.maximum(mean_rv, RV_VARIANCE_FLOOR))
-        rv_cache[h] = (mean_rv, log_rv)
-        return mean_rv, log_rv
-
-    if include_log_rv:
-        for h in parsed:
-            _, log_rv = _window_rv(h)
-            columns.append(log_rv)
-
-    for h in parsed:
-        start = np.maximum(rows - h, 0)
-        mean_rv, _ = _window_rv(h)
-        # At start == 0, bv_rate[0] is 0.0 so only (rows - 1) adjacent return pairs exist.
-        bv_counts = np.where(start == 0, np.maximum(rows - 1, 1), np.maximum(rows - start, 1))
-        mean_bv = (prefix_bv[rows] - prefix_bv[start]) / bv_counts
-        bv_safe = np.maximum(mean_bv, RV_VARIANCE_FLOOR)
-        jv_excess = np.maximum(mean_rv - mean_bv, 0.0)
-        columns.append(np.log(bv_safe))
-        columns.append(np.log(np.maximum(mean_rv - mean_bv, RV_VARIANCE_FLOOR)))
-        columns.append(np.log1p(jv_excess / bv_safe))
-
-    for h in resolved_harq:
-        start = np.maximum(rows - h, 0)
-        counts = np.maximum(rows - start, 1)
-        _, log_rv = _window_rv(h)
-        mean_rq = np.maximum((prefix_rq[rows] - prefix_rq[start]) / counts, 0.0)
-        columns.append(np.log(np.maximum(mean_rq, _RQ_FLOOR)))
-        columns.append(log_rv * np.sqrt(mean_rq))
-
-    return np.ascontiguousarray(np.column_stack(columns), dtype=np.float64)
+    return harq_bv_jump_features_causal(
+        market,
+        bv_horizons=parsed,
+        harq_horizons=resolved_harq,
+        anchors=rows,
+        interval_ns=resolved_interval,
+        include_log_rv=include_log_rv,
+        _dtype=np.float64,
+    )
 
 
 def _harq_bv_j_design(
@@ -779,6 +731,20 @@ def _harq_bv_j_design(
     include_log_rv: bool,
     interval_ns: int,
 ) -> np.ndarray:
+    if not include_log_rv:
+        return np.ascontiguousarray(
+            multiscale_volatility_features(
+                market,
+                rv_horizons=rv_horizons,
+                gk_horizons=gk_horizons,
+                semivariance_horizons=semivariance_horizons,
+                bv_horizons=bv_horizons,
+                harq_horizons=harq_horizons,
+                anchors=anchors,
+                interval_ns=interval_ns,
+            ),
+            dtype=np.float64,
+        )
     parts: list[np.ndarray] = []
     if rv_horizons or gk_horizons or semivariance_horizons:
         parts.append(

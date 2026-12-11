@@ -20,7 +20,9 @@ _GK_CLOSE_OPEN_COEFF = 2.0 * math.log(2.0) - 1.0
 _PARALLEL_BARS_THRESHOLD = 100_000
 _PARALLEL_ELEMS_THRESHOLD = 250_000
 _MAX_POOL_WORKERS = min(6, os.cpu_count() or 4)
+_HALF_PI = 0.5 * math.pi
 RV_VARIANCE_FLOOR = 1e-24
+_RQ_FLOOR = RV_VARIANCE_FLOOR * RV_VARIANCE_FLOOR
 
 _SHARED_POOL: ThreadPoolExecutor | None = None
 
@@ -621,6 +623,8 @@ class _MultiscalePrefixes:
     prefix_rv: np.ndarray | None
     prefix_gk: np.ndarray | None
     prefix_neg: np.ndarray | None
+    prefix_bv: np.ndarray | None = None
+    prefix_rq: np.ndarray | None = None
 
 
 def _cumsum_with_zero(values: np.ndarray) -> np.ndarray:
@@ -637,6 +641,8 @@ def _build_multiscale_prefixes(
     need_rv: bool,
     need_gk: bool,
     need_sv: bool,
+    need_bv: bool = False,
+    need_rq: bool = False,
     _log_ohlc: np.ndarray | None = None,
     _timestamp_diffs: np.ndarray | None = None,
     _close_returns: np.ndarray | None = None,
@@ -644,10 +650,16 @@ def _build_multiscale_prefixes(
 ) -> _MultiscalePrefixes:
     diffs = _timestamp_diffs if _timestamp_diffs is not None else np.diff(market.timestamp_ns)
     dt_bars = np.maximum(diffs / float(max(interval_ns, 1)), 1.0)
+    need_return_stream = need_rv or need_sv or need_bv or need_rq
 
-    def _build_rv_and_sv() -> tuple[np.ndarray | None, np.ndarray | None]:
-        if not (need_rv or need_sv):
-            return None, None
+    def _build_return_prefixes() -> tuple[
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
+    ]:
+        if not need_return_stream:
+            return None, None, None, None
         if _close_returns is not None:
             returns = _close_returns
         elif _log_ohlc is not None:
@@ -657,9 +669,20 @@ def _build_multiscale_prefixes(
                 returns = np.diff(np.log(market.close))
         sq_ret = _sq_close_returns if _sq_close_returns is not None else (returns * returns)
         sq_rate = sq_ret / dt_bars
-        p_rv = _cumsum_with_zero(sq_rate) if need_rv else None
+        p_rv = _cumsum_with_zero(sq_rate) if (need_rv or need_bv or need_rq) else None
         p_neg = _cumsum_with_zero(np.where(returns < 0.0, sq_rate, 0.0)) if need_sv else None
-        return p_rv, p_neg
+        p_bv: np.ndarray | None = None
+        if need_bv:
+            abs_std_ret = np.abs(returns) / np.sqrt(dt_bars)
+            bv_rate = np.zeros_like(sq_rate)
+            if len(abs_std_ret) > 1:
+                bv_rate[1:] = _HALF_PI * abs_std_ret[1:] * abs_std_ret[:-1]
+            p_bv = _cumsum_with_zero(bv_rate)
+        p_rq: np.ndarray | None = None
+        if need_rq:
+            rq_rate = (sq_rate * sq_rate) / 3.0
+            p_rq = _cumsum_with_zero(rq_rate)
+        return p_rv, p_neg, p_bv, p_rq
 
     def _build_gk() -> np.ndarray | None:
         if not need_gk:
@@ -683,17 +706,23 @@ def _build_multiscale_prefixes(
         )
         return _cumsum_with_zero(gk_var)
 
-    if market.bars >= _PARALLEL_BARS_THRESHOLD and (need_rv or need_sv) and need_gk:
+    if market.bars >= _PARALLEL_BARS_THRESHOLD and need_return_stream and need_gk:
         pool = _get_shared_pool()
-        f_rv = pool.submit(_build_rv_and_sv)
+        f_ret = pool.submit(_build_return_prefixes)
         f_gk = pool.submit(_build_gk)
-        prefix_rv, prefix_neg = f_rv.result()
+        prefix_rv, prefix_neg, prefix_bv, prefix_rq = f_ret.result()
         prefix_gk = f_gk.result()
     else:
-        prefix_rv, prefix_neg = _build_rv_and_sv()
+        prefix_rv, prefix_neg, prefix_bv, prefix_rq = _build_return_prefixes()
         prefix_gk = _build_gk()
 
-    return _MultiscalePrefixes(prefix_rv=prefix_rv, prefix_gk=prefix_gk, prefix_neg=prefix_neg)
+    return _MultiscalePrefixes(
+        prefix_rv=prefix_rv,
+        prefix_gk=prefix_gk,
+        prefix_neg=prefix_neg,
+        prefix_bv=prefix_bv,
+        prefix_rq=prefix_rq,
+    )
 
 
 def _gather_horizon_columns(
@@ -716,28 +745,145 @@ def _gather_horizon_columns(
     return col
 
 
-def multiscale_volatility_features(
+def _gather_harq_bv_jump_columns(
+    prefixes: _MultiscalePrefixes,
+    rows: np.ndarray,
+    *,
+    bv_horizons: Sequence[int],
+    harq_horizons: Sequence[int],
+    out: np.ndarray,
+    start_col: int,
+    include_log_rv: bool = False,
+) -> int:
+    assert prefixes.prefix_rv is not None
+    prefix_rv = prefixes.prefix_rv
+    p_rv_end = prefix_rv[rows]
+    mean_rv_cache: dict[int, np.ndarray] = {}
+
+    def _window_mean_rv(h: int) -> np.ndarray:
+        cached = mean_rv_cache.get(h)
+        if cached is not None:
+            return cached
+        start = np.maximum(rows - h, 0)
+        counts = np.maximum(rows - start, 1)
+        mean_rv = (p_rv_end - prefix_rv[start]) / counts
+        mean_rv_cache[h] = mean_rv
+        return mean_rv
+
+    col = start_col
+    if include_log_rv:
+        for raw_h in bv_horizons:
+            mean_rv = _window_mean_rv(int(raw_h))
+            out[:, col] = np.log(np.maximum(mean_rv, RV_VARIANCE_FLOOR))
+            col += 1
+
+    if bv_horizons:
+        assert prefixes.prefix_bv is not None
+        prefix_bv = prefixes.prefix_bv
+        p_bv_end = prefix_bv[rows]
+        for raw_h in bv_horizons:
+            h = int(raw_h)
+            start = np.maximum(rows - h, 0)
+            mean_rv = _window_mean_rv(h)
+            # At start == 0, bv_rate[0] is 0.0 so only (rows - 1) adjacent return pairs exist.
+            bv_counts = np.where(start == 0, np.maximum(rows - 1, 1), np.maximum(rows - start, 1))
+            mean_bv = (p_bv_end - prefix_bv[start]) / bv_counts
+            bv_safe = np.maximum(mean_bv, RV_VARIANCE_FLOOR)
+            jv_excess = np.maximum(mean_rv - mean_bv, 0.0)
+            out[:, col] = np.log(bv_safe)
+            out[:, col + 1] = np.log(np.maximum(mean_rv - mean_bv, RV_VARIANCE_FLOOR))
+            out[:, col + 2] = np.log1p(jv_excess / bv_safe)
+            col += 3
+
+    if harq_horizons:
+        assert prefixes.prefix_rq is not None
+        prefix_rq = prefixes.prefix_rq
+        p_rq_end = prefix_rq[rows]
+        for raw_h in harq_horizons:
+            h = int(raw_h)
+            start = np.maximum(rows - h, 0)
+            counts = np.maximum(rows - start, 1)
+            log_rv = np.log(np.maximum(_window_mean_rv(h), RV_VARIANCE_FLOOR))
+            mean_rq = np.maximum((p_rq_end - prefix_rq[start]) / counts, 0.0)
+            out[:, col] = np.log(np.maximum(mean_rq, _RQ_FLOOR))
+            out[:, col + 1] = log_rv * np.sqrt(mean_rq)
+            col += 2
+
+    return col
+
+
+def harq_bv_jump_features_causal(
     market: MarketSeries,
     *,
-    rv_horizons: Sequence[int],
-    gk_horizons: Sequence[int],
-    semivariance_horizons: Sequence[int],
+    bv_horizons: Sequence[int],
+    harq_horizons: Sequence[int],
     anchors: np.ndarray,
     interval_ns: int,
+    include_log_rv: bool = False,
     _prefixes: _MultiscalePrefixes | None = None,
     _dtype: type[np.floating[Any]] = np.float64,
 ) -> np.ndarray:
-    """Causal dt_bars-normalized close RV, Garman-Klass range RV, and downside semivariance."""
+    """Shared causal O(N) prefix-sum BV, JV, and HARQ quarticity feature builder."""
     rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
-    total_cols = len(rv_horizons) + len(gk_horizons) + len(semivariance_horizons)
+    total_cols = (
+        (len(bv_horizons) if include_log_rv else 0) + 3 * len(bv_horizons) + 2 * len(harq_horizons)
+    )
     if total_cols == 0:
         return np.empty((len(rows), 0), dtype=_dtype)
     prefixes = _prefixes or _build_multiscale_prefixes(
         market,
         interval_ns=interval_ns,
-        need_rv=bool(rv_horizons),
+        need_rv=bool(bv_horizons or harq_horizons),
+        need_gk=False,
+        need_sv=False,
+        need_bv=bool(bv_horizons),
+        need_rq=bool(harq_horizons),
+    )
+    out = np.empty((len(rows), total_cols), dtype=_dtype)
+    _gather_harq_bv_jump_columns(
+        prefixes,
+        rows,
+        bv_horizons=bv_horizons,
+        harq_horizons=harq_horizons,
+        out=out,
+        start_col=0,
+        include_log_rv=include_log_rv,
+    )
+    return out
+
+
+def multiscale_volatility_features(
+    market: MarketSeries,
+    *,
+    rv_horizons: Sequence[int] = (),
+    gk_horizons: Sequence[int] = (),
+    semivariance_horizons: Sequence[int] = (),
+    bv_horizons: Sequence[int] = (),
+    harq_horizons: Sequence[int] = (),
+    anchors: np.ndarray,
+    interval_ns: int,
+    _prefixes: _MultiscalePrefixes | None = None,
+    _dtype: type[np.floating[Any]] = np.float64,
+) -> np.ndarray:
+    """Causal dt_bars-normalized RV, GK, semivariance, BV/JV, and HARQ quarticity features."""
+    rows = np.asarray(anchors, dtype=np.int64).reshape(-1)
+    total_cols = (
+        len(rv_horizons)
+        + len(gk_horizons)
+        + len(semivariance_horizons)
+        + 3 * len(bv_horizons)
+        + 2 * len(harq_horizons)
+    )
+    if total_cols == 0:
+        return np.empty((len(rows), 0), dtype=_dtype)
+    prefixes = _prefixes or _build_multiscale_prefixes(
+        market,
+        interval_ns=interval_ns,
+        need_rv=bool(rv_horizons or bv_horizons or harq_horizons),
         need_gk=bool(gk_horizons),
         need_sv=bool(semivariance_horizons),
+        need_bv=bool(bv_horizons),
+        need_rq=bool(harq_horizons),
     )
     out = np.empty((len(rows), total_cols), dtype=_dtype)
     col = 0
@@ -750,6 +896,16 @@ def multiscale_volatility_features(
     if semivariance_horizons:
         assert prefixes.prefix_neg is not None
         col = _gather_horizon_columns(prefixes.prefix_neg, rows, semivariance_horizons, out, col)
+    if bv_horizons or harq_horizons:
+        col = _gather_harq_bv_jump_columns(
+            prefixes,
+            rows,
+            bv_horizons=bv_horizons,
+            harq_horizons=harq_horizons,
+            out=out,
+            start_col=col,
+            include_log_rv=False,
+        )
     return out
 
 
@@ -765,11 +921,16 @@ def window_feature_names_for_config(config: RunConfig) -> list[str]:
 
 def static_feature_names_for_config(config: RunConfig) -> list[str]:
     """Static anchor-level feature names matching ``config.resolved_static_features``."""
-    return [
+    names = [
         *(f"log_rv_{horizon}" for horizon in config.rv_horizons),
         *(f"log_gk_{horizon}" for horizon in config.gk_horizons),
         *(f"log_semivar_{horizon}" for horizon in config.semivariance_horizons),
     ]
+    for horizon in config.bv_horizons:
+        names.extend((f"log_bv_{horizon}", f"log_jv_{horizon}", f"jump_ratio_{horizon}"))
+    for horizon in config.harq_horizons:
+        names.extend((f"log_rq_{horizon}", f"harq_interact_{horizon}"))
+    return names
 
 
 def feature_names_for_config(config: RunConfig) -> list[str]:
@@ -869,12 +1030,23 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         if len(rows) == 0:
             raise ValueError(f"{name} split has no examples")
 
-    has_multiscale = bool(config.rv_horizons or config.gk_horizons or config.semivariance_horizons)
-    need_rv_or_sv = bool(config.rv_horizons or config.semivariance_horizons)
+    has_multiscale = bool(
+        config.rv_horizons
+        or config.gk_horizons
+        or config.semivariance_horizons
+        or config.bv_horizons
+        or config.harq_horizons
+    )
+    need_return_prefixes = bool(
+        config.rv_horizons
+        or config.semivariance_horizons
+        or config.bv_horizons
+        or config.harq_horizons
+    )
     log_close = log_ohlc[3]
     close_returns: np.ndarray | None = None
     sq_close_returns: np.ndarray | None = None
-    if need_rv_or_sv or config.target_mode == "log_realized_volatility":
+    if need_return_prefixes or config.target_mode == "log_realized_volatility":
         close_returns = np.subtract(log_close[1:], log_close[:-1])
         sq_close_returns = close_returns * close_returns
 
@@ -892,9 +1064,11 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         return _build_multiscale_prefixes(
             market,
             interval_ns=int(interval),
-            need_rv=bool(config.rv_horizons),
+            need_rv=bool(config.rv_horizons or config.bv_horizons or config.harq_horizons),
             need_gk=bool(config.gk_horizons),
             need_sv=bool(config.semivariance_horizons),
+            need_bv=bool(config.bv_horizons),
+            need_rq=bool(config.harq_horizons),
             _log_ohlc=log_ohlc,
             _timestamp_diffs=differences,
             _close_returns=close_returns,
@@ -924,6 +1098,8 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
                 rv_horizons=config.rv_horizons,
                 gk_horizons=config.gk_horizons,
                 semivariance_horizons=config.semivariance_horizons,
+                bv_horizons=config.bv_horizons,
+                harq_horizons=config.harq_horizons,
                 anchors=row_anchors,
                 interval_ns=int(interval),
                 _prefixes=prefixes,
@@ -987,6 +1163,8 @@ def latest_window(
         *config.rv_horizons,
         *config.gk_horizons,
         *config.semivariance_horizons,
+        *config.bv_horizons,
+        *config.harq_horizons,
     )
     max_lookback = max((config.window_size + 2, *(h + 2 for h in all_horizons)))
     if market.bars > max_lookback:
@@ -1008,6 +1186,8 @@ def latest_window(
             rv_horizons=config.rv_horizons,
             gk_horizons=config.gk_horizons,
             semivariance_horizons=config.semivariance_horizons,
+            bv_horizons=config.bv_horizons,
+            harq_horizons=config.harq_horizons,
             anchors=np.array([tail.bars - 1], dtype=np.int64),
             interval_ns=expected_interval_ns,
         )[0].astype(np.float32, copy=False)
