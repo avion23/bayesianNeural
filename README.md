@@ -6,8 +6,9 @@ Sampling-free analytical Gaussian Bayesian neural network for financial volatili
 
 - **Analytical Probabilistic Forward Pass**: Propagates closed-form diagonal Gaussian moments and penultimate off-diagonal covariance through Stein–Weierstrass activations, a centered ZCA `asinh` linear skip, and a heteroskedastic variance head (`nn.Dropout`-free and sampling-free).
 - **Causal Market Features & Checkpoints**: `market/data.py` builds anchor-level rates normalized by bar spacing (`dt_bars`) alongside purged chronological splits; `engine/checkpoint.py` enforces atomic schema-8 checkpoints.
-- **Native C11 & MLX Backends**: `backend="auto"` dispatches between Apple Accelerate + NEON C11 (`_native_pfp.c`), Apple Silicon MLX `mx.compile`, and PyTorch within `<= 9.2e-6` relative error.
-- **Weight-Space Programming (`WSP-2`) & First-Principles Objectives**: `core/weight_space.py` pairs `WSP-Audit`/`WSP-0`/`WSP-1`/`WSP-Patch` with **`WSP-2`** (`method="wsp2"`, supervised PLS + Block-OMP + **Deterministic-SWIM** steepness pairs + alternating heteroscedastic IRLS + EB Laplace `rho`, zero SGD). `core/probability.py` and `engine/training.py` add `predictive_gaussian`, `hybrid_predictive_crps`, `hybrid_gaussian_elbo`, `predictive_qlike_penalty`, and free-bits KL (`0/96` dead hidden neurons).
+- **Native C11, MLX Metal, & CLI Dispatch**: `backend="auto"` (now also wired directly into `python -m bayesian_neural train --backend auto`) dispatches across Apple Accelerate + NEON C11 (`_native_pfp.c`), Apple Silicon MLX Metal (`mx.fast.metal_kernel` + `mx.compile`), and PyTorch within `<= 2e-5` relative error, backed by PEP 562 lazy top-level exports so `pricing` and `core.config` never import `torch`.
+- **v6.2 Winning Stack (`WSP-2` -> Guarded `MuonNGVI` + `HARQ-BV-J`)**: Both canonical configs (`config.canonical_vol_15m.json` and `config.canonical_vol.json`) compile initial representations with 2-layer supervised `WSP-2` (`method="wsp2"`, PLS + Block-OMP + Deterministic-SWIM + 4-round purged IRLS, `0/96` dead hidden neurons) and fine-tune via MLX `MuonNGVI` + `hybrid_predictive_crps`, anti-collapse controls (`skip_mu_lr_scale=1.0`, `eb_burnin_epochs=8`, `eb_prior_floor=0.05`, `free_bits_per_neuron=20.0`), and `min_prior_std_ratio=0.05` variance-decay guards in NGVI/MuonNGVI/SOAPBNN.
+- **Big-$O$ Memory Efficiency**: Lazy PyTorch allocation, on-the-fly `(B, D)` squaring (`*_sq=None`), chunked ZCA whitening (`O(B*W*F + D^2)`), chunked MLX epoch gathers (`O(C*D)` vs `O(N*D)`), and chunked GH16 pricing cut Metal peak memory by **`3.1x–3.2x` (`-68%`)** and host max RSS by **`20–29%`** without accuracy or speed regressions.
 - **Optimizers & Econometric Controls**: `engine/optimizers.py` adds `MuonBNN`, `NaturalGradientVI`, **`MuonNGVI`**, and `SOAPBNN`; `market/baseline.py` adds causal $O(N)$ `harq_bv_jump_features` ($BV$, $JV$, $RQ$, HARQ) and `patton_qlike`.
 - **Vectorized SoA Pricing (`pricing/position.py`)**: `assess_positions_batch` evaluates `39,531` BTC test bars in `0.0057 s` (`log_sigma_std=0`) or `0.129 s` (full GH16 + safeguarded Newton-bisection at `log_sigma_std=0.25`) — **216x** faster than the scalar loop.
 
@@ -146,6 +147,26 @@ Weight-space audit reveals that SGD-trained `Learned` checkpoints carry **`94.25
   - On `15m` BTC, **Round 1 Fixed-Objective AdamW** (`hybrid_predictive_crps` + `skip_mu_lr_scale=1.0, eb_burnin_epochs=8, eb_prior_floor=0.05, free_bits_per_neuron=20.0`) achieves `0/96` dead hidden neurons and best NLL (`0.7013` vs baseline `0.7074`), CRPS (`0.3830`), QLIKE (`1.4835`), and ENCE (`0.0874`). **`MuonNGVI`** cuts baseline dead neurons (`58 -> 28` on `15m`, `64 -> 0` on `9h`) and lifts active weights to `17.65%` on `15m`.
   - On `9h` BTC, **Direct `WSP-2` + Deterministic-SWIM** (`0.149 s`, 0 backprop) beats R0 Learned AdamW (`0.9043` vs `0.9079` NLL, `0/96` dead vs `64/96`, `MZ 0.3791`), and **`WSP-2` + 3-ep `MuonNGVI` polish** wins overall (`0.776 s`, `0.9034` NLL, `0.0784` ENCE, `0/96` dead).
 - **External SOTA Econometrics (`market/baseline.py`, HARQ-BV-J)**: Adding bipower/jump/quarticity features improves 4-asset OOS pooled `sumNLL` at `15m` across all families (`Ridge` `3.1294 -> 3.0944`, `WSP-1` `2.0830 -> 1.9362`, `BNN` `1.8877 -> 1.8215`), but hurts all families at `9h` (`Ridge` `3.2809 -> 3.3127`) due to jump mean-reversion and 70 collinear features over ~4–5k rows.
+
+### 6. v6.2 Winning Stack, 4-Asset OOS, Scaling, & Big-$O$ Memory Hillclimb
+
+- **Clean Uncontested Canonical Verification (`backend="auto"` -> MLX Metal)**:
+  - **BTC `15m`** (`config.canonical_vol_15m.json`, `(64, 32)`, `W=61`, 41 static `HARQ-BV-J` features, `epochs=10`): **`6.85 s`** total (`6.09 s` train, vs `60.8 s` v6.1 baseline / `127.6 s` Torch `MuonNGVI`), test NLL **`0.68951`** (beats `AdamW` baseline `0.70738`, HAR `0.75469`, Matched Ridge `0.7574`), RMSE `0.69499`, CRPS `0.37957`, ENCE **`0.07388`**, PIT KS `0.05877`, **`0/96` dead hidden neurons**, `mean_epi=0.01122` (`6.8x` baseline), OOD `10x` epistemic ratio **`39.21x`**, `KL/wt=0.2846`.
+  - **BTC `9h`** (`config.canonical_vol.json`, `(64, 32)`, `W=61`, no HARQ): **`0.97 s`** total (`0.88 s` train), test NLL **`0.89449`** (now beats Matched OLS `0.9003` AND baseline `AdamW` `0.90788`), ENCE `0.09275`, PIT KS `0.03818`, **`0/96` dead hidden neurons**, `KL/wt=0.2785`.
+
+| Asset (`15m + HARQ-BV-J`) | Baseline `AdamW` NLL (`Dead`) | `WSP-2` Pure (0 SGD) NLL (`Dead`) | **`WSP-2 -> MuonNGVI` MLX NLL (`Dead`)** | `KL/wt` | `OOD 10x` Ratio |
+|---|---:|---:|---:|---:|---:|
+| **BTC** (`10ep` canonical) | `0.7074` (`58/96`) | `0.7012` (`0/96`) | **`0.6895`** (`0/96`) | `0.2846` | `39.21x` |
+| **ETH** | `0.7067` (`75/96`) | `0.7105` (`0/96`) | **`0.7000`** (`0/96`) | `0.3154` | `8.32x` |
+| **BNB** | `0.7351` (`63/96`) | **`0.7245`** (`0/96`) | `0.7329` (`0/96`) | `0.3142` | `5.43x` |
+| **DOGE** | `-0.2777` (`1/96`) | `-0.3001` (`0/96`) | **`-0.3213`** (`0/96`) | `0.4407` | `4.06x` |
+
+- **Width, Depth, & Window Scaling (`BTC 15m + HARQ-BV-J`)**: Larger models (`(128, 64)` `0.6951` NLL, `(256, 128)` `0.6982`, `(128, 64, 32)` `0.6913`, `W=180` `0.6921` pure `WSP-2`, `W=360` `0.6926`) do not beat compact `(64, 32)` + `W=61` (`0.6895` NLL, `56,952` params, `5x` smaller), while MLX GPU overtakes Native-C at `256x128` (`97.86 s` vs `118.43 s`, **`1.21x`**).
+- **Big-$O$ Memory Profile (`Before` -> `After`, Apple M4 Max)**:
+  - `mlx_w61_stack` (`W=61`): MLX Peak **`2,368.5 -> 760.3 MiB` (`-67.9%`)**, Host Max RSS **`6,546 -> 5,254 MiB` (`-19.7%`)**, Wall `8.18 -> 7.95 s`.
+  - `mlx_w180_stack` (`W=180`): MLX Peak **`5,591.5 -> 1,736.6 MiB` (`-68.9%`)**, Host Max RSS **`12,727 -> 8,996 MiB` (`-29.3%`)**, Wall `10.87 -> 9.21 s`.
+  - `torch_w61_stack` (`W=61`): Host Max RSS **`6,441 -> 5,252 MiB` (`-18.5%`)**.
+  - `pricing_gh16_40k` (`39,531` bars, GH16): Python Tracemalloc Peak **`91.91 -> 17.37 MiB` (`-81.1%`)**, Host RSS delta `+0.00 MiB`.
 
 ## Further Documentation
 

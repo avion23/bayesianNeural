@@ -101,3 +101,38 @@ log_sigma_std = 0.5 * sqrt(vol_log_var_var)
 - At anchor $t$, dynamic windows span transitions ending at $t-1 \to t$ while targets begin at $t \to t+1$.
 - Gap masking enforces `gap_prefix[target_end_bar] - gap_prefix[max(start_bar - 1, 0)] == 0`, protecting both `lag1_close_log_return` and `horizon_return_targets`.
 - Trailing multi-scale RV, Garman–Klass, and downside semivariance variance rates normalize each bar contribution by `dt_bars = max(diff(timestamp_ns) / interval_ns, 1.0)` and live in dedicated `static_inputs` scaled independently by `Normalizer`.
+
+## 8. Plain-English & Mathematical Guide: KL Divergence as Weight Information Budget & Variance-Decay Guards
+
+### What Is KL Divergence Here (No Jargon)?
+
+Every weight $w_{ij}$ in this BNN is a Gaussian bell curve $\mathcal{N}(\mu_{ij}, \sigma_{ij}^2)$ instead of a single fixed number. Before seeing market data, each weight starts from a broad prior $\mathcal{N}(\mu_{0,ij}, s_{\text{prior}}^2)$ centered near zero (or at `WSP-2`'s structural prior). The **analytical KL divergence** sums across all parameters:
+
+$$D_{\mathrm{KL}}\!\left(q(w) \,\|\, p(w)\right) = \frac{1}{2} \sum_{i,j} \left[\frac{(\mu_{ij} - \mu_{0,ij})^2 + \sigma_{ij}^2}{s_{\text{prior}}^2} - 1 + \log\frac{s_{\text{prior}}^2}{\sigma_{ij}^2}\right] \quad (\text{nats}).$$
+
+Think of **KL as the network's information budget**: how many nats of pattern information the posterior weights store above the uninformative prior:
+1. **Too low ($\mathrm{KL} \to 0$, `< 0.13 nats/weight`) = deterministic / dead-neuron collapse**: the ELBO penalty pushes $\mu_{ij} \to \mu_{0,ij}$ and shrinks $\sigma_{ij} \to s_{\text{prior}}$ (or EB shrinks $s_{\text{prior}}$ aggressively), turning off `58–75 / 96` hidden neurons and draining epistemic variance to nearly zero (`mean_epi = 0.00165`).
+2. **Too high ($\mathrm{KL} \to 300\text{k}+$, `> 10 nats/weight` as in uncalibrated `WSP-1`) = brittle overconfidence**: the log-variance ratio $\log(s_{\text{prior}}^2 / \sigma_{ij}^2)$ explodes when posterior $\sigma_{ij}$ is slammed far below the prior.
+3. **Healthy band (`KL/weight ~ 0.15–0.55 nats/weight` on BTC `15m`/`9h`)**: weights preserve sharp signal where supported (`SNR >= 1`) while keeping broad honest posterior width everywhere else, yielding `0/96` dead neurons, `6.8x` higher in-distribution epistemic variance, and strictly monotone OOD growth (`39.2x` at `10x` scale).
+
+### Four Structural Guards That Lock KL & Prevent Variance Decay
+
+1. **Free-Bits Neuron Floor (`free_bits_per_neuron = 20.0`)**: Each output neuron $j$ contributes $\max\!\left(\sum_k \mathrm{KL}_{jk},\; \text{free\_bits}\right)$ to the gradient loss, eliminating marginal incentive to prune every weight inside a hidden unit down to zero KL.
+2. **Delayed EB Burn-In & Prior Floor (`eb_burnin_epochs = 8`, `eb_prior_floor = 0.05`)**: Empirical Bayes does not tighten prior precision during early epochs and never shrinks layer `prior_std` below the floor (capped safely below wide `WSP-2` input layers).
+3. **Balanced `summary_skip` Learning Rate (`skip_mu_lr_scale = 1.0`)**: Prevents the residual linear skip from hoarding all capacity before the nonlinear MLP trunk engages.
+4. **NGVI / `MuonNGVI` Precision Ceiling (`min_prior_std_ratio = 0.05`)**: Both PyTorch (`NaturalGradientVI`, `MuonNGVI`, `SOAPBNN`) and MLX (`_ngvi_update_precision_mx`) bound updated precision BEFORE damping/lerp:
+   $$S_{\text{target}} = \min\!\left(s_{\text{prior}}^{-2} + \frac{1}{\eta_{\mathrm{KL}}} \hat{s}_t,\; S_{\max}\right), \qquad S_{\max} = \frac{1}{(\text{min\_prior\_std\_ratio})^2 \, s_{\text{prior}}^2}, \qquad \sigma_{\text{new}} \ge \text{min\_prior\_std\_ratio} \cdot s_{\text{prior}}.$$
+   Because precision cannot diverge to $\infty$, `*_rho` never decays toward `std_floor = 1e-4`, preventing deterministic variance collapse permanently (verified by `tests/laws/test_kl_and_variance_health.py`).
+
+## 9. Big-$O$ Memory & Program-Flow Architecture (`v6.2`)
+
+For `N` split examples, window length `W`, dynamic features `F`, flattened input width $D = W \cdot F + S$, minibatch size `B` (`<= 512`), gather chunk `C <= 16,384`, and GH16 pricing chunk $K = 4,096$:
+
+| Stage / Allocation | Before (`v6.1`) | After (`v6.2`) | Measured Impact (BTC `W=61` / `W=180`) |
+|---|---|---|---|
+| **Backend routing & test split (`training.py`)** | Eager PyTorch `PrecomputedInputs` + GPU copies for train/sel/val/test even on MLX/Native | Capability check first; test split deferred; MLX predictions reused once (`0` re-evals) | Host RSS `-18.5%` on Torch, `-19.7%` to `-29.3%` on MLX |
+| **Squared caches (`model.py`, `mlx_backend.py`)** | Stored full `(N, D)` `flat_bounded_sq`, `summary_x_sq`, `vov_x_sq` ($2 \cdot O(ND)$) | `*_sq = None` default; squared on-the-fly on `(B, D)` slices in Metal registers | Halves precomputed GPU/CPU buffers (`mlx_peak -68%`) |
+| **ZCA whitening & precompute chunking** | Full $O(N W F + N D)$ float64 temporaries | $16,384$-row streaming `sum_s`, `sum_ss` -> $O(B W F + D^2)$ | Avoids `W=180` / `W=360` swap spikes |
+| **Per-epoch shuffle (`train_epoch`, `train_mlx`)** | Full $O(N D)$ per-epoch copy via `permute` / whole-epoch Metal gather | PyTorch indexes `O(N)` `permutation[s:e]` (`O(BD)`); MLX gathers `<= 16,384`-row chunks (`O(CD)`) + `mx.clear_cache()` | **`mlx_peak` `2368.5 -> 760.3 MiB` (`W=61`), `5591.5 -> 1736.6 MiB` (`W=180`)** |
+| **GH16 Batch Pricing (`pricing/position.py`)** | Global `O(16 N)` float64 quadrature arrays | `_GH16_CHUNK = 4096` loop into preallocated `O(N)` outputs (`O(1)` GH16 scratch) | Python peak `91.91 -> 17.37 MiB` (`-81.1%` at `39,531` bars) |
+| **CLI & Module Isolation (`cli/commands.py`, `__init__.py`)** | CLI locked to Torch + mandatory `ProgressStore`; eager `torch` import on `pricing` | `--backend auto` reaches MLX/Native (`ProgressStore` explicit for `--resume`/`torch`); PEP 562 lazy `__getattr__` | `pricing` & `core.config` import cleanly with `'torch' not in sys.modules` |

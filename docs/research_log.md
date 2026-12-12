@@ -1193,3 +1193,46 @@ Artifacts (scratch/session JSONs verified on clean M4 Max):
 - `core/mlx_backend.py` (R7–R8): Custom `mx.fast.metal_kernel` NPN/bivariate-utri/GH11/feature kernels + async eval pipelining cut `15m` training `18.89 s -> 6.76 s` (**2.79x**, now faster than Native-C `7.31 s`) and `B=4096` inference `16.94 ms (Torch) -> 2.40 ms` (`0.624 ms` GPU-resident peak).
 - `core/_native_pfp.c` (R9): NEON vectorized bivariate fwd/bwd + L1-tiled `npn_1d` + prefetched GCD gather cut `9h` training `0.856 s -> 0.552 s` (**1.55x**) and hold `B=1/16/256` p50 inference at `0.0179 / 0.0776 / 0.3486 ms`.
 - `pricing/position.py` (R10): Vectorized SoA `assess_positions_batch` evaluates all `39,531` BTC `15m` test bars in `0.00570 s` (**216.5x** vs R0 scalar `1.2339 s`) with `<= 2.91e-11` error.
+
+## Phase 30 — v6.2 Winning Stack, Scaling Matrix, & Big-$O$ Memory Hillclimb (2026-12-12)
+
+Artifacts (`brain/scratch/`): `v62_final_uncontested.json`, `mem_profile_before.json`, `mem_profile_after.json`, `sub10_01_btc15m_stack.json`–`sub10_10_kl_ood_audit.json`, `v62_mlx_muon.json`, `v62_wsp2_deep.json`, `v62_kl_var_guard.json`.
+
+### 1. Canonical v6.2 Winning Stack (`backend="auto"` -> MLX Metal, Uncontested M4 Max)
+
+- Implemented full v6.2 stack across `core/config.py`, `core/mlx_backend.py`, `core/weight_space.py`, `engine/optimizers.py`, `engine/training.py`, and `tests/laws/test_kl_and_variance_health.py`:
+  - `init_method="wsp2"` (true 2-layer supervised PLS + SWIM + Block-OMP + 4-round purged IRLS) -> guarded `MuonNGVI` in MLX Metal (`<= 2e-5` 10-step parity vs PyTorch `NGVI` / `MuonNGVI`).
+  - NGVI precision bounds (`min_prior_std_ratio=0.05`) in both PyTorch and MLX preventing posterior `*_rho` collapse, plus `free_bits_per_neuron=20.0`, `eb_burnin_epochs=8`, `eb_prior_floor=0.05`, `skip_mu_lr_scale=1.0`, and `hybrid_predictive_crps` across **both** `15m` and `9h` canonical configs.
+- **Uncontested Single-Process Canonical Verification (`v62_final_uncontested.json`)**:
+  - **BTC `15m`** (`config.canonical_vol_15m.json`, `HARQ-BV-J`, `41` static features, `10 ep`): `wall=6.851 s` (`train=6.090 s`), `best_epoch=8`, `test_nll=0.689506` (`har_baseline=0.754693`, `baseline_adamw=0.707378`), `rmse_raw=0.694987`, `crps_raw=0.379574`, `mz_slope=0.136693`, `ence=0.073876`, `pit_ks=0.058767`, **`dead=0/96`**, `mean_epi=0.011218` (`6.8x` baseline `0.001650`), `ood_10x=39.21x`, `KL/wt=0.284618` (`8104.79` nats).
+  - **BTC `9h`** (`config.canonical_vol.json`, no HARQ, `21` static features): `wall=0.971 s` (`train=0.883 s`), `best_epoch=7`, `test_nll=0.894491` (beats Matched OLS `0.9003` and `baseline_adamw` `0.907878`), `rmse_raw=0.665255`, `crps_raw=0.372195`, `ence=0.092751`, `pit_ks=0.038184`, **`dead=0/96`**, `ood_10x=9.46x`, `KL/wt=0.278488` (`7551.49` nats). Note `hybrid_predictive_crps` (`0.89449`) beat `hybrid_gaussian_elbo` (`0.90497`, `1/96` dead) on `9h` as well as `15m`.
+  - **3-seed BTC `15m` check (`epochs=20`, `sub10_10`)**: `test_nll = 0.69452 ± 0.00471` (`0.69995, 0.69149, 0.69211`), `0/96` dead hidden neurons on all 3 seeds, strict monotone OOD escalation `1x -> 2x -> 5x -> 10x -> 20x` (`0.01165 -> 0.02788 -> 0.13882 -> 0.44035 -> 1.10915`, `95.21x` at `20x`).
+
+### 2. Cross-Asset `15m + HARQ-BV-J` & Model/Window Scaling Matrix
+
+| Experiment / Asset / Topology | Params | Wall (s) | Test NLL | RMSE Raw | CRPS Raw | ENCE | Dead Hidden | `KL/wt` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **ETH `15m` Baseline `AdamW`** | `53,280` | `59.32` | `0.70670` | `0.65877` | `0.36066` | `0.07567` | `75/96` | `0.1074` |
+| **ETH `15m` `WSP-2 -> MuonNGVI` MLX** | `56,952` | `110.54` | **`0.70000`** | **`0.65575`** | **`0.35900`** | **`0.06995`** | **`0/96`** | `0.3154` |
+| **BNB `15m` Baseline `AdamW`** | `53,280` | `395.54` | `0.73506` | `0.67040` | `0.36950` | `0.05610` | `63/96` | `0.1135` |
+| **BNB `15m` `WSP-2` Pure (0 SGD)** | `56,952` | **`2.98`** | **`0.72453`** | `0.66579` | **`0.36683`** | **`0.05059`** | **`0/96`** | `0.4274` |
+| **BNB `15m` `WSP-2 -> MuonNGVI` MLX** | `56,952` | `28.00` | `0.73293` | **`0.66435`** | `0.36742` | `0.08854` | **`0/96`** | `0.3142` |
+| **DOGE `15m` Baseline `AdamW`** | `53,280` | `97.90` | `-0.27771` | `0.62021` | `0.34683` | `0.14598` | `1/96` | `0.6039` |
+| **DOGE `15m` `WSP-2 -> MuonNGVI` MLX** | `56,952` | `9.18` | **`-0.32131`** | **`0.60336`** | **`0.33457`** | **`0.12224`** | **`0/96`** | `0.4407` |
+| **BTC `(64, 32)`, `W=61` Canonical Stack** | `56,952` | `6.85` | **`0.68951`** | `0.69499` | **`0.37957`** | `0.07388` | **`0/96`** | `0.2846` |
+| **BTC `(128, 64)`, `W=61` Stack MLX** | `121,656` | `52.13` | `0.69511` | `0.69436` | `0.38065` | `0.08598` | `1/192` | `0.2565` |
+| **BTC `(256, 128)`, `W=61` Stack MLX** | `275,640` | `221.22` | `0.69817` | `0.69568` | `0.38177` | `0.08287` | `18/384` | `0.1673` |
+| **BTC `(128, 64, 32)`, `W=61` Stack MLX** | `125,688` | `130.48` | `0.69127` | **`0.69331`** | `0.37975` | `0.08415` | `1/224` | `0.1866` |
+| **BTC `(64, 32)`, `W=180` Pure `WSP-2`** | `148,344` | `16.56` | `0.69214` | `0.69835` | `0.37989` | `0.08591` | **`0/96`** | `0.3460` |
+| **BTC `(64, 32)`, `W=360` Stack MLX** | `286,584` | `221.03` | `0.69256` | `0.69908` | `0.38034` | **`0.06793`** | `1/96` | `0.0997` |
+
+- **Compute Crossover at `(256, 128)`**: At `(128, 64)` (`AdamW`), Native-C leads MLX (`100.49 s` vs `112.74 s`, `0.89x`); at `(256, 128)`, MLX GPU beats Native-C (`97.86 s` vs `118.43 s`, **`1.21x`**) as GEMM arithmetic intensity clears GPU launch/memory-bandwidth ceilings. Still, `(64, 32)` + `W=61` wins accuracy (`0.68951` NLL) with `5x` fewer parameters.
+
+### 3. Big-$O$ Memory & Program-Flow Hillclimb (`mem_profile_before.json` vs `mem_profile_after.json`)
+
+Measured via clean per-case subprocesses (`scratch/profile_memory.py`):
+- **`mlx_w61_stack`**: `mlx_peak` **`2368.53 -> 760.30 MiB` (`-67.9%`)**, `rss_max` **`6546.30 -> 5253.91 MiB` (`-19.7%`)**, `wall` `8.178 s -> 7.955 s`, `test_nll` `0.69622 -> 0.69622`.
+- **`mlx_w180_stack`**: `mlx_peak` **`5591.45 -> 1736.63 MiB` (`-68.9%`)**, `rss_max` **`12727.02 -> 8996.41 MiB` (`-29.3%`)**, `wall` `10.870 s -> 9.206 s` (`-15.3%`), `test_nll` `0.69479 -> 0.69479`.
+- **`torch_w61_stack`**: `rss_max` **`6441.48 -> 5252.27 MiB` (`-18.5%`)**, `wall` `18.878 s -> 19.882 s`, `test_nll` `0.69679 -> 0.69679`.
+- **`pricing_gh16_40k`** (`39,531` bars, `log_sigma_std=0.25`): `py_tracemalloc_peak` **`91.91 -> 17.37 MiB` (`-81.1%`)**, `rss_max` `1048.31 -> 956.02 MiB` (`+0.00 MiB` over start).
+- CLI `bayesian_neural train` now accepts `--backend {auto,torch,mlx,native}` (with explicit `ProgressStore` gating for `--resume`/`--backend torch`), and `bayesian_neural/__init__.py` + `bayesian_neural/core/__init__.py` use PEP 562 lazy imports.
