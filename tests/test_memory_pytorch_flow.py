@@ -409,7 +409,7 @@ def test_mlx_random_streams_bounded_chunks_without_full_split_normalization(
     assert len(in_sizes) >= 7  # 2x train (whiten+pre) + sel + val(2) + test(2)
 
 
-def test_mlx_wsp2_releases_train_tensors_and_reduces_tracemalloc_peak(
+def test_mlx_wsp2_streams_without_normalized_tensors_and_reduces_tracemalloc_peak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if not is_backend_available("mlx"):
@@ -441,41 +441,29 @@ def test_mlx_wsp2_releases_train_tensors_and_reduces_tracemalloc_peak(
 
     orig_norm_tensors = training_mod._normalized_tensors
     orig_norm_in = Normalizer.normalize_inputs
-    orig_mlx_loop = training_mod._train_mlx_loop
+    orig_norm_st = Normalizer.normalize_static
 
-    norm_tensor_calls: list[int] = []
-    train_win_refs: list[weakref.ref[torch.Tensor]] = []
-    stream_chunk_sizes: list[int] = []
-    in_mlx_loop = False
+    def _forbid_normalized_tensors(*args, **kwargs):
+        raise AssertionError("_normalized_tensors must not be called for MLX init_method='wsp2'")
 
-    def _spy_norm_tensors(split, prep_data):
-        norm_tensor_calls.append(len(split))
-        win, st, tgt = orig_norm_tensors(split, prep_data)
-        train_win_refs.append(weakref.ref(win))
-        return win, st, tgt
+    in_chunk_sizes: list[int] = []
+    st_chunk_sizes: list[int] = []
 
     def _spy_norm_in(
         self: Normalizer, inputs: np.ndarray, *, out: np.ndarray | None = None
     ) -> np.ndarray:
-        if in_mlx_loop:
-            stream_chunk_sizes.append(int(inputs.shape[0]))
+        in_chunk_sizes.append(int(inputs.shape[0]))
         return orig_norm_in(self, inputs, out=out)
 
-    def _spy_mlx_loop(*args, **kwargs):
-        nonlocal in_mlx_loop
-        gc.collect()
-        assert train_win_refs and train_win_refs[0]() is None, (
-            "train_win must be freed before _train_mlx_loop starts"
-        )
-        in_mlx_loop = True
-        try:
-            return orig_mlx_loop(*args, **kwargs)
-        finally:
-            in_mlx_loop = False
+    def _spy_norm_st(
+        self: Normalizer, static_inputs: np.ndarray, *, out: np.ndarray | None = None
+    ) -> np.ndarray:
+        st_chunk_sizes.append(int(static_inputs.shape[0]))
+        return orig_norm_st(self, static_inputs, out=out)
 
-    monkeypatch.setattr(training_mod, "_normalized_tensors", _spy_norm_tensors)
+    monkeypatch.setattr(training_mod, "_normalized_tensors", _forbid_normalized_tensors)
     monkeypatch.setattr(Normalizer, "normalize_inputs", _spy_norm_in)
-    monkeypatch.setattr(training_mod, "_train_mlx_loop", _spy_mlx_loop)
+    monkeypatch.setattr(Normalizer, "normalize_static", _spy_norm_st)
 
     gc.collect()
     tracemalloc.start()
@@ -486,8 +474,10 @@ def test_mlx_wsp2_releases_train_tensors_and_reduces_tracemalloc_peak(
         tracemalloc.stop()
 
     assert res.best_epoch >= 1
-    assert len(norm_tensor_calls) == 1  # Only data.train for compile_analytical_weights
-    assert stream_chunk_sizes and max(stream_chunk_sizes) <= 16384
+    assert math.isfinite(res.validation.metrics["predictive_nll_normalized"])
+    assert math.isfinite(res.test.metrics["predictive_nll_normalized"])
+    assert in_chunk_sizes and max(in_chunk_sizes) <= 16384
+    assert st_chunk_sizes and max(st_chunk_sizes) <= 16384
 
     # Measure baseline peak when simultaneously holding normalized train/val/test splits
     gc.collect()
@@ -502,6 +492,84 @@ def test_mlx_wsp2_releases_train_tensors_and_reduces_tracemalloc_peak(
         tracemalloc.stop()
 
     assert peak_wsp2 < peak_simultaneous
+
+
+def test_mlx_wsp2_falls_back_cleanly_when_compile_lacks_streaming_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not is_backend_available("mlx"):
+        pytest.skip("MLX backend is unavailable")
+
+    data = _synthetic_large_prepared_data(
+        n_train=128,
+        n_val=64,
+        n_test=64,
+        window_size=6,
+        num_features=6,
+        num_static=2,
+        seed=73,
+    )
+    cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=32,
+        init_method="wsp2",
+        seed=13,
+    )
+
+    orig_compile = training_mod.compile_analytical_weights
+    orig_norm_tensors = training_mod._normalized_tensors
+    norm_calls: list[int] = []
+    train_win_refs: list[weakref.ref[torch.Tensor]] = []
+
+    def _legacy_compile(
+        window_x,
+        y,
+        static_x=None,
+        *,
+        config=None,
+        hidden_sizes=(64, 32),
+        method="wsp2",
+        use_swim=True,
+        num_static_features=None,
+    ):
+        return orig_compile(
+            window_x,
+            y,
+            static_x,
+            config=config,
+            hidden_sizes=hidden_sizes,
+            method=method,
+            use_swim=use_swim,
+            num_static_features=num_static_features,
+        )
+
+    def _spy_norm_tensors(split, prep_data):
+        norm_calls.append(len(split))
+        win, st, tgt = orig_norm_tensors(split, prep_data)
+        train_win_refs.append(weakref.ref(win))
+        return win, st, tgt
+
+    orig_mlx_loop = training_mod._train_mlx_loop
+
+    def _spy_mlx_loop(*args, **kwargs):
+        gc.collect()
+        assert train_win_refs and train_win_refs[0]() is None
+        return orig_mlx_loop(*args, **kwargs)
+
+    monkeypatch.setattr(training_mod, "compile_analytical_weights", _legacy_compile)
+    monkeypatch.setattr(training_mod, "_normalized_tensors", _spy_norm_tensors)
+    monkeypatch.setattr(training_mod, "_train_mlx_loop", _spy_mlx_loop)
+
+    res = train_model(cfg, data, backend="mlx")
+    assert res.best_epoch >= 1
+    assert norm_calls == [len(data.train)]
 
 
 def test_pytorch_flow_releases_intermediates_before_test(
