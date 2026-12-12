@@ -25,7 +25,7 @@ import os
 import random
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,7 @@ from scipy.stats import spearmanr  # noqa: E402
 from bayesian_neural.core import (  # noqa: E402
     BayesianLinear,
     BayesianReturnModel,
+    ModelConfig,
     RunConfig,
     override_config,
 )
@@ -69,14 +70,21 @@ from bayesian_neural.engine.training import (  # noqa: E402
     _score_selection_on_device,
 )
 from bayesian_neural.market import (  # noqa: E402
+    ExampleSplit,
     MarketSeries,
+    Normalizer,
     PreparedData,
     fit_har_rv,
     fit_unconditional_gaussian,
+    infer_interval_ns,
     prepare_data,
     read_parquet,
     static_feature_names_for_config,
     window_feature_names_for_config,
+)
+from bayesian_neural.market.baseline import (  # noqa: E402
+    harq_bv_jump_feature_names,
+    harq_bv_jump_features,
 )
 
 _SNR_ACTIVE_THRESHOLD = 1.0
@@ -259,9 +267,14 @@ def _vov_feature_names(config: RunConfig) -> list[str]:
     return names
 
 
-def _summary_feature_names(config: RunConfig) -> list[str]:
+def _summary_feature_names(
+    config: RunConfig,
+    static_names: Sequence[str] | None = None,
+) -> list[str]:
     dyn = window_feature_names_for_config(config)
-    stat = static_feature_names_for_config(config)
+    stat = (
+        list(static_names) if static_names is not None else static_feature_names_for_config(config)
+    )
     names = (
         [f"win_mean_{name}" for name in dyn]
         + [f"win_log_rms_{name}" for name in dyn]
@@ -277,6 +290,8 @@ def forensic_weight_audit(
     model: BayesianReturnModel,
     config: RunConfig,
     data: PreparedData | None = None,
+    *,
+    static_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Perform a raw weight-space forensic audit of every layer in ``model``."""
     was_training = model.training
@@ -386,7 +401,7 @@ def forensic_weight_audit(
                 }
 
                 if layer_name == "summary_skip":
-                    s_names = _summary_feature_names(config)
+                    s_names = _summary_feature_names(config, static_names)
                     top_mean_idx = np.argsort(-np.abs(w_mu[0].numpy()))[:10]
                     top_var_idx = np.argsort(-np.abs(w_mu[1].numpy()))[:10]
                     entry["top_mean_weights"] = [
@@ -749,6 +764,7 @@ def _evaluate_model_arm(
     learned_wsp_audit: Mapping[str, Any] | None = None,
     learned_raw_audit: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any] | None = None,
+    static_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one model arm across all benchmark metrics on validation & test."""
     model = model.to(device)
@@ -834,6 +850,9 @@ def _evaluate_model_arm(
     snr_counts = _snr_param_counts(model)
     total_kl = float(model.kl_divergence().item())
 
+    resolved_static_names = (
+        list(static_names) if static_names is not None else static_feature_names_for_config(config)
+    )
     wsp_audit_out: dict[str, Any] | None = None
     wsp_audit_diff: dict[str, Any] | None = None
     if weight_space_mod is not None and hasattr(weight_space_mod, "audit_model_weights"):
@@ -846,14 +865,14 @@ def _evaluate_model_arm(
                 "data": data,
                 "normalizer": data.normalizer,
                 "feature_names": window_feature_names_for_config(config),
-                "static_names": static_feature_names_for_config(config),
+                "static_names": resolved_static_names,
             },
         )
         wsp_audit_out = _to_jsonable(raw_res)
         if learned_wsp_audit is not None and isinstance(wsp_audit_out, dict):
             wsp_audit_diff = _compute_audit_diff(wsp_audit_out, learned_wsp_audit)
 
-    raw_audit = forensic_weight_audit(model, config, data=None)
+    raw_audit = forensic_weight_audit(model, config, data=None, static_names=resolved_static_names)
     raw_audit_summary = {
         "total_kl_divergence": raw_audit["total_kl_divergence"],
         "counts": raw_audit["counts"],
@@ -1127,6 +1146,66 @@ def _load_learned_from_checkpoint(
     return predictor.model.cpu(), duration, extra
 
 
+def augment_prepared_data_with_harq_bv_j(
+    market: MarketSeries,
+    data: PreparedData,
+    config: RunConfig,
+) -> tuple[PreparedData, list[str], ModelConfig]:
+    """Append causal HARQ-BV-J static features and refit the train normalizer."""
+    horizons = config.rv_horizons or (config.horizon,)
+    interval_ns = (
+        int(config.expected_interval_ns)
+        if config.expected_interval_ns > 0
+        else infer_interval_ns(market.timestamp_ns)
+    )
+
+    def _augment_split(split: ExampleSplit) -> ExampleSplit:
+        harq_cols = harq_bv_jump_features(
+            market,
+            horizons=horizons,
+            anchors=split.end_bar,
+            interval_ns=interval_ns,
+        )
+        assert split.static_inputs is not None
+        combined = (
+            np.hstack((split.static_inputs, harq_cols)).astype(np.float32)
+            if split.static_inputs.shape[1] > 0
+            else harq_cols.astype(np.float32)
+        )
+        return ExampleSplit(
+            split.inputs,
+            split.targets,
+            split.start_bar,
+            split.end_bar,
+            split.target_end_bar,
+            split.end_time_ns,
+            static_inputs=combined,
+        )
+
+    tr_aug = _augment_split(data.train)
+    va_aug = _augment_split(data.validation)
+    te_aug = _augment_split(data.test)
+    norm_aug = Normalizer.fit(
+        tr_aug.inputs,
+        tr_aug.targets,
+        static_inputs=tr_aug.static_inputs,
+        center_targets=(config.target_mode == "log_realized_volatility"),
+    )
+    aug_data = dataclasses.replace(
+        data,
+        train=tr_aug,
+        validation=va_aug,
+        test=te_aug,
+        normalizer=norm_aug,
+    )
+    aug_names = static_feature_names_for_config(config) + list(harq_bv_jump_feature_names(horizons))
+    assert tr_aug.static_inputs is not None
+    aug_mcfg = dataclasses.replace(
+        config.model_config, static_features=int(tr_aug.static_inputs.shape[1])
+    )
+    return aug_data, aug_names, aug_mcfg
+
+
 def run_benchmark(
     config_path: Path,
     data_path: Path,
@@ -1139,6 +1218,7 @@ def run_benchmark(
     learned_checkpoint_path: Path | None = None,
     load_learned_checkpoint_path: Path | None = None,
     audit_out_path: Path | None = None,
+    include_harq_bv_j: bool = False,
 ) -> dict[str, Any]:
     """Execute the 5-way Weight-Space Compilation benchmark on one config + dataset."""
     raw_cfg = json.loads(config_path.read_text())
@@ -1350,6 +1430,35 @@ def run_benchmark(
             extra=wsp2_meta,
         )
 
+        if include_harq_bv_j:
+            harq_data, harq_stat_names, harq_mcfg = augment_prepared_data_with_harq_bv_j(
+                market, data, config
+            )
+            h_tr_w, h_tr_s, h_tr_y = _split_tensors(harq_data, "train")
+            t0 = time.perf_counter()
+            wsp2_harq_model = wsp_mod.compile_analytical_weights(
+                h_tr_w,
+                h_tr_y,
+                h_tr_s,
+                config=harq_mcfg,
+                feature_names=feat_names,
+                static_names=harq_stat_names,
+                method="wsp2",
+                use_swim=True,
+            )
+            wsp2_harq_elapsed = time.perf_counter() - t0
+            arms["WSP-2 + HARQ-BV-J"] = _evaluate_model_arm(
+                "WSP-2 + HARQ-BV-J",
+                wsp2_harq_model,
+                config,
+                harq_data,
+                build_seconds=wsp2_harq_elapsed,
+                device=device,
+                weight_space_mod=wsp_mod,
+                static_names=harq_stat_names,
+                extra={"static_feature_count": len(harq_stat_names)},
+            )
+
         # 4. WSP-1 + 5-epoch Fine-Tune
         ft_name = f"WSP-1 + {finetune_epochs}-epoch Fine-Tune"
         t0 = time.perf_counter()
@@ -1535,6 +1644,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to save the Learned raw weight-space forensic audit JSON.",
     )
+    parser.add_argument(
+        "--include-harq-bv-j",
+        action="store_true",
+        help="Also benchmark WSP-2 with causal HARQ-BV-J static features.",
+    )
     return parser
 
 
@@ -1552,6 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
         learned_checkpoint_path=args.learned_checkpoint,
         load_learned_checkpoint_path=args.load_learned_checkpoint,
         audit_out_path=args.audit_out,
+        include_harq_bv_j=bool(args.include_harq_bv_j),
     )
     print(_format_summary_table(payload))
     return 0

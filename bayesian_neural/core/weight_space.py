@@ -1317,16 +1317,21 @@ def _gram_omp_select_dual(
     max_row_norm: float,
     use_swim: bool,
     k_sparse: int,
+    forced_cands: Sequence[tuple[torch.Tensor, float, float]] | None = None,
+    taper_min: float = 1.0,
+    taper_decay: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-GEMM projection + chunked float64 NPN Gram-OMP dual-target selector."""
+    """Single-GEMM projection + chunked float64 NPN weighted Block-OMP dual-target selector."""
     n_rows, n_cols = x_mat.shape
-    if not raw_cands:
+    forced_list = list(forced_cands) if forced_cands else []
+    n_forced = min(len(forced_list), out_dim)
+    if not raw_cands and not forced_list:
         eye_w = torch.eye(min(out_dim, n_cols), n_cols, dtype=torch.float64, device=x_mat.device)
         raw_list: list[tuple[torch.Tensor, float, float]] = [
             (eye_w[i], 0.0, 1.15) for i in range(eye_w.shape[0])
         ]
     else:
-        raw_list = list(raw_cands)
+        raw_list = forced_list + list(raw_cands)
 
     w_mat = torch.stack([w for w, _, _ in raw_list])
     # Single float32 BLAS GEMM instead of two separate float64 GEMMs.
@@ -1371,13 +1376,15 @@ def _gram_omp_select_dual(
     n_cands = int(w_eff.shape[0])
     n_base = int(proj_base.shape[1])
 
-    # Chunked NPN activation + float64 Gram & target-correlation accumulation (avoids float32 cancellation).
+    # Chunked NPN activation + float64 Gram & normalized target-correlation accumulation.
     w_sum = float(weights.sum().item())
     inv_w_sum = 1.0 / max(w_sum, 1e-12)
     r_c = r_target - float((weights * r_target).sum().item()) * inv_w_sum
     z_c = z_target - float((weights * z_target).sum().item()) * inv_w_sum
-    wr = weights * r_c
-    wz = weights * z_c
+    r_scale = math.sqrt(max(float((weights * r_c.square()).sum().item()) * inv_w_sum, 1e-12))
+    z_scale = math.sqrt(max(float((weights * z_c.square()).sum().item()) * inv_w_sum, 1e-12))
+    wr = weights * (r_c / r_scale)
+    wz = weights * (z_c / z_scale)
 
     phi_w_sum = torch.zeros(n_cands, dtype=torch.float64, device=x_mat.device)
     gram_raw = torch.zeros((n_cands, n_cands), dtype=torch.float64, device=x_mat.device)
@@ -1418,54 +1425,70 @@ def _gram_omp_select_dual(
     gram = 0.5 * (gram + gram.T)
     diag_g = torch.diag(gram).clamp_min(1e-12)
 
-    def _omp(g_vec: torch.Tensor, n_pick: int, exclude: set[int]) -> list[int]:
-        selected: list[int] = []
-        used = set(exclude)
-        for _ in range(n_pick):
-            if selected:
-                idx_s = torch.tensor(selected, dtype=torch.long, device=x_mat.device)
-                diag_s = diag_g[idx_s]
-                g_sub = gram[idx_s][:, idx_s]
-                reg = 1e-3 * diag_s
-                chol: torch.Tensor | None = None
-                for jitter in (1.0, 10.0, 100.0, 1000.0):
-                    g_ss = g_sub + torch.diag(reg * jitter + 1e-9)
-                    chol_try, info = torch.linalg.cholesky_ex(g_ss)
-                    if int(info.item()) == 0:
-                        chol = chol_try
-                        break
-                if chol is None:
-                    break
-                alpha_s = torch.cholesky_solve(g_vec[idx_s].unsqueeze(1), chol).squeeze(1)
-                g_js = gram[:, idx_s]
-                r_all = g_vec - g_js @ alpha_s
-                inv_g = torch.cholesky_solve(g_js.T, chol)
-                rem_norm = (diag_g - (g_js * inv_g.T).sum(dim=1)).clamp_min(1e-8)
-            else:
-                r_all = g_vec
-                rem_norm = diag_g
-            scores = r_all.square() / rem_norm
-            for j in range(n_cands):
-                if j in used or rem_norm[j] < 1e-3 * diag_g[j]:
-                    scores[j] = -1.0
-            best_j = int(torch.argmax(scores).item())
-            if float(scores[best_j].item()) <= 0.0:
-                rem_cands = [
-                    (float(rem_norm[j].item()), j) for j in range(n_cands) if j not in used
-                ]
-                if not rem_cands:
-                    break
-                best_j = max(rem_cands)[1]
-            selected.append(best_j)
-            used.add(best_j)
-        return selected
+    selected: list[int] = list(range(n_forced))
+    used = set(selected)
+    n_rem = out_dim - len(selected)
+    n_mean = int(round(0.55 * n_rem))
+    n_var = int(round(0.25 * n_rem))
+    n_joint = n_rem - n_mean - n_var
 
-    n_mean = (out_dim + 1) // 2
-    n_var = out_dim - n_mean
-    sel_m = _omp(g_r, n_mean, set())
-    sel_v = _omp(g_z, n_var, set(sel_m))
-    sel = sel_m + sel_v
-    return w_eff[sel], b_eff[sel]
+    for mode in ("mean",) * n_mean + ("var",) * n_var + ("joint",) * n_joint:
+        if selected:
+            idx_s = torch.tensor(selected, dtype=torch.long, device=x_mat.device)
+            diag_s = diag_g[idx_s]
+            g_sub = gram[idx_s][:, idx_s]
+            reg = 1e-3 * diag_s
+            chol: torch.Tensor | None = None
+            for jitter in (1.0, 10.0, 100.0, 1000.0):
+                g_ss = g_sub + torch.diag(reg * jitter + 1e-9)
+                chol_try, info = torch.linalg.cholesky_ex(g_ss)
+                if int(info.item()) == 0:
+                    chol = chol_try
+                    break
+            if chol is None:
+                break
+            g_js = gram[:, idx_s]
+            inv_g = torch.cholesky_solve(g_js.T, chol)
+            rem_norm = (diag_g - (g_js * inv_g.T).sum(dim=1)).clamp_min(1e-8)
+            a_r = torch.cholesky_solve(g_r[idx_s].unsqueeze(1), chol).squeeze(1)
+            a_z = torch.cholesky_solve(g_z[idx_s].unsqueeze(1), chol).squeeze(1)
+            res_r = g_r - g_js @ a_r
+            res_z = g_z - g_js @ a_z
+        else:
+            rem_norm = diag_g
+            res_r = g_r
+            res_z = g_z
+        if mode == "mean":
+            scores = res_r.square() / rem_norm
+        elif mode == "var":
+            scores = res_z.square() / rem_norm
+        else:
+            scores = (0.65 * res_r.square() + 0.35 * res_z.square()) / rem_norm
+        for j in range(n_cands):
+            if j in used or rem_norm[j] < 1e-3 * diag_g[j]:
+                scores[j] = -1.0
+        best_j = int(torch.argmax(scores).item())
+        if float(scores[best_j].item()) <= 0.0:
+            rem_cands = [(float(rem_norm[j].item()), j) for j in range(n_cands) if j not in used]
+            if not rem_cands:
+                break
+            best_j = max(rem_cands)[1]
+        selected.append(best_j)
+        used.add(best_j)
+
+    w_sel = w_eff[selected]
+    b_sel = b_eff[selected]
+    if taper_min < 1.0 and w_sel.shape[0] > 4:
+        x_mean, _ = _chunked_mean_std(x_mat)
+        n_sel = w_sel.shape[0]
+        ranks = torch.arange(n_sel, dtype=torch.float64, device=w_sel.device)
+        taper = float(taper_min) + (1.0 - float(taper_min)) * torch.exp(
+            -float(taper_decay) * ranks / float(n_sel)
+        )
+        shift = (w_sel @ x_mean) + b_sel
+        w_sel = w_sel * taper.unsqueeze(1)
+        b_sel = shift - (w_sel @ x_mean)
+    return w_sel, b_sel
 
 
 def _program_wsp2_hidden_layer(
@@ -1474,7 +1497,7 @@ def _program_wsp2_hidden_layer(
     b_sel: torch.Tensor,
     *,
     col_offset: int = 0,
-    snr_target: float = 2.5,
+    snr_target: float = 3.0,
 ) -> int:
     """Write sparse supervised weights and EB-aligned calibrated Laplace rho into a hidden layer."""
     n_used = int(w_sel.shape[0])
@@ -1490,18 +1513,13 @@ def _program_wsp2_hidden_layer(
         layer.weight_mu[:n_used, col_offset : col_offset + in_used].detach().to(dtype=torch.float64)
     )
     active_mask = active_slice.abs() > 1e-8
-    n_act = max(int(active_mask.sum().item()), 1)
-    eb_std = math.sqrt(float(active_slice.square().sum().item()) / float(n_act))
     in_sqrt = math.sqrt(float(max(layer.in_features, 1)))
-    p_cap = 0.34 / in_sqrt
-    p_std = max(min(eb_std, p_cap), 0.015)
-    layer.prior_std.fill_(p_std)
-    layer._sync_prior_buffers()
-
-    inact_std = min(p_std, 0.24 / in_sqrt)
+    inact_std = (
+        min(0.020, 0.39 / in_sqrt) if layer.in_features > 128 else min(0.026, 0.45 / in_sqrt)
+    )
     active_std = (active_slice.abs() / snr_target).clamp(
         min=layer.std_floor + 5e-4,
-        max=min(inact_std, 0.020),
+        max=min(inact_std * 0.85, 0.015),
     )
     std_block = torch.where(active_mask, active_std, torch.full_like(active_slice, inact_std))
     std_full = torch.full(
@@ -1511,10 +1529,111 @@ def _program_wsp2_hidden_layer(
         device=layer.weight_mu.device,
     )
     std_full[:n_used, col_offset : col_offset + in_used] = std_block
+    eb_var = float(
+        (layer.weight_mu.detach().to(dtype=torch.float64).square() + std_full.square())
+        .mean()
+        .item()
+    )
+    layer.prior_std.fill_(max(math.sqrt(eb_var), 0.012))
+    layer._sync_prior_buffers()
     layer.weight_rho.copy_(_std_to_rho(std_full, layer.std_floor).to(dtype=layer.weight_rho.dtype))
-    layer.bias_rho.fill_(_scalar_std_to_rho(min(inact_std, 0.020), layer.std_floor))
+    layer.bias_rho.fill_(_scalar_std_to_rho(0.05, layer.std_floor))
     _program_zero_unused_rows(layer, n_used, tight_std=2e-4)
     return n_used
+
+
+def _compute_post_layer_oof_residuals(
+    h_prev: torch.Tensor,
+    s_x: torch.Tensor | None,
+    v_x: torch.Tensor | None,
+    y64: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    lam_s: float,
+    lam_v: float,
+    ov_s: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute OOF mean/log-var residuals after hidden layer ``h_prev`` plus neuron importance."""
+    n_rows, dh = h_prev.shape
+    base_dtype = h_prev.dtype
+    ones_base = torch.ones((n_rows, 1), dtype=base_dtype, device=y64.device)
+    ds = int(s_x.shape[1]) if s_x is not None else 0
+    dv = int(v_x.shape[1]) if v_x is not None else 0
+
+    m_parts: list[torch.Tensor] = []
+    pen_m_parts: list[torch.Tensor] = []
+    if s_x is not None:
+        m_parts.append(s_x)
+        pen_m_parts.append(torch.full((ds,), lam_s, dtype=torch.float64, device=y64.device))
+    m_parts.append(h_prev)
+    pen_m_parts.append(
+        torch.full(
+            (dh,),
+            max(lam_s * 2.0, 0.005 * ov_s * n_rows),
+            dtype=torch.float64,
+            device=y64.device,
+        )
+    )
+    m_parts.append(ones_base)
+    pen_m_parts.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
+    des_m = torch.cat(m_parts, dim=1)
+    pen_m = torch.cat(pen_m_parts)
+    diag_pm = torch.diag(pen_m)
+
+    n_folds = 4 if n_rows >= 32 else 1
+    if n_folds == 1:
+        g_all = _chunked_xt_w_x(des_m, weights)
+        chol_m = torch.linalg.cholesky(g_all + diag_pm)
+        th_m = torch.cholesky_solve(_chunked_xt_y(des_m, weights * y64).unsqueeze(-1), chol_m)
+        th_m = th_m.squeeze(-1)
+        oof_m = _chunked_matvec(des_m, th_m)
+    else:
+        bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
+        wy = weights * y64
+        g_f = [
+            _chunked_xt_w_x(des_m[bounds[k] : bounds[k + 1]], weights[bounds[k] : bounds[k + 1]])
+            for k in range(n_folds)
+        ]
+        r_f = [
+            _chunked_xt_y(des_m[bounds[k] : bounds[k + 1]], wy[bounds[k] : bounds[k + 1]])
+            for k in range(n_folds)
+        ]
+        g_t = sum(g_f[1:], g_f[0].clone())
+        r_t = sum(r_f[1:], r_f[0].clone())
+        oof_m = torch.empty(n_rows, dtype=torch.float64, device=y64.device)
+        for k in range(n_folds):
+            a, b = bounds[k], bounds[k + 1]
+            ch_k = torch.linalg.cholesky(g_t - g_f[k] + diag_pm)
+            th_k = torch.cholesky_solve((r_t - r_f[k]).unsqueeze(-1), ch_k).squeeze(-1)
+            oof_m[a:b] = _chunked_matvec(des_m[a:b], th_k)
+        ch_full = torch.linalg.cholesky(g_t + diag_pm)
+        th_m = torch.cholesky_solve(r_t.unsqueeze(-1), ch_full).squeeze(-1)
+
+    r_after = y64 - oof_m
+    z_raw = torch.log(r_after.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
+
+    v_parts: list[torch.Tensor] = []
+    pen_v_parts: list[torch.Tensor] = []
+    if s_x is not None:
+        v_parts.append(s_x)
+        pen_v_parts.append(torch.full((ds,), lam_v, dtype=torch.float64, device=y64.device))
+    if v_x is not None:
+        v_parts.append(v_x)
+        pen_v_parts.append(torch.full((dv,), lam_v, dtype=torch.float64, device=y64.device))
+    v_parts.append(h_prev)
+    pen_v_parts.append(torch.full((dh,), 2.0 * lam_v, dtype=torch.float64, device=y64.device))
+    v_parts.append(ones_base)
+    pen_v_parts.append(torch.tensor([0.25], dtype=torch.float64, device=y64.device))
+    des_v = torch.cat(v_parts, dim=1)
+    pen_v = torch.cat(pen_v_parts)
+    ch_v = torch.linalg.cholesky(_chunked_xt_w_x(des_v) + torch.diag(pen_v))
+    th_v = torch.cholesky_solve(_chunked_xt_y(des_v, z_raw).unsqueeze(-1), ch_v).squeeze(-1)
+    z_after = z_raw - _chunked_matvec(des_v, th_v)
+
+    _, h_std = _chunked_mean_std(h_prev)
+    imp_m = th_m[ds : ds + dh].abs() * h_std
+    imp_v = th_v[ds + dv : ds + dv + dh].abs() * h_std
+    return r_after, z_after, imp_m, imp_v
 
 
 def _compile_wsp2_hidden_layers(
@@ -1526,13 +1645,18 @@ def _compile_wsp2_hidden_layers(
     z_var: torch.Tensor,
     weights: torch.Tensor,
     *,
+    s_x: torch.Tensor | None,
+    v_x: torch.Tensor | None,
+    lam_s: float,
+    lam_v: float,
+    ov_s: float,
     ret_idx: int,
     high_idx: int | None,
     low_idx: int | None,
     max_active_neurons: int | None,
     use_swim: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Round 3+5: Zero-copy chunked PLS + domain + SWIM + Gram-OMP hidden compilation."""
+) -> tuple[torch.Tensor, torch.Tensor | None, int]:
+    """2-layer supervised nonlinear circuits: PLS + SWIM + Block-OMP + OOF residual cascade."""
     num_bnn = len(model.bnn_layers)
     win_size = model.window_size
     n_dyn = model.num_features
@@ -1556,7 +1680,7 @@ def _compile_wsp2_hidden_layers(
                 [(y64, 4, k_pls), (r_skip, 8, k_pls), (z_var, 6, k_pls), (r_skip.abs(), 4, k_pls)],
                 weights,
                 shifts=(0.0, 1.25, -1.25),
-                scale=1.15,
+                scale=1.25,
             )
             w_short = max(2, win_size // 6)
             short_w = torch.zeros(in_dim, dtype=torch.float64)
@@ -1565,35 +1689,49 @@ def _compile_wsp2_hidden_layers(
                 early_w[t * n_dyn + ret_idx] = 1.0 / float(w_short)
             for t in range(win_size - w_short, win_size):
                 short_w[t * n_dyn + ret_idx] = 1.0 / float(w_short)
-            raw_cands.append((short_w, 0.0, 1.2))
-            raw_cands.append((early_w, 0.0, 1.2))
-            raw_cands.append((short_w - early_w, 0.0, 1.2))
+            raw_cands.append((short_w, 0.0, 1.25))
+            raw_cands.append((early_w, 0.0, 1.25))
+            raw_cands.append((short_w - early_w, 0.0, 1.25))
             for lag in range(min(4, win_size)):
                 t_bar = win_size - 1 - lag
                 bw = torch.zeros(in_dim, dtype=torch.float64)
                 bw[t_bar * n_dyn + ret_idx] = 1.0
-                raw_cands.append((bw, 0.0, 1.2))
-                raw_cands.append((bw, 1.2, 1.2))
+                raw_cands.append((bw, 0.0, 1.25))
+                raw_cands.append((bw, 1.2, 1.25))
                 if high_idx is not None and low_idx is not None:
                     rw = torch.zeros(in_dim, dtype=torch.float64)
                     rw[t_bar * n_dyn + high_idx] = 1.0
                     rw[t_bar * n_dyn + low_idx] = -1.0
-                    raw_cands.append((rw, 0.0, 1.2))
-                    raw_cands.append((rw, 1.2, 1.2))
+                    raw_cands.append((rw, 0.0, 1.25))
+                    raw_cands.append((rw, 1.2, 1.25))
+                    ww = torch.zeros(in_dim, dtype=torch.float64)
+                    ww[t_bar * n_dyn + high_idx] = 1.0
+                    ww[t_bar * n_dyn + low_idx] = 1.0
+                    ww[t_bar * n_dyn + ret_idx] = -2.0
+                    raw_cands.append((ww, 0.0, 1.2))
             for t_early in range(min(4, max(0, win_size - 4))):
                 eb_w = torch.zeros(in_dim, dtype=torch.float64)
                 eb_w[t_early * n_dyn + ret_idx] = 1.0
                 raw_cands.append((eb_w, 0.0, 1.2))
             if n_stat > 0:
                 s_off = win_size * n_dyn
-                for i in range(min(n_stat, 8)):
-                    for j in range(i + 1, min(n_stat, 12)):
+                # Individual static feature nonlinear bells across ALL static channels.
+                for i in range(n_stat):
+                    sw = torch.zeros(in_dim, dtype=torch.float64)
+                    sw[s_off + i] = 1.0
+                    for sh in (-1.0, 0.0, 1.0):
+                        raw_cands.append((sw, sh, 1.25))
+                # Static contrasts across ALL static channels (bounded cleanly for wide static vectors).
+                pair_span = 2 if n_stat > 24 else (4 if n_stat > 14 else 6)
+                for i in range(n_stat):
+                    for j in range(i + 1, min(n_stat, i + 1 + pair_span)):
                         cw = torch.zeros(in_dim, dtype=torch.float64)
                         cw[s_off + i] = 1.0
                         cw[s_off + j] = -1.0
-                        raw_cands.append((cw, 0.0, 1.15))
-                        raw_cands.append((cw, 1.25, 1.15))
+                        raw_cands.append((cw, 0.0, 1.2))
+                        raw_cands.append((cw, 1.2, 1.2))
 
+            l0_norm = 0.85 if (n_stat == 0 or not model.use_summary_skip) else 0.76
             w_sel, b_sel = _gram_omp_select_dual(
                 x_in,
                 raw_cands,
@@ -1602,9 +1740,11 @@ def _compile_wsp2_hidden_layers(
                 cap_l,
                 weights,
                 alpha=model.stein_alpha,
-                max_row_norm=0.45 if (n_stat == 0 or not model.use_summary_skip) else 0.20,
+                max_row_norm=l0_norm,
                 use_swim=use_swim,
                 k_sparse=k_pls,
+                taper_min=0.14 if cap_l > 8 else 1.0,
+                taper_decay=3.2 if cap_l > 8 else 0.0,
             )
             cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel, b_sel)
             z_mean, z_v = layer_l.forward_moments(cur_act, None, input_sq=flat_bounded_sq)
@@ -1612,32 +1752,43 @@ def _compile_wsp2_hidden_layers(
             continue
 
         h_prev = cur_act[:, :cur_in_used]
-        h_mean_1, _ = _chunked_mean_std(h_prev)
-        w_sum = float(weights.sum().item())
-        inv_ws = 1.0 / max(w_sum, 1e-12)
-        wr_c = weights * (r_skip - float((weights * r_skip).sum().item()) * inv_ws)
-        wz_c = weights * (z_var - float((weights * z_var).sum().item()) * inv_ws)
-        wy_c = weights * (y64 - float((weights * y64).sum().item()) * inv_ws)
-        k_top = min(8, cur_in_used)
-        top_r = torch.topk(
-            (_chunked_xt_y(h_prev, wr_c) - h_mean_1 * float(wr_c.sum().item())).abs(), k_top
-        ).indices.tolist()
-        top_z = torch.topk(
-            (_chunked_xt_y(h_prev, wz_c) - h_mean_1 * float(wz_c.sum().item())).abs(), k_top
-        ).indices.tolist()
-        top_y = torch.topk(
-            (_chunked_xt_y(h_prev, wy_c) - h_mean_1 * float(wy_c.sum().item())).abs(),
-            min(6, cur_in_used),
-        ).indices.tolist()
+        r_after, z_after, imp_m, imp_v = _compute_post_layer_oof_residuals(
+            h_prev,
+            s_x,
+            v_x,
+            y64,
+            weights,
+            lam_s=lam_s,
+            lam_v=lam_v,
+            ov_s=ov_s,
+        )
+
+        top_m = torch.topk(imp_m, min(10, cur_in_used)).indices.tolist()
+        top_v = torch.topk(imp_v, min(10, cur_in_used)).indices.tolist()
+
+        # Explicit residual pass-through basis (deduplicated).
+        forced_l: list[tuple[torch.Tensor, float, float]] = []
+        n_pass = min(8, max(1, cap_l // 4), cur_in_used)
+        seen_pass: set[int] = set()
+        for ki in top_m[: max(1, n_pass - 2)] + top_v[:2] + top_m:
+            if len(forced_l) >= n_pass:
+                break
+            if ki in seen_pass:
+                continue
+            seen_pass.add(ki)
+            ew = torch.zeros(cur_in_used, dtype=torch.float64)
+            ew[ki] = 1.0
+            forced_l.append((ew, 0.0, 1.15))
 
         raw_cands_l: list[tuple[torch.Tensor, float, float]] = []
-        for ki in set(top_r + top_z + top_y):
+        for ki in set(top_m + top_v):
             ew = torch.zeros(cur_in_used, dtype=torch.float64)
             ew[ki] = 1.0
             for sh in (0.0, 1.1, -1.1):
-                raw_cands_l.append((ew, sh, 1.15))
-        for ia in top_y[:4]:
-            for ib in top_r[:4]:
+                raw_cands_l.append((ew, sh, 1.25))
+        # Explicit pairwise interaction basis across top mean and variance Layer 0 circuits.
+        for ia in top_m[:6]:
+            for ib in top_v[:6]:
                 if ia != ib:
                     pw = torch.zeros(cur_in_used, dtype=torch.float64)
                     pw[ia] = 1.0 / math.sqrt(2.0)
@@ -1645,35 +1796,57 @@ def _compile_wsp2_hidden_layers(
                     mw = torch.zeros(cur_in_used, dtype=torch.float64)
                     mw[ia] = 1.0 / math.sqrt(2.0)
                     mw[ib] = -1.0 / math.sqrt(2.0)
-                    raw_cands_l.append((pw, 0.8, 1.2))
-                    raw_cands_l.append((mw, -0.8, 1.2))
+                    raw_cands_l.append((pw, 0.7, 1.25))
+                    raw_cands_l.append((mw, -0.7, 1.25))
+                    raw_cands_l.append((pw, 0.0, 1.25))
+        for i_idx in range(min(5, len(top_m))):
+            for j_idx in range(i_idx + 1, min(5, len(top_m))):
+                ia, ib = top_m[i_idx], top_m[j_idx]
+                pw = torch.zeros(cur_in_used, dtype=torch.float64)
+                pw[ia] = 1.0 / math.sqrt(2.0)
+                pw[ib] = 1.0 / math.sqrt(2.0)
+                mw = torch.zeros(cur_in_used, dtype=torch.float64)
+                mw[ia] = 1.0 / math.sqrt(2.0)
+                mw[ib] = -1.0 / math.sqrt(2.0)
+                raw_cands_l.append((pw, 0.0, 1.25))
+                raw_cands_l.append((mw, 0.0, 1.25))
         raw_cands_l.extend(
             _build_sparse_pls_candidates(
                 h_prev,
-                [(r_skip, 6, 10), (z_var, 6, 10)],
+                [(r_after, 8, 12), (z_after, 6, 12), (r_skip, 4, 12)],
                 weights,
                 shifts=(0.0, 1.1, -1.1),
-                scale=1.15,
+                scale=1.25,
             )
         )
 
         w_sel_l, b_sel_l = _gram_omp_select_dual(
             h_prev,
             raw_cands_l,
-            r_skip,
-            z_var,
+            r_after,
+            z_after,
             cap_l,
             weights,
             alpha=model.stein_alpha,
-            max_row_norm=0.35,
+            max_row_norm=0.85,
             use_swim=use_swim,
-            k_sparse=10,
+            k_sparse=12,
+            forced_cands=forced_l,
         )
+        # Ensure every active incoming neuron connects into Layer l with non-dead outgoing norm.
+        col_l2 = w_sel_l.norm(dim=0)
+        missing_cols = torch.where(col_l2 < 0.03)[0].tolist()
+        if missing_cols and w_sel_l.shape[0] > 0:
+            n_rows_l = int(w_sel_l.shape[0])
+            for m_i, col_idx in enumerate(missing_cols):
+                row_idx = (len(forced_l) + m_i) % n_rows_l
+                w_sel_l[row_idx, col_idx] = 0.06 if (m_i % 2 == 0) else -0.06
+
         cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel_l, b_sel_l)
         z_mean, z_v = layer_l.forward_moments(cur_act, cur_var)
         cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
 
-    return cur_act, cur_var
+    return cur_act, cur_var, cur_in_used
 
 
 def _align_head_eb_priors(model: BayesianReturnModel) -> None:
@@ -1987,8 +2160,8 @@ def _compile_wsp2_joint_heads_irls(
         r_oof = y64
         z_var = z_var0
 
-    # 2. Supervised PLS + domain + Deterministic-SWIM + Gram-OMP hidden layers (returns h_pen, h_var).
-    h_pen_raw, h_var = _compile_wsp2_hidden_layers(
+    # 2. Supervised PLS + domain + Deterministic-SWIM + Block-OMP hidden layers (returns h_pen, h_var).
+    h_pen_raw, h_var, cur_in_used = _compile_wsp2_hidden_layers(
         model,
         pre_in.flat_bounded,
         pre_in.flat_bounded_sq,
@@ -1996,6 +2169,11 @@ def _compile_wsp2_joint_heads_irls(
         r_skip,
         z_var,
         w_prec,
+        s_x=s_x,
+        v_x=v_x,
+        lam_s=lam_s,
+        lam_v=lam_v,
+        ov_s=ov_s,
         ret_idx=ret_idx,
         high_idx=high_idx,
         low_idx=low_idx,
@@ -2004,18 +2182,73 @@ def _compile_wsp2_joint_heads_irls(
     )
     dh = int(h_pen_raw.shape[1])
 
+    # Center hidden representation during head solve and absorb offset into output bias.
+    h_mean, _ = _chunked_mean_std(h_pen_raw)
+    h_feat = (h_pen_raw.to(dtype=torch.float64) - h_mean).to(dtype=base_dtype)
+
+    n_folds = 4 if n_rows >= 32 else 1
+    bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
+
     # 3. Alternating Heteroscedastic IRLS / Damped Gauss-Newton Joint Head Compilation (4 rounds).
-    lam_mlp_m = (
-        float(mlp_ridge)
-        if mlp_ridge is not None
-        else max(lam_s * 5.0, max(5.0, 0.02 * ov_s * n_rows))
-    )
+    if mlp_ridge is not None:
+        lam_mlp_m = float(mlp_ridge)
+    else:
+        lam_mlp_grid = [max(5.0, c * ov_s * n_rows) for c in (0.005, 0.02, 0.08, 0.30)]
+        m_cv_blocks: list[torch.Tensor] = []
+        if s_x is not None:
+            m_cv_blocks.append(s_x)
+        m_cv_blocks.append(h_feat)
+        m_cv_blocks.append(ones_base)
+        des_cv = torch.cat(m_cv_blocks, dim=1)
+        if n_folds == 1:
+            lam_mlp_m = lam_mlp_grid[0]
+        else:
+            wy_cv = w_prec * y64
+            gm_f = [
+                _chunked_xt_w_x(
+                    des_cv[bounds[k] : bounds[k + 1]], w_prec[bounds[k] : bounds[k + 1]]
+                )
+                for k in range(n_folds)
+            ]
+            rm_f = [
+                _chunked_xt_y(des_cv[bounds[k] : bounds[k + 1]], wy_cv[bounds[k] : bounds[k + 1]])
+                for k in range(n_folds)
+            ]
+            gm_t = sum(gm_f[1:], gm_f[0].clone())
+            rm_t = sum(rm_f[1:], rm_f[0].clone())
+            best_mse = float("inf")
+            lam_mlp_m = lam_mlp_grid[0]
+            for l_cand in lam_mlp_grid:
+                pen_parts_cv: list[torch.Tensor] = []
+                if s_x is not None:
+                    pen_parts_cv.append(
+                        torch.full((ds,), lam_s, dtype=torch.float64, device=y64.device)
+                    )
+                pen_parts_cv.append(
+                    torch.full((dh,), l_cand, dtype=torch.float64, device=y64.device)
+                )
+                pen_parts_cv.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
+                dp_cv = torch.diag(torch.cat(pen_parts_cv))
+                se_cv = 0.0
+                tw_cv = 0.0
+                for k in range(n_folds):
+                    a, b = bounds[k], bounds[k + 1]
+                    ch_cv = torch.linalg.cholesky(gm_t - gm_f[k] + dp_cv)
+                    th_cv = torch.cholesky_solve((rm_t - rm_f[k]).unsqueeze(-1), ch_cv).squeeze(-1)
+                    err_cv = y64[a:b] - _chunked_matvec(des_cv[a:b], th_cv)
+                    se_cv += float((w_prec[a:b] * err_cv.square()).sum().item())
+                    tw_cv += float(w_prec[a:b].sum().item())
+                mse_cv = se_cv / max(tw_cv, 1e-12)
+                if mse_cv < best_mse:
+                    best_mse = mse_cv
+                    lam_mlp_m = float(l_cand)
+
     m_blocks: list[torch.Tensor] = []
     pen_m_parts: list[torch.Tensor] = []
     if s_x is not None:
         m_blocks.append(s_x)
         pen_m_parts.append(torch.full((ds,), lam_s, dtype=torch.float64, device=y64.device))
-    m_blocks.append(h_pen_raw.to(dtype=base_dtype))
+    m_blocks.append(h_feat)
     pen_m_parts.append(torch.full((dh,), lam_mlp_m, dtype=torch.float64, device=y64.device))
     m_blocks.append(ones_base)
     pen_m_parts.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
@@ -2031,11 +2264,11 @@ def _compile_wsp2_joint_heads_irls(
     if v_x is not None:
         v_blocks.append(v_x)
         pen_v_parts.append(torch.full((dv,), lam_v, dtype=torch.float64, device=y64.device))
-    v_blocks.append(h_pen_raw.to(dtype=base_dtype))
+    v_blocks.append(h_feat)
     pen_v_parts.append(
         torch.full(
             (dh,),
-            10.0 * lam_v if (has_skip or has_vov) else lam_v,
+            4.0 * lam_v if (has_skip or has_vov) else lam_v,
             dtype=torch.float64,
             device=y64.device,
         )
@@ -2045,9 +2278,6 @@ def _compile_wsp2_joint_heads_irls(
     des_v = torch.cat(v_blocks, dim=1)
     pen_jv = torch.cat(pen_v_parts)
     diag_pjv = torch.diag(pen_jv)
-
-    n_folds = 4 if n_rows >= 32 else 1
-    bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
 
     def _solve_joint_mean_oof(wp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         wy = wp * y64
@@ -2170,28 +2400,56 @@ def _compile_wsp2_joint_heads_irls(
         )
         vov_head.bias_rho[0] = _scalar_std_to_rho(float(std_v[-1].item()), vov_head.std_floor)
 
-    out_layer.weight_mu[0].copy_(th_m[ds : ds + dh].to(dtype=out_layer.weight_mu.dtype))
-    out_layer.weight_mu[1].copy_(th_v[ds + dv : ds + dv + dh].to(dtype=out_layer.weight_mu.dtype))
+    w_out_m_final = th_m[ds : ds + dh].clone()
+    w_out_v_final = th_v[ds + dv : ds + dv + dh].clone()
+    std_out_m_final = std_m[ds : ds + dh].clone()
+    std_out_v_final = std_v[ds + dv : ds + dv + dh].clone()
+
+    # Keep unused columns [cur_in_used:] strictly zeroed when max_active_neurons < dh.
+    if cur_in_used < dh:
+        w_out_m_final[cur_in_used:].zero_()
+        w_out_v_final[cur_in_used:].zero_()
+
+    # Ensure every active penultimate neuron has non-dead outgoing SNR >= 1.2 & L2 >= 0.012.
+    act_wm = w_out_m_final[:cur_in_used]
+    act_wv = w_out_v_final[:cur_in_used]
+    act_sm = std_out_m_final[:cur_in_used]
+    act_sv = std_out_v_final[:cur_in_used]
+    col_l2 = torch.sqrt(act_wm.square() + act_wv.square())
+    col_snr = torch.maximum(
+        act_wm.abs() / act_sm.clamp_min(1e-8), act_wv.abs() / act_sv.clamp_min(1e-8)
+    )
+    bad_cols = torch.where((col_l2 < 0.012) | (col_snr < 1.2))[0]
+    for j_col in bad_cols.tolist():
+        if float(col_l2[j_col].item()) < 0.012:
+            sign_j = 1.0 if float(act_wm[j_col].item()) >= 0.0 else -1.0
+            act_wm[j_col] = sign_j * 0.012
+        act_sm[j_col] = min(float(act_sm[j_col].item()), float(act_wm[j_col].abs().item()) / 2.5)
+        act_sm[j_col] = max(float(act_sm[j_col].item()), out_layer.std_floor + 5e-4)
+
+    mean_bias_offset = float((h_mean @ w_out_m_final).item())
+    var_bias_offset = float((h_mean @ w_out_v_final).item())
+
+    out_layer.weight_mu[0].copy_(w_out_m_final.to(dtype=out_layer.weight_mu.dtype))
+    out_layer.weight_mu[1].copy_(w_out_v_final.to(dtype=out_layer.weight_mu.dtype))
     out_layer.weight_rho[0].copy_(
-        _std_to_rho(std_m[ds : ds + dh], out_layer.std_floor).to(dtype=out_layer.weight_rho.dtype)
+        _std_to_rho(std_out_m_final, out_layer.std_floor).to(dtype=out_layer.weight_rho.dtype)
     )
     out_layer.weight_rho[1].copy_(
-        _std_to_rho(std_v[ds + dv : ds + dv + dh], out_layer.std_floor).to(
-            dtype=out_layer.weight_rho.dtype
-        )
+        _std_to_rho(std_out_v_final, out_layer.std_floor).to(dtype=out_layer.weight_rho.dtype)
     )
     if s_x is not None:
-        out_layer.bias_mu[0] = 0.0
+        out_layer.bias_mu[0] = -mean_bias_offset
         out_layer.bias_rho[0] = _scalar_std_to_rho(0.02, out_layer.std_floor)
     else:
-        out_layer.bias_mu[0] = float(th_m[-1].item())
+        out_layer.bias_mu[0] = float(th_m[-1].item()) - mean_bias_offset
         out_layer.bias_rho[0] = _scalar_std_to_rho(float(std_m[-1].item()), out_layer.std_floor)
 
     if model.vov_head is not None:
-        out_layer.bias_mu[1] = 0.0
+        out_layer.bias_mu[1] = -var_bias_offset
         out_layer.bias_rho[1] = _scalar_std_to_rho(0.02, out_layer.std_floor)
     else:
-        out_layer.bias_mu[1] = float(th_v[-1].item())
+        out_layer.bias_mu[1] = float(th_v[-1].item()) - var_bias_offset
         out_layer.bias_rho[1] = _scalar_std_to_rho(float(std_v[-1].item()), out_layer.std_floor)
 
     _align_head_eb_priors(model)
