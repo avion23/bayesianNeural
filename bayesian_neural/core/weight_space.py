@@ -12,7 +12,7 @@ code:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
@@ -36,6 +36,362 @@ _gh_standard_normal_rule(11, torch.device("cpu"), torch.float64)
 # E[log(chi^2_1)] = -gamma - log(2); adding +1.2703628454614782 de-biases log(e^2).
 _LOG_CHI2_1_OFFSET = 1.2703628454614782
 _CHUNK_ROWS = 16384
+
+
+class _RawNormalizedWindowSource:
+    """Chunked raw-window normalizer yielding <= chunk_size float32 CPU tensors."""
+
+    def __init__(
+        self,
+        window_x: torch.Tensor | np.ndarray,
+        static_x: torch.Tensor | np.ndarray | None,
+        *,
+        normalize_inputs: Callable[[np.ndarray], np.ndarray],
+        normalize_static: Callable[[np.ndarray], np.ndarray] | None,
+        chunk_size: int = _CHUNK_ROWS,
+    ) -> None:
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        if window_x.ndim != 3:
+            raise ValueError(f"window_x must be 3D [N, W, D], got {tuple(window_x.shape)}")
+        self.window_x = window_x
+        self.n_rows = int(window_x.shape[0])
+        self.window_size = int(window_x.shape[1])
+        self.num_features = int(window_x.shape[2])
+        if self.n_rows < 1:
+            raise ValueError("window_x must be non-empty")
+        self.static_x: torch.Tensor | np.ndarray | None
+        if static_x is None:
+            self.static_x = None
+            self.num_static = 0
+        else:
+            if static_x.ndim != 2 or static_x.shape[0] != self.n_rows:
+                raise ValueError(
+                    f"static_x must have shape [{self.n_rows}, S], got {tuple(static_x.shape)}"
+                )
+            self.num_static = int(static_x.shape[1])
+            self.static_x = static_x if self.num_static > 0 else None
+        self.normalize_inputs = normalize_inputs
+        self.normalize_static = normalize_static
+        self.chunk_size = int(chunk_size)
+
+    @staticmethod
+    def _to_numpy_slice(
+        arr: torch.Tensor | np.ndarray,
+        idx: slice | np.ndarray,
+    ) -> np.ndarray:
+        if isinstance(arr, torch.Tensor):
+            sel: slice | torch.Tensor = (
+                idx
+                if isinstance(idx, slice)
+                else torch.as_tensor(idx, dtype=torch.long, device=arr.device)
+            )
+            return arr[sel].detach().cpu().numpy()
+        return np.asarray(arr[idx])
+
+    @staticmethod
+    def _to_cpu_f32_tensor(arr: np.ndarray) -> torch.Tensor:
+        out = np.asarray(arr, dtype=np.float32)
+        if not out.flags.c_contiguous or not out.flags.writeable:
+            out = np.array(out, dtype=np.float32, copy=True, order="C")
+        return torch.from_numpy(out)
+
+    def _normalize_slice(
+        self,
+        idx: slice | np.ndarray,
+        expected_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        raw_win = self._to_numpy_slice(self.window_x, idx)
+        win_t = self._to_cpu_f32_tensor(self.normalize_inputs(raw_win))
+        if tuple(win_t.shape) != (expected_rows, self.window_size, self.num_features):
+            raise ValueError(
+                f"normalize_inputs returned shape {tuple(win_t.shape)}, "
+                f"expected {(expected_rows, self.window_size, self.num_features)}"
+            )
+        if not torch.isfinite(win_t).all():
+            raise ValueError("window_x and static_x must be finite")
+
+        if self.static_x is None:
+            return win_t, None
+
+        raw_stat = self._to_numpy_slice(self.static_x, idx)
+        norm_stat = raw_stat if self.normalize_static is None else self.normalize_static(raw_stat)
+        stat_t = self._to_cpu_f32_tensor(norm_stat)
+        if tuple(stat_t.shape) != (expected_rows, self.num_static):
+            raise ValueError(
+                f"normalize_static returned shape {tuple(stat_t.shape)}, "
+                f"expected {(expected_rows, self.num_static)}"
+            )
+        if not torch.isfinite(stat_t).all():
+            raise ValueError("window_x and static_x must be finite")
+        return win_t, stat_t
+
+    def get_chunk(self, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Slice raw [start:end], normalize in <= chunk_size rows, and return float32 CPU tensors."""
+        if start < 0 or end < start or end > self.n_rows:
+            raise ValueError(f"invalid chunk bounds [{start}, {end}) for n_rows={self.n_rows}")
+        count = end - start
+        if count > self.chunk_size:
+            raise ValueError(f"chunk size {count} exceeds limit {self.chunk_size}")
+        if count == 0:
+            empty_w = torch.empty((0, self.window_size, self.num_features), dtype=torch.float32)
+            empty_s = (
+                None
+                if self.static_x is None
+                else torch.empty((0, self.num_static), dtype=torch.float32)
+            )
+            return empty_w, empty_s
+        return self._normalize_slice(slice(start, end), count)
+
+    def get_rows(
+        self,
+        indices: torch.Tensor | np.ndarray | Sequence[int],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Gather and normalize only the requested raw rows in <= chunk_size batches."""
+        idx_np = (
+            indices.detach().cpu().numpy().astype(np.int64, copy=False)
+            if isinstance(indices, torch.Tensor)
+            else np.asarray(indices, dtype=np.int64)
+        )
+        total = int(idx_np.shape[0])
+        if total == 0:
+            empty_w = torch.empty((0, self.window_size, self.num_features), dtype=torch.float32)
+            empty_s = (
+                None
+                if self.static_x is None
+                else torch.empty((0, self.num_static), dtype=torch.float32)
+            )
+            return empty_w, empty_s
+        if total <= self.chunk_size:
+            return self._normalize_slice(idx_np, total)
+        win_parts: list[torch.Tensor] = []
+        stat_parts: list[torch.Tensor] = []
+        for start in range(0, total, self.chunk_size):
+            sub_idx = idx_np[start : min(total, start + self.chunk_size)]
+            w_sub, s_sub = self._normalize_slice(sub_idx, int(sub_idx.shape[0]))
+            win_parts.append(w_sub)
+            if s_sub is not None:
+                stat_parts.append(s_sub)
+        return (
+            torch.cat(win_parts, dim=0),
+            torch.cat(stat_parts, dim=0) if self.static_x is not None else None,
+        )
+
+
+class _StreamingFlatSource:
+    """Lazy bounded flat input [N, W*D + S] backed by _RawNormalizedWindowSource."""
+
+    def __init__(
+        self,
+        raw_source: _RawNormalizedWindowSource,
+        model: BayesianReturnModel,
+        flat_mean: torch.Tensor,
+        flat_std: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        self.raw_source = raw_source
+        self.model = model
+        self.flat_mean = flat_mean
+        self.flat_std = flat_std
+        self.n_rows = raw_source.n_rows
+        self.n_cols = raw_source.window_size * raw_source.num_features + model.num_static_features
+        self.dtype = dtype
+        self.device = device
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.n_rows, self.n_cols)
+
+    def _bound_flat(
+        self,
+        win_t: torch.Tensor,
+        stat_t: torch.Tensor | None,
+    ) -> torch.Tensor:
+        typed_win = win_t.to(device=self.device, dtype=self.dtype)
+        bounded_win = self.model._bound_inputs(typed_win)
+        if stat_t is not None and self.model.num_static_features > 0:
+            bounded_stat = self.model._bound_inputs(stat_t.to(device=self.device, dtype=self.dtype))
+            return torch.cat((bounded_win.flatten(1), bounded_stat), dim=-1).contiguous()
+        return bounded_win.flatten(1).contiguous()
+
+    def iter_chunks(
+        self,
+        chunk_size: int | None = None,
+    ) -> Iterable[tuple[int, int, torch.Tensor]]:
+        step = (
+            self.raw_source.chunk_size
+            if chunk_size is None
+            else min(chunk_size, self.raw_source.chunk_size)
+        )
+        for start in range(0, self.n_rows, step):
+            end = min(self.n_rows, start + step)
+            win_c, stat_c = self.raw_source.get_chunk(start, end)
+            yield start, end, self._bound_flat(win_c, stat_c)
+
+    def get_rows(self, indices: torch.Tensor | np.ndarray | Sequence[int]) -> torch.Tensor:
+        win_r, stat_r = self.raw_source.get_rows(indices)
+        return self._bound_flat(win_r, stat_r)
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamingPrecomputedInputs:
+    """Compact precomputed bundle holding streaming flat source + materialized summary/VoV."""
+
+    flat_bounded: _StreamingFlatSource
+    flat_bounded_sq: None = None
+    summary_x: torch.Tensor | None = None
+    summary_x_sq: None = None
+    vov_x: torch.Tensor | None = None
+    vov_x_sq: None = None
+
+
+def _source_shape(x_mat: torch.Tensor | _StreamingFlatSource) -> tuple[int, int]:
+    return int(x_mat.shape[0]), int(x_mat.shape[1])
+
+
+def _source_mean_std(
+    x_mat: torch.Tensor | _StreamingFlatSource,
+    *,
+    chunk_size: int = _CHUNK_ROWS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if isinstance(x_mat, _StreamingFlatSource):
+        return x_mat.flat_mean, x_mat.flat_std
+    return _chunked_mean_std(x_mat, chunk_size=chunk_size)
+
+
+def _source_rows(
+    x_mat: torch.Tensor | _StreamingFlatSource,
+    indices: torch.Tensor,
+) -> torch.Tensor:
+    if isinstance(x_mat, _StreamingFlatSource):
+        return x_mat.get_rows(indices)
+    return x_mat[indices]
+
+
+def _source_iter_chunks(
+    x_mat: torch.Tensor | _StreamingFlatSource,
+    chunk_size: int,
+) -> Iterable[tuple[int, int, torch.Tensor]]:
+    if isinstance(x_mat, _StreamingFlatSource):
+        yield from x_mat.iter_chunks(chunk_size)
+        return
+    n_rows = int(x_mat.shape[0])
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        yield start, end, x_mat[start:end]
+
+
+def _prepare_streaming_wsp2_inputs(
+    model: BayesianReturnModel,
+    raw_source: _RawNormalizedWindowSource,
+    *,
+    reg: float = 1e-3,
+) -> _StreamingPrecomputedInputs:
+    """Single-pass streaming whitening + compact summary/VoV + flat column moments."""
+    n = raw_source.n_rows
+    chunk_size = raw_source.chunk_size
+    first_layer = cast(BayesianLinear, model.bnn_layers[0])
+    device = first_layer.weight_mu.device
+    dtype = first_layer.weight_mu.dtype
+    in_dim = first_layer.in_features
+
+    has_skip = model.summary_skip is not None
+    has_vov = model.vov_head is not None
+    sum_dim = int(model.summary_mean.shape[0]) if has_skip else 0
+    vov_dim = model.vov_head.in_features if model.vov_head is not None else 0
+
+    summary_raw = torch.empty((n, sum_dim), device=device, dtype=dtype) if has_skip else None
+    sum_s = torch.zeros(sum_dim, dtype=torch.float64) if (has_skip and n >= 2) else None
+    sum_ss = torch.zeros((sum_dim, sum_dim), dtype=torch.float64) if (has_skip and n >= 2) else None
+    vov_x = torch.empty((n, vov_dim), device=device, dtype=dtype) if has_vov else None
+    fb_sum_x = torch.zeros(in_dim, dtype=torch.float64, device=device)
+    fb_sum_sq = torch.zeros(in_dim, dtype=torch.float64, device=device)
+
+    for start in range(0, n, chunk_size):
+        end = min(n, start + chunk_size)
+        win_c, stat_c = raw_source.get_chunk(start, end)
+        typed_win = win_c.to(device=device, dtype=dtype)
+        typed_stat = (
+            None
+            if (stat_c is None or model.num_static_features == 0)
+            else stat_c.to(device=device, dtype=dtype)
+        )
+        del win_c, stat_c
+
+        if has_skip:
+            assert summary_raw is not None
+            sum_c = model._summary_features(
+                model._skip_source(typed_win),
+                None if typed_stat is None else model._skip_source(typed_stat),
+            )
+            summary_raw[start:end].copy_(sum_c)
+            if sum_s is not None and sum_ss is not None:
+                sum_c64 = sum_c.to(device="cpu", dtype=torch.float64)
+                sum_s.add_(sum_c64.sum(dim=0))
+                sum_ss.add_(sum_c64.T @ sum_c64)
+            del sum_c
+
+        bounded_win = model._bound_inputs(typed_win)
+        if typed_stat is not None:
+            bounded_stat: torch.Tensor | None = model._bound_inputs(typed_stat)
+            assert bounded_stat is not None
+            fb_c = torch.cat((bounded_win.flatten(1), bounded_stat), dim=-1)
+        else:
+            bounded_stat = None
+            fb_c = bounded_win.flatten(1)
+
+        if has_vov:
+            assert vov_x is not None
+            vov_x[start:end].copy_(model._vov_features(bounded_win, bounded_stat))
+
+        fb_sum_x.add_(fb_c.sum(dim=0, dtype=torch.float64))
+        fb_sum_sq.add_((fb_c * fb_c).sum(dim=0, dtype=torch.float64))
+        del typed_win, typed_stat, bounded_win, bounded_stat, fb_c
+
+    summary_x: torch.Tensor | None = None
+    if has_skip:
+        assert summary_raw is not None
+        if n >= 2 and sum_s is not None and sum_ss is not None:
+            mean = sum_s / float(n)
+            cov = (
+                sum_ss / float(n)
+                - torch.outer(mean, mean)
+                + reg * torch.eye(sum_dim, dtype=torch.float64)
+            )
+            sym = 0.5 * (cov + cov.T)
+            eigvals, eigvecs = torch.linalg.eigh(sym)
+            whiten = (eigvecs @ torch.diag(eigvals.clamp_min(reg).rsqrt()) @ eigvecs.T).to(
+                device=device, dtype=dtype
+            )
+            model.summary_mean.copy_(mean.to(device=device, dtype=dtype))
+            model.summary_whiten.copy_(whiten)
+        for start in range(0, n, chunk_size):
+            end = min(n, start + chunk_size)
+            summary_raw[start:end].copy_(
+                (summary_raw[start:end] - model.summary_mean) @ model.summary_whiten
+            )
+        summary_x = summary_raw
+
+    inv_n = 1.0 / float(max(n, 1))
+    flat_mean = fb_sum_x * inv_n
+    flat_var = (fb_sum_sq * inv_n - flat_mean.square()).clamp_min(0.0)
+    flat_std = torch.sqrt(flat_var).clamp_min(1e-2)
+    flat_source = _StreamingFlatSource(
+        raw_source,
+        model,
+        flat_mean,
+        flat_std,
+        device=device,
+        dtype=dtype,
+    )
+    return _StreamingPrecomputedInputs(
+        flat_bounded=flat_source,
+        flat_bounded_sq=None,
+        summary_x=summary_x,
+        vov_x=vov_x,
+    )
 
 
 def _chunked_mean_std(
@@ -94,11 +450,16 @@ def _chunked_xt_y(
     *,
     chunk_size: int = _CHUNK_ROWS,
 ) -> torch.Tensor:
-    """Compute float64 X^T vec using zero-copy BLAS without full float64 copy of x_mat."""
+    """Compute float64 X^T vec in cache-sized chunks without full float64 copy of x_mat."""
     n_rows = x_mat.shape[0]
     if x_mat.dtype == torch.float64 or n_rows <= chunk_size:
         return x_mat.to(dtype=torch.float64).T @ vec.to(dtype=torch.float64)
-    return (x_mat.T @ vec.to(dtype=x_mat.dtype)).to(dtype=torch.float64)
+    acc = torch.zeros(x_mat.shape[1], dtype=torch.float64, device=x_mat.device)
+    v_cast = vec.to(dtype=x_mat.dtype)
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        acc.add_((x_mat[start:end].T @ v_cast[start:end]).to(dtype=torch.float64))
+    return acc
 
 
 def _chunked_matvec(
@@ -239,8 +600,8 @@ def _sync_model(model: BayesianReturnModel) -> None:
 
 
 def _resolve_model_config(
-    window_x: torch.Tensor,
-    static_x: torch.Tensor | None,
+    window_x: torch.Tensor | np.ndarray,
+    static_x: torch.Tensor | np.ndarray | None,
     config: RunConfig | ModelConfig | None,
     *,
     hidden_sizes: tuple[int, ...] = (64, 32),
@@ -582,50 +943,118 @@ def _program_zero_unused_rows(
 
 
 def _build_sparse_pls_candidates(
-    x_mat: torch.Tensor,
+    x_mat: torch.Tensor | _StreamingFlatSource,
     targets: Sequence[tuple[torch.Tensor, int, int]],
     weights: torch.Tensor,
     *,
     shifts: tuple[float, ...] = (0.0, 1.25, -1.25),
     scale: float = 1.15,
+    chunk_size: int = _CHUNK_ROWS,
 ) -> list[tuple[torch.Tensor, float, float]]:
     """Build sparse supervised PLS candidate directions with zero-copy chunked BLAS."""
-    _, n_cols = x_mat.shape
-    x_mean, x_std = _chunked_mean_std(x_mat)
+    n_rows, n_cols = _source_shape(x_mat)
+    x_mean, x_std = _source_mean_std(x_mat, chunk_size=chunk_size)
     inv_std = x_std
 
-    cands: list[tuple[torch.Tensor, float, float]] = []
-    for tgt, n_comp, k_sparse in targets:
-        t_res = (tgt - tgt.mean()).clone()
-        k_eff = min(max(k_sparse, 1), n_cols)
-        for _ in range(n_comp):
-            wt = weights * t_res
-            xt_wt = _chunked_xt_y(x_mat, wt)
-            corr = (xt_wt - x_mean * float(wt.sum().item())) / x_std
+    if isinstance(x_mat, torch.Tensor):
+        cands: list[tuple[torch.Tensor, float, float]] = []
+        for tgt, n_comp, k_sparse in targets:
+            t_res = (tgt - tgt.mean()).clone()
+            k_eff = min(max(k_sparse, 1), n_cols)
+            for _ in range(n_comp):
+                wt = weights * t_res
+                xt_wt = _chunked_xt_y(x_mat, wt)
+                corr = (xt_wt - x_mean * float(wt.sum().item())) / x_std
+                top_idx = torch.topk(corr.abs(), k_eff).indices
+                w_unit = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
+                c_top = corr[top_idx]
+                c_norm = float(c_top.norm().item())
+                if c_norm <= 1e-12:
+                    break
+                w_unit_sub = c_top / c_norm
+                w_unit[top_idx] = w_unit_sub
+                # Gather only the k_eff active columns instead of reading all n_cols.
+                x_sub = x_mat[:, top_idx].to(dtype=torch.float64)
+                pred = ((x_sub - x_mean[top_idx]) / x_std[top_idx]) @ w_unit_sub
+                pred_norm = float((pred * pred * weights).sum().item())
+                if pred_norm > 1e-12:
+                    proj_coef = float((t_res * pred * weights).sum().item()) / pred_norm
+                    t_res = t_res - proj_coef * pred
+                w_raw = w_unit / inv_std
+                if float(w_raw.norm().item()) > 1e-12:
+                    for shift in shifts:
+                        cands.append((w_raw, float(shift), float(scale)))
+        return cands
+
+    # Streaming mode: batch active targets per component step so each chunk is normalized once per step.
+    t_res_list = [(tgt - tgt.mean()).clone() for tgt, _, _ in targets]
+    per_target_cands: list[list[tuple[torch.Tensor, float, float]]] = [[] for _ in targets]
+    active = [n_comp > 0 for _, n_comp, _ in targets]
+    max_comp = max((n_comp for _, n_comp, _ in targets), default=0)
+
+    for comp in range(max_comp):
+        active_ids = [i for i, (_, n_comp, _) in enumerate(targets) if active[i] and comp < n_comp]
+        if not active_ids:
+            break
+        wt_list = [weights * t_res_list[i] for i in active_ids]
+        xt_wt_list = [
+            torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device) for _ in active_ids
+        ]
+        for start, end, fb_c in x_mat.iter_chunks(chunk_size):
+            if n_rows <= chunk_size:
+                fb_64_t = fb_c.to(dtype=torch.float64).T
+                for j, wt_j in enumerate(wt_list):
+                    xt_wt_list[j].add_(fb_64_t @ wt_j[start:end])
+            else:
+                fb_t = fb_c.T
+                for j, wt_j in enumerate(wt_list):
+                    xt_wt_list[j].add_(
+                        (fb_t @ wt_j[start:end].to(dtype=fb_c.dtype)).to(dtype=torch.float64)
+                    )
+
+        need_pred: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        for j, t_idx in enumerate(active_ids):
+            _, n_comp, k_sparse = targets[t_idx]
+            wt = wt_list[j]
+            corr = (xt_wt_list[j] - x_mean * float(wt.sum().item())) / x_std
+            k_eff = min(max(k_sparse, 1), n_cols)
             top_idx = torch.topk(corr.abs(), k_eff).indices
-            w_unit = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
             c_top = corr[top_idx]
             c_norm = float(c_top.norm().item())
             if c_norm <= 1e-12:
-                break
+                active[t_idx] = False
+                continue
             w_unit_sub = c_top / c_norm
-            w_unit[top_idx] = w_unit_sub
-            # Gather only the k_eff active columns instead of reading all n_cols.
-            x_sub = x_mat[:, top_idx].to(dtype=torch.float64)
-            pred = ((x_sub - x_mean[top_idx]) / x_std[top_idx]) @ w_unit_sub
-            pred_norm = float((pred * pred * weights).sum().item())
-            if pred_norm > 1e-12:
-                proj_coef = float((t_res * pred * weights).sum().item()) / pred_norm
-                t_res = t_res - proj_coef * pred
-            w_raw = w_unit / inv_std
+            w_raw = torch.zeros(n_cols, dtype=torch.float64, device=x_mat.device)
+            w_raw[top_idx] = w_unit_sub / inv_std[top_idx]
             if float(w_raw.norm().item()) > 1e-12:
                 for shift in shifts:
-                    cands.append((w_raw, float(shift), float(scale)))
-    return cands
+                    per_target_cands[t_idx].append((w_raw, float(shift), float(scale)))
+            if comp + 1 < n_comp:
+                need_pred.append((t_idx, top_idx, w_unit_sub))
+
+        if need_pred:
+            preds = [
+                torch.empty(n_rows, dtype=torch.float64, device=x_mat.device) for _ in need_pred
+            ]
+            for start, end, fb_c in x_mat.iter_chunks(chunk_size):
+                for p_idx, (_, top_idx, w_unit_sub) in enumerate(need_pred):
+                    x_sub = fb_c[:, top_idx].to(dtype=torch.float64)
+                    preds[p_idx][start:end] = (
+                        (x_sub - x_mean[top_idx]) / x_std[top_idx]
+                    ) @ w_unit_sub
+            for p_idx, (t_idx, _, _) in enumerate(need_pred):
+                pred = preds[p_idx]
+                pred_norm = float((pred * pred * weights).sum().item())
+                if pred_norm > 1e-12:
+                    proj_coef = float((t_res_list[t_idx] * pred * weights).sum().item()) / pred_norm
+                    t_res_list[t_idx] = t_res_list[t_idx] - proj_coef * pred
+
+    return [cand for tc in per_target_cands for cand in tc]
 
 
 def _append_deterministic_swim_candidates(
-    x_mat: torch.Tensor,
+    x_mat: torch.Tensor | _StreamingFlatSource,
     w_eff: torch.Tensor,
     b_eff: torch.Tensor,
     targets: Sequence[torch.Tensor],
@@ -636,14 +1065,14 @@ def _append_deterministic_swim_candidates(
     n_anchors: int = 16,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Append deterministic-SWIM steepness-pair neurons (zero RNG / zero MC)."""
-    n_rows, n_cols = x_mat.shape
+    n_rows, n_cols = _source_shape(x_mat)
     if n_rows < 4 or n_cols < 1:
         return w_eff, b_eff, None, None
 
-    x_mean, x_std = _chunked_mean_std(x_mat)
+    x_mean, x_std = _source_mean_std(x_mat)
     step = max(1, n_rows // pool_size)
     idx_pool = torch.arange(0, n_rows, step, dtype=torch.long, device=x_mat.device)[:pool_size]
-    x_pool = x_mat[idx_pool].to(dtype=torch.float64)
+    x_pool = _source_rows(x_mat, idx_pool).to(dtype=torch.float64)
     xn_pool = (x_pool - x_mean) / x_std
 
     n_ext = min(n_anchors, max(1, x_pool.shape[0] // 2))
@@ -753,7 +1182,7 @@ def _purged_fold_train_stats(
 
 
 def _gram_omp_select_dual(
-    x_mat: torch.Tensor,
+    x_mat: torch.Tensor | _StreamingFlatSource,
     raw_cands: Sequence[tuple[torch.Tensor, float, float]],
     r_target: torch.Tensor,
     z_target: torch.Tensor,
@@ -770,7 +1199,7 @@ def _gram_omp_select_dual(
     chunk_size: int = _CHUNK_ROWS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-GEMM / chunked projection + chunked float64 NPN weighted Block-OMP dual-target selector."""
-    n_rows, n_cols = x_mat.shape
+    n_rows, n_cols = _source_shape(x_mat)
     forced_list = list(forced_cands) if forced_cands else []
     n_forced = min(len(forced_list), out_dim)
     if not raw_cands and not forced_list:
@@ -783,16 +1212,15 @@ def _gram_omp_select_dual(
 
     w_mat = torch.stack([w for w, _, _ in raw_list])
     w_base_t = w_mat.T.to(dtype=x_mat.dtype)
-    if n_rows <= chunk_size:
+    if isinstance(x_mat, torch.Tensor) and n_rows <= chunk_size:
         proj_base: torch.Tensor | None = x_mat @ w_base_t
         p_mean, p_std = _chunked_mean_std(proj_base, chunk_size=chunk_size)
     else:
         proj_base = None
         sum_p = torch.zeros(w_mat.shape[0], dtype=torch.float64, device=x_mat.device)
         sum_sq_p = torch.zeros(w_mat.shape[0], dtype=torch.float64, device=x_mat.device)
-        for start in range(0, n_rows, chunk_size):
-            end = min(start + chunk_size, n_rows)
-            p_chunk = x_mat[start:end] @ w_base_t
+        for _, _, x_chunk in _source_iter_chunks(x_mat, chunk_size):
+            p_chunk = x_chunk @ w_base_t
             sum_p.add_(p_chunk.sum(dim=0, dtype=torch.float64))
             sum_sq_p.add_((p_chunk * p_chunk).sum(dim=0, dtype=torch.float64))
         inv_n = 1.0 / float(max(n_rows, 1))
@@ -837,7 +1265,9 @@ def _gram_omp_select_dual(
     n_cands = int(w_eff.shape[0])
     n_base = int(w_mat.shape[0])
     proj_extra = (
-        None if (w_swim is None or proj_base is None) else (x_mat @ w_swim.T.to(dtype=x_mat.dtype))
+        None
+        if (w_swim is None or proj_base is None or not isinstance(x_mat, torch.Tensor))
+        else (x_mat @ w_swim.T.to(dtype=x_mat.dtype))
     )
 
     # Chunked NPN activation + float64 Gram & normalized target-correlation accumulation.
@@ -860,8 +1290,7 @@ def _gram_omp_select_dual(
     b_eff_c = b_eff.to(dtype=x_mat.dtype) if proj_base is None else None
     w_eff_t64 = w_eff.T if (proj_base is None and not use_f32_npn) else None
 
-    for start in range(0, n_rows, chunk_size):
-        end = min(start + chunk_size, n_rows)
+    for start, end, x_chunk in _source_iter_chunks(x_mat, chunk_size):
         if proj_base is not None:
             z_chunk = torch.empty((end - start, n_cands), dtype=torch.float64, device=x_mat.device)
             z_chunk[:, :n_base] = (
@@ -872,12 +1301,12 @@ def _gram_omp_select_dual(
             phi_chunk, _ = npn_moments(z_chunk, None, alpha=alpha)
         elif use_f32_npn:
             assert w_eff_t_c is not None and b_eff_c is not None
-            z_chunk32 = x_mat[start:end] @ w_eff_t_c + b_eff_c
+            z_chunk32 = x_chunk @ w_eff_t_c + b_eff_c
             phi32, _ = npn_moments(z_chunk32, None, alpha=alpha)
             phi_chunk = phi32.to(dtype=torch.float64)
         else:
             assert w_eff_t64 is not None
-            z_chunk = x_mat[start:end].to(dtype=torch.float64) @ w_eff_t64 + b_eff
+            z_chunk = x_chunk.to(dtype=torch.float64) @ w_eff_t64 + b_eff
             phi_chunk, _ = npn_moments(z_chunk, None, alpha=alpha)
         wc = weights[start:end]
         phi_w = phi_chunk * wc.unsqueeze(1)
@@ -945,7 +1374,7 @@ def _gram_omp_select_dual(
     w_sel = w_eff[selected]
     b_sel = b_eff[selected]
     if taper_min < 1.0 and w_sel.shape[0] > 4:
-        x_mean, _ = _chunked_mean_std(x_mat, chunk_size=chunk_size)
+        x_mean, _ = _source_mean_std(x_mat, chunk_size=chunk_size)
         n_sel = w_sel.shape[0]
         ranks = torch.arange(n_sel, dtype=torch.float64, device=w_sel.device)
         taper = float(taper_min) + (1.0 - float(taper_min)) * torch.exp(
@@ -1096,20 +1525,31 @@ def _compute_post_layer_oof_residuals(
 
 def _forward_layer0_moments_chunked(
     layer: BayesianLinear,
-    x: torch.Tensor,
+    x: torch.Tensor | _StreamingFlatSource,
     input_sq: torch.Tensor | None,
     *,
     chunk_size: int = 16384,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if input_sq is not None or len(x) <= chunk_size:
-        return layer.forward_moments(x, None, input_sq=input_sq)
-    n_rows = len(x)
+    if isinstance(x, torch.Tensor):
+        if input_sq is not None or len(x) <= chunk_size:
+            return layer.forward_moments(x, None, input_sq=input_sq)
+        n_rows = len(x)
+        out_dim = layer.out_features
+        out_mean = torch.empty((n_rows, out_dim), device=x.device, dtype=x.dtype)
+        out_var = torch.empty((n_rows, out_dim), device=x.device, dtype=x.dtype)
+        for start in range(0, n_rows, chunk_size):
+            end = min(n_rows, start + chunk_size)
+            z_m, z_v = layer.forward_moments(x[start:end], None, input_sq=None)
+            out_mean[start:end].copy_(z_m)
+            out_var[start:end].copy_(z_v)
+        return out_mean, out_var
+
+    n_rows = x.n_rows
     out_dim = layer.out_features
     out_mean = torch.empty((n_rows, out_dim), device=x.device, dtype=x.dtype)
     out_var = torch.empty((n_rows, out_dim), device=x.device, dtype=x.dtype)
-    for start in range(0, n_rows, chunk_size):
-        end = min(n_rows, start + chunk_size)
-        z_m, z_v = layer.forward_moments(x[start:end], None, input_sq=None)
+    for start, end, fb_c in x.iter_chunks(chunk_size):
+        z_m, z_v = layer.forward_moments(fb_c, None, input_sq=None)
         out_mean[start:end].copy_(z_m)
         out_var[start:end].copy_(z_v)
     return out_mean, out_var
@@ -1117,7 +1557,7 @@ def _forward_layer0_moments_chunked(
 
 def _compile_wsp2_hidden_layers(
     model: BayesianReturnModel,
-    flat_bounded: torch.Tensor,
+    flat_bounded: torch.Tensor | _StreamingFlatSource,
     flat_bounded_sq: torch.Tensor | None,
     y64: torch.Tensor,
     r_skip: torch.Tensor,
@@ -1142,9 +1582,9 @@ def _compile_wsp2_hidden_layers(
     n_dyn = model.num_features
     n_stat = model.num_static_features
 
-    cur_act = flat_bounded
+    cur_act: torch.Tensor | _StreamingFlatSource = flat_bounded
     cur_var: torch.Tensor | None = None
-    cur_in_used = flat_bounded.shape[1]
+    _, cur_in_used = _source_shape(flat_bounded)
 
     for l_idx in range(num_bnn - 1):
         layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
@@ -1153,7 +1593,7 @@ def _compile_wsp2_hidden_layers(
 
         if l_idx == 0:
             x_in = flat_bounded
-            n_rows, in_dim = x_in.shape
+            n_rows, in_dim = _source_shape(x_in)
             k_pls = min(16, max(4, n_rows // 30))
             raw_cands = _build_sparse_pls_candidates(
                 x_in,
@@ -1231,6 +1671,7 @@ def _compile_wsp2_hidden_layers(
             cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
             continue
 
+        assert isinstance(cur_act, torch.Tensor)
         h_prev = cur_act[:, :cur_in_used]
         r_after, z_after, imp_m, imp_v = _compute_post_layer_oof_residuals(
             h_prev,
@@ -1323,10 +1764,12 @@ def _compile_wsp2_hidden_layers(
                 row_idx = (len(forced_l) + m_i) % n_rows_l
                 w_sel_l[row_idx, col_idx] = 0.06 if (m_i % 2 == 0) else -0.06
 
+        assert isinstance(cur_act, torch.Tensor)
         cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel_l, b_sel_l)
         z_mean, z_v = layer_l.forward_moments(cur_act, cur_var)
         cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
 
+    assert isinstance(cur_act, torch.Tensor)
     return cur_act, cur_var, cur_in_used
 
 
@@ -1541,7 +1984,7 @@ def _compile_wsp2_joint_heads_irls(
     """Round 3+4+5: Chunked BLAS supervised hidden circuits + alternating IRLS joint heads."""
     from .model import PrecomputedInputs
 
-    pre_in = cast(PrecomputedInputs, pre)
+    pre_in = cast("PrecomputedInputs | _StreamingPrecomputedInputs", pre)
     n_rows = int(y64.shape[0])
     overlap = _overlap_factor_from_config(config)
     eff_h = max(1, int(math.ceil(overlap)))
@@ -1941,6 +2384,8 @@ def compile_analytical_weights(
     method: Literal["wsp2"] = "wsp2",
     use_swim: bool = True,
     num_static_features: int | None = None,
+    normalize_inputs: Callable[[np.ndarray], np.ndarray] | None = None,
+    normalize_static: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> BayesianReturnModel:
     """Compile weights analytically via WSP-2 (supervised PLS+OMP+SWIM + EB)."""
     if method != "wsp2":
@@ -1953,37 +2398,87 @@ def compile_analytical_weights(
         raise ValueError("ridge penalties must be positive")
     if max_active_neurons is not None and max_active_neurons <= 0:
         raise ValueError("max_active_neurons must be positive")
+    if normalize_inputs is None and normalize_static is not None:
+        raise ValueError("normalize_static requires normalize_inputs")
 
-    win_t = _as_float_tensor(window_x, dtype=torch.float32)
-    static_t = None if static_x is None else _as_float_tensor(static_x, dtype=torch.float32)
-    if not torch.isfinite(win_t).all() or (
-        static_t is not None and not torch.isfinite(static_t).all()
-    ):
-        raise ValueError("window_x and static_x must be finite")
+    if normalize_inputs is None:
+        win_t = _as_float_tensor(window_x, dtype=torch.float32)
+        static_t = None if static_x is None else _as_float_tensor(static_x, dtype=torch.float32)
+        if not torch.isfinite(win_t).all() or (
+            static_t is not None and not torch.isfinite(static_t).all()
+        ):
+            raise ValueError("window_x and static_x must be finite")
 
-    y64 = _validate_target_vector(y, win_t.shape[0], dtype=torch.float64)
-    mcfg = _resolve_model_config(
-        win_t,
-        static_t,
-        config,
-        hidden_sizes=hidden_sizes,
-        use_summary_skip=use_summary_skip,
-        stein_alpha=stein_alpha,
-        input_leak=input_leak,
-        prior_std=prior_std,
-        std_floor=std_floor,
-        variance_floor=variance_floor,
-        num_static_features=num_static_features,
-    )
-    model = _build_model_from_config(mcfg)
-    model.eval()
+        y64 = _validate_target_vector(y, win_t.shape[0], dtype=torch.float64)
+        mcfg = _resolve_model_config(
+            win_t,
+            static_t,
+            config,
+            hidden_sizes=hidden_sizes,
+            use_summary_skip=use_summary_skip,
+            stein_alpha=stein_alpha,
+            input_leak=input_leak,
+            prior_std=prior_std,
+            std_floor=std_floor,
+            variance_floor=variance_floor,
+            num_static_features=num_static_features,
+        )
+        model = _build_model_from_config(mcfg)
+        model.eval()
 
-    feat_names = _infer_feature_names(mcfg.dynamic_features, feature_names)
-    _infer_static_names(mcfg.static_features, static_names, config)
-    ret_idx, high_idx, low_idx = _find_return_feature_indices(feat_names)
+        feat_names = _infer_feature_names(mcfg.dynamic_features, feature_names)
+        _infer_static_names(mcfg.static_features, static_names, config)
+        ret_idx, high_idx, low_idx = _find_return_feature_indices(feat_names)
 
-    model.fit_summary_whitening(win_t, static_t)
-    pre = model.precompute_inputs(win_t, static_t)
+        model.fit_summary_whitening(win_t, static_t)
+        pre: object = model.precompute_inputs(win_t, static_t)
+    else:
+        raw_win: torch.Tensor | np.ndarray = (
+            window_x if isinstance(window_x, (torch.Tensor, np.ndarray)) else np.asarray(window_x)
+        )
+        raw_static: torch.Tensor | np.ndarray | None = (
+            None
+            if static_x is None
+            else (
+                static_x
+                if isinstance(static_x, (torch.Tensor, np.ndarray))
+                else np.asarray(static_x)
+            )
+        )
+        mcfg = _resolve_model_config(
+            raw_win,
+            raw_static,
+            config,
+            hidden_sizes=hidden_sizes,
+            use_summary_skip=use_summary_skip,
+            stein_alpha=stein_alpha,
+            input_leak=input_leak,
+            prior_std=prior_std,
+            std_floor=std_floor,
+            variance_floor=variance_floor,
+            num_static_features=num_static_features,
+        )
+        y64 = _validate_target_vector(
+            y,
+            int(raw_win.shape[0]),
+            dtype=torch.float64,
+            device=torch.device("cpu"),
+        )
+        model = _build_model_from_config(mcfg)
+        model.eval()
+
+        feat_names = _infer_feature_names(mcfg.dynamic_features, feature_names)
+        _infer_static_names(mcfg.static_features, static_names, config)
+        ret_idx, high_idx, low_idx = _find_return_feature_indices(feat_names)
+
+        raw_source = _RawNormalizedWindowSource(
+            raw_win,
+            raw_static,
+            normalize_inputs=normalize_inputs,
+            normalize_static=normalize_static,
+            chunk_size=_CHUNK_ROWS,
+        )
+        pre = _prepare_streaming_wsp2_inputs(model, raw_source)
 
     _compile_wsp2_joint_heads_irls(
         model,

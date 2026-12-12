@@ -611,6 +611,13 @@ def _supports_streaming_mlx_args(fn: Any) -> bool:
     )
 
 
+def _supports_streaming_wsp2_args(fn: Any) -> bool:
+    params = inspect.signature(fn).parameters.values()
+    return any(
+        p.name == "normalize_inputs" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
+
+
 def _to_np_f32(value: torch.Tensor | np.ndarray) -> np.ndarray:
     raw = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
     return np.ascontiguousarray(raw, dtype=np.float32)
@@ -835,22 +842,46 @@ def train_model(
 
         if will_run_mlx:
             supports_streaming = _supports_streaming_mlx_args(_train_mlx_loop)
+            supports_wsp2_streaming = supports_streaming and _supports_streaming_wsp2_args(
+                compile_analytical_weights
+            )
             if init_method == "wsp2":
-                train_win, train_static, train_target = _normalized_tensors(data.train, data)
-                model = compile_analytical_weights(
-                    train_win.cpu(),
-                    train_target.cpu(),
-                    None if train_static is None else train_static.cpu(),
-                    config=config,
-                    hidden_sizes=tuple(config.hidden_sizes),
-                    method="wsp2",
-                    use_swim=config.wsp2_use_swim,
-                    num_static_features=actual_static,
-                )
+                if supports_wsp2_streaming:
+                    raw_train_static = (
+                        data.train.static_inputs
+                        if (actual_static > 0 and data.train.static_inputs is not None)
+                        else None
+                    )
+                    model = compile_analytical_weights(
+                        data.train.inputs,
+                        train_target_np,
+                        raw_train_static,
+                        config=config,
+                        hidden_sizes=tuple(config.hidden_sizes),
+                        method="wsp2",
+                        use_swim=config.wsp2_use_swim,
+                        num_static_features=actual_static,
+                        normalize_inputs=data.normalizer.normalize_inputs,
+                        normalize_static=(
+                            data.normalizer.normalize_static if actual_static > 0 else None
+                        ),
+                    )
+                else:
+                    train_win, train_static, train_target = _normalized_tensors(data.train, data)
+                    model = compile_analytical_weights(
+                        train_win.cpu(),
+                        train_target.cpu(),
+                        None if train_static is None else train_static.cpu(),
+                        config=config,
+                        hidden_sizes=tuple(config.hidden_sizes),
+                        method="wsp2",
+                        use_swim=config.wsp2_use_swim,
+                        num_static_features=actual_static,
+                    )
+                    if supports_streaming:
+                        del train_win, train_static, train_target
+                        gc.collect()
                 model.train()
-                if supports_streaming:
-                    del train_win, train_static, train_target
-                    gc.collect()
             else:
                 model = build_model(
                     config,
