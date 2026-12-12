@@ -2,12 +2,15 @@
 
 from .calibration import (
     CalibratedIntervals,
+    LogVarianceCalibrator,
     apply_dispersion_scale,
+    apply_log_variance_calibrator,
     asymmetric_conformal_multipliers,
     calibrate_intervals,
     conformal_multipliers,
     fit_center_offset,
     fit_dispersion_scale,
+    fit_log_variance_calibrator,
 )
 from .checkpoint import (
     MODEL_TYPE,
@@ -64,6 +67,7 @@ __all__ = [
     "CalibratedIntervals",
     "EvalDecisionPolicy",
     "EvaluationResult",
+    "LogVarianceCalibrator",
     "MODEL_TYPE",
     "MuonLrMode",
     "MuonNGVI",
@@ -75,6 +79,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "TrainingResult",
     "apply_dispersion_scale",
+    "apply_log_variance_calibrator",
     "assess_paired_model_position",
     "asymmetric_conformal_multipliers",
     "build_model",
@@ -88,6 +93,7 @@ __all__ = [
     "evaluate_variance_calibration",
     "fit_center_offset",
     "fit_dispersion_scale",
+    "fit_log_variance_calibrator",
     "forecast_from_predictors",
     "joint_output_to_return_forecast",
     "kl_weight_for_epoch",

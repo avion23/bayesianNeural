@@ -17,6 +17,8 @@ from bayesian_neural.core import (
 )
 from bayesian_neural.core.weight_space import (
     WeightAuditReport,
+    _compute_post_layer_oof_residuals,
+    _gram_omp_select_dual,
     audit_model_weights,
     compile_analytical_weights,
 )
@@ -562,3 +564,118 @@ def test_wsp2_two_layer_circuits_outgoing_connectivity_compact_kl_and_backend_pa
         assert (
             np.max(np.abs(np.array(mx_out.total_variance) - pt_out.total_variance.numpy())) < 1e-4
         )
+
+
+def test_wsp2_chunked_gram_omp_and_purged_oof_folds() -> None:
+    """Chunked _gram_omp_select_dual matches unchunked & purged OOF folds prevent boundary leak."""
+    rng = np.random.default_rng(77)
+    n_rows, n_cols = 420, 12
+    x_f32 = torch.from_numpy(rng.normal(0.0, 1.0, size=(n_rows, n_cols)).astype(np.float32))
+    r_tgt = torch.from_numpy(
+        (0.6 * x_f32[:, 0].numpy() - 0.3 * np.tanh(x_f32[:, 1].numpy())).astype(np.float64)
+    )
+    z_tgt = torch.from_numpy((0.4 * (x_f32[:, 2].numpy() ** 2) - 0.4).astype(np.float64))
+    weights = torch.ones(n_rows, dtype=torch.float64)
+
+    raw_cands = []
+    for c in range(n_cols):
+        w = torch.zeros(n_cols, dtype=torch.float64)
+        w[c] = 1.0
+        raw_cands.append((w, 0.0, 1.25))
+
+    w_unchunked, b_unchunked = _gram_omp_select_dual(
+        x_f32,
+        raw_cands,
+        r_tgt,
+        z_tgt,
+        out_dim=8,
+        weights=weights,
+        alpha=0.25,
+        max_row_norm=0.85,
+        use_swim=True,
+        k_sparse=6,
+        chunk_size=1024,
+    )
+    w_chunked, b_chunked = _gram_omp_select_dual(
+        x_f32,
+        raw_cands,
+        r_tgt,
+        z_tgt,
+        out_dim=8,
+        weights=weights,
+        alpha=0.25,
+        max_row_norm=0.85,
+        use_swim=True,
+        k_sparse=6,
+        chunk_size=64,
+    )
+    torch.testing.assert_close(w_chunked, w_unchunked, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(b_chunked, b_unchunked, rtol=1e-5, atol=1e-5)
+
+    # Exercise >16384 rows end-to-end in WSP-2 without dead neurons.
+    n_large = 16_500
+    x_big = torch.from_numpy(rng.normal(0.0, 1.0, size=(n_large, 4, 3)).astype(np.float32))
+    y_big = torch.from_numpy(
+        (
+            0.5 * x_big[:, -1, 0].numpy()
+            + 0.3 * np.tanh(x_big[:, 0, 1].numpy())
+            + 0.2 * rng.normal(0.0, 1.0, size=n_large)
+        ).astype(np.float32)
+    )
+    cfg_overlap = RunConfig(
+        window_size=4,
+        horizon=12,
+        train_stride=1,
+        input_features=3,
+        hidden_sizes=(12, 8),
+    )
+    model_big = compile_analytical_weights(
+        x_big,
+        y_big,
+        None,
+        config=cfg_overlap,
+        method="wsp2",
+        use_swim=True,
+    )
+    model_big.validate()
+    aud_big = audit_model_weights(model_big)
+    assert aud_big.hidden_dead_neuron_count == 0
+    out_big = model_big.predict(x_big[:64], None)
+    assert torch.isfinite(out_big.mean).all()
+    assert torch.all(out_big.total_variance > out_big.aleatoric_variance)
+
+    # Purged OOF residuals: boundary-localized correlation at fold edge 30 must not leak
+    # into held-out fold [30, 60) when overlap_factor=10 (purge=9).
+    n_p = 120
+    h_p = torch.zeros((n_p, 2), dtype=torch.float32)
+    y_p = torch.zeros(n_p, dtype=torch.float64)
+    # Only rows [25..34] (straddling fold 1 start=30) share a strong spike signal.
+    h_p[25:35, 0] = 5.0
+    y_p[25:35] = 5.0
+    h_p[:, 1] = torch.linspace(-1.0, 1.0, n_p)
+    w_p = torch.ones(n_p, dtype=torch.float64)
+
+    r_unpurged, _, _, _ = _compute_post_layer_oof_residuals(
+        h_p, None, None, y_p, w_p, lam_s=1.0, lam_v=2.0, ov_s=1.0, overlap_factor=1.0
+    )
+    r_purged, _, _, _ = _compute_post_layer_oof_residuals(
+        h_p, None, None, y_p, w_p, lam_s=1.0, lam_v=2.0, ov_s=1.0, overlap_factor=10.0
+    )
+    # Unpurged fit sees [25..30) in training and under-residuals [30..35); purged excludes [21..30).
+    assert float(r_purged[30:35].abs().mean().item()) > float(r_unpurged[30:35].abs().mean().item())
+
+    # Extreme overlap_factor edge fallback must remain finite.
+    r_ext, z_ext, imp_m_ext, imp_v_ext = _compute_post_layer_oof_residuals(
+        h_p[:40],
+        None,
+        None,
+        y_p[:40],
+        w_p[:40],
+        lam_s=1.0,
+        lam_v=2.0,
+        ov_s=1.0,
+        overlap_factor=100.0,
+    )
+    assert torch.isfinite(r_ext).all()
+    assert torch.isfinite(z_ext).all()
+    assert torch.isfinite(imp_m_ext).all() and torch.isfinite(imp_v_ext).all()

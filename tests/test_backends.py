@@ -262,3 +262,249 @@ def test_train_model_backend_dispatch_and_parity() -> None:
         assert res_mlx.test.metrics["predictive_nll_normalized"] == pytest.approx(
             res_torch.test.metrics["predictive_nll_normalized"], abs=0.05
         )
+
+
+@pytest.mark.skipif(not is_native_available(), reason="Native C11 backend unavailable")
+def test_native_ctypes_boundary_safety() -> None:
+    model = _seeded_model(window_size=6, num_features=4, num_static=3, hidden_sizes=(8, 4), seed=5)
+    engine = NativePfpEngine.from_pytorch_model(model, initial_batch_cap=8)
+    try:
+        batch = 4
+        rng = np.random.default_rng(71)
+        win = rng.normal(size=(batch, 6, 4)).astype(np.float32)
+        stat = rng.normal(size=(batch, 3)).astype(np.float32)
+
+        def _fresh_outs(n: int = batch) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            return (
+                np.empty(n, dtype=np.float32),
+                np.empty(n, dtype=np.float32),
+                np.empty(n, dtype=np.float32),
+                np.empty(n, dtype=np.float32),
+            )
+
+        # 1. Undersized output buffer
+        om, oa, oe, ot = _fresh_outs()
+        with pytest.raises(ValueError, match="shape"):
+            engine.predict_into(
+                win,
+                stat,
+                out_mean=np.empty(batch - 1, dtype=np.float32),
+                out_aleatoric=oa,
+                out_epistemic=oe,
+                out_total=ot,
+            )
+
+        # 2. Wrong dtype output buffer
+        with pytest.raises(ValueError, match="float32"):
+            engine.predict_into(
+                win,
+                stat,
+                out_mean=om,
+                out_aleatoric=np.empty(batch, dtype=np.float64),
+                out_epistemic=oe,
+                out_total=ot,
+            )
+
+        # 3. Non-contiguous output slice
+        non_contig = np.empty(batch * 2, dtype=np.float32)[::2]
+        with pytest.raises(ValueError, match="C-contiguous"):
+            engine.predict_into(
+                win,
+                stat,
+                out_mean=om,
+                out_aleatoric=oa,
+                out_epistemic=non_contig,
+                out_total=ot,
+            )
+
+        # 4. Read-only output buffer
+        ro = np.empty(batch, dtype=np.float32)
+        ro.setflags(write=False)
+        with pytest.raises(ValueError, match="writeable"):
+            engine.predict_into(
+                win,
+                stat,
+                out_mean=om,
+                out_aleatoric=oa,
+                out_epistemic=oe,
+                out_total=ro,
+            )
+
+        # 5. Aliased and overlapping output buffers
+        with pytest.raises(ValueError, match="alias|overlap"):
+            engine.predict_into(
+                win,
+                stat,
+                out_mean=om,
+                out_aleatoric=om,
+                out_epistemic=oe,
+                out_total=ot,
+            )
+        overlap_buf = np.empty(batch + 2, dtype=np.float32)
+        with pytest.raises(ValueError, match="alias|overlap"):
+            engine.predict_into(
+                win,
+                stat,
+                out_mean=overlap_buf[:batch],
+                out_aleatoric=overlap_buf[1 : batch + 1],
+                out_epistemic=oe,
+                out_total=ot,
+            )
+
+        # Non-overlapping slices of one buffer must succeed
+        packed = np.empty(batch * 4, dtype=np.float32)
+        engine.predict_into(
+            win,
+            stat,
+            out_mean=packed[0:batch],
+            out_aleatoric=packed[batch : 2 * batch],
+            out_epistemic=packed[2 * batch : 3 * batch],
+            out_total=packed[3 * batch : 4 * batch],
+        )
+
+        # Same output buffer checks on predict_precomputed_into
+        fb, sx, vx = engine.precompute_inputs(win, stat)
+        with pytest.raises(ValueError, match="alias|overlap"):
+            engine.predict_precomputed_into(
+                fb, sx, vx, out_mean=om, out_aleatoric=om, out_epistemic=oe, out_total=ot
+            )
+        with pytest.raises(ValueError, match="writeable"):
+            engine.predict_precomputed_into(
+                fb, sx, vx, out_mean=om, out_aleatoric=oa, out_epistemic=oe, out_total=ro
+            )
+        with pytest.raises(ValueError, match="summary_x"):
+            engine.predict_precomputed_into(
+                fb,
+                np.zeros((batch, 1), dtype=np.float32),
+                vx,
+                out_mean=om,
+                out_aleatoric=oa,
+                out_epistemic=oe,
+                out_total=ot,
+            )
+        with pytest.raises(ValueError, match="vov_x"):
+            engine.predict_precomputed_into(
+                fb,
+                sx,
+                np.zeros((batch, 1), dtype=np.float32),
+                out_mean=om,
+                out_aleatoric=oa,
+                out_epistemic=oe,
+                out_total=ot,
+            )
+
+        # 6. Negative, NaN, Inf, and bad-shape window_variance & static_variance
+        bad_wvar_neg = np.zeros_like(win)
+        bad_wvar_neg[0, 0, 0] = -1e-4
+        bad_wvar_nan = np.zeros_like(win)
+        bad_wvar_nan[0, 0, 0] = np.nan
+        bad_wvar_inf = np.zeros_like(win)
+        bad_wvar_inf[0, 0, 0] = np.inf
+        for bad_wvar in (bad_wvar_neg, bad_wvar_nan, bad_wvar_inf, np.zeros((batch, 6, 3))):
+            with pytest.raises(ValueError):
+                engine.predict_numpy(win, stat, window_variance=bad_wvar)
+            with pytest.raises(ValueError):
+                engine.predict_into(
+                    win,
+                    stat,
+                    out_mean=om,
+                    out_aleatoric=oa,
+                    out_epistemic=oe,
+                    out_total=ot,
+                    window_variance=bad_wvar,
+                )
+
+        bad_svar_neg = np.zeros_like(stat)
+        bad_svar_neg[0, 0] = -0.1
+        bad_svar_nan = np.zeros_like(stat)
+        bad_svar_nan[0, 0] = np.nan
+        for bad_svar in (bad_svar_neg, bad_svar_nan, np.zeros((batch, 2))):
+            with pytest.raises(ValueError):
+                engine.predict_numpy(win, stat, static_variance=bad_svar)
+            with pytest.raises(ValueError):
+                engine.predict_into(
+                    win,
+                    stat,
+                    out_mean=om,
+                    out_aleatoric=oa,
+                    out_epistemic=oe,
+                    out_total=ot,
+                    static_variance=bad_svar,
+                )
+
+        # 7. Bad layer index, bad weight shapes, and non-finite weights
+        in0, out0 = engine.layer_widths[0], engine.layer_widths[1]
+        with pytest.raises(ValueError, match="layer_idx"):
+            engine.set_layer_weights(
+                engine.num_layers,
+                np.zeros((2, 8), dtype=np.float32),
+                np.zeros((2, 8), dtype=np.float32),
+                np.zeros(2, dtype=np.float32),
+                np.zeros(2, dtype=np.float32),
+            )
+        with pytest.raises(ValueError, match="shape"):
+            engine.set_layer_weights(
+                0,
+                np.zeros((out0 + 1, in0), dtype=np.float32),
+                np.zeros((out0, in0), dtype=np.float32),
+                np.zeros(out0, dtype=np.float32),
+                np.zeros(out0, dtype=np.float32),
+            )
+        nan_w = np.zeros((out0, in0), dtype=np.float32)
+        nan_w[0, 0] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            engine.set_layer_weights(
+                0,
+                nan_w,
+                np.zeros((out0, in0), dtype=np.float32),
+                np.zeros(out0, dtype=np.float32),
+                np.zeros(out0, dtype=np.float32),
+            )
+
+        sd = engine.summary_dim
+        vd = engine.vov_dim
+        with pytest.raises(ValueError, match="shape"):
+            engine.set_summary_weights(
+                np.zeros(sd + 1, dtype=np.float32),
+                np.eye(sd, dtype=np.float32),
+                np.zeros((2, sd), dtype=np.float32),
+                np.zeros((2, sd), dtype=np.float32),
+                np.zeros(2, dtype=np.float32),
+                np.zeros(2, dtype=np.float32),
+                np.zeros((1, vd), dtype=np.float32),
+                np.zeros((1, vd), dtype=np.float32),
+                np.zeros(1, dtype=np.float32),
+                np.zeros(1, dtype=np.float32),
+            )
+        with pytest.raises(ValueError, match="shape"):
+            engine.set_summary_weights(
+                np.zeros(sd, dtype=np.float32),
+                np.eye(sd, dtype=np.float32),
+                np.zeros((2, sd), dtype=np.float32),
+                np.zeros((2, sd), dtype=np.float32),
+                np.zeros(2, dtype=np.float32),
+                np.zeros(2, dtype=np.float32),
+                np.zeros((1, vd + 1), dtype=np.float32),
+                np.zeros((1, vd), dtype=np.float32),
+                np.zeros(1, dtype=np.float32),
+                np.zeros(1, dtype=np.float32),
+            )
+    finally:
+        engine.close()
+
+    # num_static=0 static_variance / static_inputs enforcement
+    model_nostat = _seeded_model(window_size=6, num_features=4, num_static=0, hidden_sizes=(8, 4))
+    eng_ns = NativePfpEngine.from_pytorch_model(model_nostat, initial_batch_cap=4)
+    try:
+        win_ns = np.zeros((2, 6, 4), dtype=np.float32)
+        empty_stat = np.zeros((2, 0), dtype=np.float32)
+        # Empty (B, 0) static_inputs / static_variance allowed
+        out_ok = eng_ns.predict_numpy(win_ns, empty_stat, static_variance=empty_stat)
+        assert out_ok.mean.shape == (2,)
+        # Non-empty static_variance rejected
+        with pytest.raises(ValueError):
+            eng_ns.predict_numpy(win_ns, static_variance=np.zeros((2, 1), dtype=np.float32))
+        with pytest.raises(ValueError):
+            eng_ns.predict_numpy(win_ns, np.zeros((2, 1), dtype=np.float32))
+    finally:
+        eng_ns.close()

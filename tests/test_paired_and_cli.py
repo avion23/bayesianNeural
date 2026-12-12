@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+import bayesian_neural.engine.paired_training as paired_training_mod
 from bayesian_neural.cli import main as cli_main
 from bayesian_neural.core import BayesianReturnModel, RunConfig
 from bayesian_neural.core.paired import (
@@ -29,12 +31,19 @@ from bayesian_neural.engine import (
 )
 from bayesian_neural.engine.calibration import asymmetric_conformal_multipliers
 from bayesian_neural.engine.paired_training import (
+    PairedTrainingResult,
     assess_paired_model_position,
     joint_output_to_return_forecast,
     predict_position_from_predictor,
     train_paired_model,
 )
-from bayesian_neural.market import MarketSeries, latest_window, prepare_data
+from bayesian_neural.market import (
+    ExampleSplit,
+    MarketSeries,
+    PreparedData,
+    latest_window,
+    prepare_data,
+)
 from bayesian_neural.pricing.position import (
     DecisionPolicy,
     PositionSide,
@@ -544,3 +553,100 @@ def test_cli_help_and_position_and_fair_value_execution(
     assert rc_fv_ckpt == 0
     fv_ckpt_payload = json.loads(capsys.readouterr().out)
     assert 0.0 < fv_ckpt_payload["p_up"] < 1.0
+
+
+def test_train_paired_model_backend_passthrough_and_alignment_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    market = _synthetic_market(320, seed=41)
+    ret_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=64,
+        seed=3,
+    )
+    vol_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=64,
+        seed=3,
+    )
+
+    seen_backends: list[str] = []
+    real_train_model = paired_training_mod.train_model
+
+    def _spy_train_model(config, data, **kwargs):
+        seen_backends.append(str(kwargs.get("backend")))
+        return real_train_model(config, data, **kwargs)
+
+    monkeypatch.setattr(paired_training_mod, "train_model", _spy_train_model)
+    paired_res = train_paired_model(market, ret_cfg, vol_cfg, backend="torch")
+    assert seen_backends == ["torch", "torch"]
+
+    # Misalign test split timestamps & anchors in a copied PreparedData and verify both
+    # train_paired_model and PairedTrainingResult.predict_split fail loudly.
+    ret_data = paired_res.return_result.data
+    vol_data = paired_res.vol_result.data
+    bad_test = ExampleSplit(
+        inputs=vol_data.test.inputs,
+        targets=vol_data.test.targets,
+        start_bar=vol_data.test.start_bar,
+        end_bar=vol_data.test.end_bar,
+        target_end_bar=vol_data.test.target_end_bar,
+        end_time_ns=vol_data.test.end_time_ns + 1,
+        static_inputs=vol_data.test.static_inputs,
+    )
+    bad_vol_data = PreparedData(
+        train=vol_data.train,
+        validation=vol_data.validation,
+        test=bad_test,
+        normalizer=vol_data.normalizer,
+        expected_interval_ns=vol_data.expected_interval_ns,
+    )
+    with pytest.raises(ValueError, match="end_time_ns mismatch"):
+        train_paired_model(
+            market,
+            ret_cfg,
+            vol_cfg,
+            return_data=ret_data,
+            vol_data=bad_vol_data,
+            backend="torch",
+        )
+
+    bad_bar_test = ExampleSplit(
+        inputs=vol_data.test.inputs,
+        targets=vol_data.test.targets,
+        start_bar=vol_data.test.start_bar + 1,
+        end_bar=vol_data.test.end_bar + 1,
+        target_end_bar=vol_data.test.target_end_bar + 1,
+        end_time_ns=vol_data.test.end_time_ns,
+        static_inputs=vol_data.test.static_inputs,
+    )
+    bad_bar_vol_data = PreparedData(
+        train=vol_data.train,
+        validation=vol_data.validation,
+        test=bad_bar_test,
+        normalizer=vol_data.normalizer,
+        expected_interval_ns=vol_data.expected_interval_ns,
+    )
+    bad_paired = PairedTrainingResult(
+        paired_model=paired_res.paired_model,
+        return_result=paired_res.return_result,
+        vol_result=replace(paired_res.vol_result, data=bad_bar_vol_data),
+        return_config=paired_res.return_config,
+        vol_config=paired_res.vol_config,
+    )
+    with pytest.raises(ValueError, match="start_bar mismatch"):
+        bad_paired.predict_split("test")

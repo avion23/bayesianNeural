@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -16,9 +18,11 @@ from bayesian_neural.core import (
 )
 from bayesian_neural.market import (
     RV_VARIANCE_FLOOR,
+    ExogenousSeries,
     HarRvOls,
     InferenceWindow,
     MarketSeries,
+    align_exogenous_asof,
     compute_features,
     fit_har_rv,
     fit_rv_ols,
@@ -29,6 +33,7 @@ from bayesian_neural.market import (
     multi_scale_log_rv_features,
     multiscale_volatility_features,
     prepare_data,
+    read_parquet,
     realized_vol_targets,
     static_feature_names_for_config,
 )
@@ -384,3 +389,155 @@ def test_harq_bv_prepare_data_latest_window_and_parallel_parity(
         prepared.validation.static_inputs, par_prepared.validation.static_inputs
     )
     np.testing.assert_array_equal(prepared.test.static_inputs, par_prepared.test.static_inputs)
+
+
+def test_read_parquet_lazy_filter_and_projection(tmp_path: Path) -> None:
+    pl = pytest.importorskip("polars")
+    market = _synthetic_market(40, seed=12)
+    other = _synthetic_market(40, seed=99)
+
+    # Shuffle rows, mix two symbols/exchanges, and add an unrelated column containing nulls.
+    ts_all = np.concatenate((market.timestamp_ns, other.timestamp_ns))
+    open_all = np.concatenate((market.open, other.open))
+    high_all = np.concatenate((market.high, other.high))
+    low_all = np.concatenate((market.low, other.low))
+    close_all = np.concatenate((market.close, other.close))
+    vol_all = np.concatenate((market.volume, other.volume))
+    exchange_all = ["binance"] * 40 + ["coinbase"] * 40
+    symbol_all = ["BTCUSDT"] * 40 + ["ETHUSD"] * 40
+    timeframe_all = ["1m"] * 80
+    unrelated_all = [None if i % 2 == 0 else f"extra_{i}" for i in range(80)]
+
+    perm = np.random.default_rng(7).permutation(80)
+    parquet_path = tmp_path / "bars.parquet"
+    df = pl.DataFrame(
+        {
+            "timestamp_ns": ts_all[perm],
+            "open": open_all[perm],
+            "high": high_all[perm],
+            "low": low_all[perm],
+            "close": close_all[perm],
+            "volume": vol_all[perm],
+            "exchange": [exchange_all[i] for i in perm],
+            "symbol": [symbol_all[i] for i in perm],
+            "timeframe": [timeframe_all[i] for i in perm],
+            "unrelated_notes": [unrelated_all[i] for i in perm],
+        }
+    )
+    df.write_parquet(parquet_path)
+
+    loaded = read_parquet(parquet_path, exchange="binance", symbol="BTCUSDT")
+    np.testing.assert_array_equal(loaded.timestamp_ns, market.timestamp_ns)
+    np.testing.assert_allclose(loaded.close, market.close)
+
+    with pytest.raises(ValueError, match="multiple"):
+        read_parquet(parquet_path)
+    with pytest.raises(ValueError, match="no rows"):
+        read_parquet(parquet_path, exchange="kraken", symbol="BTCUSDT")
+    with pytest.raises(ValueError, match="exchange filter requested"):
+        no_ex_path = tmp_path / "no_ex.parquet"
+        df.drop("exchange").filter(pl.col("symbol") == "BTCUSDT").write_parquet(no_ex_path)
+        read_parquet(no_ex_path, exchange="binance")
+    with pytest.raises(ValueError, match="missing OHLCV"):
+        bad_path = tmp_path / "missing_vol.parquet"
+        df.drop("volume").write_parquet(bad_path)
+        read_parquet(bad_path, exchange="binance", symbol="BTCUSDT")
+
+
+def test_exogenous_series_validation_staleness_and_prepare_data() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        ExogenousSeries(np.empty(0, dtype=np.int64), np.empty((0, 1)), ("a",))
+    with pytest.raises(ValueError, match="strictly increasing"):
+        ExogenousSeries(np.array([10, 10]), np.ones((2, 1)), ("a",))
+    with pytest.raises(ValueError, match="strictly increasing"):
+        ExogenousSeries(np.array([20, 10]), np.ones((2, 1)), ("a",))
+    with pytest.raises(ValueError, match="non-finite"):
+        ExogenousSeries(np.array([10, 20]), np.array([[1.0], [np.nan]]), ("a",))
+    with pytest.raises(ValueError, match="unique"):
+        ExogenousSeries(np.array([10, 20]), np.ones((2, 2)), ("dup", "dup"))
+    with pytest.raises(ValueError, match="non-empty strings"):
+        ExogenousSeries(np.array([10]), np.ones((1, 1)), ("  ",))
+
+    exog = ExogenousSeries(
+        timestamp_ns=np.array([100, 200, 500], dtype=np.int64),
+        values=np.array([[1.0, 10.0], [2.0, 20.0], [5.0, 50.0]], dtype=np.float64),
+        feature_names=("alpha", "beta"),
+    )
+    assert exog.timestamp_ns.dtype == np.int64 and exog.timestamp_ns.flags.c_contiguous
+    assert exog.values.dtype == np.float32 and exog.values.flags.c_contiguous
+
+    query_ts = np.array([50, 100, 150, 200, 250, 251, 500, 600], dtype=np.int64)
+    aligned = align_exogenous_asof(
+        query_ts,
+        exog,
+        max_staleness_ns=50,
+        fill_value=-1.0,
+    )
+    assert aligned.dtype == np.float32 and aligned.flags.c_contiguous
+    expected = np.array(
+        [
+            [-1.0, -1.0],  # 50 < 100 -> missing
+            [1.0, 10.0],  # 100 == 100 -> age 0 <= 50
+            [1.0, 10.0],  # 150 -> 100, age 50 <= 50
+            [2.0, 20.0],  # 200 == 200 -> age 0 <= 50
+            [2.0, 20.0],  # 250 -> 200, age 50 <= 50
+            [-1.0, -1.0],  # 251 -> 200, age 51 > 50 -> stale
+            [5.0, 50.0],  # 500 == 500 -> age 0 <= 50
+            [-1.0, -1.0],  # 600 -> 500, age 100 > 50 -> stale
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_array_equal(aligned, expected)
+
+    # Integration with prepare_data and latest_window (both with and without multiscale static features).
+    market = _synthetic_market(240, seed=19)
+    exog_ts = market.timestamp_ns[::3]
+    exog_vals = np.column_stack(
+        (
+            np.linspace(-1.0, 1.0, len(exog_ts), dtype=np.float32),
+            np.sin(np.arange(len(exog_ts), dtype=np.float32)),
+        )
+    )
+    exog_series = ExogenousSeries(exog_ts, exog_vals, ("signal_a", "signal_b"))
+
+    cfg_no_ms = RunConfig(window_size=8, horizon=4)
+    prep_no_ms = prepare_data(market, cfg_no_ms, exogenous=exog_series)
+    assert prep_no_ms.train.static_inputs is not None
+    assert prep_no_ms.train.static_inputs.shape == (len(prep_no_ms.train), 2)
+    assert prep_no_ms.train.static_inputs.dtype == np.float32
+    expected_tr = align_exogenous_asof(market.timestamp_ns[prep_no_ms.train.end_bar], exog_series)
+    np.testing.assert_array_equal(prep_no_ms.train.static_inputs, expected_tr)
+
+    lw_no_ms = latest_window(
+        market, cfg_no_ms, prep_no_ms.expected_interval_ns, exogenous=exog_series
+    )
+    np.testing.assert_array_equal(
+        lw_no_ms.static_inputs,
+        align_exogenous_asof(market.timestamp_ns[-1:], exog_series)[0],
+    )
+
+    cfg_ms = RunConfig(window_size=8, horizon=4, rv_horizons=(5, 15))
+    prep_ms = prepare_data(
+        market,
+        cfg_ms,
+        exogenous=exog_series,
+        exogenous_max_staleness_ns=120_000_000_000,
+    )
+    assert prep_ms.train.static_inputs is not None
+    assert prep_ms.train.static_inputs.shape == (len(prep_ms.train), 4)
+    lw_ms = latest_window(
+        market,
+        cfg_ms,
+        prep_ms.expected_interval_ns,
+        exogenous=exog_series,
+        exogenous_max_staleness_ns=120_000_000_000,
+    )
+    assert lw_ms.static_inputs.shape == (4,)
+    np.testing.assert_array_equal(
+        lw_ms.static_inputs[2:],
+        align_exogenous_asof(
+            market.timestamp_ns[-1:],
+            exog_series,
+            max_staleness_ns=120_000_000_000,
+        )[0],
+    )

@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from ..core import ModelOutput, RunConfig, override_config
+from ..core import BackendName, ModelOutput, RunConfig, override_config
 from ..core.paired import (
     JointForecastOutput,
     PairedReturnVolatilityModel,
@@ -18,7 +18,14 @@ from ..core.paired import (
     _require_positive_int,
     joint_output_from_model_outputs,
 )
-from ..market import InferenceWindow, MarketSeries, PreparedData, latest_window, prepare_data
+from ..market import (
+    ExampleSplit,
+    InferenceWindow,
+    MarketSeries,
+    PreparedData,
+    latest_window,
+    prepare_data,
+)
 from ..pricing.position import (
     DecisionPolicy,
     PositionAssessment,
@@ -29,6 +36,25 @@ from ..pricing.position import (
 )
 from .checkpoint import BayesianPredictor
 from .training import TrainingResult, _normalized_tensors, predict_split, train_model
+
+
+def _validate_paired_split_alignment(
+    ret_split: ExampleSplit,
+    vol_split: ExampleSplit,
+    split_name: str,
+) -> None:
+    """Verify paired return and volatility splits share identical chronological anchors."""
+    if len(ret_split) != len(vol_split):
+        raise ValueError(
+            f"paired split length mismatch for {split_name!r}: "
+            f"return={len(ret_split)} vs vol={len(vol_split)}"
+        )
+    for field in ("start_bar", "end_bar", "target_end_bar", "end_time_ns"):
+        if not np.array_equal(getattr(ret_split, field), getattr(vol_split, field)):
+            raise ValueError(
+                f"paired split {field} mismatch for {split_name!r}: "
+                "return and volatility examples are not aligned"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,11 +80,7 @@ class PairedTrainingResult:
             raise ValueError("split must be 'train', 'validation', or 'test'")
         ret_split = getattr(self.return_result.data, split)
         vol_split = getattr(self.vol_result.data, split)
-        if len(ret_split) != len(vol_split):
-            raise ValueError(
-                f"paired split length mismatch for {split!r}: "
-                f"return={len(ret_split)} vs vol={len(vol_split)}"
-            )
+        _validate_paired_split_alignment(ret_split, vol_split, split)
 
         ret_win, ret_static, ret_target = _normalized_tensors(ret_split, self.return_result.data)
         vol_win, vol_static, vol_target = _normalized_tensors(vol_split, self.vol_result.data)
@@ -231,6 +253,7 @@ def train_paired_model(
     *,
     return_data: PreparedData | None = None,
     vol_data: PreparedData | None = None,
+    backend: BackendName = "auto",
 ) -> PairedTrainingResult:
     """Train paired horizon-return and log-realized-volatility BNNs with raw unscaling."""
     if return_config.target_mode != "horizon_return":
@@ -255,16 +278,24 @@ def train_paired_model(
 
     ret_prepared = prepare_data(market, return_config) if return_data is None else return_data
     vol_prepared = prepare_data(market, resolved_vol_config) if vol_data is None else vol_data
+    for split_name in ("train", "validation", "test"):
+        _validate_paired_split_alignment(
+            getattr(ret_prepared, split_name),
+            getattr(vol_prepared, split_name),
+            split_name,
+        )
 
     return_result = train_model(
         return_config,
         ret_prepared,
         close=market.close,
+        backend=backend,
     )
     vol_result = train_model(
         resolved_vol_config,
         vol_prepared,
         close=market.close,
+        backend=backend,
     )
 
     paired_model = PairedReturnVolatilityModel(

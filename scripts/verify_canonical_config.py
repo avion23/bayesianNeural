@@ -22,15 +22,19 @@ import numpy as np  # noqa: E402
 import polars as pl  # noqa: E402
 from scipy.stats import spearmanr  # noqa: E402
 
-from bayesian_neural.core import RunConfig  # noqa: E402
-from bayesian_neural.engine import RV6_HORIZONS, TrainingResult, train_model  # noqa: E402
+from bayesian_neural.core import BackendName, RunConfig  # noqa: E402
+from bayesian_neural.core.model import _INPUT_SOFT_CLIP  # noqa: E402
+from bayesian_neural.engine import TrainingResult, train_model  # noqa: E402
 from bayesian_neural.market import (  # noqa: E402
+    ExampleSplit,
     MarketSeries,
+    Normalizer,
     PreparedData,
     fit_rv_ols,
     prepare_data,
     read_parquet,
     static_feature_names_for_config,
+    window_feature_names_for_config,
 )
 from bayesian_neural.market.baseline import (  # noqa: E402
     MultiscaleVolLinear,
@@ -42,6 +46,7 @@ DEFAULT_CONFIG_PATH = REPO_ROOT / "config.canonical_vol.json"
 DEFAULT_DATA_PATH = Path(
     "/Users/avion/Documents.nosync/programming/deepLearning/delayedRewards/data/processed/btc_training.parquet"
 )
+RV6_HORIZONS = (5, 30, 120, 549, 2745, 12078)
 P21_HORIZONS = (5, 30, 100, 120, 150, 300, 400, 500, 800, 1300, 2000, 12000, 18000, 20000, 24000)
 _LOG_TWO_PI = math.log(2.0 * math.pi)
 
@@ -114,30 +119,46 @@ def _regression_metrics(
     }
 
 
+def _matched_feature_matrix(split: ExampleSplit, normalizer: Normalizer) -> np.ndarray:
+    """Build matched control features: static_inputs + Johnson-asinh window summaries."""
+    norm_win = normalizer.normalize_inputs(split.inputs).astype(np.float64, copy=False)
+    win_skip = _INPUT_SOFT_CLIP * np.arcsinh(norm_win / _INPUT_SOFT_CLIP)
+    win_mean = np.mean(win_skip, axis=1)
+    win_log_rms = 0.5 * np.log(np.mean(win_skip * win_skip, axis=1) + 1e-4)
+    win_latest = win_skip[:, -1, :]
+    parts = [win_mean, win_log_rms, win_latest]
+    if split.static_inputs is not None and split.static_inputs.shape[1] > 0:
+        norm_static = normalizer.normalize_static(split.static_inputs).astype(
+            np.float64, copy=False
+        )
+        parts.insert(0, norm_static)
+    return np.ascontiguousarray(np.concatenate(parts, axis=1), dtype=np.float64)
+
+
 def _fit_matched_controls(
     data: PreparedData,
     config: RunConfig,
 ) -> tuple[MultiscaleVolLinear, MultiscaleVolLinear, np.ndarray, np.ndarray]:
-    assert data.train.static_inputs is not None
-    assert data.validation.static_inputs is not None
-    assert data.test.static_inputs is not None
-    if data.train.static_inputs.shape[1] == 0:
+    if data.train.static_inputs is None or data.train.static_inputs.shape[1] == 0:
         raise ValueError("matched controls require non-empty multiscale static_inputs")
 
-    tr_x = data.normalizer.normalize_static(data.train.static_inputs)
-    va_x = data.normalizer.normalize_static(data.validation.static_inputs)
-    te_x = data.normalizer.normalize_static(data.test.static_inputs)
+    tr_x = _matched_feature_matrix(data.train, data.normalizer)
+    va_x = _matched_feature_matrix(data.validation, data.normalizer)
+    te_x = _matched_feature_matrix(data.test, data.normalizer)
     tr_y = data.normalizer.normalize_targets(data.train.targets)
     va_y = data.normalizer.normalize_targets(data.validation.targets)
-    names = static_feature_names_for_config(config)
+    win_cols = window_feature_names_for_config(config)
+    names = [
+        *static_feature_names_for_config(config),
+        *(f"win_mean_{col}" for col in win_cols),
+        *(f"win_log_rms_{col}" for col in win_cols),
+        *(f"win_latest_{col}" for col in win_cols),
+    ]
 
     matched_ols = fit_multiscale_vol_linear(
         tr_x,
         tr_y,
         feature_names=names,
-        rv_horizons=config.rv_horizons,
-        gk_horizons=config.gk_horizons,
-        semivariance_horizons=config.semivariance_horizons,
         interval_ns=data.expected_interval_ns,
     )
     matched_ridge = select_multiscale_vol_ridge(
@@ -146,9 +167,6 @@ def _fit_matched_controls(
         va_x,
         va_y,
         feature_names=names,
-        rv_horizons=config.rv_horizons,
-        gk_horizons=config.gk_horizons,
-        semivariance_horizons=config.semivariance_horizons,
         interval_ns=data.expected_interval_ns,
     )
     return matched_ols, matched_ridge, va_x, te_x
@@ -170,6 +188,7 @@ def _evaluate_asset(
     data: PreparedData | None = None,
     seed_results: dict[int, TrainingResult] | None = None,
     seeds: tuple[int, ...] = (0,),
+    backend: BackendName = "auto",
 ) -> dict[str, Any]:
     d = data if data is not None else prepare_data(mkt, canonical)
     scale = d.normalizer.target_scale
@@ -221,6 +240,7 @@ def _evaluate_asset(
                 RunConfig.from_dict({**canonical.to_dict(), "seed": seed}),
                 d,
                 close=mkt.close,
+                backend=backend,
             )
             elapsed = time.perf_counter() - t0
             reused = False
@@ -257,7 +277,10 @@ def _evaluate_asset(
         "n_train": len(d.train),
         "n_val": len(d.validation),
         "n_test": len(d.test),
-        "static_features": int(d.train.static_inputs.shape[1]),
+        "static_features": int(
+            0 if d.train.static_inputs is None else d.train.static_inputs.shape[1]
+        ),
+        "matched_features": int(va_x.shape[1]),
         "ridge_alpha": float(matched_ridge.ridge_alpha),
         "rv6_test": rv6_test,
         "p21_val": p21_val,
@@ -288,6 +311,12 @@ def _parse_args() -> argparse.Namespace:
         "--json-out",
         default=None,
         help="Optional path to write structured JSON verification metrics.",
+    )
+    parser.add_argument(
+        "--backend",
+        default="auto",
+        choices=("auto", "mlx", "torch"),
+        help="Training backend (default: auto).",
     )
     return parser.parse_args()
 
@@ -327,10 +356,11 @@ def main() -> int:
         assets["btc"],
         canonical,
         seeds=(0, 1, 2),
+        backend=args.backend,
     )
     print(
         f"Splits: train={btc_eval['n_train']} val={btc_eval['n_val']} test={btc_eval['n_test']} "
-        f"| matched_features={btc_eval['static_features']} | ridge_alpha={btc_eval['ridge_alpha']:g}"
+        f"| matched_features={btc_eval['matched_features']} | ridge_alpha={btc_eval['ridge_alpha']:g}"
     )
     print(_format_metrics_row("P21 close-OLS", btc_eval["p21_test"]))
     print(_format_metrics_row("Matched OLS", btc_eval["matched_ols_test"]))
@@ -399,6 +429,7 @@ def main() -> int:
                 data=btc_eval["data"] if name == "btc" else None,
                 seed_results=btc_eval["runs"] if name == "btc" else None,
                 seeds=(canonical.seed,),
+                backend=args.backend,
             )
         bnn_s = asset_eval["bnn_seeds"][canonical.seed]
         pooled_assets[name] = {
@@ -459,6 +490,7 @@ def main() -> int:
             "config_path": str(config_path),
             "horizon": canonical.horizon,
             "static_features": btc_eval["static_features"],
+            "matched_features": btc_eval["matched_features"],
             "btc_3seed": {
                 "n_train": btc_eval["n_train"],
                 "n_val": btc_eval["n_val"],

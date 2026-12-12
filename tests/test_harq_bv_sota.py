@@ -117,9 +117,10 @@ def test_harq_bv_jump_features_match_naive_loop_reference() -> None:
 
         for h in horizons:
             start = max(int(t) - h, 0)
-            bv_cnt = max(int(t) - 1, 1) if start == 0 else max(int(t) - start, 1)
+            start_prod = min(max(int(t) - h + 1, 1), int(t))
+            bv_cnt = max(int(t) - start_prod, 1)
             bv_sum = 0.0
-            for k in range(max(start, 1), int(t)):
+            for k in range(start_prod, int(t)):
                 bv_sum += (
                     0.5
                     * math.pi
@@ -271,3 +272,80 @@ def test_fit_harq_bv_j_end_to_end_and_prediction_parity() -> None:
     assert standalone.include_log_rv is True
     assert standalone.feature_names[:2] == ("log_rv_5", "log_rv_15")
     assert np.isfinite(standalone.predict(market, test_anchors)).all()
+
+
+def test_bv_excludes_pre_window_cross_boundary_return() -> None:
+    """Perturbing return anchor - h - 1 changes BV_h, JV_h, and RV_h by exactly 0.0."""
+    market = _synthetic_market(120, seed=55)
+    interval_ns = 60_000_000_000
+    anchor = 60
+    h = 5
+    anchors = np.array([anchor], dtype=np.int64)
+
+    def _scale_prefix(src: MarketSeries, stop_exclusive: int, factor: float) -> MarketSeries:
+        open_ = src.open.copy()
+        high = src.high.copy()
+        low = src.low.copy()
+        close = src.close.copy()
+        open_[:stop_exclusive] *= factor
+        high[:stop_exclusive] *= factor
+        low[:stop_exclusive] *= factor
+        close[:stop_exclusive] *= factor
+        return MarketSeries(src.timestamp_ns, open_, high, low, close, src.volume)
+
+    # Scaling bars < anchor - h perturbs ONLY returns[anchor - h - 1], leaving returns[anchor - h : anchor] untouched.
+    pre_window_perturbed = _scale_prefix(market, anchor - h, 1.05)
+    orig = harq_bv_jump_features(
+        market,
+        horizons=(1, h, 15),
+        anchors=anchors,
+        interval_ns=interval_ns,
+        include_log_rv=True,
+    )
+    pert = harq_bv_jump_features(
+        pre_window_perturbed,
+        horizons=(1, h, 15),
+        anchors=anchors,
+        interval_ns=interval_ns,
+        include_log_rv=True,
+    )
+    names = harq_bv_jump_feature_names((1, h, 15), include_log_rv=True)
+    idx = {name: i for i, name in enumerate(names)}
+
+    # h = 1 has zero internal adjacent pairs, so log_bv_1 floors cleanly at log(RV_VARIANCE_FLOOR).
+    assert orig[0, idx["log_bv_1"]] == pytest.approx(math.log(RV_VARIANCE_FLOOR), abs=1e-12)
+    for prefix in ("log_rv", "log_bv", "log_jv", "jump_ratio"):
+        assert pert[0, idx[f"{prefix}_{h}"]] == pytest.approx(
+            orig[0, idx[f"{prefix}_{h}"]], abs=1e-12
+        )
+
+    # Also verify exact 0.0 float32 invariance on the production static feature path.
+    orig_f32 = multiscale_volatility_features(
+        market,
+        rv_horizons=(h,),
+        bv_horizons=(h,),
+        anchors=anchors,
+        interval_ns=interval_ns,
+        _dtype=np.float32,
+    )
+    pert_f32 = multiscale_volatility_features(
+        pre_window_perturbed,
+        rv_horizons=(h,),
+        bv_horizons=(h,),
+        anchors=anchors,
+        interval_ns=interval_ns,
+        _dtype=np.float32,
+    )
+    np.testing.assert_array_equal(pert_f32 - orig_f32, np.zeros_like(orig_f32))
+
+    # Negative control: perturbing returns[anchor - h] (inside the window) alters RV_h, BV_h, and JV_h.
+    in_window_perturbed = _scale_prefix(market, anchor - h + 1, 1.05)
+    in_pert = harq_bv_jump_features(
+        in_window_perturbed,
+        horizons=(1, h, 15),
+        anchors=anchors,
+        interval_ns=interval_ns,
+        include_log_rv=True,
+    )
+    for prefix in ("log_rv", "log_bv", "log_jv"):
+        assert in_pert[0, idx[f"{prefix}_{h}"]] != orig[0, idx[f"{prefix}_{h}"]]

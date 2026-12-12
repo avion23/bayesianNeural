@@ -945,3 +945,109 @@ def test_train_mlx_muon_ngvi_wsp2_and_async_eval_parity() -> None:
         b_prior_std = float(res_guard.model._layer_meta[prefix]["bias_prior_std"])
         assert float(np.min(b_std)) >= max(cfg.std_floor, 0.05 * b_prior_std) - 1e-6
     assert np.all(np.isfinite(guard_sd["bnn_layers.0.weight_mu"]))
+
+
+@pytest.mark.parametrize("s_dim", [0, 4])
+def test_mlx_predict_rejects_invalid_variances_matching_pytorch(s_dim: int) -> None:
+    pt, mlx_m, rng = _make_paired_models(s_dim, seed=811 + s_dim)
+    batch = 4
+    w_np = rng.normal(0.0, 1.0, size=(batch, 61, 6)).astype(np.float32)
+    s_np = rng.normal(0.0, 1.0, size=(batch, s_dim)).astype(np.float32) if s_dim > 0 else None
+
+    bad_w_neg = np.zeros_like(w_np)
+    bad_w_neg[0, 0, 0] = -1e-3
+    bad_w_nan = np.zeros_like(w_np)
+    bad_w_nan[0, 0, 0] = np.nan
+    bad_w_inf = np.zeros_like(w_np)
+    bad_w_inf[0, 0, 0] = np.inf
+    bad_w_shape = np.zeros((batch, 61, 5), dtype=np.float32)
+
+    for bad_wv in (bad_w_neg, bad_w_nan, bad_w_inf, bad_w_shape):
+        with pytest.raises(ValueError):
+            pt(
+                torch.from_numpy(w_np),
+                torch.from_numpy(s_np) if s_np is not None else None,
+                input_variance=torch.from_numpy(bad_wv),
+            )
+        with pytest.raises(ValueError):
+            mlx_m.predict(w_np, s_np, window_variance=bad_wv)
+        with pytest.raises(ValueError):
+            mlx_m.predict(w_np, s_np, window_variance=mx.array(bad_wv, dtype=mx.float32))
+
+    if s_dim == 0:
+        # Empty (B, 0) static_variance is allowed; non-empty static_variance is rejected.
+        empty_sv = np.zeros((batch, 0), dtype=np.float32)
+        out_ok = mlx_m.predict(w_np, empty_sv, static_variance=empty_sv)
+        assert out_ok.mean.shape == (batch,)
+        for bad_sv in (
+            np.zeros((batch, 2), dtype=np.float32),
+            np.zeros((batch, 1), dtype=np.float32),
+        ):
+            with pytest.raises(ValueError):
+                pt(torch.from_numpy(w_np), static_variance=torch.from_numpy(bad_sv))
+            with pytest.raises(ValueError):
+                mlx_m.predict(w_np, static_variance=bad_sv)
+            with pytest.raises(ValueError):
+                mlx_m.predict(w_np, static_variance=mx.array(bad_sv, dtype=mx.float32))
+    else:
+        assert s_np is not None
+        bad_s_neg = np.zeros_like(s_np)
+        bad_s_neg[0, 0] = -0.5
+        bad_s_nan = np.zeros_like(s_np)
+        bad_s_nan[0, 0] = np.nan
+        bad_s_shape = np.zeros((batch, s_dim + 1), dtype=np.float32)
+        for bad_sv in (bad_s_neg, bad_s_nan, bad_s_shape):
+            with pytest.raises(ValueError):
+                pt(
+                    torch.from_numpy(w_np),
+                    torch.from_numpy(s_np),
+                    static_variance=torch.from_numpy(bad_sv),
+                )
+            with pytest.raises(ValueError):
+                mlx_m.predict(w_np, s_np, static_variance=bad_sv)
+            with pytest.raises(ValueError):
+                mlx_m.predict(w_np, s_np, static_variance=mx.array(bad_sv, dtype=mx.float32))
+
+
+def test_mlx_training_history_clamp_stats_are_none_and_exog_width_override() -> None:
+    import json
+
+    from bayesian_neural.engine import build_model, train_model
+    from bayesian_neural.market import MarketSeries, prepare_data
+
+    cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=32,
+        seed=5,
+    )
+    assert build_model(cfg, num_static_features=5).num_static_features == 5
+    assert MlxModelConfig.from_run_config(cfg, num_static_features=5).num_static_features == 5
+
+    rng = np.random.default_rng(29)
+    n_bars = 280
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.004, size=n_bars)))
+    open_ = np.roll(close, 1)
+    open_[0] = 100.0
+    market = MarketSeries(
+        np.arange(n_bars, dtype=np.int64) * 60_000_000_000,
+        open_,
+        np.maximum(open_, close) * 1.001,
+        np.minimum(open_, close) * 0.999,
+        close,
+        rng.uniform(5.0, 50.0, size=n_bars),
+    )
+    data = prepare_data(market, cfg)
+    res = train_model(cfg, data, close=market.close, backend="mlx")
+    assert len(res.history) >= 1
+    for row in res.history:
+        assert row["log_variance_clamp_fraction"] is None
+        assert row["variance_floor_clamp_fraction"] is None
+    serialized = json.dumps(list(res.history), allow_nan=False)
+    assert '"log_variance_clamp_fraction": null' in serialized
