@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 from ..core import BackendName, RunConfig
@@ -153,6 +154,17 @@ def cmd_fair_value(args: argparse.Namespace) -> int:
                 raise ValueError(
                     "fair-value --checkpoint must use target_mode='log_realized_volatility'"
                 )
+            ckpt_window_minutes = predictor.horizon_minutes
+            if args.window_minutes is not None and not math.isclose(
+                float(args.window_minutes),
+                ckpt_window_minutes,
+                rel_tol=1.0e-6,
+                abs_tol=1.0e-9,
+            ):
+                raise ValueError(
+                    f"--window-minutes ({args.window_minutes}) contradicts checkpoint horizon ({ckpt_window_minutes})"
+                )
+            window_minutes = ckpt_window_minutes
             market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
             pred = predictor.predict_market(market)
         finally:
@@ -178,13 +190,14 @@ def cmd_fair_value(args: argparse.Namespace) -> int:
         current = float(args.current)
         sigma15 = float(args.sigma15)
         log_sigma_std = 0.0 if args.log_sigma_std is None else float(args.log_sigma_std)
+        window_minutes = 15.0 if args.window_minutes is None else float(args.window_minutes)
 
     result = fair_value(
         args.strike,
         current,
         args.minutes_left,
         sigma15,
-        window_minutes=args.window_minutes,
+        window_minutes=window_minutes,
         log_sigma_std=log_sigma_std,
         market_yes=args.market_yes,
     )
@@ -381,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     fv.add_argument("--current", type=float)
     fv.add_argument("--minutes-left", type=float, required=True)
     fv.add_argument("--sigma15", type=float)
-    fv.add_argument("--window-minutes", type=float, default=15.0)
+    fv.add_argument("--window-minutes", type=float, default=None)
     fv.add_argument("--log-sigma-std", type=float)
     fv.add_argument("--market-yes", type=float)
     fv.add_argument("--checkpoint")
