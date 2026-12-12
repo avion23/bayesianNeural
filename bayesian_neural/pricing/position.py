@@ -10,7 +10,7 @@ from enum import Enum, IntEnum
 from typing import Any
 
 import numpy as np
-from scipy.special import ndtr, ndtri
+from scipy.special import ndtr, ndtri, polygamma
 
 # Precomputed 16-node Gauss-Hermite quadrature nodes/weights for standard normal Z ~ N(0, 1).
 _GH_RAW_NODES, _GH_RAW_WEIGHTS = np.polynomial.hermite.hermgauss(16)
@@ -135,7 +135,13 @@ class PositionSpec:
 
 @dataclass(frozen=True, slots=True)
 class ReturnForecast:
-    """Predictive log-return moments over ``horizon`` bars."""
+    """Predictive log-return moments over ``horizon`` bars.
+
+    ``aleatoric_variance`` is the authoritative expected aleatoric variance
+    ``A_H = E[S_a^2]`` (matching ``PairedReturnVolatilityModel.return_aleatoric_variance``),
+    so ``total_variance = aleatoric_variance + epistemic_variance`` always satisfies
+    the exact Law of Total Variance ``E[(R - mu)^2] = A_H + E``.
+    """
 
     mean: float
     aleatoric_variance: float
@@ -161,6 +167,11 @@ class ReturnForecast:
             "log_sigma_std",
             _require_non_negative(self.log_sigma_std, "log_sigma_std"),
         )
+
+    @property
+    def total_variance(self) -> float:
+        """Exact predictive log-return variance ``A_H + E``."""
+        return self.aleatoric_variance + self.epistemic_variance
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,21 +251,39 @@ class PositionAssessment:
         }
 
 
+def bounded_lognormal_variance_factor(log_sigma_std: float) -> float:
+    """Return the GH16 expectation ``E[exp(2 * s_max * tanh((s * Z) / s_max))]``."""
+    lss = _require_non_negative(log_sigma_std, "log_sigma_std")
+    if lss == 0.0:
+        return 1.0
+    bounded_dev = _MAX_LOG_SIGMA_DEV * np.tanh((lss * _GH_Z_NODES) / _MAX_LOG_SIGMA_DEV)
+    return float(np.dot(_GH_WEIGHTS, np.exp(2.0 * bounded_dev)))
+
+
+def rv_measurement_log_variance(horizon: int) -> float:
+    """Exact chi-square log-RV measurement noise variance ``psi_1(H / 2)``."""
+    resolved = _require_positive_int(horizon, "horizon")
+    return float(polygamma(1, float(resolved) / 2.0))
+
+
 def _gh_sigma_nodes(
     aleatoric_variance: float, log_sigma_std: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return quadrature weights and node-wise aleatoric variances.
+    """Return quadrature weights and mean-preserving node-wise aleatoric variances.
 
-    Volatility shock follows ``log S_a(Z) = log(sigma_a) + s_max * tanh((s * Z) / s_max)``
-    where ``s = log_sigma_std`` and ``s_max = _MAX_LOG_SIGMA_DEV = 3.0``, so
-    ``S_a in [sigma_a * exp(-3), sigma_a * exp(+3)]``. It matches lognormal for
-    ``|s * Z| << 3`` and guarantees finite exponential moments ``E[exp(k * R)] < inf``
-    for all ``k`` in ``R`` and all ``log_sigma_std >= 0``.
+    Volatility shock follows ``S_a^2(Z) = A_H * exp(2 * b(Z)) / E[exp(2 * b(Z))]``
+    where ``b(Z) = s_max * tanh((s * Z) / s_max)``, ``s = log_sigma_std``, and
+    ``s_max = _MAX_LOG_SIGMA_DEV = 3.0``. Normalizing by ``E[exp(2 * b(Z))]``
+    guarantees ``sum_i w_i * A_i == A_H`` identically for all ``log_sigma_std >= 0``
+    while keeping ``S_a`` bounded and ensuring finite exponential moments
+    ``E[exp(k * R)] < inf`` for all ``k`` in ``R``.
     """
     if log_sigma_std == 0.0 or aleatoric_variance == 0.0:
         return np.array([1.0], dtype=np.float64), np.array([aleatoric_variance], dtype=np.float64)
     bounded_dev = _MAX_LOG_SIGMA_DEV * np.tanh((log_sigma_std * _GH_Z_NODES) / _MAX_LOG_SIGMA_DEV)
-    ale_var_nodes = aleatoric_variance * np.exp(2.0 * bounded_dev)
+    raw_factors = np.exp(2.0 * bounded_dev)
+    norm = float(np.dot(_GH_WEIGHTS, raw_factors))
+    ale_var_nodes = (aleatoric_variance / norm) * raw_factors
     return _GH_WEIGHTS, ale_var_nodes
 
 
@@ -267,9 +296,9 @@ def _exp_return_moments(
     """Exact moments & Law-of-Total-Variance decomposition of Y = exp(R).
 
     For R = M + eps with M ~ N(mean, sigma_e^2) and eps | S_a ~ N(0, S_a^2),
-    where ``log S_a(Z) = log(sigma_a) + s_max * tanh((log_sigma_std * Z) / s_max)``
-    (``s_max = _MAX_LOG_SIGMA_DEV = 3.0``, so ``S_a in [sigma_a * exp(-3), sigma_a * exp(+3)]``)
-    on 16-node Gauss-Hermite quadrature, matching lognormal for ``|log_sigma_std * Z| << 3``
+    where ``S_a^2(Z) = A_H * exp(2 * b(Z)) / E[exp(2 * b(Z))]`` with
+    ``b(Z) = s_max * tanh((log_sigma_std * Z) / s_max)`` and ``s_max = _MAX_LOG_SIGMA_DEV = 3.0``
+    on 16-node Gauss-Hermite quadrature, preserving ``E[S_a^2] = A_H`` identically
     while guaranteeing finite exponential moments ``E[exp(k * R)] < inf`` for all ``k`` in ``R``:
       E[Y | M, S_a]   = exp(M + 0.5 * S_a^2)
       Var(Y | M, S_a) = exp(2*M + S_a^2) * expm1(S_a^2)
@@ -311,7 +340,7 @@ def _prob_exceeds(
     if np.any(pos):
         probs[pos] = ndtr((mean - threshold) / total_std_nodes[pos])
     if np.any(~pos):
-        probs[~pos] = 1.0 if mean > threshold else 0.0 if mean < threshold else 0.5
+        probs[~pos] = 1.0 if mean > threshold else 0.0
     return float(np.dot(weights, probs))
 
 
@@ -327,7 +356,7 @@ def _prob_below(
     if np.any(pos):
         probs[pos] = ndtr((threshold - mean) / total_std_nodes[pos])
     if np.any(~pos):
-        probs[~pos] = 1.0 if mean < threshold else 0.0 if mean > threshold else 0.5
+        probs[~pos] = 1.0 if mean < threshold else 0.0
     return float(np.dot(weights, probs))
 
 
@@ -691,7 +720,7 @@ def _prob_directional_batch(
             out[pos] = ndtr(diff[pos] / total_std_nodes[pos])
         if np.any(~pos):
             d_zero = diff[~pos]
-            out[~pos] = np.where(d_zero > 0.0, 1.0, np.where(d_zero < 0.0, 0.0, 0.5))
+            out[~pos] = np.where(d_zero > 0.0, 1.0, 0.0)
         return out
 
     # total_std_nodes has shape (N, 16)
@@ -701,7 +730,7 @@ def _prob_directional_batch(
         safe_std = np.where(pos, total_std_nodes, 1.0)
         probs = np.where(pos, ndtr(diff[:, None] / safe_std), 0.0)
     if np.any(~pos):
-        zero_probs = np.where(diff > 0.0, 1.0, np.where(diff < 0.0, 0.0, 0.5))[:, None]
+        zero_probs = np.where(diff > 0.0, 1.0, 0.0)[:, None]
         probs = np.where(pos, probs, zero_probs)
     return probs @ _GH_WEIGHTS
 
@@ -777,7 +806,9 @@ def _assess_positions_chunk(
         bounded_dev = _MAX_LOG_SIGMA_DEV * np.tanh(
             (lss[:, None] * _GH_Z_NODES[None, :]) / _MAX_LOG_SIGMA_DEV
         )
-        ale_nodes = ale[:, None] * np.exp(2.0 * bounded_dev)
+        raw_factors = np.exp(2.0 * bounded_dev)
+        norm = raw_factors @ _GH_WEIGHTS
+        ale_nodes = (ale / norm)[:, None] * raw_factors
         total_std_nodes = np.sqrt(ale_nodes + epi[:, None])
         exp_mu_nodes = np.exp(mu[:, None] + 0.5 * (ale_nodes + epi[:, None]))
         mean_y = exp_mu_nodes @ _GH_WEIGHTS
@@ -1232,7 +1263,9 @@ __all__ = [
     "ReturnForecast",
     "assess_position",
     "assess_positions_batch",
+    "bounded_lognormal_variance_factor",
     "main",
+    "rv_measurement_log_variance",
 ]
 
 
