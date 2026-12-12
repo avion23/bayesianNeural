@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn as nn
+from scipy.special import polygamma
 
 from .model import BayesianReturnModel, ModelOutput
 
@@ -33,6 +34,12 @@ def _require_positive_float(value: float, name: str) -> float:
     if val <= 0.0:
         raise ValueError(f"{name} must be positive, got {value!r}")
     return val
+
+
+def _require_bool(value: bool, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {value!r}")
+    return value
 
 
 def _check_finite(value: torch.Tensor | float, name: str, *, non_negative: bool = False) -> None:
@@ -155,6 +162,7 @@ def joint_output_from_model_outputs(
     return_target_center: float = 0.0,
     vol_target_scale: float = 1.0,
     vol_target_center: float = 0.0,
+    subtract_rv_measurement_noise: bool = False,
 ) -> JointForecastOutput:
     """Combine normalized return and log-RV outputs analytically via Law of Total Variance.
 
@@ -167,12 +175,27 @@ def joint_output_from_model_outputs(
     identity is exact under zero-mean uncorrelated increments and an approximation
     when momentum, mean reversion, or non-trivial conditional drift variance is
     present.
+
+    Finite-``H`` RV measurement noise note (``R | Q`` vs ``R | sigma^2``):
+    The log-RV BNN targets ``V = log Q`` where ``Q = (1 / H) * sum_{t=1}^H r_t^2``.
+    Under ``r_t | sigma^2 ~ N(0, sigma^2)`` i.i.d., ``Q ~ (sigma^2 / H) * chi^2_H``,
+    so ``log Q = log sigma^2 + log(chi^2_H / H)`` carries finite-sample chi-square
+    measurement variance ``psi_1(H / 2)`` (e.g., ``pi^2 / 2`` at ``H = 1``,
+    ``~0.1426`` at ``H = 15``). Conditioning on realized variance ``Q`` differs
+    from conditioning on latent variance ``sigma^2`` at small ``H``: ``R = sum r_t``
+    and ``Q`` share the same sub-bar innovations so ``|R| <= H * sqrt(Q)`` (at
+    ``H = 1``, ``R | Q`` is supported only on ``{-sqrt(Q), +sqrt(Q)}``, not
+    Gaussian), whereas ``R | sigma^2 ~ N(0, H * sigma^2)`` is Gaussian. When
+    ``subtract_rv_measurement_noise=True``, ``psi_1(H / 2)`` is subtracted from
+    ``vol_log_var_var`` (clamped at ``0.0``) to separate finite-``H`` RV
+    sampling noise from latent volatility uncertainty ``Var(log sigma^2)``.
     """
     resolved_horizon = _require_positive_int(horizon, "horizon")
     ret_scale = _require_positive_float(return_target_scale, "return_target_scale")
     ret_center = _require_finite_float(return_target_center, "return_target_center")
     vol_scale = _require_positive_float(vol_target_scale, "vol_target_scale")
     vol_center = _require_finite_float(vol_target_center, "vol_target_center")
+    subtract_noise = _require_bool(subtract_rv_measurement_noise, "subtract_rv_measurement_noise")
 
     if return_output.mean.shape != vol_output.mean.shape:
         raise ValueError(
@@ -194,6 +217,9 @@ def joint_output_from_model_outputs(
     vol_log_var_var = vol_output.total_variance.to(dtype=torch.float64).clamp_min(0.0) * (
         vol_scale * vol_scale
     )
+    if subtract_noise:
+        rv_meas_var = float(polygamma(1, float(resolved_horizon) / 2.0))
+        vol_log_var_var = (vol_log_var_var - rv_meas_var).clamp_min(0.0)
     vol_log_var_std = torch.sqrt(vol_log_var_var)
 
     # For R = M + eps with M ~ N(mu_R, sigma_epi^2), eps | V ~ N(0, H * exp(V)),
@@ -231,7 +257,13 @@ class PairedReturnVolatilityModel(nn.Module):
     uncorrelated, zero-drift sub-bar returns across the ``H`` bars (zero
     autocovariance and zero sub-bar drift contribution). This is exact under
     zero-mean uncorrelated increments and an approximation when momentum, mean
-    reversion, or non-trivial conditional drift variance is present.
+    reversion, or non-trivial conditional drift variance is present. Additionally,
+    because ``Q = RV_H`` includes finite-``H`` chi-square sampling noise relative
+    to latent variance ``sigma^2`` (``R | Q`` is bounded ``|R| <= H * sqrt(Q)``
+    and non-Gaussian at small ``H`` whereas ``R | sigma^2 ~ N(0, H * sigma^2)``),
+    setting ``subtract_rv_measurement_noise=True`` subtracts ``psi_1(H / 2)``
+    from ``vol_log_var_var`` (clamped at ``0.0``) to isolate latent volatility
+    uncertainty.
     """
 
     def __init__(
@@ -244,6 +276,7 @@ class PairedReturnVolatilityModel(nn.Module):
         return_target_center: float = 0.0,
         vol_target_scale: float = 1.0,
         vol_target_center: float = 0.0,
+        subtract_rv_measurement_noise: bool = False,
     ) -> None:
         super().__init__()
         if not isinstance(return_model, BayesianReturnModel):
@@ -262,6 +295,9 @@ class PairedReturnVolatilityModel(nn.Module):
         )
         self.vol_target_scale = _require_positive_float(vol_target_scale, "vol_target_scale")
         self.vol_target_center = _require_finite_float(vol_target_center, "vol_target_center")
+        self.subtract_rv_measurement_noise = _require_bool(
+            subtract_rv_measurement_noise, "subtract_rv_measurement_noise"
+        )
 
     def forward_joint(
         self,
@@ -275,6 +311,7 @@ class PairedReturnVolatilityModel(nn.Module):
         vol_input_variance: torch.Tensor | None = None,
         vol_static_variance: torch.Tensor | None = None,
         horizon: int | None = None,
+        subtract_rv_measurement_noise: bool | None = None,
     ) -> JointForecastOutput:
         """Propagate moments through return and volatility BNNs analytically."""
         if horizon is None:
@@ -285,6 +322,11 @@ class PairedReturnVolatilityModel(nn.Module):
                 raise ValueError(
                     f"horizon mismatch: model={self.horizon} vs requested={resolved_horizon}"
                 )
+        resolved_subtract_noise = (
+            self.subtract_rv_measurement_noise
+            if subtract_rv_measurement_noise is None
+            else _require_bool(subtract_rv_measurement_noise, "subtract_rv_measurement_noise")
+        )
 
         ret_win, ret_static = _as_batched_window(window_x, static_x, "window_x")
         ret_out = self.return_model(
@@ -327,6 +369,7 @@ class PairedReturnVolatilityModel(nn.Module):
             return_target_center=self.return_target_center,
             vol_target_scale=self.vol_target_scale,
             vol_target_center=self.vol_target_center,
+            subtract_rv_measurement_noise=resolved_subtract_noise,
         )
 
     def forward(
@@ -341,6 +384,7 @@ class PairedReturnVolatilityModel(nn.Module):
         vol_input_variance: torch.Tensor | None = None,
         vol_static_variance: torch.Tensor | None = None,
         horizon: int | None = None,
+        subtract_rv_measurement_noise: bool | None = None,
     ) -> JointForecastOutput:
         return self.forward_joint(
             window_x,
@@ -352,6 +396,7 @@ class PairedReturnVolatilityModel(nn.Module):
             vol_input_variance=vol_input_variance,
             vol_static_variance=vol_static_variance,
             horizon=horizon,
+            subtract_rv_measurement_noise=subtract_rv_measurement_noise,
         )
 
     def validate(self) -> None:
@@ -362,6 +407,7 @@ class PairedReturnVolatilityModel(nn.Module):
         _require_finite_float(self.return_target_center, "return_target_center")
         _require_positive_float(self.vol_target_scale, "vol_target_scale")
         _require_finite_float(self.vol_target_center, "vol_target_center")
+        _require_bool(self.subtract_rv_measurement_noise, "subtract_rv_measurement_noise")
 
 
 __all__ = [
