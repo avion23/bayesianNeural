@@ -24,7 +24,13 @@ from .kernels import (
     _softplus,
     _summary_features_mx,
 )
-from .model import _EB_BURNIN_EPOCHS, MlxBNN, MlxModelConfig, MlxPrecomputedInputs
+from .model import (
+    _EB_BURNIN_EPOCHS,
+    _RHO_UPDATE_MODES,
+    MlxBNN,
+    MlxModelConfig,
+    MlxPrecomputedInputs,
+)
 
 _SHUFFLE_EPOCH_STRIDE = 1_000_003
 _STREAMING_CHUNK_SIZE = 16384
@@ -159,11 +165,14 @@ def _validate_train_mlx_args(
     eb_burnin_epochs: int,
     eb_prior_floor: float,
     free_bits_per_neuron: float,
+    rho_update_mode: str = "ngvi_corrected",
 ) -> None:
     if loss_mode not in _LOSS_MODES:
         raise ValueError(f"loss_mode must be one of: {', '.join(_LOSS_MODES)}")
     if optimizer not in _OPTIMIZERS:
         raise ValueError(f"optimizer must be one of: {', '.join(_OPTIMIZERS)}")
+    if rho_update_mode not in _RHO_UPDATE_MODES:
+        raise ValueError(f"rho_update_mode must be one of: {', '.join(_RHO_UPDATE_MODES)}")
     if not math.isfinite(hybrid_crps_weight) or not 0.0 <= hybrid_crps_weight <= 1.0:
         raise ValueError("hybrid_crps_weight must be finite and in [0, 1]")
     if not math.isfinite(skip_mu_lr_scale) or skip_mu_lr_scale <= 0.0:
@@ -369,6 +378,7 @@ def train_mlx(
     free_bits_per_neuron: float = 0.0,
     optimizer: str = "adamw",
     muon_lr_scale: float = 1.0,
+    rho_update_mode: str | None = None,
     initial_state_dict: Mapping[str, np.ndarray] | None = None,
     effective_sample_size: float = 0.0,
     selection_val_tail_fraction: float = 1.0,
@@ -380,6 +390,7 @@ def train_mlx(
     normalize_static: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> MlxTrainingResult:
     """End-to-end compiled MLX training + validation selection + test evaluation."""
+    resolved_rho_mode = config.rho_update_mode if rho_update_mode is None else rho_update_mode
     _validate_train_mlx_args(
         loss_mode=loss_mode,
         optimizer=optimizer,
@@ -390,6 +401,7 @@ def train_mlx(
         eb_burnin_epochs=eb_burnin_epochs,
         eb_prior_floor=eb_prior_floor,
         free_bits_per_neuron=free_bits_per_neuron,
+        rho_update_mode=resolved_rho_mode,
     )
     mx = _require_mlx()
     stream = _resolve_stream(mx, device)
@@ -461,6 +473,7 @@ def train_mlx(
     param_keys = model._param_key_order()
     p_tup = tuple(model.params[k] for k in param_keys)
     is_muon_ngvi = optimizer == "muon_ngvi"
+    use_direct_adam_rho = is_muon_ngvi and resolved_rho_mode == "direct_adam"
     scalar_zero = mx.array(0.0, dtype=mx.float32)
     m_list: list[Any] = []
     v_list: list[Any] = []
@@ -475,14 +488,14 @@ def train_mlx(
             and k.endswith("_w_mu")
         )
         if is_rho and is_muon_ngvi:
-            m_list.append(scalar_zero)
-            v_list.append(scalar_zero)
+            m_list.append(mx.zeros_like(p_tup[idx]) if use_direct_adam_rho else scalar_zero)
+            v_list.append(mx.zeros_like(p_tup[idx]) if use_direct_adam_rho else scalar_zero)
             curv_list.append(scalar_zero)
             prec_list.append(scalar_zero)
         else:
             m_list.append(mx.zeros_like(p_tup[idx]))
             v_list.append(scalar_zero if is_hidden_muon else mx.zeros_like(p_tup[idx]))
-            if is_muon_ngvi:
+            if is_muon_ngvi and not use_direct_adam_rho:
                 curv_list.append(mx.zeros_like(p_tup[idx]))
                 init_std = config.std_floor + _softplus(mx, p_tup[idx + 1])
                 prec_list.append(1.0 / (init_std * init_std))
@@ -522,6 +535,13 @@ def train_mlx(
     eval_elapsed = 0.0
     epochs_ran = 0
     batch_ranges = list(_train_ranges(total_examples, batch_size))
+    with mx.stream(stream):
+        batch_size_arrays = {
+            sz: mx.array(float(sz), dtype=mx.float32)
+            for sz in {end - start for start, end in batch_ranges}
+        }
+    if batch_size_arrays:
+        mx.eval(*batch_size_arrays.values())
     eval_batch_size = max(batch_size, 4096)
     gather_fn = (
         model._get_compiled_epoch_gather(
@@ -573,7 +593,9 @@ def train_mlx(
                 optimizer="muon_ngvi",
                 muon_lr_scale=muon_lr_scale,
                 skip_mu_lr_scale=skip_mu_lr_scale,
+                rho_lr_scale=rho_lr_scale,
                 curvature_batch_scale=float(batch_size),
+                rho_update_mode=resolved_rho_mode,
             )
         else:
             step_fn = model._get_compiled_tuple_train_step(
@@ -674,6 +696,7 @@ def train_mlx(
                             batch_pre.summary_x,
                             batch_pre.vov_x,
                             batch_tgt,
+                            batch_size_arrays[raw_end - raw_start],
                         )
                     else:
                         p_tup, m_tup, v_tup, b1_pow, b2_pow, b_nll, b_kl, _ = step_fn(
