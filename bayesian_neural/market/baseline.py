@@ -8,11 +8,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.optimize import minimize
 
 from ..core import gaussian_crps_numpy
 from .data import (
     RV_VARIANCE_FLOOR,
+    ExampleSplit,
     MarketSeries,
+    Normalizer,
     harq_bv_jump_features_causal,
     infer_interval_ns,
     multiscale_volatility_features,
@@ -21,6 +24,10 @@ from .data import (
 # Corsi (2009) HAR-RV trailing multipliers in units of target horizon.
 _HAR_WINDOW_MULTIPLIERS = (1, 5, 22)
 _LOG_TWO_PI = math.log(2.0 * math.pi)
+_INPUT_SOFT_CLIP = 10.0
+_DEFAULT_INPUT_LEAK = 0.05
+_SUMMARY_LOG_EPS = 1e-4
+_HETERO_ETA_CLIP = 30.0
 _DEFAULT_RIDGE_ALPHAS: tuple[float, ...] = (
     1e-4,
     1e-3,
@@ -1022,3 +1029,589 @@ def fit_harq_bv_j(
         semivariance_horizons=sv_h,
         include_log_rv=include_log_rv,
     )
+
+
+def _validate_input_leak(input_leak: float) -> float:
+    leak = float(input_leak)
+    if not math.isfinite(leak) or not 0.0 <= leak < 1.0:
+        raise ValueError("input_leak must be finite and in [0, 1)")
+    return leak
+
+
+def bounded_soft_clip(
+    values: np.ndarray,
+    *,
+    input_leak: float = _DEFAULT_INPUT_LEAK,
+) -> np.ndarray:
+    """Compute ``b(x) = 10*tanh(x/10) + leak*clip(x, -1e4, 1e4)`` in float64."""
+    leak = _validate_input_leak(input_leak)
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0 or not np.isfinite(arr).all():
+        raise ValueError("values must be non-empty and finite")
+    bounded = _INPUT_SOFT_CLIP * np.tanh(arr / _INPUT_SOFT_CLIP)
+    if leak > 0.0:
+        bounded = bounded + leak * np.clip(arr, -1.0e4, 1.0e4)
+    return np.ascontiguousarray(bounded, dtype=np.float64)
+
+
+def johnson_asinh_skip(values: np.ndarray) -> np.ndarray:
+    """Compute ``10*arcsinh(x/10)`` in float64 matching ``BayesianReturnModel._skip_source``."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0 or not np.isfinite(arr).all():
+        raise ValueError("values must be non-empty and finite")
+    return np.ascontiguousarray(
+        _INPUT_SOFT_CLIP * np.arcsinh(arr / _INPUT_SOFT_CLIP),
+        dtype=np.float64,
+    )
+
+
+def _validate_window_and_static(
+    norm_window: np.ndarray,
+    norm_static: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    win = np.asarray(norm_window, dtype=np.float64)
+    if win.ndim != 3 or win.shape[0] == 0 or win.shape[1] == 0 or win.shape[2] == 0:
+        raise ValueError("norm_window must have non-empty shape [examples, window, features]")
+    if not np.isfinite(win).all():
+        raise ValueError("norm_window must be finite")
+    if norm_static is None:
+        return win, None
+    static = np.asarray(norm_static, dtype=np.float64)
+    if static.ndim != 2 or static.shape[0] != win.shape[0]:
+        raise ValueError("norm_static must have shape [examples, static_features]")
+    if not np.isfinite(static).all():
+        raise ValueError("norm_static must be finite")
+    if static.shape[1] == 0:
+        return win, None
+    return win, static
+
+
+def _resolve_rv_static_count(
+    num_static: int,
+    num_rv_static_features: int | None,
+) -> int:
+    if num_rv_static_features is None:
+        return num_static
+    if isinstance(num_rv_static_features, bool) or not isinstance(num_rv_static_features, int):
+        raise ValueError("num_rv_static_features must be an integer or None")
+    if not 0 <= num_rv_static_features <= num_static:
+        raise ValueError(
+            f"num_rv_static_features ({num_rv_static_features}) must be in [0, {num_static}]"
+        )
+    return num_rv_static_features
+
+
+def matched_summary_features(
+    norm_window: np.ndarray,
+    norm_static: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build ``[static_norm, win_mean, win_log_rms, win_latest]`` in float64 NumPy."""
+    win, static = _validate_window_and_static(norm_window, norm_static)
+    win_skip = johnson_asinh_skip(win)
+    win_mean = np.mean(win_skip, axis=1)
+    win_log_rms = 0.5 * np.log(np.mean(win_skip * win_skip, axis=1) + _SUMMARY_LOG_EPS)
+    win_latest = win_skip[:, -1, :]
+    parts = [win_mean, win_log_rms, win_latest]
+    if static is not None:
+        parts.insert(0, static)
+    return np.ascontiguousarray(np.concatenate(parts, axis=1), dtype=np.float64)
+
+
+def matched_vov_features(
+    norm_window: np.ndarray,
+    norm_static: np.ndarray | None = None,
+    *,
+    input_leak: float = _DEFAULT_INPUT_LEAK,
+    num_rv_static_features: int | None = None,
+) -> np.ndarray:
+    """Build float64 VoV/jump/RV-dispersion features matching ``BayesianReturnModel._vov_features``."""
+    leak = _validate_input_leak(input_leak)
+    win, static = _validate_window_and_static(norm_window, norm_static)
+    bounded_win = bounded_soft_clip(win, input_leak=leak)
+    abs_bx = np.abs(bounded_win)
+    msq = np.mean(bounded_win * bounded_win, axis=1)
+    abs_mean = np.mean(abs_bx, axis=1, keepdims=True)
+    vov = np.log(np.mean((abs_bx - abs_mean) ** 2, axis=1) + _SUMMARY_LOG_EPS)
+    max_jump = np.max(abs_bx, axis=1) - np.sqrt(msq + _SUMMARY_LOG_EPS)
+
+    static_count = 0 if static is None else static.shape[1]
+    rv_count = _resolve_rv_static_count(static_count, num_rv_static_features)
+    if rv_count > 0:
+        assert static is not None
+        bounded_static = bounded_soft_clip(static[:, :rv_count], input_leak=leak)
+        rv_dev = bounded_static - np.mean(bounded_static, axis=-1, keepdims=True)
+        rv_std = np.sqrt(np.mean(rv_dev * rv_dev, axis=-1, keepdims=True) + _SUMMARY_LOG_EPS)
+        rv_slope = np.abs(bounded_static[:, 0] - bounded_static[:, -1])[:, None]
+        rv_max = np.max(np.abs(rv_dev), axis=-1, keepdims=True)
+        return np.ascontiguousarray(
+            np.concatenate((vov, max_jump, rv_std, rv_slope, rv_max), axis=1),
+            dtype=np.float64,
+        )
+    return np.ascontiguousarray(np.concatenate((vov, max_jump), axis=1), dtype=np.float64)
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedControlFeatures:
+    """Matched-information design matrices for homoscedastic and heteroscedastic linear baselines."""
+
+    mean_features: np.ndarray
+    var_features: np.ndarray
+    vov_features: np.ndarray
+    mean_feature_names: tuple[str, ...]
+    var_feature_names: tuple[str, ...]
+
+
+def _resolve_control_names(
+    num_win: int,
+    num_static: int,
+    has_rv_dispersion: bool,
+    window_feature_names: Sequence[str] | None,
+    static_feature_names: Sequence[str] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if window_feature_names is None:
+        win_cols = tuple(f"win_{idx}" for idx in range(num_win))
+    else:
+        win_cols = tuple(str(name) for name in window_feature_names)
+        if len(win_cols) != num_win or any(not name for name in win_cols):
+            raise ValueError(f"window_feature_names must contain {num_win} non-empty names")
+    if num_static == 0:
+        stat_cols: tuple[str, ...] = ()
+    elif static_feature_names is None:
+        stat_cols = tuple(f"static_{idx}" for idx in range(num_static))
+    else:
+        stat_cols = tuple(str(name) for name in static_feature_names)
+        if len(stat_cols) != num_static or any(not name for name in stat_cols):
+            raise ValueError(f"static_feature_names must contain {num_static} non-empty names")
+
+    mean_names = (
+        *stat_cols,
+        *(f"win_mean_{col}" for col in win_cols),
+        *(f"win_log_rms_{col}" for col in win_cols),
+        *(f"win_latest_{col}" for col in win_cols),
+    )
+    vov_names: list[str] = [
+        *(f"vov_{col}" for col in win_cols),
+        *(f"max_jump_{col}" for col in win_cols),
+    ]
+    if has_rv_dispersion:
+        vov_names.extend(("static_rv_std", "static_rv_slope", "static_rv_max"))
+    return mean_names, (*mean_names, *vov_names)
+
+
+def build_matched_control_features_from_arrays(
+    norm_window: np.ndarray,
+    norm_static: np.ndarray | None = None,
+    *,
+    input_leak: float = _DEFAULT_INPUT_LEAK,
+    num_rv_static_features: int | None = None,
+    window_feature_names: Sequence[str] | None = None,
+    static_feature_names: Sequence[str] | None = None,
+) -> MatchedControlFeatures:
+    """Build matched mean (``[static_norm, window_summary]``) and variance (``+ vov``) matrices."""
+    win, static = _validate_window_and_static(norm_window, norm_static)
+    static_count = 0 if static is None else static.shape[1]
+    rv_count = _resolve_rv_static_count(static_count, num_rv_static_features)
+    mean_x = matched_summary_features(win, static)
+    vov_x = matched_vov_features(
+        win,
+        static,
+        input_leak=input_leak,
+        num_rv_static_features=rv_count,
+    )
+    var_z = np.ascontiguousarray(np.concatenate((mean_x, vov_x), axis=1), dtype=np.float64)
+    mean_names, var_names = _resolve_control_names(
+        win.shape[2],
+        static_count,
+        rv_count > 0,
+        window_feature_names,
+        static_feature_names,
+    )
+    return MatchedControlFeatures(
+        mean_features=mean_x,
+        var_features=var_z,
+        vov_features=vov_x,
+        mean_feature_names=mean_names,
+        var_feature_names=var_names,
+    )
+
+
+def build_matched_control_features(
+    split: ExampleSplit,
+    normalizer: Normalizer,
+    *,
+    input_leak: float = _DEFAULT_INPUT_LEAK,
+    num_rv_static_features: int | None = None,
+    window_feature_names: Sequence[str] | None = None,
+    static_feature_names: Sequence[str] | None = None,
+) -> MatchedControlFeatures:
+    """Normalize an ``ExampleSplit`` with ``Normalizer`` and build matched mean+VoV features."""
+    norm_win = normalizer.normalize_inputs(split.inputs).astype(np.float64, copy=False)
+    norm_static: np.ndarray | None = None
+    if split.static_inputs is not None and split.static_inputs.shape[1] > 0:
+        norm_static = normalizer.normalize_static(split.static_inputs).astype(
+            np.float64, copy=False
+        )
+    return build_matched_control_features_from_arrays(
+        norm_win,
+        norm_static,
+        input_leak=input_leak,
+        num_rv_static_features=num_rv_static_features,
+        window_feature_names=window_feature_names,
+        static_feature_names=static_feature_names,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HeteroscedasticLinearBaseline:
+    """Matched-feature linear mean (SVD Ridge) + log-linear conditional variance baseline."""
+
+    mean_model: MultiscaleVolLinear
+    var_feature_names: tuple[str, ...]
+    var_weights: np.ndarray
+    var_bias: float
+    var_ridge_alpha: float = 0.0
+    eta_clip: float = _HETERO_ETA_CLIP
+    standardize_var: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mean_model, MultiscaleVolLinear):
+            raise TypeError("mean_model must be a MultiscaleVolLinear instance")
+        names = tuple(str(name) for name in self.var_feature_names)
+        if not names or any(not name for name in names):
+            raise ValueError("var_feature_names must be non-empty strings")
+        var_weights = np.asarray(self.var_weights, dtype=np.float64).reshape(-1)
+        if len(var_weights) != len(names) or not np.isfinite(var_weights).all():
+            raise ValueError("var_weights must be finite and match var_feature_names length")
+        var_bias = float(self.var_bias)
+        var_alpha = float(self.var_ridge_alpha)
+        eta_clip = float(self.eta_clip)
+        if not math.isfinite(var_bias):
+            raise ValueError("var_bias must be finite")
+        if not math.isfinite(var_alpha) or var_alpha < 0.0:
+            raise ValueError("var_ridge_alpha must be finite and non-negative")
+        if not math.isfinite(eta_clip) or eta_clip <= 0.0:
+            raise ValueError("eta_clip must be positive and finite")
+
+        object.__setattr__(self, "var_feature_names", names)
+        object.__setattr__(self, "var_weights", np.ascontiguousarray(var_weights))
+        object.__setattr__(self, "var_bias", var_bias)
+        object.__setattr__(self, "var_ridge_alpha", var_alpha)
+        object.__setattr__(self, "eta_clip", eta_clip)
+        object.__setattr__(self, "standardize_var", bool(self.standardize_var))
+
+    @property
+    def mean_feature_names(self) -> tuple[str, ...]:
+        return self.mean_model.feature_names
+
+    @property
+    def mean_weights(self) -> np.ndarray:
+        return self.mean_model.weights
+
+    @property
+    def mean_bias(self) -> float:
+        return self.mean_model.bias
+
+    @property
+    def mean_ridge_alpha(self) -> float:
+        return self.mean_model.ridge_alpha
+
+    def _validate_var_features(self, var_features: np.ndarray) -> np.ndarray:
+        arr = np.asarray(var_features, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] != len(self.var_weights):
+            raise ValueError(
+                f"var_features must have shape [examples, {len(self.var_weights)}], got {arr.shape}"
+            )
+        if not np.isfinite(arr).all():
+            raise ValueError("var_features must be finite")
+        return arr
+
+    def predict_mean(self, mean_features: np.ndarray) -> np.ndarray:
+        return self.mean_model.predict(mean_features)
+
+    def predict_log_variance(self, var_features: np.ndarray) -> np.ndarray:
+        arr = self._validate_var_features(var_features)
+        raw_eta = self.var_bias + arr @ self.var_weights
+        return np.ascontiguousarray(
+            np.clip(raw_eta, -self.eta_clip, self.eta_clip),
+            dtype=np.float64,
+        )
+
+    def predict_variance(self, var_features: np.ndarray) -> np.ndarray:
+        eta = self.predict_log_variance(var_features)
+        return np.ascontiguousarray(
+            np.maximum(np.exp(eta), np.finfo(np.float64).tiny),
+            dtype=np.float64,
+        )
+
+    def predict_std(self, var_features: np.ndarray) -> np.ndarray:
+        return np.ascontiguousarray(np.sqrt(self.predict_variance(var_features)), dtype=np.float64)
+
+    def predict(
+        self,
+        mean_features: np.ndarray,
+        var_features: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Predict conditional ``(mean, variance)`` arrays."""
+        mean = self.predict_mean(mean_features)
+        variance = self.predict_variance(var_features)
+        if len(mean) != len(variance):
+            raise ValueError(
+                f"mean_features ({len(mean)}) and var_features ({len(variance)}) row counts differ"
+            )
+        return mean, variance
+
+    def nll(
+        self,
+        mean_features: np.ndarray,
+        var_features: np.ndarray,
+        target: np.ndarray,
+    ) -> float:
+        values = np.asarray(target, dtype=np.float64).reshape(-1)
+        mean = self.predict_mean(mean_features)
+        eta = self.predict_log_variance(var_features)
+        if len(values) != len(mean) or len(values) != len(eta):
+            raise ValueError("target length must match feature row count")
+        if not np.isfinite(values).all():
+            raise ValueError("target must be finite")
+        diff = values - mean
+        return float(0.5 * np.mean(_LOG_TWO_PI + eta + (diff * diff) * np.exp(-eta)))
+
+    def crps(
+        self,
+        mean_features: np.ndarray,
+        var_features: np.ndarray,
+        target: np.ndarray,
+    ) -> float:
+        values = np.asarray(target, dtype=np.float64).reshape(-1)
+        mean, variance = self.predict(mean_features, var_features)
+        if len(values) != len(mean):
+            raise ValueError("target length must match feature row count")
+        if not np.isfinite(values).all():
+            raise ValueError("target must be finite")
+        return float(np.mean(gaussian_crps_numpy(mean, np.sqrt(variance), values)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mean_model": self.mean_model.to_dict(),
+            "var_feature_names": list(self.var_feature_names),
+            "var_weights": self.var_weights.tolist(),
+            "var_bias": self.var_bias,
+            "var_ridge_alpha": self.var_ridge_alpha,
+            "eta_clip": self.eta_clip,
+            "standardize_var": self.standardize_var,
+        }
+
+
+def _resolve_var_feature_names(
+    num_features: int,
+    var_feature_names: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if var_feature_names is None:
+        return tuple(f"var_feature_{idx}" for idx in range(num_features))
+    names = tuple(str(name) for name in var_feature_names)
+    if len(names) != num_features or any(not name for name in names):
+        raise ValueError(f"var_feature_names must contain {num_features} non-empty names")
+    return names
+
+
+def _fit_log_variance_lbfgsb(
+    var_features: np.ndarray,
+    residuals: np.ndarray,
+    *,
+    var_alpha: float,
+    standardize: bool = True,
+    eta_clip: float = _HETERO_ETA_CLIP,
+) -> tuple[np.ndarray, float]:
+    """Fit ``log V(z) = z @ gamma + c`` via L-BFGS-B with exact analytical gradient."""
+    z = np.asarray(var_features, dtype=np.float64)
+    res = np.asarray(residuals, dtype=np.float64).reshape(-1)
+    if z.ndim != 2 or z.shape[0] == 0 or z.shape[1] == 0:
+        raise ValueError("var_features must be a non-empty 2D array")
+    if len(res) != z.shape[0]:
+        raise ValueError("residuals length must match var_features row count")
+    if not np.isfinite(z).all() or not np.isfinite(res).all():
+        raise ValueError("var_features and residuals must be finite")
+    lam = float(var_alpha)
+    if not math.isfinite(lam) or lam < 0.0:
+        raise ValueError("var_alpha must be finite and non-negative")
+    clip_lim = float(eta_clip)
+    if not math.isfinite(clip_lim) or clip_lim <= 0.0:
+        raise ValueError("eta_clip must be positive and finite")
+
+    z_mean = np.mean(z, axis=0)
+    z_centered = z - z_mean
+    if standardize:
+        z_std = np.std(z_centered, axis=0)
+        safe_scale = np.where(z_std > 1e-12, z_std, 1.0)
+        z_work = z_centered / safe_scale
+    else:
+        safe_scale = np.ones(z.shape[1], dtype=np.float64)
+        z_work = z_centered
+
+    err_sq = res * res
+    n_float = float(z_work.shape[0])
+    d_z = z_work.shape[1]
+    mean_err_sq = max(float(np.mean(err_sq)), 1e-12)
+    c_init = float(np.clip(math.log(mean_err_sq), -clip_lim + 1.0, clip_lim - 1.0))
+    x0 = np.zeros(d_z + 1, dtype=np.float64)
+    x0[-1] = c_init
+
+    def _obj_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+        gamma = params[:-1]
+        intercept = float(params[-1])
+        raw_eta = z_work @ gamma + intercept
+        eta = np.clip(raw_eta, -clip_lim, clip_lim)
+        exp_neg_eta = np.exp(-eta)
+        inv_var_err_sq = err_sq * exp_neg_eta
+        loss = 0.5 * float(np.mean(eta + inv_var_err_sq)) + 0.5 * lam * float(np.dot(gamma, gamma))
+
+        # Mask out clipped samples so gradient stays exact for the clipped objective.
+        active = (raw_eta > -clip_lim) & (raw_eta < clip_lim)
+        d_eta = np.where(active, 0.5 * (1.0 - inv_var_err_sq) / n_float, 0.0)
+        grad = np.empty_like(params)
+        grad[:-1] = z_work.T @ d_eta + lam * gamma
+        grad[-1] = float(np.sum(d_eta))
+        return loss, grad
+
+    result = minimize(
+        _obj_and_grad,
+        x0=x0,
+        method="L-BFGS-B",
+        jac=True,
+        options={"maxiter": 2000, "ftol": 1e-10, "gtol": 1e-7},
+    )
+    if not result.success:
+        raise RuntimeError(f"L-BFGS-B failed to converge for var_alpha={lam:g}: {result.message}")
+
+    gamma_work = np.asarray(result.x[:-1], dtype=np.float64)
+    intercept_work = float(result.x[-1])
+    var_weights = gamma_work / safe_scale
+    var_bias = float(intercept_work - np.dot(z_mean, var_weights))
+    if not np.isfinite(var_weights).all() or not math.isfinite(var_bias):
+        raise RuntimeError(
+            f"L-BFGS-B produced non-finite variance parameters for var_alpha={lam:g}"
+        )
+    return np.ascontiguousarray(var_weights, dtype=np.float64), var_bias
+
+
+def fit_heteroscedastic_linear(
+    mean_features: np.ndarray,
+    var_features: np.ndarray,
+    targets: np.ndarray,
+    *,
+    mean_alpha: float = 1.0,
+    var_alpha: float = 1e-2,
+    mean_feature_names: Sequence[str] | None = None,
+    var_feature_names: Sequence[str] | None = None,
+    standardize_mean: bool = False,
+    standardize_var: bool = True,
+    eta_clip: float = _HETERO_ETA_CLIP,
+    interval_ns: int | None = None,
+) -> HeteroscedasticLinearBaseline:
+    """Fit matched-feature SVD Ridge mean + L-BFGS-B log-linear conditional variance."""
+    mean_model = fit_multiscale_vol_ridge(
+        mean_features,
+        targets,
+        alpha=mean_alpha,
+        feature_names=mean_feature_names,
+        standardize=standardize_mean,
+        interval_ns=interval_ns,
+    )
+    y = np.asarray(targets, dtype=np.float64).reshape(-1)
+    residuals = y - mean_model.predict(mean_features)
+    z = np.asarray(var_features, dtype=np.float64)
+    if z.ndim != 2 or z.shape[0] != len(y):
+        raise ValueError("var_features row count must match targets length")
+    v_names = _resolve_var_feature_names(z.shape[1], var_feature_names)
+    var_weights, var_bias = _fit_log_variance_lbfgsb(
+        z,
+        residuals,
+        var_alpha=var_alpha,
+        standardize=standardize_var,
+        eta_clip=eta_clip,
+    )
+    return HeteroscedasticLinearBaseline(
+        mean_model=mean_model,
+        var_feature_names=v_names,
+        var_weights=var_weights,
+        var_bias=var_bias,
+        var_ridge_alpha=float(var_alpha),
+        eta_clip=float(eta_clip),
+        standardize_var=standardize_var,
+    )
+
+
+def select_heteroscedastic_linear(
+    train_mean_features: np.ndarray,
+    train_var_features: np.ndarray,
+    train_targets: np.ndarray,
+    val_mean_features: np.ndarray,
+    val_var_features: np.ndarray,
+    val_targets: np.ndarray,
+    *,
+    mean_alphas: Sequence[float] = _DEFAULT_RIDGE_ALPHAS,
+    var_alphas: Sequence[float] = _DEFAULT_RIDGE_ALPHAS,
+    mean_feature_names: Sequence[str] | None = None,
+    var_feature_names: Sequence[str] | None = None,
+    standardize_mean: bool = False,
+    standardize_var: bool = True,
+    eta_clip: float = _HETERO_ETA_CLIP,
+    interval_ns: int | None = None,
+) -> HeteroscedasticLinearBaseline:
+    """Select mean Ridge alpha by val MSE and variance L2 penalty by val Gaussian NLL."""
+    var_alpha_list = tuple(float(a) for a in var_alphas)
+    if not var_alpha_list or any(not math.isfinite(a) or a < 0.0 for a in var_alpha_list):
+        raise ValueError("var_alphas must be non-empty finite non-negative numbers")
+
+    mean_model = select_multiscale_vol_ridge(
+        train_mean_features,
+        train_targets,
+        val_mean_features,
+        val_targets,
+        alphas=mean_alphas,
+        feature_names=mean_feature_names,
+        standardize=standardize_mean,
+        interval_ns=interval_ns,
+    )
+
+    tr_y = np.asarray(train_targets, dtype=np.float64).reshape(-1)
+    va_y = np.asarray(val_targets, dtype=np.float64).reshape(-1)
+    tr_z = np.asarray(train_var_features, dtype=np.float64)
+    va_z = np.asarray(val_var_features, dtype=np.float64)
+    if tr_z.ndim != 2 or tr_z.shape[0] != len(tr_y) or tr_z.shape[1] == 0:
+        raise ValueError("train_var_features must be a non-empty 2D array matching train_targets")
+    if va_z.ndim != 2 or va_z.shape[0] != len(va_y) or va_z.shape[1] != tr_z.shape[1]:
+        raise ValueError(
+            "val_var_features must match train_var_features width and val_targets length"
+        )
+    if not np.isfinite(tr_z).all() or not np.isfinite(va_z).all():
+        raise ValueError("var_features must be finite")
+
+    v_names = _resolve_var_feature_names(tr_z.shape[1], var_feature_names)
+    tr_residuals = tr_y - mean_model.predict(train_mean_features)
+
+    best_model: HeteroscedasticLinearBaseline | None = None
+    best_val_nll = math.inf
+    for var_alpha in var_alpha_list:
+        var_weights, var_bias = _fit_log_variance_lbfgsb(
+            tr_z,
+            tr_residuals,
+            var_alpha=var_alpha,
+            standardize=standardize_var,
+            eta_clip=eta_clip,
+        )
+        candidate = HeteroscedasticLinearBaseline(
+            mean_model=mean_model,
+            var_feature_names=v_names,
+            var_weights=var_weights,
+            var_bias=var_bias,
+            var_ridge_alpha=var_alpha,
+            eta_clip=float(eta_clip),
+            standardize_var=standardize_var,
+        )
+        val_nll = candidate.nll(val_mean_features, va_z, va_y)
+        if val_nll < best_val_nll:
+            best_val_nll = val_nll
+            best_model = candidate
+    assert best_model is not None
+    return best_model
