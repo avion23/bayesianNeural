@@ -22,6 +22,7 @@ LOG_VARIANCE_MAX = 4.0
 LOG_VARIANCE_RANGE = LOG_VARIANCE_MAX - LOG_VARIANCE_MIN
 _SIGMOID_SATURATION_LIMIT = 15.0
 _INPUT_SOFT_CLIP = 10.0
+_INPUT_LEAK_CLIP = 1.0e4
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,48 +733,186 @@ class BayesianReturnModel(nn.Module):
         return torch.cat((vov, max_jump), dim=-1)
 
     def _bound_inputs(self, typed_inputs: torch.Tensor) -> torch.Tensor:
+        """Apply bounded transform b(x) = 10*tanh(x/10) + ell*clip(x, -1e4, 1e4).
+
+        Saturation of clip(x, -1e4, 1e4) gives a hard trunk input bound
+        |b(x)| <= 10 + 1e4 * ell (510.0 for default ell = 0.05).
+        """
         bounded = _INPUT_SOFT_CLIP * torch.tanh(typed_inputs / _INPUT_SOFT_CLIP)
         if self.input_leak > 0.0:
-            bounded = bounded + self.input_leak * typed_inputs.clamp(-1.0e4, 1.0e4)
+            bounded = bounded + self.input_leak * typed_inputs.clamp(
+                -_INPUT_LEAK_CLIP, _INPUT_LEAK_CLIP
+            )
         return bounded
+
+    def _bound_inputs_with_deriv(
+        self, typed_inputs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute b(x) and exact derivative b'(x) = sech^2(x/10) + ell * 1_{|x| < 1e4}."""
+        tanh_x = torch.tanh(typed_inputs / _INPUT_SOFT_CLIP)
+        bounded = _INPUT_SOFT_CLIP * tanh_x
+        deriv = 1.0 - tanh_x.square()
+        if self.input_leak > 0.0:
+            bounded = bounded + self.input_leak * typed_inputs.clamp(
+                -_INPUT_LEAK_CLIP, _INPUT_LEAK_CLIP
+            )
+            active = (typed_inputs.abs() < _INPUT_LEAK_CLIP).to(dtype=typed_inputs.dtype)
+            deriv = deriv + self.input_leak * active
+        return bounded, deriv
 
     @staticmethod
     def _skip_source(typed_inputs: torch.Tensor) -> torch.Tensor:
         """Unbounded, odd, globally monotone Johnson asinh transform for linear skip."""
         return _INPUT_SOFT_CLIP * torch.asinh(typed_inputs / _INPUT_SOFT_CLIP)
 
-    def _summary_variance(
+    def _composite_input_variance(
         self,
         typed_win: torch.Tensor,
+        win_deriv: torch.Tensor,
+        flat_bounded: torch.Tensor,
         win_skip: torch.Tensor,
-        typed_win_var: torch.Tensor,
+        bounded_win: torch.Tensor,
+        typed_win_var: torch.Tensor | None,
+        *,
         typed_static: torch.Tensor | None = None,
+        static_deriv: torch.Tensor | None = None,
         static_skip: torch.Tensor | None = None,
+        bounded_static: torch.Tensor | None = None,
         typed_static_var: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """First-order delta-method variance of _summary_features for uncertain inputs."""
-        win_deriv_sq = (1.0 + (typed_win / _INPUT_SOFT_CLIP).square()).reciprocal()
-        win_var = (typed_win_var.clamp_min(0.0) * win_deriv_sq).clamp_min(0.0)
-        w_inv = 1.0 / float(win_skip.shape[1])
-        mean_var = win_var.mean(dim=1) * w_inv
-        win_msq = win_skip.square().mean(dim=1) + 1e-4
-        log_rms_var = w_inv * (win_skip.square() * win_var).mean(dim=1) / win_msq.square()
-        latest_var = win_var[:, -1, :]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """First-order composite Jacobian delta-method variance Sigma_out = J D J^T.
+
+        Propagates raw per-coordinate input variances jointly across the
+        posterior-mean trunk, summary_skip, and vov_head branches so shared raw
+        dependencies cancel exactly instead of double-counting marginal variances.
+        """
+        batch = typed_win.shape[0]
+        device = typed_win.device
+        dtype = typed_win.dtype
+        d_feat = self.num_features
+
+        act_derivs: list[torch.Tensor] = []
+        h = flat_bounded
+        last_idx = len(self.bnn_layers) - 1
+        for index, module in enumerate(self.bnn_layers):
+            layer = cast(BayesianLinear, module)
+            z = F.linear(h, layer.weight_mu, layer.bias_mu)
+            if index < last_idx:
+                exp_term = torch.exp(-0.5 * self.activation.tau * z.square())
+                h = self.activation.r - self.activation.q * exp_term
+                d_act = self.activation.q * self.activation.tau * z * exp_term
+                if self.activation.alpha != 0.0:
+                    h = h + self.activation.alpha * z
+                    d_act = d_act + self.activation.alpha
+                act_derivs.append(d_act)
+
+        out_layer = cast(BayesianLinear, self.bnn_layers[last_idx])
+        g_trunk = out_layer.weight_mu.unsqueeze(0).expand(batch, -1, -1)
+        for index in range(last_idx - 1, -1, -1):
+            layer = cast(BayesianLinear, self.bnn_layers[index])
+            g_trunk = torch.matmul(g_trunk * act_derivs[index].unsqueeze(1), layer.weight_mu)
+
+        win_dim = self.window_size * d_feat
+        g_win = g_trunk[:, :, :win_dim].reshape(
+            batch, 2, self.window_size, d_feat
+        ) * win_deriv.unsqueeze(1)
+        g_stat: torch.Tensor | None = None
         if self.num_static_features > 0:
-            assert static_skip is not None
-            if typed_static_var is not None and typed_static is not None:
-                static_deriv_sq = (1.0 + (typed_static / _INPUT_SOFT_CLIP).square()).reciprocal()
-                static_var = (typed_static_var.clamp_min(0.0) * static_deriv_sq).clamp_min(0.0)
-                static_msq = static_skip.square() + 1e-4
-                static_log_rms_var = (static_skip.square() * static_var) / static_msq.square()
-            else:
-                static_var = torch.zeros_like(static_skip)
-                static_log_rms_var = torch.zeros_like(static_skip)
-            return torch.cat(
-                (mean_var, log_rms_var, latest_var, static_var, static_log_rms_var),
-                dim=-1,
-            )
-        return torch.cat((mean_var, log_rms_var, latest_var), dim=-1)
+            assert static_deriv is not None
+            g_stat = g_trunk[:, :, win_dim:] * static_deriv.unsqueeze(1)
+
+        inv_w = 1.0 / float(self.window_size)
+        if self.summary_skip is not None:
+            g_raw = self.summary_skip.weight_mu @ self.summary_whiten.T
+            win_msq = win_skip.square().mean(dim=1, keepdim=True) + 1e-4
+            win_skip_deriv = torch.rsqrt(1.0 + (typed_win / _INPUT_SOFT_CLIP).square())
+            g_win_skip = g_raw[:, :d_feat].view(1, 2, 1, d_feat) * inv_w + g_raw[
+                :, d_feat : 2 * d_feat
+            ].view(1, 2, 1, d_feat) * (win_skip * (inv_w / win_msq)).unsqueeze(1)
+            latest_w = g_raw[:, 2 * d_feat : 3 * d_feat].view(1, 2, 1, d_feat)
+            if self.window_size > 1:
+                latest_w = F.pad(latest_w, (0, 0, self.window_size - 1, 0))
+            g_win = g_win + (g_win_skip + latest_w) * win_skip_deriv.unsqueeze(1)
+
+            if self.num_static_features > 0:
+                assert typed_static is not None and static_skip is not None and g_stat is not None
+                s_feat = self.num_static_features
+                off = 3 * d_feat
+                stat_msq = static_skip.square() + 1e-4
+                stat_skip_deriv = torch.rsqrt(1.0 + (typed_static / _INPUT_SOFT_CLIP).square())
+                g_stat_skip = g_raw[:, off : off + s_feat].unsqueeze(0) + g_raw[
+                    :, off + s_feat : off + 2 * s_feat
+                ].unsqueeze(0) * (static_skip / stat_msq).unsqueeze(1)
+                g_stat = g_stat + g_stat_skip * stat_skip_deriv.unsqueeze(1)
+
+        if self.vov_head is not None:
+            w_vov = self.vov_head.weight_mu.squeeze(0)
+            abs_bx = bounded_win.abs()
+            sign_bx = bounded_win.sign()
+            dev = abs_bx - abs_bx.mean(dim=1, keepdim=True)
+            var_abs = dev.square().mean(dim=1, keepdim=True) + 1e-4
+            rms = torch.sqrt(bounded_win.square().mean(dim=1, keepdim=True) + 1e-4)
+            max_abs = abs_bx.amax(dim=1, keepdim=True)
+            is_max = (abs_bx == max_abs).to(dtype=dtype)
+            amax_mask = is_max / is_max.sum(dim=1, keepdim=True).clamp_min(1.0)
+            g_vov_win = (
+                w_vov[:d_feat].view(1, 1, d_feat) * (2.0 * dev * (inv_w / var_abs)) * sign_bx
+                + w_vov[d_feat : 2 * d_feat].view(1, 1, d_feat)
+                * (amax_mask * sign_bx - bounded_win * (inv_w / rms))
+            ) * win_deriv
+            g_win = torch.stack((g_win[:, 0], g_win[:, 1] + g_vov_win), dim=1)
+
+            if self.num_rv_static_features > 0:
+                assert (
+                    bounded_static is not None and static_deriv is not None and g_stat is not None
+                )
+                r_cnt = self.num_rv_static_features
+                rv_static = bounded_static[:, :r_cnt]
+                inv_rv = 1.0 / float(r_cnt)
+                rv_dev = rv_static - rv_static.mean(dim=-1, keepdim=True)
+                rv_std = torch.sqrt(rv_dev.square().mean(dim=-1, keepdim=True) + 1e-4)
+                abs_rv_dev = rv_dev.abs()
+                rv_max_val = abs_rv_dev.amax(dim=-1, keepdim=True)
+                is_rv_max = (abs_rv_dev == rv_max_val).to(dtype=dtype)
+                rv_max_mask = is_rv_max / is_rv_max.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                u_rv = rv_max_mask * rv_dev.sign()
+                d_rv_max = u_rv - u_rv.mean(dim=-1, keepdim=True)
+
+                g_rv = (
+                    w_vov[2 * d_feat] * (rv_dev * (inv_rv / rv_std))
+                    + w_vov[2 * d_feat + 2] * d_rv_max
+                )
+                if r_cnt > 1:
+                    slope_vec = w_vov[2 * d_feat + 1] * (
+                        rv_static[:, 0] - rv_static[:, -1]
+                    ).sign().unsqueeze(-1)
+                    if r_cnt == 2:
+                        slope_grad = torch.cat((slope_vec, -slope_vec), dim=-1)
+                    else:
+                        slope_grad = torch.cat(
+                            (
+                                slope_vec,
+                                torch.zeros((batch, r_cnt - 2), device=device, dtype=dtype),
+                                -slope_vec,
+                            ),
+                            dim=-1,
+                        )
+                    g_rv = g_rv + slope_grad
+                g_rv_raw = g_rv * static_deriv[:, :r_cnt]
+                g_vov_stat = (
+                    F.pad(g_rv_raw, (0, self.num_static_features - r_cnt))
+                    if r_cnt < self.num_static_features
+                    else g_rv_raw
+                )
+                g_stat = torch.stack((g_stat[:, 0], g_stat[:, 1] + g_vov_stat), dim=1)
+
+        out_var = torch.zeros((batch, 2), device=device, dtype=dtype)
+        if typed_win_var is not None:
+            out_var = out_var + (g_win.square() * typed_win_var.unsqueeze(1)).sum(dim=(2, 3))
+        if self.num_static_features > 0 and typed_static_var is not None:
+            assert g_stat is not None
+            out_var = out_var + (g_stat.square() * typed_static_var.unsqueeze(1)).sum(dim=2)
+        return out_var[:, 0], out_var[:, 1]
 
     def _validate_inputs(
         self,
@@ -844,7 +983,13 @@ class BayesianReturnModel(nn.Module):
         train_static_inputs: torch.Tensor | None = None,
         reg: float = 1e-3,
     ) -> None:
-        """Fit centered ZCA Mahalanobis whitening on training summary features."""
+        """Fit centered ZCA whitening on training summary features.
+
+        Note that the resulting summary_skip variance
+        ``(s - s_bar)^T W diag(s_w^2) W^T (s - s_bar)`` is a posterior-precision-weighted
+        generalized Mahalanobis quadratic form; it reduces to isotropic Euclidean
+        Mahalanobis distance only when the summary_skip weight variances ``s_w^2`` are constant.
+        """
         if self.summary_skip is None or len(train_window_inputs) < 2:
             return
         win_in, static_in = self._validate_inputs(train_window_inputs, train_static_inputs)
@@ -1021,7 +1166,6 @@ class BayesianReturnModel(nn.Module):
         summary_x_sq: torch.Tensor | None = None,
         vov_x_sq: torch.Tensor | None = None,
         flat_input_variance: torch.Tensor | None = None,
-        summary_raw_variance: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         value = flat_bounded
         variance: torch.Tensor | None = flat_input_variance
@@ -1070,14 +1214,9 @@ class BayesianReturnModel(nn.Module):
         assert variance is not None
 
         if self.summary_skip is not None and summary_x is not None:
-            summary_var = (
-                None
-                if summary_raw_variance is None
-                else summary_raw_variance @ self.summary_whiten.square()
-            )
             skip_mean, skip_var = self.summary_skip.forward_moments(
                 summary_x,
-                summary_var,
+                None,
                 input_sq=summary_x_sq,
             )
             value = value + skip_mean
@@ -1107,82 +1246,111 @@ class BayesianReturnModel(nn.Module):
         device = first_layer.weight_mu.device
         dtype = first_layer.weight_mu.dtype
         typed_win = win_in.to(device=device, dtype=dtype)
-        bounded_win = self._bound_inputs(typed_win)
-        if static_in is not None:
-            typed_static = static_in.to(device=device, dtype=dtype)
-            bounded_static = self._bound_inputs(typed_static)
+        typed_static = None if static_in is None else static_in.to(device=device, dtype=dtype)
+        has_uncertainty = input_variance is not None or static_variance is not None
+        if not has_uncertainty:
+            bounded_win = self._bound_inputs(typed_win)
+            if typed_static is not None:
+                bounded_static: torch.Tensor | None = self._bound_inputs(typed_static)
+                assert bounded_static is not None
+                flat_bounded = torch.cat((bounded_win.flatten(1), bounded_static), dim=-1)
+            else:
+                bounded_static = None
+                flat_bounded = bounded_win.flatten(1)
+
+            if self.summary_skip is not None:
+                win_skip = self._skip_source(typed_win)
+                static_skip = None if typed_static is None else self._skip_source(typed_static)
+                summary_x = (
+                    self._summary_features(win_skip, static_skip) - self.summary_mean
+                ) @ self.summary_whiten
+            else:
+                summary_x = None
+
+            vov_x = (
+                self._vov_features(bounded_win, bounded_static)
+                if self.vov_head is not None
+                else None
+            )
+            return self._moments_from_parts(flat_bounded, summary_x, vov_x)
+
+        typed_win_var: torch.Tensor | None = None
+        if input_variance is not None:
+            typed_win_var = input_variance.to(device=device, dtype=dtype)
+            if not torch.isfinite(typed_win_var).all() or bool(torch.any(typed_win_var < 0.0)):
+                raise ValueError("input_variance must be finite and non-negative")
+
+        typed_static_var: torch.Tensor | None = None
+        if self.num_static_features > 0 and static_variance is not None:
+            typed_static_var = static_variance.to(device=device, dtype=dtype)
+            if not torch.isfinite(typed_static_var).all() or bool(
+                torch.any(typed_static_var < 0.0)
+            ):
+                raise ValueError("static_variance must be finite and non-negative")
+
+        bounded_win, win_deriv = self._bound_inputs_with_deriv(typed_win)
+        if typed_static is not None:
+            bounded_static, static_deriv = self._bound_inputs_with_deriv(typed_static)
             flat_bounded = torch.cat((bounded_win.flatten(1), bounded_static), dim=-1)
         else:
-            typed_static = None
             bounded_static = None
+            static_deriv = None
             flat_bounded = bounded_win.flatten(1)
 
-        if self.summary_skip is not None:
-            win_skip = self._skip_source(typed_win)
-            static_skip = None if typed_static is None else self._skip_source(typed_static)
-            summary_x = (
-                self._summary_features(win_skip, static_skip) - self.summary_mean
-            ) @ self.summary_whiten
-        else:
-            win_skip = None
-            static_skip = None
-            summary_x = None
-
-        flat_var: torch.Tensor | None = None
-        summary_var: torch.Tensor | None = None
-        if input_variance is not None or static_variance is not None:
-            if input_variance is not None:
-                typed_win_var = input_variance.to(device=device, dtype=dtype)
-                if not torch.isfinite(typed_win_var).all() or bool(torch.any(typed_win_var < 0.0)):
-                    raise ValueError("input_variance must be finite and non-negative")
-                sech_sq = 1.0 - torch.tanh(typed_win / _INPUT_SOFT_CLIP).square()
-                win_var_flat = ((sech_sq + self.input_leak).square() * typed_win_var).flatten(1)
-            else:
-                typed_win_var = torch.zeros_like(typed_win)
-                win_var_flat = torch.zeros(
+        if self.summary_skip is None:
+            win_var_flat = (
+                torch.zeros(
                     (typed_win.shape[0], self.window_size * self.num_features),
                     device=device,
                     dtype=dtype,
                 )
-
+                if typed_win_var is None
+                else (win_deriv.square() * typed_win_var).flatten(1)
+            )
             if self.num_static_features > 0:
-                assert typed_static is not None
-                if static_variance is not None:
-                    typed_static_var = static_variance.to(device=device, dtype=dtype)
-                    if not torch.isfinite(typed_static_var).all() or bool(
-                        torch.any(typed_static_var < 0.0)
-                    ):
-                        raise ValueError("static_variance must be finite and non-negative")
-                    s_sech_sq = 1.0 - torch.tanh(typed_static / _INPUT_SOFT_CLIP).square()
-                    static_var_flat = (s_sech_sq + self.input_leak).square() * typed_static_var
-                else:
-                    typed_static_var = None
-                    static_var_flat = torch.zeros_like(typed_static)
+                assert typed_static is not None and static_deriv is not None
+                static_var_flat = (
+                    torch.zeros_like(typed_static)
+                    if typed_static_var is None
+                    else static_deriv.square() * typed_static_var
+                )
                 flat_var = torch.cat((win_var_flat, static_var_flat), dim=-1)
             else:
-                typed_static_var = None
                 flat_var = win_var_flat
+            return self._moments_from_parts(
+                flat_bounded,
+                None,
+                None,
+                flat_input_variance=flat_var,
+            )
 
-            if win_skip is not None:
-                summary_var = self._summary_variance(
-                    typed_win,
-                    win_skip,
-                    typed_win_var,
-                    typed_static=typed_static,
-                    static_skip=static_skip,
-                    typed_static_var=typed_static_var,
-                )
-
+        win_skip = self._skip_source(typed_win)
+        static_skip = None if typed_static is None else self._skip_source(typed_static)
+        summary_x = (
+            self._summary_features(win_skip, static_skip) - self.summary_mean
+        ) @ self.summary_whiten
         vov_x = (
             self._vov_features(bounded_win, bounded_static) if self.vov_head is not None else None
         )
-        return self._moments_from_parts(
+        mean_col, var_col, epi_col, vvar_col = self._moments_from_parts(
             flat_bounded,
             summary_x,
             vov_x,
-            flat_input_variance=flat_var,
-            summary_raw_variance=summary_var,
         )
+        in_epi_var, in_vvar = self._composite_input_variance(
+            typed_win,
+            win_deriv,
+            flat_bounded,
+            win_skip,
+            bounded_win,
+            typed_win_var,
+            typed_static=typed_static,
+            static_deriv=static_deriv,
+            static_skip=static_skip,
+            bounded_static=bounded_static,
+            typed_static_var=typed_static_var,
+        )
+        return mean_col, var_col, epi_col + in_epi_var, vvar_col + in_vvar
 
     def _head_from_moments(
         self,

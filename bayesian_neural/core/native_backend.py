@@ -408,6 +408,11 @@ class NativePfpEngine:
         self._fn_forward = self._lib.npfp_forward
         self._fn_forward_precomputed = self._lib.npfp_forward_precomputed
         self._fn_precompute = self._lib.npfp_precompute_inputs
+        self._layer_weights: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = [
+            None
+        ] * self.num_layers
+        self._summary_weights: tuple[np.ndarray, ...] | None = None
+        self._uncertain_torch_model: Any = None
 
     def close(self) -> None:
         ptr = getattr(self, "_ptr", None)
@@ -415,6 +420,10 @@ class NativePfpEngine:
             self._destroy_fn(self._c_void_p(ptr))
             self._ptr = None
             self._handle = ctypes.c_void_p(0)
+        if hasattr(self, "_layer_weights"):
+            self._layer_weights.clear()
+        self._summary_weights = None
+        self._uncertain_torch_model = None
 
     def __del__(self) -> None:
         self.close()
@@ -450,6 +459,13 @@ class NativePfpEngine:
             _f32_ptr(b_mu_c),
             _f32_ptr(b_rho_c),
         )
+        self._layer_weights[layer_i] = (
+            w_mu_c.copy(),
+            w_rho_c.copy(),
+            b_mu_c.copy(),
+            b_rho_c.copy(),
+        )
+        self._uncertain_torch_model = None
 
     def set_summary_weights(
         self,
@@ -491,6 +507,19 @@ class NativePfpEngine:
             _f32_ptr(vov_b_mu_c),
             _f32_ptr(vov_b_rho_c),
         )
+        self._summary_weights = (
+            summary_mean_c.copy(),
+            summary_whiten_c.copy(),
+            skip_w_mu_c.copy(),
+            skip_w_rho_c.copy(),
+            skip_b_mu_c.copy(),
+            skip_b_rho_c.copy(),
+            vov_w_mu_c.copy(),
+            vov_w_rho_c.copy(),
+            vov_b_mu_c.copy(),
+            vov_b_rho_c.copy(),
+        )
+        self._uncertain_torch_model = None
 
     def finalize_weights(self) -> None:
         self._lib.npfp_engine_finalize_weights(self.handle)
@@ -605,6 +634,104 @@ class NativePfpEngine:
                 svar = svar_chk
         return wvar, svar
 
+    def _ensure_uncertain_torch_model(self) -> Any:
+        """Lazily mirror weights into a CPU BayesianReturnModel for composite-Jacobian uncertain inference."""
+        if self._uncertain_torch_model is not None:
+            return self._uncertain_torch_model
+        if any(layer is None for layer in self._layer_weights):
+            raise RuntimeError("NativePfpEngine layer weights have not been initialized")
+        if self.use_summary_skip and self._summary_weights is None:
+            raise RuntimeError("NativePfpEngine summary weights have not been initialized")
+
+        import torch
+
+        from .model import BayesianReturnModel
+
+        model = BayesianReturnModel(
+            window_size=self.window_size,
+            num_features=self.num_features,
+            num_static_features=self.num_static,
+            num_rv_static_features=self.num_rv_static,
+            hidden_sizes=self.hidden_sizes,
+            use_summary_skip=self.use_summary_skip,
+            std_floor=self.std_floor,
+            variance_floor=self.variance_floor,
+            stein_alpha=self.stein_alpha,
+            input_leak=self.input_leak,
+        )
+        with torch.no_grad():
+            for layer, packed in zip(model.bnn_layers, self._layer_weights, strict=True):
+                assert packed is not None
+                w_mu, w_rho, b_mu, b_rho = packed
+                layer.weight_mu.copy_(torch.from_numpy(w_mu))  # type: ignore[operator]
+                layer.weight_rho.copy_(torch.from_numpy(w_rho))  # type: ignore[operator]
+                layer.bias_mu.copy_(torch.from_numpy(b_mu))  # type: ignore[operator]
+                layer.bias_rho.copy_(torch.from_numpy(b_rho))  # type: ignore[operator]
+            if self.use_summary_skip and self._summary_weights is not None:
+                (
+                    s_mean,
+                    s_whiten,
+                    skip_w_mu,
+                    skip_w_rho,
+                    skip_b_mu,
+                    skip_b_rho,
+                    vov_w_mu,
+                    vov_w_rho,
+                    vov_b_mu,
+                    vov_b_rho,
+                ) = self._summary_weights
+                assert model.summary_skip is not None and model.vov_head is not None
+                model.summary_mean.copy_(torch.from_numpy(s_mean))
+                model.summary_whiten.copy_(torch.from_numpy(s_whiten))
+                model.summary_skip.weight_mu.copy_(torch.from_numpy(skip_w_mu))
+                model.summary_skip.weight_rho.copy_(torch.from_numpy(skip_w_rho))
+                model.summary_skip.bias_mu.copy_(torch.from_numpy(skip_b_mu))
+                model.summary_skip.bias_rho.copy_(torch.from_numpy(skip_b_rho))
+                model.vov_head.weight_mu.copy_(torch.from_numpy(vov_w_mu))
+                model.vov_head.weight_rho.copy_(torch.from_numpy(vov_w_rho))
+                model.vov_head.bias_mu.copy_(torch.from_numpy(vov_b_mu))
+                model.vov_head.bias_rho.copy_(torch.from_numpy(vov_b_rho))
+        model.eval()
+        self._uncertain_torch_model = model
+        return model
+
+    def _predict_uncertain_into(
+        self,
+        win: np.ndarray,
+        stat: np.ndarray | None,
+        wvar: np.ndarray | None,
+        svar: np.ndarray | None,
+        *,
+        out_mean: np.ndarray,
+        out_aleatoric: np.ndarray,
+        out_epistemic: np.ndarray,
+        out_total: np.ndarray,
+    ) -> None:
+        """Compute uncertain-input moments via exact composite Jacobian + bounded leak parity.
+
+        The C11 arena only propagates independent per-coordinate variances, so
+        uncertain-input calls route through the PyTorch composite-Jacobian path
+        to cancel shared raw-input dependencies across trunk, summary_skip, and vov_head.
+        """
+        import torch
+
+        def _to_tensor(arr: np.ndarray | None) -> torch.Tensor | None:
+            if arr is None:
+                return None
+            return torch.from_numpy(arr if arr.flags.writeable else arr.copy())
+
+        model = self._ensure_uncertain_torch_model()
+        out = model.predict(
+            _to_tensor(win),
+            static_inputs=_to_tensor(stat),
+            input_variance=_to_tensor(wvar),
+            static_variance=_to_tensor(svar),
+        )
+        np.copyto(out_mean, out.mean.numpy())
+        np.copyto(out_aleatoric, out.aleatoric_variance.numpy())
+        np.copyto(out_epistemic, out.epistemic_variance.numpy())
+        np.copyto(out_total, out.total_variance.numpy())
+
     def predict_into(
         self,
         window_inputs: np.ndarray,
@@ -617,7 +744,13 @@ class NativePfpEngine:
         window_variance: np.ndarray | None = None,
         static_variance: np.ndarray | None = None,
     ) -> None:
-        """Zero-allocation forward pass writing directly into caller-owned arrays."""
+        """Zero-allocation deterministic forward pass into caller-owned arrays.
+
+        When ``window_variance`` or ``static_variance`` is provided, routes through
+        the composite-Jacobian parity path so shared raw-input covariances across
+        trunk, ``summary_skip``, and ``vov_head`` and bounded ``input_leak``
+        derivatives match ``BayesianReturnModel``.
+        """
         if not self._ptr:
             raise RuntimeError("NativePfpEngine has been closed")
         win, stat = self._validate_raw_inputs(window_inputs, static_inputs)
@@ -630,6 +763,19 @@ class NativePfpEngine:
         _validate_out_buffer(out_epistemic, batch, "out_epistemic")
         _validate_out_buffer(out_total, batch, "out_total")
         _validate_no_output_aliasing(batch, out_mean, out_aleatoric, out_epistemic, out_total)
+
+        if wvar is not None or svar is not None:
+            self._predict_uncertain_into(
+                win,
+                stat,
+                wvar,
+                svar,
+                out_mean=out_mean,
+                out_aleatoric=out_aleatoric,
+                out_epistemic=out_epistemic,
+                out_total=out_total,
+            )
+            return
 
         rc = self._fn_forward(
             self._handle,

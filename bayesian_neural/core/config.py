@@ -25,6 +25,7 @@ LossMode = Literal[
 DeviceName = Literal["auto", "cpu", "cuda", "mps"]
 OptimizerName = Literal["adamw", "muon_ngvi"]
 InitMethod = Literal["random", "wsp2"]
+RhoUpdateMode = Literal["ngvi_corrected", "direct_adam", "fisher_exact"]
 
 _TARGET_MODES: tuple[str, ...] = ("log_realized_volatility", "horizon_return")
 _LOSS_MODES: tuple[str, ...] = (
@@ -35,6 +36,7 @@ _LOSS_MODES: tuple[str, ...] = (
 _DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "mps")
 _OPTIMIZERS: tuple[str, ...] = ("adamw", "muon_ngvi")
 _INIT_METHODS: tuple[str, ...] = ("random", "wsp2")
+_RHO_UPDATE_MODES: tuple[str, ...] = ("ngvi_corrected", "direct_adam", "fisher_exact")
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -143,6 +145,11 @@ class TrainConfig:
     muon_lr_scale: float = 1.0
     init_method: InitMethod = "random"
     wsp2_use_swim: bool = True
+    rho_update_mode: RhoUpdateMode = "ngvi_corrected"
+
+    def __post_init__(self) -> None:
+        if self.rho_update_mode not in _RHO_UPDATE_MODES:
+            raise ValueError(f"rho_update_mode must be one of: {', '.join(_RHO_UPDATE_MODES)}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +226,7 @@ class RunConfig:
     muon_lr_scale: float = 1.0
     init_method: InitMethod = "random"
     wsp2_use_swim: bool = True
+    rho_update_mode: RhoUpdateMode = "ngvi_corrected"
 
     def __post_init__(self) -> None:
         for int_field in (
@@ -284,6 +292,8 @@ class RunConfig:
             raise ValueError(f"init_method must be one of: {', '.join(_INIT_METHODS)}")
         if not isinstance(self.wsp2_use_swim, bool):
             raise ValueError("wsp2_use_swim must be a boolean")
+        if self.rho_update_mode not in _RHO_UPDATE_MODES:
+            raise ValueError(f"rho_update_mode must be one of: {', '.join(_RHO_UPDATE_MODES)}")
 
         for float_field in (
             "stein_alpha",
@@ -437,7 +447,7 @@ class RunConfig:
     def model_config(self) -> ModelConfig:
         static = self.resolved_static_features
         rv_count = len(self.rv_horizons)
-        num_rv = rv_count if 0 < rv_count <= static else None
+        num_rv = rv_count if rv_count <= static else None
         return ModelConfig(
             window_size=self.window_size,
             dynamic_features=self.resolved_dynamic_features,
@@ -478,6 +488,7 @@ class RunConfig:
             muon_lr_scale=self.muon_lr_scale,
             init_method=self.init_method,
             wsp2_use_swim=self.wsp2_use_swim,
+            rho_update_mode=self.rho_update_mode,
         )
 
     @property
@@ -539,6 +550,7 @@ __all__ = [
     "LossMode",
     "ModelConfig",
     "OptimizerName",
+    "RhoUpdateMode",
     "RunConfig",
     "RuntimeConfig",
     "TargetMode",
