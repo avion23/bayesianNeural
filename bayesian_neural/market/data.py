@@ -23,6 +23,7 @@ _PARALLEL_BARS_THRESHOLD = 100_000
 _PARALLEL_ELEMS_THRESHOLD = 250_000
 _MAX_POOL_WORKERS = min(6, os.cpu_count() or 4)
 _HALF_PI = 0.5 * math.pi
+_PREFIX_BLOCK_SIZE = 4096
 RV_VARIANCE_FLOOR = 1e-24
 _RQ_FLOOR = RV_VARIANCE_FLOOR * RV_VARIANCE_FLOOR
 
@@ -477,6 +478,7 @@ class PreparedData:
     gap_dropped_examples: Mapping[str, int] = field(
         default_factory=lambda: {"train": 0, "validation": 0, "test": 0}
     )
+    static_feature_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.expected_interval_ns <= 0:
@@ -513,6 +515,19 @@ class PreparedData:
         if any(value < 0 for value in counts.values()):
             raise ValueError("gap_dropped_examples counts must be non-negative")
         object.__setattr__(self, "gap_dropped_examples", counts)
+        if isinstance(self.static_feature_names, (str, bytes)):
+            raise ValueError("static_feature_names must be a sequence of feature names, not str")
+        static_names = tuple(self.static_feature_names)
+        if any(not isinstance(name, str) or not name.strip() for name in static_names):
+            raise ValueError("static_feature_names must contain non-empty strings")
+        if len(set(static_names)) != len(static_names):
+            raise ValueError("static_feature_names must be unique")
+        if static_names and len(static_names) != expected_static_width:
+            raise ValueError(
+                f"static_feature_names width {len(static_names)} "
+                f"does not match static_inputs width {expected_static_width}"
+            )
+        object.__setattr__(self, "static_feature_names", static_names)
 
 
 def _coerce_timestamp_ns(values: Any, *, assume_ns: bool = False) -> np.ndarray:
@@ -661,17 +676,143 @@ def compute_features(market: MarketSeries) -> np.ndarray:
 
 
 @dataclass(frozen=True, slots=True)
+class _BlockPrefixSum:
+    """Block-local prefix/suffix sums avoiding global cumsum cancellation across regimes."""
+
+    values: np.ndarray
+    forward_prefix: np.ndarray
+    backward_suffix: np.ndarray
+    block_totals: np.ndarray
+    block_size: int = _PREFIX_BLOCK_SIZE
+
+    @classmethod
+    def from_array(
+        cls, values: np.ndarray, *, block_size: int = _PREFIX_BLOCK_SIZE
+    ) -> _BlockPrefixSum:
+        if block_size <= 0:
+            raise ValueError("block_size must be positive")
+        arr = np.ascontiguousarray(values, dtype=np.float64).reshape(-1)
+        length = len(arr)
+        if length == 0:
+            empty_2d = np.zeros((0, block_size + 1), dtype=np.float64)
+            return cls(
+                values=arr,
+                forward_prefix=empty_2d,
+                backward_suffix=empty_2d,
+                block_totals=np.empty(0, dtype=np.float64),
+                block_size=block_size,
+            )
+        n_full, rem = divmod(length, block_size)
+        n_blocks = n_full + (1 if rem > 0 else 0)
+        forward = np.zeros((n_blocks, block_size + 1), dtype=np.float64)
+        backward = np.zeros((n_blocks, block_size + 1), dtype=np.float64)
+        if n_full > 0:
+            full_blocks = arr[: n_full * block_size].reshape(n_full, block_size)
+            np.cumsum(full_blocks, axis=1, out=forward[:n_full, 1:])
+            backward[:n_full, :block_size] = np.cumsum(full_blocks[:, ::-1], axis=1)[:, ::-1]
+        if rem > 0:
+            tail = arr[n_full * block_size :]
+            np.cumsum(tail, out=forward[-1, 1 : 1 + rem])
+            forward[-1, 1 + rem :] = forward[-1, rem]
+            backward[-1, :rem] = np.cumsum(tail[::-1])[::-1]
+        block_totals = np.ascontiguousarray(forward[:, block_size], dtype=np.float64)
+        return cls(
+            values=arr,
+            forward_prefix=forward,
+            backward_suffix=backward,
+            block_totals=block_totals,
+            block_size=block_size,
+        )
+
+    @property
+    def length(self) -> int:
+        return len(self.values)
+
+    def range_sums(self, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+        """Return float64 sums over half-open intervals ``[start[i], end[i])``."""
+        s_arr = np.asarray(start, dtype=np.int64)
+        e_arr = np.asarray(end, dtype=np.int64)
+        if s_arr.shape != e_arr.shape:
+            raise ValueError("start and end must have identical shapes")
+        if s_arr.size == 0:
+            return np.empty(s_arr.shape, dtype=np.float64)
+        s_flat = s_arr.reshape(-1)
+        e_flat = e_arr.reshape(-1)
+        if int(s_flat.min()) < 0 or int(e_flat.max()) > self.length:
+            raise IndexError("range_sums indices out of bounds")
+        out = np.zeros(len(s_flat), dtype=np.float64)
+        active = e_flat > s_flat
+        if not np.any(active):
+            return out.reshape(s_arr.shape)
+
+        s = s_flat[active]
+        e = e_flat[active]
+        bs = s // self.block_size
+        os_ = s % self.block_size
+        e_last = e - 1
+        be = e_last // self.block_size
+        oe = (e_last % self.block_size) + 1
+
+        same = bs == be
+        res = np.empty(len(s), dtype=np.float64)
+        if np.any(same):
+            p_end = self.forward_prefix[bs[same], oe[same]]
+            same_sum = p_end - self.forward_prefix[bs[same], os_[same]]
+            cancelled = (same_sum * 1e3) < p_end
+            if np.any(cancelled):
+                s_bad = s[same][cancelled]
+                e_bad = e[same][cancelled]
+                same_sum[cancelled] = [
+                    float(self.values[int(si) : int(ei)].sum())
+                    for si, ei in zip(s_bad, e_bad, strict=True)
+                ]
+            res[same] = same_sum
+
+        cross = ~same
+        if np.any(cross):
+            bs_c = bs[cross]
+            be_c = be[cross]
+            cross_sum = (
+                self.backward_suffix[bs_c, os_[cross]] + self.forward_prefix[be_c, oe[cross]]
+            )
+            span = be_c - bs_c
+            max_span = int(span.max())
+            for k in range(1, max_span):
+                has_k = span > k
+                cross_sum[has_k] += self.block_totals[bs_c[has_k] + k]
+            res[cross] = cross_sum
+
+        out[active] = res
+        return out.reshape(s_arr.shape)
+
+
+def _rolling_window_sum(values: np.ndarray, window: int) -> np.ndarray:
+    """Return exact block-local rolling sums over ``values[i : i + window]``."""
+    w = int(window)
+    if w <= 0:
+        raise ValueError("window must be positive")
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    if len(arr) < w:
+        return np.empty(0, dtype=np.float64)
+    if w == 1:
+        return arr.copy()
+    prefix = _BlockPrefixSum.from_array(arr)
+    start = np.arange(len(arr) - w + 1, dtype=np.int64)
+    return prefix.range_sums(start, start + w)
+
+
+@dataclass(frozen=True, slots=True)
 class _MultiscalePrefixes:
-    prefix_rv: np.ndarray | None
-    prefix_gk: np.ndarray | None
-    prefix_neg: np.ndarray | None
-    prefix_bv: np.ndarray | None = None
-    prefix_rq: np.ndarray | None = None
+    prefix_rv: _BlockPrefixSum | None
+    prefix_gk: _BlockPrefixSum | None
+    prefix_neg: _BlockPrefixSum | None
+    prefix_bv: _BlockPrefixSum | None = None
+    prefix_rq: _BlockPrefixSum | None = None
 
 
-def _cumsum_with_zero(values: np.ndarray) -> np.ndarray:
-    prefix = np.empty(len(values) + 1, dtype=np.float64)
-    prefix[0] = 0.0
+def _cumsum_int_with_zero(values: np.ndarray) -> np.ndarray:
+    prefix = np.empty(len(values) + 1, dtype=np.int64)
+    prefix[0] = 0
     np.cumsum(values, out=prefix[1:])
     return prefix
 
@@ -695,10 +836,10 @@ def _build_multiscale_prefixes(
     need_return_stream = need_rv or need_sv or need_bv or need_rq
 
     def _build_return_prefixes() -> tuple[
-        np.ndarray | None,
-        np.ndarray | None,
-        np.ndarray | None,
-        np.ndarray | None,
+        _BlockPrefixSum | None,
+        _BlockPrefixSum | None,
+        _BlockPrefixSum | None,
+        _BlockPrefixSum | None,
     ]:
         if not need_return_stream:
             return None, None, None, None
@@ -711,22 +852,24 @@ def _build_multiscale_prefixes(
                 returns = np.diff(np.log(market.close))
         sq_ret = _sq_close_returns if _sq_close_returns is not None else (returns * returns)
         sq_rate = sq_ret / dt_bars
-        p_rv = _cumsum_with_zero(sq_rate) if (need_rv or need_bv or need_rq) else None
-        p_neg = _cumsum_with_zero(np.where(returns < 0.0, sq_rate, 0.0)) if need_sv else None
-        p_bv: np.ndarray | None = None
+        p_rv = _BlockPrefixSum.from_array(sq_rate) if (need_rv or need_bv or need_rq) else None
+        p_neg = (
+            _BlockPrefixSum.from_array(np.where(returns < 0.0, sq_rate, 0.0)) if need_sv else None
+        )
+        p_bv: _BlockPrefixSum | None = None
         if need_bv:
             abs_std_ret = np.abs(returns) / np.sqrt(dt_bars)
             bv_rate = np.zeros_like(sq_rate)
             if len(abs_std_ret) > 1:
                 bv_rate[1:] = _HALF_PI * abs_std_ret[1:] * abs_std_ret[:-1]
-            p_bv = _cumsum_with_zero(bv_rate)
-        p_rq: np.ndarray | None = None
+            p_bv = _BlockPrefixSum.from_array(bv_rate)
+        p_rq: _BlockPrefixSum | None = None
         if need_rq:
             rq_rate = (sq_rate * sq_rate) / 3.0
-            p_rq = _cumsum_with_zero(rq_rate)
+            p_rq = _BlockPrefixSum.from_array(rq_rate)
         return p_rv, p_neg, p_bv, p_rq
 
-    def _build_gk() -> np.ndarray | None:
+    def _build_gk() -> _BlockPrefixSum | None:
         if not need_gk:
             return None
         if _log_ohlc is not None:
@@ -746,7 +889,7 @@ def _build_multiscale_prefixes(
             )
             / dt_bars
         )
-        return _cumsum_with_zero(gk_var)
+        return _BlockPrefixSum.from_array(gk_var)
 
     if market.bars >= _PARALLEL_BARS_THRESHOLD and need_return_stream and need_gk:
         pool = _get_shared_pool()
@@ -768,18 +911,17 @@ def _build_multiscale_prefixes(
 
 
 def _gather_horizon_columns(
-    prefix: np.ndarray,
+    prefix: _BlockPrefixSum,
     rows: np.ndarray,
     horizons: Sequence[int],
     out: np.ndarray,
     start_col: int,
 ) -> int:
-    p_end = prefix[rows]
     col = start_col
     for horizon in horizons:
         start = np.maximum(rows - int(horizon), 0)
         counts = np.maximum(rows - start, 1)
-        mean_var = (p_end - prefix[start]) / counts
+        mean_var = prefix.range_sums(start, rows) / counts
         np.maximum(mean_var, RV_VARIANCE_FLOOR, out=mean_var)
         np.log(mean_var, out=mean_var)
         out[:, col] = mean_var
@@ -799,7 +941,6 @@ def _gather_harq_bv_jump_columns(
 ) -> int:
     assert prefixes.prefix_rv is not None
     prefix_rv = prefixes.prefix_rv
-    p_rv_end = prefix_rv[rows]
     mean_rv_cache: dict[int, np.ndarray] = {}
 
     def _window_mean_rv(h: int) -> np.ndarray:
@@ -808,7 +949,7 @@ def _gather_harq_bv_jump_columns(
             return cached
         start = np.maximum(rows - h, 0)
         counts = np.maximum(rows - start, 1)
-        mean_rv = (p_rv_end - prefix_rv[start]) / counts
+        mean_rv = prefix_rv.range_sums(start, rows) / counts
         mean_rv_cache[h] = mean_rv
         return mean_rv
 
@@ -822,7 +963,6 @@ def _gather_harq_bv_jump_columns(
     if bv_horizons:
         assert prefixes.prefix_bv is not None
         prefix_bv = prefixes.prefix_bv
-        p_bv_end = prefix_bv[rows]
         for raw_h in bv_horizons:
             h = int(raw_h)
             mean_rv = _window_mean_rv(h)
@@ -830,7 +970,7 @@ def _gather_harq_bv_jump_columns(
             # internal adjacent products start at max(rows - h + 1, 1) -> h - 1 pairs.
             start_prod = np.minimum(np.maximum(rows - h + 1, 1), rows)
             bv_counts = np.maximum(rows - start_prod, 1)
-            mean_bv = (p_bv_end - prefix_bv[start_prod]) / bv_counts
+            mean_bv = prefix_bv.range_sums(start_prod, rows) / bv_counts
             bv_safe = np.maximum(mean_bv, RV_VARIANCE_FLOOR)
             jv_excess = np.maximum(mean_rv - mean_bv, 0.0)
             out[:, col] = np.log(bv_safe)
@@ -841,13 +981,12 @@ def _gather_harq_bv_jump_columns(
     if harq_horizons:
         assert prefixes.prefix_rq is not None
         prefix_rq = prefixes.prefix_rq
-        p_rq_end = prefix_rq[rows]
         for raw_h in harq_horizons:
             h = int(raw_h)
             start = np.maximum(rows - h, 0)
             counts = np.maximum(rows - start, 1)
             log_rv = np.log(np.maximum(_window_mean_rv(h), RV_VARIANCE_FLOOR))
-            mean_rq = np.maximum((p_rq_end - prefix_rq[start]) / counts, 0.0)
+            mean_rq = np.maximum(prefix_rq.range_sums(start, rows) / counts, 0.0)
             out[:, col] = np.log(np.maximum(mean_rq, _RQ_FLOOR))
             out[:, col + 1] = log_rv * np.sqrt(mean_rq)
             col += 2
@@ -994,8 +1133,7 @@ def horizon_return_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
 
 
 def _realized_vol_targets_from_sq(sq_returns: np.ndarray, *, horizon: int) -> np.ndarray:
-    prefix = _cumsum_with_zero(sq_returns)
-    window_sums = prefix[horizon:] - prefix[:-horizon]
+    window_sums = _rolling_window_sum(sq_returns, horizon)
     np.divide(window_sums, float(horizon), out=window_sums)
     np.maximum(window_sums, RV_VARIANCE_FLOOR, out=window_sums)
     np.log(window_sums, out=window_sums)
@@ -1115,6 +1253,39 @@ def _validate_optional_bar_series(
     return np.ascontiguousarray(arr)
 
 
+def _resolve_exog_interval_ns(
+    market: MarketSeries,
+    *,
+    expected_interval_ns: int | None,
+    calibration_end_ns: int | None,
+) -> int:
+    if expected_interval_ns is not None:
+        if isinstance(expected_interval_ns, bool) or not isinstance(
+            expected_interval_ns, (int, np.integer)
+        ):
+            raise ValueError("expected_interval_ns must be an integer")
+        interval_ns = int(expected_interval_ns)
+        if interval_ns <= 0:
+            raise ValueError("expected_interval_ns must be positive")
+        return interval_ns
+    if calibration_end_ns is not None:
+        if isinstance(calibration_end_ns, bool) or not isinstance(
+            calibration_end_ns, (int, np.integer)
+        ):
+            raise ValueError("calibration_end_ns must be an integer")
+        cal_end = int(calibration_end_ns)
+        cal_timestamps = market.timestamp_ns[market.timestamp_ns <= cal_end]
+        if len(cal_timestamps) < 2:
+            raise ValueError(
+                "calibration_end_ns must cover at least 2 timestamps to infer interval"
+            )
+        return infer_interval_ns(cal_timestamps)
+    raise ValueError(
+        "explicit expected_interval_ns or calibration_end_ns is required "
+        "to avoid future-timestamp lookahead"
+    )
+
+
 def build_market_exogenous_series(
     asset_name: str,
     market: MarketSeries,
@@ -1124,13 +1295,15 @@ def build_market_exogenous_series(
     taker_buy_volume: np.ndarray | None = None,
     num_trades: np.ndarray | None = None,
     order_flow_horizons: Sequence[int] = (15, 60),
-    expected_interval_ns: int = 0,
+    expected_interval_ns: int | None = None,
+    calibration_end_ns: int | None = None,
     max_staleness_ns: int | None = None,
 ) -> ExogenousSeries:
     """Build causal O(N) spillover & order-flow features from a secondary ``MarketSeries``.
 
-    Emits rows for bars ``t = 1 .. N - 1`` with zero lookahead; passing an explicit
-    ``expected_interval_ns > 0`` avoids inferring bar spacing from future timestamps.
+    Emits rows for bars ``t = 1 .. N - 1`` with zero lookahead; callers must supply either an
+    explicit ``expected_interval_ns > 0`` or ``calibration_end_ns`` so bar spacing is never
+    inferred from future timestamps.
     """
     prefix = _sanitize_asset_prefix(asset_name)
     rv_h = _validate_horizons(rv_horizons, name="rv_horizons")
@@ -1147,14 +1320,6 @@ def build_market_exogenous_series(
     resolved_staleness = _validate_optional_non_negative_ns(
         max_staleness_ns, name="max_staleness_ns"
     )
-    if isinstance(expected_interval_ns, bool) or not isinstance(
-        expected_interval_ns, (int, np.integer)
-    ):
-        raise ValueError("expected_interval_ns must be an integer")
-    interval_arg = int(expected_interval_ns)
-    if interval_arg < 0:
-        raise ValueError("expected_interval_ns must be non-negative")
-    interval_ns = interval_arg or infer_interval_ns(market.timestamp_ns)
 
     total_cols = (
         len(rv_h)
@@ -1164,6 +1329,12 @@ def build_market_exogenous_series(
     )
     if total_cols == 0:
         raise ValueError("at least one exogenous feature must be configured")
+
+    interval_ns = _resolve_exog_interval_ns(
+        market,
+        expected_interval_ns=expected_interval_ns,
+        calibration_end_ns=calibration_end_ns,
+    )
 
     n = market.bars
     rows = np.arange(1, n, dtype=np.int64)
@@ -1180,12 +1351,11 @@ def build_market_exogenous_series(
         assert log_close is not None
         returns = np.subtract(log_close[1:], log_close[:-1])
         dt_bars = np.maximum(np.diff(market.timestamp_ns) / float(interval_ns), 1.0)
-        p_rv = _cumsum_with_zero((returns * returns) / dt_bars)
-        p_end = p_rv[1:]
+        p_rv = _BlockPrefixSum.from_array((returns * returns) / dt_bars)
         for h in rv_h:
             start = np.maximum(rows - h, 0)
             counts = rows - start
-            mean_rv = np.maximum((p_end - p_rv[start]) / counts, 0.0)
+            mean_rv = np.maximum(p_rv.range_sums(start, rows) / counts, 0.0)
             out[:, col] = np.log(mean_rv + _EXOG_RV_FLOOR)
             feature_names.append(f"{prefix}_log_rv_{h}")
             col += 1
@@ -1200,15 +1370,13 @@ def build_market_exogenous_series(
             col += 1
 
     if tbv is not None:
-        p_vol = _cumsum_with_zero(market.volume)
-        p_tbv = _cumsum_with_zero(tbv)
+        p_vol = _BlockPrefixSum.from_array(market.volume)
+        p_tbv = _BlockPrefixSum.from_array(tbv)
         end_idx = rows + 1
-        p_vol_end = p_vol[end_idx]
-        p_tbv_end = p_tbv[end_idx]
         for w in of_h:
             start_idx = np.maximum(rows - w + 1, 0)
-            sum_vol = p_vol_end - p_vol[start_idx]
-            sum_tbv = np.maximum(p_tbv_end - p_tbv[start_idx], 0.0)
+            sum_vol = p_vol.range_sums(start_idx, end_idx)
+            sum_tbv = np.maximum(p_tbv.range_sums(start_idx, end_idx), 0.0)
             imbalance = np.where(
                 sum_vol > 0.0,
                 (2.0 * sum_tbv - sum_vol) / np.maximum(sum_vol, _VOLUME_FLOOR),
@@ -1220,13 +1388,12 @@ def build_market_exogenous_series(
             col += 1
 
     if trades is not None:
-        p_trades = _cumsum_with_zero(trades)
+        p_trades = _BlockPrefixSum.from_array(trades)
         end_idx = rows + 1
-        p_trades_end = p_trades[end_idx]
         for w in of_h:
             start_idx = np.maximum(rows - w + 1, 0)
             counts = end_idx - start_idx
-            mean_trades = (p_trades_end - p_trades[start_idx]) / counts
+            mean_trades = p_trades.range_sums(start_idx, end_idx) / counts
             out[:, col] = np.log1p(np.maximum(mean_trades, 0.0))
             feature_names.append(f"{prefix}_log_trades_{w}")
             col += 1
@@ -1297,7 +1464,8 @@ def build_cross_asset_exogenous(
     return_horizons: Sequence[int] = (15, 60),
     order_flow: Mapping[str, Mapping[str, np.ndarray]] | None = None,
     order_flow_horizons: Sequence[int] = (15, 60),
-    expected_interval_ns: int = 0,
+    expected_interval_ns: int | None = None,
+    calibration_end_ns: int | None = None,
     max_staleness_ns: int | None = None,
 ) -> ExogenousSeries:
     """Build and backward-align causal cross-asset spillover & order-flow features."""
@@ -1338,6 +1506,7 @@ def build_cross_asset_exogenous(
                 num_trades=asset_of.get("num_trades") if asset_of is not None else None,
                 order_flow_horizons=order_flow_horizons,
                 expected_interval_ns=expected_interval_ns,
+                calibration_end_ns=calibration_end_ns,
                 max_staleness_ns=max_staleness_ns,
             )
         )
@@ -1460,7 +1629,7 @@ def _build_prepared_splits(
     def _compute_gaps() -> tuple[np.ndarray, np.ndarray]:
         diffs = np.diff(market.timestamp_ns)
         contiguous = np.abs(diffs - interval) / float(interval) <= config.gap_tolerance
-        g_prefix = _cumsum_with_zero((~contiguous).astype(np.int64))
+        g_prefix = _cumsum_int_with_zero((~contiguous).astype(np.int64))
         return diffs, g_prefix
 
     features, log_ohlc, (differences, gap_prefix) = _compute_features_with_logs(
@@ -1627,7 +1796,16 @@ def prepare_data(
         static_inputs=splits[0].static_inputs,
         center_targets=(config.target_mode == "log_realized_volatility"),
     )
-    return PreparedData(*splits, normalizer, interval_ns, gap_dropped_examples)
+    static_names = tuple(static_feature_names_for_config(config)) + (
+        tuple(exogenous.feature_names) if exogenous is not None else ()
+    )
+    return PreparedData(
+        *splits,
+        normalizer,
+        interval_ns,
+        gap_dropped_examples,
+        static_feature_names=static_names,
+    )
 
 
 def latest_window(
