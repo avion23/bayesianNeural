@@ -578,6 +578,7 @@ def test_multi_batch_k_step_and_async_eval_parity() -> None:
     with mx.stream(mx.gpu):
         for i in range(4):
             s, e = i * 16, (i + 1) * 16
+            bp = pre.slice_batch(s, e)
             p1, m1, v1, b1_1, b2_1, bn, bk, _ = step1(
                 p1,
                 pr1,
@@ -587,12 +588,12 @@ def test_multi_batch_k_step_and_async_eval_parity() -> None:
                 b2_1,
                 lr,
                 beta_eff,
-                pre.flat_bounded[s:e],
-                pre.flat_bounded_sq[s:e],
-                pre.summary_x[s:e],
-                pre.summary_x_sq[s:e],
-                pre.vov_x[s:e],
-                pre.vov_x_sq[s:e],
+                bp.flat_bounded,
+                bp.flat_bounded_sq,
+                bp.summary_x,
+                bp.summary_x_sq,
+                bp.vov_x,
+                bp.vov_x_sq,
                 tgt[s:e],
             )
             nll_seq = nll_seq + bn

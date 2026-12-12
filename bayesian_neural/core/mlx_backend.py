@@ -671,6 +671,7 @@ def _get_raw_features_metal_fn(
     num_static: int,
     input_leak: float,
     use_summary_skip: bool,
+    include_squares: bool = False,
 ) -> Any:
     mx = _require_mlx()
     clip_s = _f32_lit(_INPUT_SOFT_CLIP)
@@ -680,6 +681,7 @@ def _get_raw_features_metal_fn(
     vov_dim = 2 * num_features + (3 if num_static > 0 else 0)
     tg = 64 if max(num_features, num_static) > 32 else 32
     skip_flag = 1 if use_summary_skip else 0
+    sq_flag = 1 if include_squares else 0
 
     if num_static > 0:
         if use_summary_skip:
@@ -690,6 +692,15 @@ def _get_raw_features_metal_fn(
                     0.5f * metal::log(sx * sx + 1.0e-4f);
                 sh_s[j] = bx;
             """
+            static_vov_sq = (
+                f"""
+            vov_sq_out[vo + {2 * num_features}u] = rv_std * rv_std;
+            vov_sq_out[vo + {2 * num_features + 1}u] = rv_slope * rv_slope;
+            vov_sq_out[vo + {2 * num_features + 2}u] = max_dev * max_dev;
+                """
+                if include_squares
+                else ""
+            )
             static_skip_tail = f"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {{
@@ -709,14 +720,17 @@ def _get_raw_features_metal_fn(
             vov_out[vo + {2 * num_features}u] = rv_std;
             vov_out[vo + {2 * num_features + 1}u] = rv_slope;
             vov_out[vo + {2 * num_features + 2}u] = max_dev;
-            vov_sq_out[vo + {2 * num_features}u] = rv_std * rv_std;
-            vov_sq_out[vo + {2 * num_features + 1}u] = rv_slope * rv_slope;
-            vov_sq_out[vo + {2 * num_features + 2}u] = max_dev * max_dev;
+            {static_vov_sq}
         }}
             """
         else:
             static_skip_inner = ""
             static_skip_tail = ""
+        static_fb_sq = (
+            f"flat_b_sq[b * {layer0_w}u + {win_len * num_features}u + j] = bx * bx;"
+            if include_squares
+            else ""
+        )
         static_block = f"""
         for (uint j = tid; j < {num_static}u; j += {tg}u) {{
             float x = s_in[b * {num_static}u + j];
@@ -725,7 +739,7 @@ def _get_raw_features_metal_fn(
                 bx += {leak_s} * metal::clamp(x, -1.0e4f, 1.0e4f);
             }}
             flat_b[b * {layer0_w}u + {win_len * num_features}u + j] = bx;
-            flat_b_sq[b * {layer0_w}u + {win_len * num_features}u + j] = bx * bx;
+            {static_fb_sq}
             {static_skip_inner}
         }}
         {static_skip_tail}
@@ -776,6 +790,14 @@ def _get_raw_features_metal_fn(
                 sum_bx_sq += bx * bx;
                 max_abx = metal::fmax(max_abx, abx);
         """
+        win_vov_sq = (
+            f"""
+            vov_sq_out[v_off + f] = v0 * v0;
+            vov_sq_out[v_off + {num_features}u + f] = v1 * v1;
+            """
+            if include_squares
+            else ""
+        )
         win_skip_post = f"""
             float mean_abx = sum_abx / {float(win_len):.9e}f;
             float sum_dev_sq = 0.0f;
@@ -794,22 +816,27 @@ def _get_raw_features_metal_fn(
             float v1 = max_abx - metal::sqrt(sum_bx_sq / {float(win_len):.9e}f + 1.0e-4f);
             vov_out[v_off + f] = v0;
             vov_out[v_off + {num_features}u + f] = v1;
-            vov_sq_out[v_off + f] = v0 * v0;
-            vov_sq_out[v_off + {num_features}u + f] = v1 * v1;
+            {win_vov_sq}
         """
     else:
         win_skip_vars = ""
         win_skip_loop = ""
         win_skip_post = ""
 
-    kernel = mx.fast.metal_kernel(
-        name=f"bnn_raw_feats_{win_len}_{num_features}_{num_static}_{skip_flag}",
-        input_names=["w_in", "s_in"] if num_static > 0 else ["w_in"],
-        output_names=(
+    win_fb_sq = f"flat_b_sq[out_base + t * {num_features}u] = bx * bx;" if include_squares else ""
+    if use_summary_skip:
+        output_names = (
             ["flat_b", "flat_b_sq", "sum_raw", "vov_out", "vov_sq_out"]
-            if use_summary_skip
-            else ["flat_b", "flat_b_sq"]
-        ),
+            if include_squares
+            else ["flat_b", "sum_raw", "vov_out"]
+        )
+    else:
+        output_names = ["flat_b", "flat_b_sq"] if include_squares else ["flat_b"]
+
+    kernel = mx.fast.metal_kernel(
+        name=f"bnn_raw_feats_{win_len}_{num_features}_{num_static}_{skip_flag}_sq{sq_flag}",
+        input_names=["w_in", "s_in"] if num_static > 0 else ["w_in"],
+        output_names=output_names,
         header=asinh_header,
         source=f"""
         uint b = threadgroup_position_in_grid.x;
@@ -828,7 +855,7 @@ def _get_raw_features_metal_fn(
                     bx += {leak_s} * metal::clamp(x, -1.0e4f, 1.0e4f);
                 }}
                 flat_b[out_base + t * {num_features}u] = bx;
-                flat_b_sq[out_base + t * {num_features}u] = bx * bx;
+                {win_fb_sq}
                 {win_skip_loop}
             }}
             {win_skip_post}
@@ -839,19 +866,36 @@ def _get_raw_features_metal_fn(
 
     def _run_raw(
         w_arr: Any, s_arr: Any | None, summary_mean: Any | None, summary_whiten: Any | None
-    ) -> tuple[Any, Any, Any | None, Any | None, Any | None, Any | None]:
+    ) -> tuple[Any, Any | None, Any | None, Any | None, Any | None, Any | None]:
         b_dim = int(w_arr.shape[0])
         inputs = [w_arr, s_arr] if num_static > 0 else [w_arr]
         if use_summary_skip:
+            if include_squares:
+                shapes = [
+                    (b_dim, layer0_w),
+                    (b_dim, layer0_w),
+                    (b_dim, sum_dim),
+                    (b_dim, vov_dim),
+                    (b_dim, vov_dim),
+                ]
+                dtypes = [mx.float32, mx.float32, mx.float32, mx.float32, mx.float32]
+                fb, fb_sq, sum_raw, vx, vx_sq = kernel(
+                    inputs=inputs,
+                    template=[],
+                    grid=(b_dim * tg, 1, 1),
+                    threadgroup=(tg, 1, 1),
+                    output_shapes=shapes,
+                    output_dtypes=dtypes,
+                )
+                sx = (sum_raw - summary_mean) @ summary_whiten
+                return fb, fb_sq, sx, sx * sx, vx, vx_sq
             shapes = [
-                (b_dim, layer0_w),
                 (b_dim, layer0_w),
                 (b_dim, sum_dim),
                 (b_dim, vov_dim),
-                (b_dim, vov_dim),
             ]
-            dtypes = [mx.float32, mx.float32, mx.float32, mx.float32, mx.float32]
-            fb, fb_sq, sum_raw, vx, vx_sq = kernel(
+            dtypes = [mx.float32, mx.float32, mx.float32]
+            fb, sum_raw, vx = kernel(
                 inputs=inputs,
                 template=[],
                 grid=(b_dim * tg, 1, 1),
@@ -860,16 +904,26 @@ def _get_raw_features_metal_fn(
                 output_dtypes=dtypes,
             )
             sx = (sum_raw - summary_mean) @ summary_whiten
-            return fb, fb_sq, sx, sx * sx, vx, vx_sq
-        fb, fb_sq = kernel(
+            return fb, None, sx, None, vx, None
+        if include_squares:
+            fb, fb_sq = kernel(
+                inputs=inputs,
+                template=[],
+                grid=(b_dim * tg, 1, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[(b_dim, layer0_w), (b_dim, layer0_w)],
+                output_dtypes=[mx.float32, mx.float32],
+            )
+            return fb, fb_sq, None, None, None, None
+        (fb,) = kernel(
             inputs=inputs,
             template=[],
             grid=(b_dim * tg, 1, 1),
             threadgroup=(tg, 1, 1),
-            output_shapes=[(b_dim, layer0_w), (b_dim, layer0_w)],
-            output_dtypes=[mx.float32, mx.float32],
+            output_shapes=[(b_dim, layer0_w)],
+            output_dtypes=[mx.float32],
         )
-        return fb, fb_sq, None, None, None, None
+        return fb, None, None, None, None, None
 
     return _run_raw
 
@@ -995,16 +1049,18 @@ class MlxPrecomputedInputs:
     """Contiguous pre-transformed MLX arrays for zero-redundancy epoch/eval loops."""
 
     flat_bounded: Any
-    flat_bounded_sq: Any
-    summary_x: Any | None
-    summary_x_sq: Any | None
-    vov_x: Any | None
-    vov_x_sq: Any | None
+    flat_bounded_sq: Any | None = None
+    summary_x: Any | None = None
+    summary_x_sq: Any | None = None
+    vov_x: Any | None = None
+    vov_x_sq: Any | None = None
 
     def slice_batch(self, start: int, end: int) -> MlxPrecomputedInputs:
         return MlxPrecomputedInputs(
             flat_bounded=self.flat_bounded[start:end],
-            flat_bounded_sq=self.flat_bounded_sq[start:end],
+            flat_bounded_sq=(
+                None if self.flat_bounded_sq is None else self.flat_bounded_sq[start:end]
+            ),
             summary_x=None if self.summary_x is None else self.summary_x[start:end],
             summary_x_sq=(None if self.summary_x_sq is None else self.summary_x_sq[start:end]),
             vov_x=None if self.vov_x is None else self.vov_x[start:end],
@@ -1014,7 +1070,9 @@ class MlxPrecomputedInputs:
     def gather(self, indices: Any) -> MlxPrecomputedInputs:
         return MlxPrecomputedInputs(
             flat_bounded=self.flat_bounded[indices],
-            flat_bounded_sq=self.flat_bounded_sq[indices],
+            flat_bounded_sq=(
+                None if self.flat_bounded_sq is None else self.flat_bounded_sq[indices]
+            ),
             summary_x=None if self.summary_x is None else self.summary_x[indices],
             summary_x_sq=(None if self.summary_x_sq is None else self.summary_x_sq[indices]),
             vov_x=None if self.vov_x is None else self.vov_x[indices],
@@ -1696,7 +1754,7 @@ def _forward_precomputed_train_seq(
     prior_seq: Sequence[Any],
     prior_mean_seq: Sequence[Any | None],
     flat_bounded: Any,
-    flat_bounded_sq: Any,
+    flat_bounded_sq: Any | None,
     summary_x: Any | None,
     summary_x_sq: Any | None,
     vov_x: Any | None,
@@ -1717,7 +1775,7 @@ def _forward_precomputed_train_seq(
 ) -> tuple[Any, Any, Any, Any]:
     """Tuple-indexed analytical forward + KL avoiding dict traversal in compiled steps."""
     value = flat_bounded
-    value_sq = flat_bounded_sq
+    value_sq = flat_bounded * flat_bounded if flat_bounded_sq is None else flat_bounded_sq
     variance: Any | None = None
     last_idx = num_bnn_layers - 1
     penultimate_idx = last_idx - 1
@@ -1798,7 +1856,7 @@ def _forward_precomputed_train_seq(
 
     assert variance is not None
 
-    if use_summary_skip and summary_x is not None and summary_x_sq is not None:
+    if use_summary_skip and summary_x is not None:
         s_off = num_bnn_layers * 4
         sw_mu = param_seq[s_off]
         sw_rho = param_seq[s_off + 1]
@@ -1820,9 +1878,8 @@ def _forward_precomputed_train_seq(
             free_bits_per_neuron=free_bits_per_neuron,
         )
         total_kl = total_kl + s_kl
-        s_mean, s_var = _linear_moments(
-            mx, summary_x, None, summary_x_sq, sw_mu, sb_mu, sw_var, sb_var
-        )
+        sx_sq = summary_x * summary_x if summary_x_sq is None else summary_x_sq
+        s_mean, s_var = _linear_moments(mx, summary_x, None, sx_sq, sw_mu, sb_mu, sw_var, sb_var)
         value = value + s_mean
         variance = variance + s_var
 
@@ -1831,7 +1888,7 @@ def _forward_precomputed_train_seq(
     raw_epistemic = variance[:, 0]
     raw_var_variance = variance[:, 1]
 
-    if use_summary_skip and vov_x is not None and vov_x_sq is not None:
+    if use_summary_skip and vov_x is not None:
         v_off = (num_bnn_layers + 1) * 4
         vw_mu = param_seq[v_off]
         vw_rho = param_seq[v_off + 1]
@@ -1853,7 +1910,8 @@ def _forward_precomputed_train_seq(
             free_bits_per_neuron=free_bits_per_neuron,
         )
         total_kl = total_kl + v_kl
-        v_mean, v_var = _linear_moments(mx, vov_x, None, vov_x_sq, vw_mu, vb_mu, vw_var, vb_var)
+        vx_sq = vov_x * vov_x if vov_x_sq is None else vov_x_sq
+        v_mean, v_var = _linear_moments(mx, vov_x, None, vx_sq, vw_mu, vb_mu, vw_var, vb_var)
         raw_var_mean = raw_var_mean + v_mean[:, 0]
         raw_var_variance = raw_var_variance + v_var[:, 0]
 
@@ -1876,7 +1934,7 @@ def _forward_precomputed_train(
     params: dict[str, Any],
     priors: dict[str, Any],
     flat_bounded: Any,
-    flat_bounded_sq: Any,
+    flat_bounded_sq: Any | None,
     summary_x: Any | None,
     summary_x_sq: Any | None,
     vov_x: Any | None,
@@ -1949,7 +2007,7 @@ def _forward_eval_cached_tuple(
     mx: Any,
     cache_tup: Sequence[Any],
     flat_bounded: Any,
-    flat_bounded_sq: Any,
+    flat_bounded_sq: Any | None,
     summary_x: Any | None,
     summary_x_sq: Any | None,
     vov_x: Any | None,
@@ -1968,7 +2026,7 @@ def _forward_eval_cached_tuple(
     use_metal: bool = False,
 ) -> tuple[Any, Any, Any, Any]:
     value = flat_bounded
-    value_sq = flat_bounded_sq
+    value_sq = flat_bounded * flat_bounded if flat_bounded_sq is None else flat_bounded_sq
     variance = flat_var
     last_idx = num_bnn_layers - 1
     penultimate_idx = last_idx - 1
@@ -2031,20 +2089,20 @@ def _forward_eval_cached_tuple(
 
     assert variance is not None
 
-    if use_summary_skip and summary_x is not None and summary_x_sq is not None:
+    if use_summary_skip and summary_x is not None:
         s_off = num_bnn_layers * 5
         sw_mu_t = cache_tup[s_off]
         sb_mu = cache_tup[s_off + 1]
         sw_var_t = cache_tup[s_off + 2]
         sb_var = cache_tup[s_off + 3]
+        sx_sq = summary_x * summary_x if summary_x_sq is None else summary_x_sq
         s_mean = summary_x @ sw_mu_t + sb_mu
         if summary_var is None:
-            s_var = summary_x_sq @ sw_var_t + sb_var
+            s_var = sx_sq @ sw_var_t + sb_var
         else:
             s_pair_t = cache_tup[s_off + 4]
             s_var = (
-                mx.concatenate([mx.maximum(summary_var, 0.0), summary_x_sq], axis=-1) @ s_pair_t
-                + sb_var
+                mx.concatenate([mx.maximum(summary_var, 0.0), sx_sq], axis=-1) @ s_pair_t + sb_var
             )
         value = value + s_mean
         variance = variance + mx.maximum(s_var, 0.0)
@@ -2054,14 +2112,15 @@ def _forward_eval_cached_tuple(
     raw_epistemic = variance[:, 0]
     raw_var_variance = variance[:, 1]
 
-    if use_summary_skip and vov_x is not None and vov_x_sq is not None:
+    if use_summary_skip and vov_x is not None:
         v_off = (num_bnn_layers + 1) * 5
         vw_mu_t = cache_tup[v_off]
         vb_mu = cache_tup[v_off + 1]
         vw_var_t = cache_tup[v_off + 2]
         vb_var = cache_tup[v_off + 3]
+        vx_sq = vov_x * vov_x if vov_x_sq is None else vov_x_sq
         v_mean = vov_x @ vw_mu_t + vb_mu
-        v_var = vov_x_sq @ vw_var_t + vb_var
+        v_var = vx_sq @ vw_var_t + vb_var
         raw_var_mean = raw_var_mean + v_mean[:, 0]
         raw_var_variance = raw_var_variance + v_var[:, 0]
 
@@ -2289,7 +2348,7 @@ class MlxBNN:
         self._compiled_tuple_k_train_steps: dict[tuple[Any, ...], Any] = {}
         self._compiled_tuple_ngvi_train_steps: dict[tuple[Any, ...], Any] = {}
         self._compiled_tuple_k_ngvi_train_steps: dict[tuple[Any, ...], Any] = {}
-        self._compiled_epoch_gather: dict[tuple[bool, str], Any] = {}
+        self._compiled_epoch_gather: dict[tuple[bool, bool, str], Any] = {}
 
     def _init_layer(
         self,
@@ -2590,45 +2649,63 @@ class MlxBNN:
         window_inputs: np.ndarray | Any,
         static_inputs: np.ndarray | Any | None = None,
         reg: float = 1e-3,
+        chunk_size: int = 16384,
     ) -> None:
-        """Fit centered ZCA Mahalanobis whitening (GPU summary for large N, float64 cov)."""
+        """Fit centered ZCA Mahalanobis whitening via chunked accumulation (float64 cov)."""
         if not self.config.use_summary_skip:
             return
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         n_rows = len(window_inputs)
         if n_rows < 2:
             return
         mx = self.mx
-        if n_rows >= 1024 and mx.metal.is_available():
-            w_arr, s_arr = self._validate_inputs_np_or_mx(window_inputs, static_inputs)
-            with mx.stream(mx.gpu):
-                win_skip = _skip_source(mx, w_arr)
-                static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
-                summary_mx = _summary_features_mx(mx, win_skip, static_skip)
-            mx.eval(summary_mx)
-            summary = np.array(summary_mx, dtype=np.float64)
-        else:
-            w_np = np.asarray(window_inputs, dtype=np.float64)
-            w_skip = _INPUT_SOFT_CLIP * np.arcsinh(w_np / _INPUT_SOFT_CLIP)
-            win_mean = w_skip.mean(axis=1)
-            win_log_rms = 0.5 * np.log(np.mean(w_skip * w_skip, axis=1) + 1e-4)
-            win_latest = w_skip[:, -1, :]
-            if self.config.num_static_features > 0:
-                if static_inputs is None:
-                    raise ValueError("static_inputs required when num_static_features > 0")
-                s_np = np.asarray(static_inputs, dtype=np.float64)
-                s_skip = _INPUT_SOFT_CLIP * np.arcsinh(s_np / _INPUT_SOFT_CLIP)
-                s_log_rms = 0.5 * np.log(s_skip * s_skip + 1e-4)
-                summary = np.concatenate(
-                    [win_mean, win_log_rms, win_latest, s_skip, s_log_rms], axis=-1
-                )
-            else:
-                summary = np.concatenate([win_mean, win_log_rms, win_latest], axis=-1)
+        use_gpu = n_rows >= 1024 and mx.metal.is_available()
+        d_sum = self.config.summary_dim
+        sum_s = np.zeros((d_sum,), dtype=np.float64)
+        sum_ss = np.zeros((d_sum, d_sum), dtype=np.float64)
 
-        s_mean = summary.mean(axis=0, keepdims=True)
-        centered = summary - s_mean
-        cov = (centered.T @ centered) / float(len(centered)) + reg * np.eye(
-            centered.shape[1], dtype=np.float64
+        for start in range(0, n_rows, chunk_size):
+            end = min(n_rows, start + chunk_size)
+            w_slice = window_inputs[start:end]
+            s_slice = None if static_inputs is None else static_inputs[start:end]
+            if use_gpu:
+                w_arr, s_arr = self._validate_inputs_np_or_mx(w_slice, s_slice)
+                with mx.stream(mx.gpu):
+                    win_skip = _skip_source(mx, w_arr)
+                    static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
+                    summary_mx = _summary_features_mx(mx, win_skip, static_skip)
+                mx.eval(summary_mx)
+                s_chunk_64 = np.array(summary_mx, dtype=np.float64)
+                del w_arr, s_arr, win_skip, static_skip, summary_mx
+            else:
+                w_np = np.asarray(w_slice, dtype=np.float64)
+                w_skip = _INPUT_SOFT_CLIP * np.arcsinh(w_np / _INPUT_SOFT_CLIP)
+                win_mean = w_skip.mean(axis=1)
+                win_log_rms = 0.5 * np.log(np.mean(w_skip * w_skip, axis=1) + 1e-4)
+                win_latest = w_skip[:, -1, :]
+                if self.config.num_static_features > 0:
+                    if s_slice is None:
+                        raise ValueError("static_inputs required when num_static_features > 0")
+                    s_np = np.asarray(s_slice, dtype=np.float64)
+                    s_skip = _INPUT_SOFT_CLIP * np.arcsinh(s_np / _INPUT_SOFT_CLIP)
+                    s_log_rms = 0.5 * np.log(s_skip * s_skip + 1e-4)
+                    s_chunk_64 = np.concatenate(
+                        [win_mean, win_log_rms, win_latest, s_skip, s_log_rms], axis=-1
+                    )
+                else:
+                    s_chunk_64 = np.concatenate([win_mean, win_log_rms, win_latest], axis=-1)
+            sum_s += s_chunk_64.sum(axis=0)
+            sum_ss += s_chunk_64.T @ s_chunk_64
+
+        s_mean_1d = sum_s / float(n_rows)
+        s_mean = s_mean_1d[None, :]
+        cov = (
+            sum_ss / float(n_rows)
+            - np.outer(s_mean_1d, s_mean_1d)
+            + reg * np.eye(d_sum, dtype=np.float64)
         )
+        cov = 0.5 * (cov + cov.T)
         eigvals, eigvecs = np.linalg.eigh(cov)
         inv_sqrt = 1.0 / np.sqrt(np.maximum(eigvals, reg))
         whiten = (eigvecs * inv_sqrt[None, :]) @ eigvecs.T
@@ -2643,60 +2720,136 @@ class MlxBNN:
         static_inputs: np.ndarray | Any | None = None,
         *,
         device: str = "auto",
+        include_squares: bool = False,
+        chunk_size: int = 32768,
     ) -> MlxPrecomputedInputs:
         """Transform dataset inputs once outside multi-epoch training/eval loops."""
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         mx = self.mx
         stream = _resolve_stream(mx, device)
-        w_arr, s_arr = self._validate_inputs_np_or_mx(window_inputs, static_inputs)
-        use_raw_metal = (
-            stream != mx.cpu
-            and mx.metal.is_available()
-            and int(w_arr.shape[0]) > 0
-            and self.config.num_static_features <= 256
-        )
-        with mx.stream(stream):
-            if use_raw_metal:
-                raw_fn = _get_raw_features_metal_fn(
-                    self.config.window_size,
-                    self.config.num_features,
-                    self.config.num_static_features,
-                    self.config.input_leak,
-                    self.config.use_summary_skip,
-                )
-                flat_bounded, flat_bounded_sq, summary_x, summary_x_sq, vov_x, vov_x_sq = raw_fn(
-                    w_arr, s_arr, self.summary_mean, self.summary_whiten
-                )
-            else:
-                bounded_win = _bound_inputs(mx, w_arr, self.config.input_leak)
-                flat_win = bounded_win.reshape(w_arr.shape[0], -1)
-                if s_arr is not None:
-                    bounded_static = _bound_inputs(mx, s_arr, self.config.input_leak)
-                    flat_bounded = mx.concatenate([flat_win, bounded_static], axis=-1)
-                else:
-                    bounded_static = None
-                    flat_bounded = flat_win
-                flat_bounded_sq = flat_bounded * flat_bounded
 
-                summary_x = None
-                summary_x_sq = None
-                vov_x = None
-                vov_x_sq = None
-                if self.config.use_summary_skip:
-                    assert self.summary_mean is not None and self.summary_whiten is not None
-                    win_skip = _skip_source(mx, w_arr)
-                    static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
-                    summary_raw = (
-                        _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
+        def _precompute_chunk(w_slice: Any, s_slice: Any | None) -> MlxPrecomputedInputs:
+            w_arr, s_arr = self._validate_inputs_np_or_mx(w_slice, s_slice)
+            use_raw_metal = (
+                stream != mx.cpu
+                and mx.metal.is_available()
+                and int(w_arr.shape[0]) > 0
+                and self.config.num_static_features <= 256
+            )
+            with mx.stream(stream):
+                if use_raw_metal:
+                    raw_fn = _get_raw_features_metal_fn(
+                        self.config.window_size,
+                        self.config.num_features,
+                        self.config.num_static_features,
+                        self.config.input_leak,
+                        self.config.use_summary_skip,
+                        include_squares=include_squares,
                     )
-                    summary_x = summary_raw @ self.summary_whiten
-                    summary_x_sq = summary_x * summary_x
-                    vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
-                    vov_x_sq = vov_x * vov_x
+                    flat_bounded, flat_bounded_sq, summary_x, summary_x_sq, vov_x, vov_x_sq = (
+                        raw_fn(w_arr, s_arr, self.summary_mean, self.summary_whiten)
+                    )
+                else:
+                    bounded_win = _bound_inputs(mx, w_arr, self.config.input_leak)
+                    flat_win = bounded_win.reshape(w_arr.shape[0], -1)
+                    if s_arr is not None:
+                        bounded_static = _bound_inputs(mx, s_arr, self.config.input_leak)
+                        flat_bounded = mx.concatenate([flat_win, bounded_static], axis=-1)
+                    else:
+                        bounded_static = None
+                        flat_bounded = flat_win
+                    flat_bounded_sq = flat_bounded * flat_bounded if include_squares else None
 
-        to_eval = [flat_bounded, flat_bounded_sq]
-        if summary_x is not None:
-            to_eval.extend([summary_x, summary_x_sq, vov_x, vov_x_sq])
+                    summary_x = None
+                    summary_x_sq = None
+                    vov_x = None
+                    vov_x_sq = None
+                    if self.config.use_summary_skip:
+                        assert self.summary_mean is not None and self.summary_whiten is not None
+                        win_skip = _skip_source(mx, w_arr)
+                        static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
+                        summary_raw = (
+                            _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
+                        )
+                        summary_x = summary_raw @ self.summary_whiten
+                        summary_x_sq = summary_x * summary_x if include_squares else None
+                        vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
+                        vov_x_sq = vov_x * vov_x if include_squares else None
+
+            to_eval = [
+                arr
+                for arr in (
+                    flat_bounded,
+                    flat_bounded_sq,
+                    summary_x,
+                    summary_x_sq,
+                    vov_x,
+                    vov_x_sq,
+                )
+                if arr is not None
+            ]
+            mx.eval(*to_eval)
+            return MlxPrecomputedInputs(
+                flat_bounded=flat_bounded,
+                flat_bounded_sq=flat_bounded_sq,
+                summary_x=summary_x,
+                summary_x_sq=summary_x_sq,
+                vov_x=vov_x,
+                vov_x_sq=vov_x_sq,
+            )
+
+        n_rows = len(window_inputs)
+        if n_rows <= chunk_size:
+            return _precompute_chunk(window_inputs, static_inputs)
+
+        chunks: list[MlxPrecomputedInputs] = []
+        for start in range(0, n_rows, chunk_size):
+            end = min(n_rows, start + chunk_size)
+            s_slice = None if static_inputs is None else static_inputs[start:end]
+            chunks.append(_precompute_chunk(window_inputs[start:end], s_slice))
+
+        with mx.stream(stream):
+            flat_bounded = mx.concatenate([c.flat_bounded for c in chunks], axis=0)
+            flat_bounded_sq = (
+                mx.concatenate([c.flat_bounded_sq for c in chunks], axis=0)
+                if chunks[0].flat_bounded_sq is not None
+                else None
+            )
+            summary_x = (
+                mx.concatenate([c.summary_x for c in chunks], axis=0)
+                if chunks[0].summary_x is not None
+                else None
+            )
+            summary_x_sq = (
+                mx.concatenate([c.summary_x_sq for c in chunks], axis=0)
+                if chunks[0].summary_x_sq is not None
+                else None
+            )
+            vov_x = (
+                mx.concatenate([c.vov_x for c in chunks], axis=0)
+                if chunks[0].vov_x is not None
+                else None
+            )
+            vov_x_sq = (
+                mx.concatenate([c.vov_x_sq for c in chunks], axis=0)
+                if chunks[0].vov_x_sq is not None
+                else None
+            )
+        to_eval = [
+            arr
+            for arr in (
+                flat_bounded,
+                flat_bounded_sq,
+                summary_x,
+                summary_x_sq,
+                vov_x,
+                vov_x_sq,
+            )
+            if arr is not None
+        ]
         mx.eval(*to_eval)
+        chunks.clear()
         return MlxPrecomputedInputs(
             flat_bounded=flat_bounded,
             flat_bounded_sq=flat_bounded_sq,
@@ -2731,6 +2884,7 @@ class MlxBNN:
                 cfg.num_static_features,
                 cfg.input_leak,
                 cfg.use_summary_skip,
+                include_squares=False,
             )
             if use_raw_metal
             else None
@@ -2842,7 +2996,7 @@ class MlxBNN:
         def _predict_pre(
             cache_tup: tuple[Any, ...],
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -2903,7 +3057,7 @@ class MlxBNN:
         def _eval_sel(
             cache_tup: tuple[Any, ...],
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -3404,7 +3558,7 @@ class MlxBNN:
             params: dict[str, Any],
             priors: dict[str, Any],
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -3456,7 +3610,7 @@ class MlxBNN:
             lr: Any,
             beta_over_eff: Any,
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -3539,16 +3693,22 @@ class MlxBNN:
             pm_list.append(self.priors.get(f"{prefix}_w_prior_mean"))
         return tuple(pr_list), tuple(pm_list)
 
-    def _get_compiled_epoch_gather(self, *, use_summary_skip: bool, device_key: str) -> Any:
-        cache_key = (use_summary_skip, device_key)
+    def _get_compiled_epoch_gather(
+        self,
+        *,
+        use_summary_skip: bool,
+        include_squares: bool = False,
+        device_key: str,
+    ) -> Any:
+        cache_key = (use_summary_skip, include_squares, device_key)
         fn = self._compiled_epoch_gather.get(cache_key)
         if fn is not None:
             return fn
         mx = self.mx
 
-        if use_summary_skip:
+        if use_summary_skip and include_squares:
 
-            def _gather_with_skip(
+            def _gather_with_skip_sq(
                 flat_bounded: Any,
                 flat_bounded_sq: Any,
                 summary_x: Any,
@@ -3568,16 +3728,43 @@ class MlxBNN:
                     target[perm],
                 )
 
-            compiled = mx.compile(_gather_with_skip)
-        else:
+            compiled = mx.compile(_gather_with_skip_sq)
+        elif use_summary_skip:
 
-            def _gather_no_skip(
+            def _gather_with_skip(
+                flat_bounded: Any,
+                summary_x: Any,
+                vov_x: Any,
+                target: Any,
+                perm: Any,
+            ) -> tuple[Any, Any, Any, Any]:
+                return (
+                    flat_bounded[perm],
+                    summary_x[perm],
+                    vov_x[perm],
+                    target[perm],
+                )
+
+            compiled = mx.compile(_gather_with_skip)
+        elif include_squares:
+
+            def _gather_no_skip_sq(
                 flat_bounded: Any,
                 flat_bounded_sq: Any,
                 target: Any,
                 perm: Any,
             ) -> tuple[Any, Any, Any]:
                 return flat_bounded[perm], flat_bounded_sq[perm], target[perm]
+
+            compiled = mx.compile(_gather_no_skip_sq)
+        else:
+
+            def _gather_no_skip(
+                flat_bounded: Any,
+                target: Any,
+                perm: Any,
+            ) -> tuple[Any, Any]:
+                return flat_bounded[perm], target[perm]
 
             compiled = mx.compile(_gather_no_skip)
 
@@ -3649,7 +3836,7 @@ class MlxBNN:
             prior_mean_tup: tuple[Any | None, ...],
             beta_over_eff: Any,
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -3722,7 +3909,7 @@ class MlxBNN:
                 lr: Any,
                 beta_over_eff: Any,
                 flat_bounded: Any,
-                flat_bounded_sq: Any,
+                flat_bounded_sq: Any | None,
                 summary_x: Any | None,
                 summary_x_sq: Any | None,
                 vov_x: Any | None,
@@ -3806,7 +3993,7 @@ class MlxBNN:
             lr: Any,
             beta_over_eff: Any,
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -4010,7 +4197,7 @@ class MlxBNN:
                 lr: Any,
                 beta_over_eff: Any,
                 flat_bounded: Any,
-                flat_bounded_sq: Any,
+                flat_bounded_sq: Any | None,
                 summary_x: Any | None,
                 summary_x_sq: Any | None,
                 vov_x: Any | None,
@@ -4125,7 +4312,7 @@ class MlxBNN:
                 lr: Any,
                 beta_over_eff: Any,
                 flat_bounded: Any,
-                flat_bounded_sq: Any,
+                flat_bounded_sq: Any | None,
                 summary_x: Any | None,
                 summary_x_sq: Any | None,
                 vov_x: Any | None,
@@ -4229,7 +4416,7 @@ class MlxBNN:
             lr: Any,
             beta_over_eff: Any,
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -4260,7 +4447,7 @@ class MlxBNN:
                     lr,
                     beta_over_eff,
                     flat_bounded[s:e],
-                    flat_bounded_sq[s:e],
+                    None if flat_bounded_sq is None else flat_bounded_sq[s:e],
                     None if summary_x is None else summary_x[s:e],
                     None if summary_x_sq is None else summary_x_sq[s:e],
                     None if vov_x is None else vov_x[s:e],
@@ -4285,7 +4472,7 @@ class MlxBNN:
                 lr: Any,
                 beta_over_eff: Any,
                 flat_bounded: Any,
-                flat_bounded_sq: Any,
+                flat_bounded_sq: Any | None,
                 summary_x: Any | None,
                 summary_x_sq: Any | None,
                 vov_x: Any | None,
@@ -4397,7 +4584,7 @@ class MlxBNN:
             lr: Any,
             beta_over_eff: Any,
             flat_bounded: Any,
-            flat_bounded_sq: Any,
+            flat_bounded_sq: Any | None,
             summary_x: Any | None,
             summary_x_sq: Any | None,
             vov_x: Any | None,
@@ -4435,7 +4622,7 @@ class MlxBNN:
                     lr,
                     beta_over_eff,
                     flat_bounded[s:e],
-                    flat_bounded_sq[s:e],
+                    None if flat_bounded_sq is None else flat_bounded_sq[s:e],
                     None if summary_x is None else summary_x[s:e],
                     None if summary_x_sq is None else summary_x_sq[s:e],
                     None if vov_x is None else vov_x[s:e],
@@ -4474,7 +4661,7 @@ class MlxBNN:
                 lr: Any,
                 beta_over_eff: Any,
                 flat_bounded: Any,
-                flat_bounded_sq: Any,
+                flat_bounded_sq: Any | None,
                 summary_x: Any | None,
                 summary_x_sq: Any | None,
                 vov_x: Any | None,
@@ -4745,7 +4932,9 @@ def train_mlx(
     else:
         model.fit_summary_whitening(train_win, train_static)
 
-    pre_train = model.precompute_inputs(train_win, train_static, device=device)
+    pre_train = model.precompute_inputs(
+        train_win, train_static, device=device, include_squares=False
+    )
     val_count = len(val_target)
     tail_count = (
         math.ceil(selection_val_tail_fraction * val_count)
@@ -4756,7 +4945,7 @@ def train_mlx(
     sel_win = val_win[sel_start:]
     sel_static = None if val_static is None else val_static[sel_start:]
     sel_target_np = np.asarray(val_target[sel_start:], dtype=np.float32).reshape(-1)
-    pre_sel = model.precompute_inputs(sel_win, sel_static, device=device)
+    pre_sel = model.precompute_inputs(sel_win, sel_static, device=device, include_squares=False)
 
     with mx.stream(stream):
         dev_train_target = mx.array(
@@ -4847,11 +5036,38 @@ def train_mlx(
     gather_fn = (
         model._get_compiled_epoch_gather(
             use_summary_skip=config.use_summary_skip,
+            include_squares=False,
             device_key=device_key,
         )
         if total_examples > batch_size
         else None
     )
+    target_chunk_rows = 16384
+    chunk_groups: list[tuple[int, int, int, int]] = []
+    if gather_fn is None:
+        chunk_groups.append((0, len(batch_ranges), 0, total_examples))
+    else:
+        rem_start = 0
+        if k_chunk > 1 and n_full_batches >= k_chunk:
+            n_aligned_batches = (n_full_batches // k_chunk) * k_chunk
+            k_block_rows = k_chunk * batch_size
+            blocks_per_chunk = max(1, target_chunk_rows // max(k_block_rows, 1))
+            batches_per_chunk = blocks_per_chunk * k_chunk
+            for b0 in range(0, n_aligned_batches, batches_per_chunk):
+                b1 = min(n_aligned_batches, b0 + batches_per_chunk)
+                chunk_groups.append((b0, b1, batch_ranges[b0][0], batch_ranges[b1 - 1][1]))
+            rem_start = n_aligned_batches
+        cur_b = rem_start
+        while cur_b < len(batch_ranges):
+            g_start = batch_ranges[cur_b][0]
+            b1 = cur_b + 1
+            while b1 < len(batch_ranges) and (batch_ranges[b1][1] - g_start) <= target_chunk_rows:
+                b1 += 1
+            chunk_groups.append((cur_b, b1, g_start, batch_ranges[b1 - 1][1]))
+            cur_b = b1
+
+    prior_tup: tuple[Any, ...] = ()
+    prior_mean_tup: tuple[Any | None, ...] = ()
 
     for epoch in range(1, epochs + 1):
         epochs_ran = epoch
@@ -4946,37 +5162,6 @@ def train_mlx(
             )
 
         with mx.stream(stream):
-            if gather_fn is not None:
-                perm_mx = mx.random.permutation(
-                    total_examples,
-                    key=mx.random.key(seed + _SHUFFLE_EPOCH_STRIDE * epoch),
-                )
-                if config.use_summary_skip:
-                    fb, fb_sq, sx, sx_sq, vx, vx_sq, epoch_tgt = gather_fn(
-                        pre_train.flat_bounded,
-                        pre_train.flat_bounded_sq,
-                        pre_train.summary_x,
-                        pre_train.summary_x_sq,
-                        pre_train.vov_x,
-                        pre_train.vov_x_sq,
-                        dev_train_target,
-                        perm_mx,
-                    )
-                    epoch_pre = MlxPrecomputedInputs(fb, fb_sq, sx, sx_sq, vx, vx_sq)
-                    mx.async_eval(fb, fb_sq, sx, sx_sq, vx, vx_sq, epoch_tgt)
-                else:
-                    fb, fb_sq, epoch_tgt = gather_fn(
-                        pre_train.flat_bounded,
-                        pre_train.flat_bounded_sq,
-                        dev_train_target,
-                        perm_mx,
-                    )
-                    epoch_pre = MlxPrecomputedInputs(fb, fb_sq, None, None, None, None)
-                    mx.async_eval(fb, fb_sq, epoch_tgt)
-            else:
-                epoch_pre = pre_train
-                epoch_tgt = dev_train_target
-
             lr_arr = mx.array(epoch_lr, dtype=mx.float32)
             beta_eff_arr = mx.array(beta / eff_examples, dtype=mx.float32)
 
@@ -4985,190 +5170,239 @@ def train_mlx(
             b_idx = 0
             full_weight = batch_size / float(total_examples)
 
-            while k_step_fn is not None and b_idx + k_chunk <= n_full_batches:
-                start = b_idx * batch_size
-                end = start + k_chunk * batch_size
-                chunk_pre = epoch_pre.slice_batch(start, end)
-                chunk_tgt = epoch_tgt[start:end]
-                if use_ngvi:
-                    k_args: tuple[Any, ...] = (
-                        (p_tup, prior_tup, prior_mean_tup)
-                        if has_prior_means
-                        else (p_tup, prior_tup)
-                    )
-                    (
-                        p_tup,
-                        m_tup,
-                        v_tup,
-                        curv_tup,
-                        prec_tup,
-                        b1_pow,
-                        b2_pow,
-                        ngvi_b2_pow,
-                        k_nll,
-                        k_kl,
-                    ) = k_step_fn(
-                        *k_args,
-                        m_tup,
-                        v_tup,
-                        curv_tup,
-                        prec_tup,
-                        b1_pow,
-                        b2_pow,
-                        ngvi_b2_pow,
-                        lr_arr,
-                        beta_eff_arr,
-                        chunk_pre.flat_bounded,
-                        chunk_pre.flat_bounded_sq,
-                        chunk_pre.summary_x,
-                        chunk_pre.summary_x_sq,
-                        chunk_pre.vov_x,
-                        chunk_pre.vov_x_sq,
-                        chunk_tgt,
-                    )
-                else:
-                    k_args = (
-                        (p_tup, prior_tup, prior_mean_tup)
-                        if has_prior_means
-                        else (p_tup, prior_tup)
-                    )
-                    p_tup, m_tup, v_tup, b1_pow, b2_pow, k_nll, k_kl = k_step_fn(
-                        *k_args,
-                        m_tup,
-                        v_tup,
-                        b1_pow,
-                        b2_pow,
-                        lr_arr,
-                        beta_eff_arr,
-                        chunk_pre.flat_bounded,
-                        chunk_pre.flat_bounded_sq,
-                        chunk_pre.summary_x,
-                        chunk_pre.summary_x_sq,
-                        chunk_pre.vov_x,
-                        chunk_pre.vov_x_sq,
-                        chunk_tgt,
-                    )
-                nll_accum = nll_accum + k_nll * full_weight
-                kl_accum = kl_accum + k_kl * full_weight
-                b_idx += k_chunk
-                if eval_every_batches > 0 and b_idx % eval_every_batches < k_chunk:
-                    eval_fn = mx.async_eval if async_eval else mx.eval
-                    if use_ngvi:
-                        eval_fn(
-                            nll_accum,
-                            kl_accum,
-                            b1_pow,
-                            b2_pow,
-                            ngvi_b2_pow,
-                            *p_tup,
-                            *m_tup,
-                            *v_tup,
-                            *curv_tup,
-                            *prec_tup,
-                        )
-                    else:
-                        eval_fn(
-                            nll_accum,
-                            kl_accum,
-                            b1_pow,
-                            b2_pow,
-                            *p_tup,
-                            *m_tup,
-                            *v_tup,
-                        )
+            if gather_fn is not None:
+                perm_mx = mx.random.permutation(
+                    total_examples,
+                    key=mx.random.key(seed + _SHUFFLE_EPOCH_STRIDE * epoch),
+                )
+                mx.async_eval(perm_mx)
+            else:
+                perm_mx = None
 
-            while b_idx < len(batch_ranges):
-                start, end = batch_ranges[b_idx]
-                weight = (end - start) / float(total_examples)
-                batch_pre = epoch_pre.slice_batch(start, end)
-                batch_tgt = epoch_tgt[start:end]
-                if use_ngvi:
-                    s_args: tuple[Any, ...] = (
-                        (p_tup, prior_tup, prior_mean_tup)
-                        if has_prior_means
-                        else (p_tup, prior_tup)
-                    )
-                    (
-                        p_tup,
-                        m_tup,
-                        v_tup,
-                        curv_tup,
-                        prec_tup,
-                        b1_pow,
-                        b2_pow,
-                        ngvi_b2_pow,
-                        b_nll,
-                        b_kl,
-                        _,
-                    ) = step_fn(
-                        *s_args,
-                        m_tup,
-                        v_tup,
-                        curv_tup,
-                        prec_tup,
-                        b1_pow,
-                        b2_pow,
-                        ngvi_b2_pow,
-                        lr_arr,
-                        beta_eff_arr,
-                        batch_pre.flat_bounded,
-                        batch_pre.flat_bounded_sq,
-                        batch_pre.summary_x,
-                        batch_pre.summary_x_sq,
-                        batch_pre.vov_x,
-                        batch_pre.vov_x_sq,
-                        batch_tgt,
-                    )
+            for _b_start, b_end, g_start, g_end in chunk_groups:
+                if gather_fn is not None:
+                    assert perm_mx is not None
+                    perm_slice = perm_mx[g_start:g_end]
+                    if config.use_summary_skip:
+                        fb, sx, vx, chunk_tgt = gather_fn(
+                            pre_train.flat_bounded,
+                            pre_train.summary_x,
+                            pre_train.vov_x,
+                            dev_train_target,
+                            perm_slice,
+                        )
+                        chunk_pre: MlxPrecomputedInputs | None = MlxPrecomputedInputs(
+                            fb, None, sx, None, vx, None
+                        )
+                        mx.async_eval(fb, sx, vx, chunk_tgt)
+                        del fb, sx, vx
+                    else:
+                        fb, chunk_tgt = gather_fn(
+                            pre_train.flat_bounded,
+                            dev_train_target,
+                            perm_slice,
+                        )
+                        chunk_pre = MlxPrecomputedInputs(fb, None, None, None, None, None)
+                        mx.async_eval(fb, chunk_tgt)
+                        del fb
+                    del perm_slice
                 else:
-                    s_args = (
-                        (p_tup, prior_tup, prior_mean_tup)
-                        if has_prior_means
-                        else (p_tup, prior_tup)
-                    )
-                    p_tup, m_tup, v_tup, b1_pow, b2_pow, b_nll, b_kl, _ = step_fn(
-                        *s_args,
-                        m_tup,
-                        v_tup,
-                        b1_pow,
-                        b2_pow,
-                        lr_arr,
-                        beta_eff_arr,
-                        batch_pre.flat_bounded,
-                        batch_pre.flat_bounded_sq,
-                        batch_pre.summary_x,
-                        batch_pre.summary_x_sq,
-                        batch_pre.vov_x,
-                        batch_pre.vov_x_sq,
-                        batch_tgt,
-                    )
-                nll_accum = nll_accum + b_nll * weight
-                kl_accum = kl_accum + b_kl * weight
-                b_idx += 1
-                if eval_every_batches > 0 and b_idx % eval_every_batches == 0:
-                    eval_fn = mx.async_eval if async_eval else mx.eval
+                    chunk_pre = pre_train
+                    chunk_tgt = dev_train_target
+
+                assert chunk_pre is not None and chunk_tgt is not None
+
+                while k_step_fn is not None and b_idx + k_chunk <= min(b_end, n_full_batches):
+                    start = batch_ranges[b_idx][0] - g_start
+                    end = start + k_chunk * batch_size
+                    sub_pre = chunk_pre.slice_batch(start, end)
+                    sub_tgt = chunk_tgt[start:end]
                     if use_ngvi:
-                        eval_fn(
-                            nll_accum,
-                            kl_accum,
+                        k_args: tuple[Any, ...] = (
+                            (p_tup, prior_tup, prior_mean_tup)
+                            if has_prior_means
+                            else (p_tup, prior_tup)
+                        )
+                        (
+                            p_tup,
+                            m_tup,
+                            v_tup,
+                            curv_tup,
+                            prec_tup,
                             b1_pow,
                             b2_pow,
                             ngvi_b2_pow,
-                            *p_tup,
-                            *m_tup,
-                            *v_tup,
-                            *curv_tup,
-                            *prec_tup,
-                        )
-                    else:
-                        eval_fn(
-                            nll_accum,
-                            kl_accum,
+                            k_nll,
+                            k_kl,
+                        ) = k_step_fn(
+                            *k_args,
+                            m_tup,
+                            v_tup,
+                            curv_tup,
+                            prec_tup,
                             b1_pow,
                             b2_pow,
-                            *p_tup,
-                            *m_tup,
-                            *v_tup,
+                            ngvi_b2_pow,
+                            lr_arr,
+                            beta_eff_arr,
+                            sub_pre.flat_bounded,
+                            sub_pre.flat_bounded_sq,
+                            sub_pre.summary_x,
+                            sub_pre.summary_x_sq,
+                            sub_pre.vov_x,
+                            sub_pre.vov_x_sq,
+                            sub_tgt,
                         )
+                    else:
+                        k_args = (
+                            (p_tup, prior_tup, prior_mean_tup)
+                            if has_prior_means
+                            else (p_tup, prior_tup)
+                        )
+                        p_tup, m_tup, v_tup, b1_pow, b2_pow, k_nll, k_kl = k_step_fn(
+                            *k_args,
+                            m_tup,
+                            v_tup,
+                            b1_pow,
+                            b2_pow,
+                            lr_arr,
+                            beta_eff_arr,
+                            sub_pre.flat_bounded,
+                            sub_pre.flat_bounded_sq,
+                            sub_pre.summary_x,
+                            sub_pre.summary_x_sq,
+                            sub_pre.vov_x,
+                            sub_pre.vov_x_sq,
+                            sub_tgt,
+                        )
+                    del sub_pre, sub_tgt
+                    nll_accum = nll_accum + k_nll * full_weight
+                    kl_accum = kl_accum + k_kl * full_weight
+                    b_idx += k_chunk
+                    if eval_every_batches > 0 and b_idx % eval_every_batches < k_chunk:
+                        eval_fn = mx.async_eval if async_eval else mx.eval
+                        if use_ngvi:
+                            eval_fn(
+                                nll_accum,
+                                kl_accum,
+                                b1_pow,
+                                b2_pow,
+                                ngvi_b2_pow,
+                                *p_tup,
+                                *m_tup,
+                                *v_tup,
+                                *curv_tup,
+                                *prec_tup,
+                            )
+                        else:
+                            eval_fn(
+                                nll_accum,
+                                kl_accum,
+                                b1_pow,
+                                b2_pow,
+                                *p_tup,
+                                *m_tup,
+                                *v_tup,
+                            )
+
+                while b_idx < b_end:
+                    raw_start, raw_end = batch_ranges[b_idx]
+                    start = raw_start - g_start
+                    end = raw_end - g_start
+                    weight = (raw_end - raw_start) / float(total_examples)
+                    batch_pre = chunk_pre.slice_batch(start, end)
+                    batch_tgt = chunk_tgt[start:end]
+                    if use_ngvi:
+                        s_args: tuple[Any, ...] = (
+                            (p_tup, prior_tup, prior_mean_tup)
+                            if has_prior_means
+                            else (p_tup, prior_tup)
+                        )
+                        (
+                            p_tup,
+                            m_tup,
+                            v_tup,
+                            curv_tup,
+                            prec_tup,
+                            b1_pow,
+                            b2_pow,
+                            ngvi_b2_pow,
+                            b_nll,
+                            b_kl,
+                            _,
+                        ) = step_fn(
+                            *s_args,
+                            m_tup,
+                            v_tup,
+                            curv_tup,
+                            prec_tup,
+                            b1_pow,
+                            b2_pow,
+                            ngvi_b2_pow,
+                            lr_arr,
+                            beta_eff_arr,
+                            batch_pre.flat_bounded,
+                            batch_pre.flat_bounded_sq,
+                            batch_pre.summary_x,
+                            batch_pre.summary_x_sq,
+                            batch_pre.vov_x,
+                            batch_pre.vov_x_sq,
+                            batch_tgt,
+                        )
+                    else:
+                        s_args = (
+                            (p_tup, prior_tup, prior_mean_tup)
+                            if has_prior_means
+                            else (p_tup, prior_tup)
+                        )
+                        p_tup, m_tup, v_tup, b1_pow, b2_pow, b_nll, b_kl, _ = step_fn(
+                            *s_args,
+                            m_tup,
+                            v_tup,
+                            b1_pow,
+                            b2_pow,
+                            lr_arr,
+                            beta_eff_arr,
+                            batch_pre.flat_bounded,
+                            batch_pre.flat_bounded_sq,
+                            batch_pre.summary_x,
+                            batch_pre.summary_x_sq,
+                            batch_pre.vov_x,
+                            batch_pre.vov_x_sq,
+                            batch_tgt,
+                        )
+                    del batch_pre, batch_tgt
+                    nll_accum = nll_accum + b_nll * weight
+                    kl_accum = kl_accum + b_kl * weight
+                    b_idx += 1
+                    if eval_every_batches > 0 and b_idx % eval_every_batches == 0:
+                        eval_fn = mx.async_eval if async_eval else mx.eval
+                        if use_ngvi:
+                            eval_fn(
+                                nll_accum,
+                                kl_accum,
+                                b1_pow,
+                                b2_pow,
+                                ngvi_b2_pow,
+                                *p_tup,
+                                *m_tup,
+                                *v_tup,
+                                *curv_tup,
+                                *prec_tup,
+                            )
+                        else:
+                            eval_fn(
+                                nll_accum,
+                                kl_accum,
+                                b1_pow,
+                                b2_pow,
+                                *p_tup,
+                                *m_tup,
+                                *v_tup,
+                            )
+
+                del chunk_pre, chunk_tgt
+            del perm_mx
 
         if use_ngvi:
             mx.eval(
@@ -5262,21 +5496,42 @@ def train_mlx(
     if best_epoch == 0:
         best_epoch = epochs_ran
 
+    del (
+        pre_train,
+        dev_train_target,
+        dev_sel_target,
+        m_tup,
+        v_tup,
+        curv_tup,
+        prec_tup,
+        p_tup,
+        best_params,
+        best_priors,
+        prior_tup,
+        prior_mean_tup,
+    )
+    mx.clear_cache()
+
     t_fin0 = time.perf_counter()
     pre_val = (
         pre_sel
         if selection_val_tail_fraction >= 1.0
-        else model.precompute_inputs(val_win, val_static, device=device)
+        else model.precompute_inputs(val_win, val_static, device=device, include_squares=False)
     )
-    pre_test = model.precompute_inputs(test_win, test_static, device=device)
     val_preds = model.predict_split(pre_val, eval_batch_size, device=device)
-    test_preds = model.predict_split(pre_test, eval_batch_size, device=device)
     val_metrics = _eval_split_metrics(
         *val_preds, np.asarray(val_target, dtype=np.float32).reshape(-1)
     )
+    del pre_val, pre_sel
+    mx.clear_cache()
+
+    pre_test = model.precompute_inputs(test_win, test_static, device=device, include_squares=False)
+    test_preds = model.predict_split(pre_test, eval_batch_size, device=device)
     test_metrics = _eval_split_metrics(
         *test_preds, np.asarray(test_target, dtype=np.float32).reshape(-1)
     )
+    del pre_test
+    mx.clear_cache()
     eval_elapsed += time.perf_counter() - t_fin0
 
     return MlxTrainingResult(
