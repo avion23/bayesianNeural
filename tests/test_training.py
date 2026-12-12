@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, replace
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 
+import bayesian_neural.engine.training as training_mod
 from bayesian_neural.cli import main as cli_main
 from bayesian_neural.core import RunConfig, audit_model_weights
 from bayesian_neural.core.native_backend import is_native_available
@@ -351,3 +354,82 @@ def test_train_model_dispatches_muon_ngvi_and_validates_optimizer() -> None:
     res = train_model(cfg, data, close=market.close, backend="auto")
     assert res.best_epoch >= 2
     assert math.isfinite(res.test.metrics["predictive_nll_normalized"])
+
+
+def _wsp2_config(base: RunConfig, *, use_swim: bool = True) -> RunConfig:
+    if hasattr(base, "init_method"):
+        return replace(base, init_method="wsp2", wsp2_use_swim=use_swim)  # type: ignore[call-arg]
+
+    @dataclass(frozen=True)
+    class _Wsp2RunConfig(RunConfig):
+        init_method: str = "wsp2"
+        wsp2_use_swim: bool = use_swim
+
+    return _Wsp2RunConfig(**base.to_dict())
+
+
+def test_wsp2_warm_start_and_auto_backend_mlx_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    market = _market(420, seed=41)
+    base_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(4, 12),
+        gk_horizons=(4, 12),
+        hidden_sizes=(16, 8),
+        epochs=4,
+        min_epochs=2,
+        patience=4,
+        batch_size=32,
+        optimizer="muon_ngvi",
+        loss_mode="hybrid_predictive_crps",
+        eb_prior_floor=0.05,
+        free_bits_per_neuron=20.0,
+    )
+    cfg = _wsp2_config(base_cfg, use_swim=True)
+    data = prepare_data(market, cfg)
+
+    res = train_model(cfg, data, close=market.close, backend="torch")
+    assert res.best_epoch >= 2
+    assert math.isfinite(res.test.metrics["predictive_nll_normalized"])
+    audit = audit_model_weights(res.model)
+    assert audit.hidden_dead_neuron_count == 0
+    assert float(res.test.predictions.epistemic_variance.mean()) > 0.0
+
+    # Verify backend="auto" tries MLX before PyTorch when native does not support the config.
+    calls: dict[str, Any] = {}
+
+    def _fake_mlx_loop(
+        model,
+        config,
+        train_win,
+        train_static,
+        train_target,
+        val_win,
+        val_static,
+        val_target,
+        test_win,
+        test_static,
+        test_target,
+    ):
+        calls["called"] = True
+        calls["init_method"] = getattr(config, "init_method", "random")
+        # Model must already be WSP-2 initialized (non-zero summary_skip weights) before MLX loop.
+        assert model.summary_skip is not None
+        assert float(model.summary_skip.weight_mu.abs().max().item()) > 0.0
+        return ([{"stage": "training", "epoch": 1.0, "selection_metric": 0.5}], 1)
+
+    monkeypatch.setattr(training_mod, "resolve_backend", lambda b: "native")
+    monkeypatch.setattr(training_mod, "is_backend_available", lambda b: b == "mlx")
+    monkeypatch.setattr(training_mod, "_mlx_training_supported", lambda *a, **kw: True)
+    monkeypatch.setattr(training_mod, "_train_mlx_loop", _fake_mlx_loop)
+
+    res_auto = train_model(cfg, data, close=market.close, backend="auto")
+    assert calls.get("called") is True
+    assert calls.get("init_method") == "wsp2"
+    assert res_auto.best_epoch == 1
+
+    # When MLX is also unsupported, backend="auto" falls back cleanly to PyTorch.
+    monkeypatch.setattr(training_mod, "_mlx_training_supported", lambda *a, **kw: False)
+    res_fallback = train_model(cfg, data, close=market.close, backend="auto")
+    assert res_fallback.best_epoch >= 2

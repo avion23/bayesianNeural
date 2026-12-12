@@ -384,3 +384,101 @@ def test_optimizers_module_has_zero_dropout_or_mc_sampling() -> None:
             assert node.id not in forbidden
         elif isinstance(node, ast.Attribute):
             assert node.attr not in forbidden
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda m, r, c: NaturalGradientVI(
+            m,
+            lr=1e-3,
+            kl_scale=1e-6,
+            curvature_batch_scale=1e5,
+            precision_ema=0.5,
+            min_prior_std_ratio=r,
+            max_precision_ratio=c,
+        ),
+        lambda m, r, c: MuonNGVI(
+            m,
+            lr=1e-3,
+            muon_lr=1e-3,
+            kl_scale=1e-6,
+            curvature_batch_scale=1e5,
+            precision_ema=0.5,
+            min_prior_std_ratio=r,
+            max_precision_ratio=c,
+        ),
+        lambda m, r, c: SOAPBNN(
+            m,
+            lr=1e-3,
+            precondition_frequency=2,
+            rho_mode="ngvi",
+            kl_scale=1e-6,
+            curvature_batch_scale=1e5,
+            precision_ema=0.5,
+            min_prior_std_ratio=r,
+            max_precision_ratio=c,
+        ),
+    ],
+)
+def test_ngvi_min_prior_std_ratio_and_precision_cap_prevent_variance_collapse(factory) -> None:
+    win, static, target = _synthetic_bnn_batch(64, window_size=6, num_features=4, num_static=2)
+
+    # Default min_prior_std_ratio=0.05 prevents sigma -> std_floor under extreme curvature.
+    model_guarded = _make_model(hidden_sizes=(12, 6), seed=21)
+    opt_guarded = factory(model_guarded, 0.05, None)
+    for _ in range(15):
+        opt_guarded.zero_grad(set_to_none=True)
+        out = model_guarded(win, static)
+        loss = elbo_gaussian_nll(out.mean, out.aleatoric_variance, out.epistemic_variance, target)
+        loss.backward()
+        opt_guarded.step()
+
+    for layer in model_guarded._all_bayesian_layers():
+        w_std, b_std = layer.posterior_std()
+        w_floor = max(layer.std_floor, 0.05 * float(layer.prior_std.item()))
+        b_floor = max(layer.std_floor, 0.05 * float(layer.bias_prior_std))
+        assert float(w_std.min().item()) >= w_floor - 1e-6
+        assert float(b_std.min().item()) >= b_floor - 1e-6
+
+    # Explicit max_precision_ratio=25.0 enforces sigma >= 0.2 * prior_std.
+    model_capped = _make_model(hidden_sizes=(12, 6), seed=21)
+    opt_capped = factory(model_capped, 0.05, 25.0)
+    for _ in range(15):
+        opt_capped.zero_grad(set_to_none=True)
+        out = model_capped(win, static)
+        loss = elbo_gaussian_nll(out.mean, out.aleatoric_variance, out.epistemic_variance, target)
+        loss.backward()
+        opt_capped.step()
+
+    for layer in model_capped._all_bayesian_layers():
+        w_std, b_std = layer.posterior_std()
+        assert float(w_std.min().item()) >= 0.2 * float(layer.prior_std.item()) - 1e-5
+        assert float(b_std.min().item()) >= 0.2 * float(layer.bias_prior_std) - 1e-5
+
+    # min_prior_std_ratio=0.0 disables the prior ratio guard (still bounded by std_floor).
+    model_unbounded = _make_model(hidden_sizes=(12, 6), seed=21)
+    opt_unbounded = factory(model_unbounded, 0.0, None)
+    for _ in range(20):
+        opt_unbounded.zero_grad(set_to_none=True)
+        out = model_unbounded(win, static)
+        loss = elbo_gaussian_nll(out.mean, out.aleatoric_variance, out.epistemic_variance, target)
+        loss.backward()
+        opt_unbounded.step()
+
+    min_ratios = [
+        float(layer.posterior_std()[0].min().item()) / float(layer.prior_std.item())
+        for layer in model_unbounded._all_bayesian_layers()
+    ]
+    assert min(min_ratios) < 0.05
+
+
+@pytest.mark.parametrize("cls", [NaturalGradientVI, MuonNGVI, SOAPBNN])
+def test_ngvi_precision_guard_validation_fails_closed(cls) -> None:
+    model = _make_model(hidden_sizes=(8, 4), seed=1)
+    for bad_ratio in (-0.01, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="min_prior_std_ratio"):
+            cls(model, min_prior_std_ratio=bad_ratio)
+    for bad_cap in (0.99, 0.0, -5.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_precision_ratio"):
+            cls(model, max_precision_ratio=bad_cap)
