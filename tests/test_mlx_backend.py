@@ -922,7 +922,6 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
             muon_lr_scale=cfg.muon_lr_scale,
             skip_mu_lr_scale=cfg.skip_mu_lr_scale,
             curvature_batch_scale=float(cfg.batch_size),
-            min_prior_std_ratio=0.0,
         )
     else:
         step_fn = mlx_m._get_compiled_tuple_train_step(

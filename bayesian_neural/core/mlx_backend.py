@@ -2148,8 +2148,6 @@ def _ngvi_update_precision_mx(
     curv = ngvi_beta2 * curv_prev + ((1.0 - ngvi_beta2) * curvature_batch_scale) * (g_data * g_data)
     s_hat = curv / ngvi_bias_corr2
     eff_kl = mx.maximum(kl_scale, 1e-8)
-    prec_target = inv_pv + (1.0 / eff_kl) * s_hat
-    prec = prec_prev + precision_ema * (prec_target - prec_prev)
     inv_std_floor_sq = 1.0 / (std_floor * std_floor)
     if min_prior_std_ratio > 0.0:
         max_prec = mx.minimum(
@@ -2157,8 +2155,13 @@ def _ngvi_update_precision_mx(
         )
     else:
         max_prec = inv_std_floor_sq
+    prec_target = mx.minimum(inv_pv + (1.0 / eff_kl) * s_hat, max_prec)
+    prec = prec_prev + precision_ema * (prec_target - prec_prev)
     prec = mx.clip(prec, 1e-6, max_prec)
     new_std = mx.rsqrt(prec)
+    if min_prior_std_ratio > 0.0:
+        min_std = mx.maximum(std_floor, min_prior_std_ratio * mx.rsqrt(inv_pv))
+        new_std = mx.maximum(new_std, min_std)
     new_rho = _std_to_rho_mx(mx, new_std, std_floor)
     return prec, curv, new_rho
 
@@ -3195,7 +3198,13 @@ class MlxBNN:
         mx.eval(total_kl)
         return total_kl
 
-    def eb_update(self, beta: float = 1.0, *, eb_prior_floor: float = 0.0) -> list[float]:
+    def eb_update(
+        self,
+        beta: float = 1.0,
+        *,
+        eb_prior_floor: float = 0.0,
+        hidden_prior_floors: Sequence[float] | None = None,
+    ) -> list[float]:
         """Closed-form damped Empirical-Bayes update of per-layer prior_std."""
         mx = self.mx
         half_beta = 0.5 * max(float(beta), 0.0)
@@ -3213,6 +3222,7 @@ class MlxBNN:
 
         mx.eval(*sq_sums)
         floor = float(eb_prior_floor)
+        hidden_count = max(self.num_bnn_layers - 1, 0)
         new_stds: list[float] = []
         to_eval: list[Any] = []
         for idx, prefix in enumerate(self._layer_keys):
@@ -3233,9 +3243,14 @@ class MlxBNN:
                 _EB_LAMBDA_MIN,
             )
             new_std = math.sqrt(lambda_new)
-            if floor > 0.0 and new_std < floor:
-                new_std = floor
-                lambda_new = floor * floor
+            layer_floor = (
+                min(floor, float(hidden_prior_floors[idx]))
+                if hidden_prior_floors is not None and idx < hidden_count
+                else floor
+            )
+            if floor > 0.0 and new_std < layer_floor:
+                new_std = layer_floor
+                lambda_new = layer_floor * layer_floor
             meta["prior_std"] = new_std
             inv_arr = mx.array(1.0 / lambda_new, dtype=mx.float32)
             log_arr = mx.array(math.log(lambda_new), dtype=mx.float32)
@@ -4687,6 +4702,7 @@ def train_mlx(
     rho_lr_scale: float = 2.0,
     eb_burnin_epochs: int = _EB_BURNIN_EPOCHS,
     eb_prior_floor: float = 0.0,
+    hidden_prior_floors: Sequence[float] | None = None,
     free_bits_per_neuron: float = 0.0,
     optimizer: str = "adamw",
     muon_lr_scale: float = 1.0,
@@ -5185,7 +5201,11 @@ def train_mlx(
             raise FloatingPointError(f"non-finite objective at epoch {epoch}")
 
         if eb_enabled and epoch >= eb_burnin_epochs:
-            model.eb_update(max(beta, 0.05), eb_prior_floor=eb_prior_floor)
+            model.eb_update(
+                max(beta, 0.05),
+                eb_prior_floor=eb_prior_floor,
+                hidden_prior_floors=hidden_prior_floors,
+            )
         model.invalidate_eval_cache()
         train_elapsed += time.perf_counter() - t_ep0
 

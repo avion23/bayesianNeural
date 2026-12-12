@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import inspect
 import math
 import os
 import random
@@ -331,7 +330,7 @@ def _score_selection_on_device(
 
 def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Optimizer:
     """Create configured optimizer (AdamW, Muon, NGVI, Muon+NGVI, or SOAP)."""
-    is_wsp2 = getattr(config, "init_method", "random") == "wsp2"
+    is_wsp2 = config.init_method == "wsp2"
     matrix_lr_mult = 0.02 if is_wsp2 else 1.0
     if config.optimizer == "muon":
         return MuonBNN(
@@ -721,7 +720,7 @@ def _native_training_supported(
         and progress_callback is None
         and concept_priors is None
         and concept_prior_stds is None
-        and getattr(config, "init_method", "random") == "random"
+        and config.init_method == "random"
         and config.optimizer == "adamw"
         and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
         and config.eb_prior_floor == 0.0
@@ -841,14 +840,6 @@ def _train_native_loop(
         trainer.close()
 
 
-def _mlx_train_params() -> frozenset[str]:
-    try:
-        from ..core.mlx_backend import train_mlx
-    except Exception:
-        return frozenset()
-    return frozenset(inspect.signature(train_mlx).parameters)
-
-
 def _mlx_training_supported(
     config: RunConfig,
     device: torch.device,
@@ -859,28 +850,16 @@ def _mlx_training_supported(
     concept_priors: Mapping[int, torch.Tensor] | None,
     concept_prior_stds: Mapping[int, torch.Tensor] | None,
 ) -> bool:
-    if not (
+    return (
         device.type in ("cpu", "mps")
         and progress is None
         and not resume
         and progress_callback is None
         and concept_priors is None
         and concept_prior_stds is None
-    ):
-        return False
-    params = _mlx_train_params()
-    if not params:
-        return False
-    init_method = getattr(config, "init_method", "random")
-    if init_method != "random" and "initial_state_dict" not in params:
-        return False
-    if "optimizer" in params:
-        if config.optimizer not in ("adamw", "muon", "ngvi", "muon_ngvi"):
-            return False
-    elif config.optimizer != "adamw":
-        return False
-    if "hybrid_elbo_weight" in params and "hybrid_crps_weight" in params:
-        if config.loss_mode not in (
+        and config.optimizer in ("adamw", "muon", "ngvi", "muon_ngvi")
+        and config.loss_mode
+        in (
             "elbo_gaussian",
             "elbo_crps",
             "elbo_student_t",
@@ -888,21 +867,8 @@ def _mlx_training_supported(
             "predictive_student_t",
             "hybrid_gaussian_elbo",
             "hybrid_predictive_crps",
-        ):
-            return False
-    elif config.loss_mode not in ("elbo_gaussian", "elbo_crps", "elbo_student_t"):
-        return False
-    if "skip_mu_lr_scale" not in params and config.skip_mu_lr_scale != 3.0:
-        return False
-    if "rho_lr_scale" not in params and config.rho_lr_scale != 2.0:
-        return False
-    if "eb_burnin_epochs" not in params and config.eb_burnin_epochs != _EB_BURNIN_EPOCHS:
-        return False
-    if "eb_prior_floor" not in params and config.eb_prior_floor != 0.0:
-        return False
-    if "free_bits_per_neuron" not in params and config.free_bits_per_neuron != 0.0:
-        return False
-    return not ("qlike_weight" not in params and config.qlike_weight != 0.0)
+        )
+    )
 
 
 def _train_mlx_loop(
@@ -922,31 +888,17 @@ def _train_mlx_loop(
 
     mlx_cfg = MlxModelConfig.from_run_config(config)
     mlx_device = "cpu" if config.device == "cpu" else "auto"
-    sig_params = inspect.signature(train_mlx).parameters
-    extra_kwargs: dict[str, Any] = {}
-    is_wsp2 = getattr(config, "init_method", "random") == "wsp2"
-    for name in (
-        "optimizer",
-        "muon_lr_scale",
-        "skip_mu_lr_scale",
-        "rho_lr_scale",
-        "eb_burnin_epochs",
-        "eb_prior_floor",
-        "free_bits_per_neuron",
-        "qlike_weight",
-        "hybrid_elbo_weight",
-        "hybrid_crps_weight",
-    ):
-        if name in sig_params:
-            value = getattr(config, name)
-            if name == "muon_lr_scale" and is_wsp2:
-                value = float(value) * 0.02
-            extra_kwargs[name] = value
-    if "initial_state_dict" in sig_params and is_wsp2:
-        extra_kwargs["initial_state_dict"] = {
-            k: v.detach().cpu().numpy() for k, v in model.state_dict().items()
-        }
-
+    is_wsp2 = config.init_method == "wsp2"
+    hidden_prior_floors: tuple[float, ...] | None = None
+    if is_wsp2:
+        hidden_prior_floors = tuple(
+            min(
+                float(config.eb_prior_floor),
+                max(0.015, 0.34 / math.sqrt(max(layer.in_features, 1))),
+                float(layer.prior_std.item()),
+            )
+            for layer in model.bnn_layers[:-1]
+        )
     mlx_res = train_mlx(
         train_win=np.ascontiguousarray(train_win.numpy(), dtype=np.float32),
         train_static=(
@@ -983,14 +935,31 @@ def _train_mlx_loop(
         eb_enabled=config.eb_enabled,
         loss_mode=config.loss_mode,
         student_t_df=config.student_t_df,
+        hybrid_elbo_weight=config.hybrid_elbo_weight,
+        hybrid_crps_weight=config.hybrid_crps_weight,
+        qlike_weight=config.qlike_weight,
+        skip_mu_lr_scale=config.skip_mu_lr_scale,
+        rho_lr_scale=config.rho_lr_scale,
+        eb_burnin_epochs=config.eb_burnin_epochs,
+        eb_prior_floor=config.eb_prior_floor,
+        hidden_prior_floors=hidden_prior_floors,
+        free_bits_per_neuron=config.free_bits_per_neuron,
+        optimizer=config.optimizer,
+        muon_lr_scale=float(config.muon_lr_scale) * 0.02 if is_wsp2 else config.muon_lr_scale,
+        initial_state_dict=(
+            {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
+            if is_wsp2
+            else None
+        ),
         effective_sample_size=config.effective_sample_size,
         selection_val_tail_fraction=config.selection_val_tail_fraction,
         seed=config.seed,
         device=mlx_device,
-        **extra_kwargs,
     )
     state = {k: torch.from_numpy(v) for k, v in mlx_res.model.state_dict().items()}
     model.load_state_dict(state, strict=False)
+    for layer in model._all_bayesian_layers():
+        layer._sync_prior_buffers()
     history: list[dict[str, float | str]] = [
         {
             "stage": "training",
@@ -1078,7 +1047,7 @@ def train_model(
         dev_sel_static = None if sel_static is None else sel_static.to(device)
         dev_sel_target = sel_target.to(device)
 
-        init_method = getattr(config, "init_method", "random")
+        init_method = config.init_method
         if init_method not in ("random", "wsp2"):
             raise ValueError(f"unsupported init_method: {init_method!r}")
 
@@ -1092,7 +1061,7 @@ def train_model(
                 config=config,
                 hidden_sizes=tuple(config.hidden_sizes),
                 method="wsp2",
-                use_swim=getattr(config, "wsp2_use_swim", True),
+                use_swim=config.wsp2_use_swim,
             ).to(device)
             model.train()
         else:
