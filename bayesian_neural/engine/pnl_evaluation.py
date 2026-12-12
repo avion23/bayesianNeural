@@ -171,6 +171,7 @@ class PnLEvaluationResult:
     net_returns: np.ndarray
     prob_profitable: np.ndarray
     pit: np.ndarray
+    effective_prob_profitable: np.ndarray | None = None
 
 
 def probability_profitable(
@@ -200,7 +201,7 @@ def probability_profitable(
             out[pos] = stdtr(df_val, mu_b[pos] / scale)
     if np.any(~pos):
         zero_mu = mu_b[~pos]
-        out[~pos] = np.where(zero_mu > 0.0, 1.0, np.where(zero_mu < 0.0, 0.0, 0.5))
+        out[~pos] = np.where(zero_mu > 0.0, 1.0, 0.0)
     return float(out) if scalar else np.ascontiguousarray(out)
 
 
@@ -246,7 +247,18 @@ def decide_weights(
 
     weights = np.where(active, np.clip(raw_weights, 0.0, policy.max_weight), 0.0)
     if policy.fixed_cost > 0.0:
-        weights = np.where(weights * mean_net > policy.fixed_cost, weights, 0.0)
+        effective_mean = weights * mean_net - policy.fixed_cost
+        effective_std = weights * total_std
+        effective_prob = np.asarray(
+            probability_profitable(effective_mean, effective_std, df=df),
+            dtype=np.float64,
+        )
+        active_after_cost = (
+            (weights > 0.0)
+            & (weights * mean_net > policy.fixed_cost)
+            & (effective_prob >= policy.min_prob_profitable)
+        )
+        weights = np.where(active_after_cost, weights, 0.0)
     return np.ascontiguousarray(weights, dtype=np.float64)
 
 
@@ -261,6 +273,302 @@ def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float:
         return 0.0
     stat = spearmanr(x, y)[0]
     return float(np.nan_to_num(stat, nan=0.0))
+
+
+def _mincer_zarnowitz(
+    pred_var: np.ndarray,
+    err_sq: np.ndarray,
+    *,
+    weights: np.ndarray | None = None,
+) -> dict[str, float]:
+    """OLS fit of e^2 = intercept + slope * v; returns NaN slope/r2 when Var(v) == 0."""
+    n = pred_var.size
+    if weights is None:
+        w = np.full(n, 1.0 / n, dtype=np.float64)
+    else:
+        w_sum = float(np.sum(weights))
+        if w_sum <= 0.0:
+            raise ValueError("weights sum must be positive")
+        w = weights / w_sum
+
+    mean_v = float(np.sum(w * pred_var))
+    mean_e_sq = float(np.sum(w * err_sq))
+    dv = pred_var - mean_v
+    de = err_sq - mean_e_sq
+    var_v = float(np.sum(w * dv * dv))
+
+    if n < 2 or _is_constant(pred_var) or var_v <= 0.0:
+        return {
+            "intercept": mean_e_sq,
+            "slope": float("nan"),
+            "r2": float("nan"),
+            "mean_e_sq": mean_e_sq,
+            "mean_v": mean_v,
+            "var_v": var_v,
+        }
+
+    cov = float(np.sum(w * dv * de))
+    slope = cov / var_v
+    intercept = mean_e_sq - slope * mean_v
+    ss_tot = float(np.sum(w * de * de))
+    if ss_tot > 0.0 and not _is_constant(err_sq):
+        resid = err_sq - (intercept + slope * pred_var)
+        ss_res = float(np.sum(w * resid * resid))
+        r2 = 1.0 - ss_res / ss_tot
+    else:
+        r2 = 0.0
+    return {
+        "intercept": float(intercept),
+        "slope": float(slope),
+        "r2": float(r2),
+        "mean_e_sq": mean_e_sq,
+        "mean_v": mean_v,
+        "var_v": var_v,
+    }
+
+
+def _compute_ence_from_sorted(
+    var_sorted: np.ndarray,
+    err_sq_sorted: np.ndarray,
+    n_bins: int,
+) -> float:
+    n = var_sorted.size
+    ence_accum = 0.0
+    for group in np.array_split(np.arange(n), min(n_bins, n)):
+        if group.size:
+            rmv = float(math.sqrt(max(float(np.mean(var_sorted[group])), 0.0)))
+            rmse = float(math.sqrt(max(float(np.mean(err_sq_sorted[group])), 0.0)))
+            ence_accum += (group.size / n) * abs(rmv - rmse) / max(rmv, 1e-24)
+    return float(ence_accum)
+
+
+def _compute_ence(pred_var: np.ndarray, err_sq: np.ndarray, n_bins: int) -> float:
+    order = np.argsort(pred_var, kind="stable")
+    return _compute_ence_from_sorted(pred_var[order], err_sq[order], n_bins)
+
+
+def _joint_mz_regression(
+    aleatoric: np.ndarray,
+    epistemic: np.ndarray,
+    err_sq: np.ndarray,
+) -> dict[str, float]:
+    """Joint OLS fit e^2 = a + b_A * A + b_E * E."""
+    n = err_sq.size
+    mean_a = float(np.mean(aleatoric))
+    mean_e = float(np.mean(epistemic))
+    mean_y = float(np.mean(err_sq))
+
+    if n < 3 or _is_constant(aleatoric) or _is_constant(epistemic):
+        return {"a": mean_y, "b_A": float("nan"), "b_E": float("nan"), "r2": float("nan")}
+
+    da = aleatoric - mean_a
+    de = epistemic - mean_e
+    dy = err_sq - mean_y
+
+    var_a = float(np.mean(da * da))
+    var_e = float(np.mean(de * de))
+    cov_ae = float(np.mean(da * de))
+    det = var_a * var_e - cov_ae * cov_ae
+
+    if var_a <= 0.0 or var_e <= 0.0 or det <= 1e-12 * var_a * var_e:
+        return {"a": mean_y, "b_A": float("nan"), "b_E": float("nan"), "r2": float("nan")}
+
+    cov_ay = float(np.mean(da * dy))
+    cov_ey = float(np.mean(de * dy))
+    b_a = (var_e * cov_ay - cov_ae * cov_ey) / det
+    b_e = (var_a * cov_ey - cov_ae * cov_ay) / det
+    a = mean_y - b_a * mean_a - b_e * mean_e
+
+    ss_tot = float(np.sum(dy * dy))
+    if ss_tot > 0.0 and not _is_constant(err_sq):
+        resid = err_sq - (a + b_a * aleatoric + b_e * epistemic)
+        ss_res = float(np.sum(resid * resid))
+        r2 = 1.0 - ss_res / ss_tot
+    else:
+        r2 = 0.0
+    return {"a": float(a), "b_A": float(b_a), "b_E": float(b_e), "r2": float(r2)}
+
+
+def mz_variance_attribution(
+    target: Any,
+    pred_mean: Any,
+    pred_var: Any,
+    *,
+    aleatoric: Any | None = None,
+    epistemic: Any | None = None,
+    n_bins: int = 10,
+    block_size: int | None = None,
+    n_bootstrap: int = 200,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Decompose Mincer-Zarnowitz variance calibration into components, trims, bins, and block CIs."""
+    if isinstance(n_bins, bool) or not isinstance(n_bins, (int, np.integer)) or int(n_bins) < 1:
+        raise ValueError(f"n_bins must be a positive integer, got {n_bins!r}")
+    if (
+        isinstance(n_bootstrap, bool)
+        or not isinstance(n_bootstrap, (int, np.integer))
+        or int(n_bootstrap) < 0
+    ):
+        raise ValueError(f"n_bootstrap must be a non-negative integer, got {n_bootstrap!r}")
+    if block_size is not None and (
+        isinstance(block_size, bool)
+        or not isinstance(block_size, (int, np.integer))
+        or int(block_size) < 1
+    ):
+        raise ValueError(f"block_size must be a positive integer, got {block_size!r}")
+
+    y = _as_finite_1d(target, "target")
+    mu = _as_finite_1d(pred_mean, "pred_mean")
+    v = _as_finite_1d(pred_var, "pred_var")
+    n = y.size
+    if mu.size != n or v.size != n:
+        raise ValueError("target, pred_mean, and pred_var must have equal lengths")
+    if np.any(v < 0.0):
+        raise ValueError("pred_var must be non-negative")
+
+    ale: np.ndarray | None = None
+    if aleatoric is not None:
+        ale = _as_finite_1d(aleatoric, "aleatoric")
+        if ale.size != n:
+            raise ValueError("aleatoric length does not match target length")
+        if np.any(ale < 0.0):
+            raise ValueError("aleatoric must be non-negative")
+
+    epi: np.ndarray | None = None
+    if epistemic is not None:
+        epi_raw = _as_finite_1d(epistemic, "epistemic")
+        if epi_raw.size != n:
+            raise ValueError("epistemic length does not match target length")
+        if np.any(epi_raw < -1e-12):
+            raise ValueError("epistemic must be non-negative")
+        epi = np.maximum(epi_raw, 0.0)
+
+    e = y - mu
+    e_sq = e * e
+
+    mz_full = _mincer_zarnowitz(v, e_sq)
+    mz_aleatoric = _mincer_zarnowitz(ale, e_sq) if ale is not None else None
+    mz_epistemic = _mincer_zarnowitz(epi, e_sq) if epi is not None else None
+    mz_joint = (
+        _joint_mz_regression(ale, epi, e_sq) if (ale is not None and epi is not None) else None
+    )
+
+    order = np.argsort(v, kind="stable")
+    trim_results: dict[str, dict[str, Any]] = {}
+    for key, frac in (("trim_0p1", 0.001), ("trim_1p0", 0.01), ("trim_5p0", 0.05)):
+        n_drop = min(int(math.floor(frac * n)), max(n - 1, 0))
+        keep_idx = order[: n - n_drop] if n_drop > 0 else order
+        mz_trim = _mincer_zarnowitz(v[keep_idx], e_sq[keep_idx])
+        trim_results[key] = {
+            **mz_trim,
+            "n_kept": int(keep_idx.size),
+            "n_dropped": int(n_drop),
+        }
+
+    k_eff = min(int(n_bins), n)
+    groups = [g for g in np.array_split(order, k_eff) if g.size > 0]
+    bins_info: list[dict[str, float | int]] = []
+    mean_v_all = float(np.mean(v))
+    mean_e_sq_all = float(np.mean(e_sq))
+    cov_total = float(np.mean((v - mean_v_all) * (e_sq - mean_e_sq_all)))
+    var_total = float(np.mean((v - mean_v_all) ** 2))
+    cov_within = 0.0
+    var_within = 0.0
+    ence_accum = 0.0
+
+    for g in groups:
+        p_k = g.size / n
+        vg = v[g]
+        eg = e_sq[g]
+        mv_k = float(np.mean(vg))
+        me_k = float(np.mean(eg))
+        cov_within += p_k * float(np.mean((vg - mv_k) * (eg - me_k)))
+        var_within += p_k * float(np.mean((vg - mv_k) ** 2))
+        rmv_k = float(math.sqrt(max(mv_k, 0.0)))
+        rmse_k = float(math.sqrt(max(me_k, 0.0)))
+        ence_accum += p_k * abs(rmv_k - rmse_k) / max(rmv_k, 1e-24)
+        bins_info.append(
+            {
+                "count": int(g.size),
+                "mean_v": mv_k,
+                "mean_e_sq": me_k,
+                "rmv": rmv_k,
+                "rmse": rmse_k,
+            }
+        )
+
+    weights_b = np.array([b["count"] / n for b in bins_info], dtype=np.float64)
+    bin_mean_v = np.array([b["mean_v"] for b in bins_info], dtype=np.float64)
+    bin_mean_e_sq = np.array([b["mean_e_sq"] for b in bins_info], dtype=np.float64)
+    cov_between = float(
+        np.sum(weights_b * (bin_mean_v - mean_v_all) * (bin_mean_e_sq - mean_e_sq_all))
+    )
+    var_between = float(np.sum(weights_b * (bin_mean_v - mean_v_all) ** 2))
+    mz_between_bins = _mincer_zarnowitz(bin_mean_v, bin_mean_e_sq, weights=weights_b)
+
+    eff_block = (
+        max(1, int(round(n ** (1.0 / 3.0)))) if block_size is None else min(int(block_size), n)
+    )
+    eff_block = min(eff_block, n)
+    n_boot = int(n_bootstrap)
+
+    def _ci95_bounds(samples: np.ndarray) -> tuple[float, float]:
+        finite = samples[np.isfinite(samples)]
+        if finite.size == 0:
+            return (float("nan"), float("nan"))
+        lo, hi = np.percentile(finite, [2.5, 97.5])
+        return (float(lo), float(hi))
+
+    if n_boot == 0:
+        ci95 = {
+            "mz_slope": (float("nan"), float("nan")),
+            "mz_intercept": (float("nan"), float("nan")),
+            "ence": (float("nan"), float("nan")),
+        }
+    else:
+        rng = np.random.default_rng(seed)
+        n_blocks = int(math.ceil(n / eff_block))
+        offsets = np.arange(eff_block, dtype=np.int64)[None, :]
+        boot_slopes = np.empty(n_boot, dtype=np.float64)
+        boot_intercepts = np.empty(n_boot, dtype=np.float64)
+        boot_ences = np.empty(n_boot, dtype=np.float64)
+        for b_idx in range(n_boot):
+            starts = rng.integers(0, n, size=n_blocks)[:, None]
+            idx = ((starts + offsets).reshape(-1)[:n]) % n
+            v_b = v[idx]
+            e_sq_b = e_sq[idx]
+            mz_b = _mincer_zarnowitz(v_b, e_sq_b)
+            boot_slopes[b_idx] = mz_b["slope"]
+            boot_intercepts[b_idx] = mz_b["intercept"]
+            boot_ences[b_idx] = _compute_ence(v_b, e_sq_b, k_eff)
+        ci95 = {
+            "mz_slope": _ci95_bounds(boot_slopes),
+            "mz_intercept": _ci95_bounds(boot_intercepts),
+            "ence": _ci95_bounds(boot_ences),
+        }
+
+    return {
+        "n": int(n),
+        "n_bins": int(k_eff),
+        "block_size": int(eff_block),
+        "n_bootstrap": n_boot,
+        "seed": int(seed),
+        "mz_full": mz_full,
+        "mz_aleatoric": mz_aleatoric,
+        "mz_epistemic": mz_epistemic,
+        "mz_joint": mz_joint,
+        **trim_results,
+        "cov_total": cov_total,
+        "var_total": var_total,
+        "cov_between": cov_between,
+        "cov_within": float(cov_within),
+        "var_between": var_between,
+        "var_within": float(var_within),
+        "mz_between_bins": mz_between_bins,
+        "ence": float(ence_accum),
+        "bins": bins_info,
+        "ci95": ci95,
+    }
 
 
 def evaluate_variance_calibration(
@@ -306,21 +614,10 @@ def evaluate_variance_calibration(
     homoscedastic_oracle_delta_nll = nll_hetero - nll_homo
 
     # Mincer-Zarnowitz regression: e^2 = intercept + slope * total_variance
-    v_mean = float(np.mean(var))
-    e2_mean = float(np.mean(err_sq))
-    v_var = float(np.var(var))
-    if not _is_constant(var) and mu.size >= 2:
-        cov = float(np.mean((var - v_mean) * (err_sq - e2_mean)))
-        slope = cov / v_var
-        mz_slope: float | None = slope
-        mz_intercept = e2_mean - slope * v_mean
-        ss_tot = float(np.sum((err_sq - e2_mean) ** 2))
-        ss_res = float(np.sum((err_sq - (mz_intercept + slope * var)) ** 2))
-        mz_r2: float | None = (1.0 - ss_res / ss_tot) if ss_tot > 1e-24 else 0.0
-    else:
-        mz_intercept = e2_mean
-        mz_slope = None
-        mz_r2 = None
+    mz = _mincer_zarnowitz(var, err_sq)
+    mz_intercept = mz["intercept"]
+    mz_slope: float | None = None if math.isnan(mz["slope"]) else mz["slope"]
+    mz_r2: float | None = None if math.isnan(mz["r2"]) else mz["r2"]
 
     # Expected Normalized Calibration Error (ENCE) over quantile bins of predicted variance/std.
     order = np.argsort(std, kind="stable")
@@ -600,6 +897,21 @@ def evaluate_position_forecaster(
     )
     weights = decide_weights(preds, policy, df=df)
     active = weights > 0.0
+    if policy.fixed_cost > 0.0:
+        effective_prob_prof = np.where(
+            active,
+            np.asarray(
+                probability_profitable(
+                    weights * preds.mean_net - policy.fixed_cost,
+                    weights * preds.total_std,
+                    df=df,
+                ),
+                dtype=np.float64,
+            ),
+            0.0,
+        )
+    else:
+        effective_prob_prof = prob_prof
 
     gross_returns = weights * preds.realized_gross
     fee_drag = weights * preds.round_trip_cost + np.where(active, policy.fixed_cost, 0.0)
@@ -697,6 +1009,7 @@ def evaluate_position_forecaster(
         net_returns=np.ascontiguousarray(net_returns),
         prob_profitable=np.ascontiguousarray(prob_prof),
         pit=pit_arr,
+        effective_prob_profitable=np.ascontiguousarray(effective_prob_prof),
     )
 
 
@@ -709,5 +1022,6 @@ __all__ = [
     "evaluate_pit",
     "evaluate_position_forecaster",
     "evaluate_variance_calibration",
+    "mz_variance_attribution",
     "probability_profitable",
 ]
