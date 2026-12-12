@@ -16,36 +16,30 @@ _TWO_INV_SQRT_2PI = 2.0 * _INV_SQRT_2PI
 _INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
 _LOG_2PI = math.log(2.0 * math.pi)
 
-# Exact 11-node and 7-node Gauss-Hermite rules transformed to standard normal Z ~ N(0, 1).
+# Exact 11-node Gauss-Hermite rule transformed to standard normal Z ~ N(0, 1).
 _GH11_X, _GH11_W = np.polynomial.hermite.hermgauss(11)
 _GH11_Z_TUPLE = tuple(float(v * math.sqrt(2.0)) for v in _GH11_X)
 _GH11_PROB_TUPLE = tuple(float(w / math.sqrt(math.pi)) for w in _GH11_W)
 _GH11_CACHE: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
-_GH7_X, _GH7_W = np.polynomial.hermite.hermgauss(7)
-_GH7_Z_TUPLE = tuple(float(v * math.sqrt(2.0)) for v in _GH7_X)
-_GH7_PROB_TUPLE = tuple(float(w / math.sqrt(math.pi)) for w in _GH7_W)
-_GH7_CACHE: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
-
 
 def _gh_standard_normal_rule(
     nodes: int, device: torch.device, dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    cache = _GH11_CACHE if nodes == 11 else _GH7_CACHE
+    if nodes != 11:
+        raise ValueError(f"unsupported Gauss-Hermite node count: {nodes}")
     key = (device, dtype)
-    cached = cache.get(key)
+    cached = _GH11_CACHE.get(key)
     if cached is not None:
         return cached
-    z_src = _GH11_Z_TUPLE if nodes == 11 else _GH7_Z_TUPLE
-    w_src = _GH11_PROB_TUPLE if nodes == 11 else _GH7_PROB_TUPLE
     # Construct cached quadrature nodes outside inference_mode so autograd training
     # never inherits inference tensors when model.predict() runs first.
     with torch.inference_mode(False):
         pair = (
-            torch.tensor(z_src, device=device, dtype=dtype),
-            torch.tensor(w_src, device=device, dtype=dtype),
+            torch.tensor(_GH11_Z_TUPLE, device=device, dtype=dtype),
+            torch.tensor(_GH11_PROB_TUPLE, device=device, dtype=dtype),
         )
-    cache[key] = pair
+    _GH11_CACHE[key] = pair
     return pair
 
 

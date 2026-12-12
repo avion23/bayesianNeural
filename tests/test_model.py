@@ -22,7 +22,7 @@ def test_config_hidden_sizes_views_validation_and_json_roundtrip():
         gk_horizons=(5,),
         semivariance_horizons=(15,),
         selection_val_tail_fraction=0.5,
-        loss_mode="elbo_student_t",
+        loss_mode="hybrid_predictive_crps",
         effective_sample_size=120.0,
     )
     rt = RunConfig.from_dict(cfg.to_dict())

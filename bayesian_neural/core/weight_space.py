@@ -32,8 +32,6 @@ from .probability import _gh_standard_normal_rule, inverse_softplus, npn_moments
 # calls (e.g. model.predict) never cache inference tensors into _GH*_CACHE.
 _gh_standard_normal_rule(11, torch.device("cpu"), torch.float32)
 _gh_standard_normal_rule(11, torch.device("cpu"), torch.float64)
-_gh_standard_normal_rule(7, torch.device("cpu"), torch.float32)
-_gh_standard_normal_rule(7, torch.device("cpu"), torch.float64)
 
 # E[log(chi^2_1)] = -gamma - log(2); adding +1.2703628454614782 de-biases log(e^2).
 _LOG_CHI2_1_OFFSET = 1.2703628454614782

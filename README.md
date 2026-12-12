@@ -6,10 +6,10 @@ Sampling-free analytical Gaussian Bayesian neural network for financial volatili
 
 - **Analytical Probabilistic Forward Pass**: Propagates closed-form diagonal Gaussian moments and penultimate off-diagonal covariance through Stein–Weierstrass activations, a centered ZCA `asinh` linear skip, and a heteroskedastic variance head (`nn.Dropout`-free and sampling-free).
 - **Causal Market Features & Checkpoints**: `market/data.py` builds anchor-level rates normalized by bar spacing (`dt_bars`) alongside purged chronological splits; `engine/checkpoint.py` enforces atomic schema-8 checkpoints.
-- **Native C11, MLX Metal, & CLI Dispatch**: `backend="auto"` (now also wired directly into `python -m bayesian_neural train --backend auto`) dispatches across Apple Accelerate + NEON C11 (`_native_pfp.c`), Apple Silicon MLX Metal (`mx.fast.metal_kernel` + `mx.compile`), and PyTorch within `<= 2e-5` relative error, backed by PEP 562 lazy top-level exports so `pricing` and `core.config` never import `torch`.
-- **v6.2 Winning Stack (`WSP-2` -> Guarded `MuonNGVI` + `HARQ-BV-J`)**: Both canonical configs (`config.canonical_vol_15m.json` and `config.canonical_vol.json`) compile initial representations with 2-layer supervised `WSP-2` (`method="wsp2"`, PLS + Block-OMP + Deterministic-SWIM + 4-round purged IRLS, `0/96` dead hidden neurons) and fine-tune via MLX `MuonNGVI` + `hybrid_predictive_crps`, anti-collapse controls (`skip_mu_lr_scale=1.0`, `eb_burnin_epochs=8`, `eb_prior_floor=0.05`, `free_bits_per_neuron=20.0`), and `min_prior_std_ratio=0.05` variance-decay guards in NGVI/MuonNGVI/SOAPBNN.
-- **Big-$O$ Memory Efficiency**: Lazy PyTorch allocation, on-the-fly `(B, D)` squaring (`*_sq=None`), chunked ZCA whitening (`O(B*W*F + D^2)`), chunked MLX epoch gathers (`O(C*D)` vs `O(N*D)`), and chunked GH16 pricing cut Metal peak memory by **`3.1x–3.2x` (`-68%`)** and host max RSS by **`20–29%`** without accuracy or speed regressions.
-- **Optimizers & Econometric Controls**: `engine/optimizers.py` adds `MuonBNN`, `NaturalGradientVI`, **`MuonNGVI`**, and `SOAPBNN`; `market/baseline.py` adds causal $O(N)$ `harq_bv_jump_features` ($BV$, $JV$, $RQ$, HARQ) and `patton_qlike`.
+- **Inference & Training Dispatch (`v6.3` Streamlined Core)**: Training dispatches via `backend="auto"` (`mlx` GPU -> `torch` CPU/CUDA) cleanly across CLI (`python -m bayesian_neural train --backend auto`) and Python (`train_model` / `train_paired_model`); MLX lives in modular `core/mlx/{kernels,model,train}.py` (`-1,263` LOC pruned), while Native C11 (`_native_pfp.c`) is inference-only (`NativePfpEngine`: `B=1` at **`0.0186 ms`**, `4.17e-7` max rel err vs PyTorch). Top-level `bayesian_neural/__init__.py` and `core/__init__.py` use PEP 562 lazy exports so `pricing` and `core.config` never import `torch`.
+- **v6.2 Winning Stack (`WSP-2` -> Guarded `MuonNGVI` + `HARQ-BV-J`)**: Canonical volatility configs (`config.canonical_vol_15m.json` and `config.canonical_vol.json`) compile initial representations with 2-layer supervised `WSP-2` (`method="wsp2"`, PLS + Block-OMP + Deterministic-SWIM + 4-round purged IRLS, `0/96` dead hidden neurons) and fine-tune via MLX `MuonNGVI` + `hybrid_predictive_crps`, anti-collapse controls (`skip_mu_lr_scale=1.0`, `eb_burnin_epochs=8`, `eb_prior_floor=0.05`, `free_bits_per_neuron=20.0`), and `min_prior_std_ratio=0.05` variance-decay guards in `MuonNGVI`. Both volatility and future-return / paired models (`target_mode="horizon_return"`, `train_paired_model`) remain first-class.
+- **Big-$O$ Memory Efficiency**: Lazy PyTorch allocation, on-the-fly `(B, D)` squaring (`*_sq=None`), chunked ZCA whitening (`O(B*W*F + D^2)`), chunked MLX epoch gathers (`O(C*D)` vs `O(N*D)`), and chunked GH16 pricing cut Metal peak memory by **`3.1x–3.2x` (`-68%`)** and host max RSS by **`20–29%`** without accuracy regressions.
+- **Optimizers, Losses, & Econometric Controls**: Keeps the winning core (`AdamW` + `MuonNGVI` in `engine/optimizers.py`; `elbo_gaussian`, `predictive_gaussian`, `hybrid_predictive_crps` in `core/probability.py`; `WSP-2` + `audit_model_weights` in `core/weight_space.py`) alongside causal $O(N)$ `harq_bv_jump_features` ($BV$, $JV$, $RQ$, HARQ) and `patton_qlike` in `market/baseline.py`.
 - **Vectorized SoA Pricing (`pricing/position.py`)**: `assess_positions_batch` evaluates `39,531` BTC test bars in `0.0057 s` (`log_sigma_std=0`) or `0.129 s` (full GH16 + safeguarded Newton-bisection at `log_sigma_std=0.25`) — **216x** faster than the scalar loop.
 
 ## Local Execution & Testing (No Global Install)
@@ -51,17 +51,11 @@ market = bnn.read_parquet(
 config = bnn.RunConfig(window_size=61, horizon=15, rv_horizons=(5, 15, 60, 240, 1440))
 data = bnn.prepare_data(market, config)
 
-# Train using automatic backend dispatch ("native" -> "mlx" -> "torch")
+# Train using automatic backend dispatch ("mlx" -> "torch")
 result = bnn.train_model(config, data, close=market.close, backend="auto")
 
-# Weight-space inspection & surgical post-training patch
+# Weight-space inspection (zero dead neurons / SNR audit)
 audit = bnn.audit_model_weights(result.model)
-patched_model, patch_report = bnn.patch_model_weights(
-    result.model,
-    data.normalizer.normalize_inputs(data.validation.inputs),
-    data.normalizer.normalize_targets(data.validation.targets),
-    data.normalizer.normalize_static(data.validation.static_inputs),
-)
 
 # Position assessment and binary fair value
 assessment = bnn.assess_position(
@@ -167,6 +161,9 @@ Weight-space audit reveals that SGD-trained `Learned` checkpoints carry **`94.25
   - `mlx_w180_stack` (`W=180`): MLX Peak **`5,591.5 -> 1,736.6 MiB` (`-68.9%`)**, Host Max RSS **`12,727 -> 8,996 MiB` (`-29.3%`)**, Wall `10.87 -> 9.21 s`.
   - `torch_w61_stack` (`W=61`): Host Max RSS **`6,441 -> 5,252 MiB` (`-18.5%`)**.
   - `pricing_gh16_40k` (`39,531` bars, GH16): Python Tracemalloc Peak **`91.91 -> 17.37 MiB` (`-81.1%`)**, Host RSS delta `+0.00 MiB`.
+- **v6.3 Core Streamlining (`-10,873` LOC overall / `-7,898` LOC in `bayesian_neural/`)**:
+  - Removed superseded research scaffolding (`engine/progress.py`, `engine/recipe.py`, `SOAPBNN`/standalone `MuonBNN`/`NaturalGradientVI`, losing loss modes, `WSP-0`/`WSP-1`/`WSP-Patch`, C11 backward trainer, and legacy MLX dict/`multi_batch_k`/`include_squares` paths) and split MLX cleanly into `core/mlx/{kernels,model,train}.py`.
+  - Preserved identical accuracy (`BTC 15m` `0.689506`, `BTC 9h` `0.894491`, `0/96` dead), `NativePfpEngine` `B=1` latency (`0.0186 ms`, `4.17e-7` max rel err), and paired return+volatility modeling (`horizon_return` + `train_paired_model`).
 
 ## Further Documentation
 

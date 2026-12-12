@@ -54,23 +54,19 @@ propagated into output coordinate $o \in \{0, 1\}$ via $\sum_{i \ne j} W_{\text{
 
 For output variance pre-activation $Z_a \sim \mathcal{N}(m_a, v_a)$ mapped onto $[L_{\min}, L_{\max}] = [-6, 4]$ via $\ell(z) = L_{\min} + (L_{\max} - L_{\min})\operatorname{sigmoid}(z)$, `lognormal_aleatoric_moments` evaluates $\mathbb{E}[e^{\ell(Z_a)}] + \text{variance\_floor}$ via **11-node Gauss–Hermite quadrature** (strictly monotone in $m_a$ by first-order stochastic dominance, and strictly bounded in $[e^{L_{\min}} + \text{variance\_floor},\; e^{L_{\max}} + \text{variance\_floor}]$).
 
-Seven training objectives are supported (`RunConfig.loss_mode`), paired with warmed analytical KL (optional per-neuron `free_bits_per_neuron`), optional `qlike_weight`, and delayed Empirical Bayes (`eb_burnin_epochs`, `eb_prior_floor`):
+Three core training objectives are supported (`RunConfig.loss_mode`), paired with warmed analytical KL (`free_bits_per_neuron`) and delayed Empirical Bayes (`eb_burnin_epochs`, `eb_prior_floor`):
 
 ```text
 elbo_gaussian:          0.5 * [log(2 pi * ale) + ((y - mean)^2 + epi) / ale]
 predictive_gaussian:    0.5 * [log(2 pi * (ale + epi)) + (y - mean)^2 / (ale + epi)]
-hybrid_gaussian_elbo:   w * elbo_gaussian + (1 - w) * predictive_gaussian
-elbo_crps:              CRPS(N(mean, ale + epi), y) + (sqrt(ale + epi) - sqrt(ale)) / sqrt(pi)
 hybrid_predictive_crps: (1 - w_c) * predictive_gaussian + w_c * CRPS(N(mean, ale + epi), y)
-elbo_student_t:         E_{mu_w ~ N(mean, epi)}[-log t_df(y; mu_w, ((df - 2)/df) * ale)]   (7-node GH)
-predictive_student_t:   -log t_df(y; mean, ((df - 2)/df) * (ale + epi))
 ```
 
-Why the default `elbo_gaussian` + early `eb_burnin_epochs=3` collapsed 60–76/96 hidden neurons: `elbo_gaussian` adds an explicit `+0.5 * epi / ale` penalty without the matching `log(ale + epi)` epistemic capacity term, and early EB shrinks `bnn_layers.0.prior_std` by ~4x (raising prior precision `11–17x`) while `summary_skip` holds `3x` LR and `10x` wider prior. Raising `eb_burnin_epochs`, adding `eb_prior_floor`, and free-bits KL keeps `0/96` dead hidden neurons.
+Why the historical default `elbo_gaussian` + early `eb_burnin_epochs=3` collapsed 60–76/96 hidden neurons: `elbo_gaussian` adds an explicit `+0.5 * epi / ale` penalty without the matching `log(ale + epi)` epistemic capacity term, and early EB shrinks `bnn_layers.0.prior_std` by ~4x (raising prior precision `11–17x`) while `summary_skip` holds `3x` LR and `10x` wider prior. Raising `eb_burnin_epochs`, adding `eb_prior_floor`, and free-bits KL keeps `0/96` dead hidden neurons.
 
 ### Optimizers (`engine/optimizers.py`, `RunConfig.optimizer`)
 
-Six deterministic optimizers are dispatched via `RunConfig.optimizer`: `"adamw"`, `"muon"` (`MuonBNN`: Nesterov + 5-step Newton-Schulz orthogonalization on 2-D hidden `weight_mu`), `"ngvi"` (`NaturalGradientVI`: closed-form Fisher precision updates `S = prior_var^{-1} + (1/kl_scale) * s_t` on `*_rho` + Fisher-damped `*_mu`), `"muon_ngvi"` (`MuonNGVI`), `"soap"` (`SOAPBNN`, Kronecker-eigenbasis preconditioning from Vyas et al. 2024), and `"soap_ngvi"`.
+Two deterministic optimizers are dispatched via `RunConfig.optimizer`: `"adamw"` (baseline reference) and **`"muon_ngvi"`** (`MuonNGVI`: Nesterov + 5-step Newton–Schulz orthogonalization on 2-D hidden `weight_mu`, closed-form Fisher precision updates `S = min(prior_var^{-1} + (1/kl_scale) * s_t, S_max)` on `*_rho`, and Fisher-damped updates on non-hidden `*_mu`).
 
 ## 4. Analytical Paired Return–Volatility Composition (`core/paired.py`)
 
@@ -90,10 +86,7 @@ log_sigma_std = 0.5 * sqrt(vol_log_var_var)
 ## 6. Weight-Space Programming (`core/weight_space.py`) & HARQ-BV-J (`market/baseline.py`)
 
 - **`audit_model_weights` (`WSP-Audit`)**: Computes per-weight signal-to-noise ratios $\text{SNR}_{ij} = |\mu_{ij}| / \sigma_{ij}$, sub-unit SNR fraction ($\text{SNR} < 1$), dead neuron counts, effective SVD rank, module KL divergences, and input/summary attributions.
-- **`compile_domain_prior_weights` (`WSP-0`)**: Zero-target, zero-SGD analytical circuit compilation wiring HAR-RV, Garman–Klass, downside leverage, and Stein–Weierstrass regime detectors directly into `BayesianLinear` and `summary_skip` weights.
-- **`compile_analytical_weights(..., method="wsp1")` (`WSP-1`)**: Closed-form GCV Bayesian Ridge on `summary_skip`, SVD Stein–Weierstrass hidden directions, and heteroscedastic Fisher scoring on $\log(e^2) + \gamma + \log 2$ using the exact $\chi_1^2$ de-biasing offset $+\!1.2703628454614782$.
-- **`compile_analytical_weights(..., method="wsp2", use_swim=True)` (`WSP-2`)**: Dual-target supervised PLS + Deterministic-SWIM steepness-pair candidates (`w = s (x_j - x_i) / ||x_j - x_i||^2` with zero RNG/MC) + weighted Block-OMP orthogonal selection (`0` dead hidden neurons), followed by 4 rounds of chronological purged OOF heteroscedastic IRLS / Gauss-Newton jointly solving `(summary_skip, vov_head, hidden_head)` + EB Laplace `rho` calibration (`>34x` KL reduction vs `WSP-1`).
-- **`patch_model_weights` (`WSP-Patch`)**: Validation-only surgical pruning of low-SNR hidden neurons, exact residual mean bias correction, and damped Gauss–Newton recalibration of `vov_head` and output variance bias.
+- **`compile_analytical_weights(..., method="wsp2", use_swim=True)` (`WSP-2`)**: Dual-target supervised PLS + Deterministic-SWIM steepness-pair candidates (`w = s (x_j - x_i) / ||x_j - x_i||^2` with zero RNG/MC) + weighted Block-OMP orthogonal selection (`0` dead hidden neurons), followed by 4 rounds of chronological purged OOF heteroscedastic IRLS / Gauss-Newton jointly solving `(summary_skip, vov_head, hidden_head)` + EB Laplace `rho` calibration (using exact $\chi_1^2$ de-biasing offset $+\!1.2703628454614782$, yielding `>34x` KL reduction vs uncalibrated ridge).
 - **`harq_bv_jump_features` / `patton_qlike` (`market/baseline.py`)**: Causal $O(N)$ Barndorff-Nielsen–Shephard bipower variation $BV_h = \frac{\pi}{2}\frac{h}{h-1}\sum |r_t||r_{t-1}|$, jump variation $JV_h = \max(RV_h - BV_h, 0)$, realized quarticity $RQ_h$, and Corsi–Bollerslev HARQ attenuation, plus homogeneous Patton (2011) QLIKE loss.
 
 ## 7. Causality & Normalization Invariants (`market/data.py`)
@@ -120,7 +113,7 @@ Think of **KL as the network's information budget**: how many nats of pattern in
 1. **Free-Bits Neuron Floor (`free_bits_per_neuron = 20.0`)**: Each output neuron $j$ contributes $\max\!\left(\sum_k \mathrm{KL}_{jk},\; \text{free\_bits}\right)$ to the gradient loss, eliminating marginal incentive to prune every weight inside a hidden unit down to zero KL.
 2. **Delayed EB Burn-In & Prior Floor (`eb_burnin_epochs = 8`, `eb_prior_floor = 0.05`)**: Empirical Bayes does not tighten prior precision during early epochs and never shrinks layer `prior_std` below the floor (capped safely below wide `WSP-2` input layers).
 3. **Balanced `summary_skip` Learning Rate (`skip_mu_lr_scale = 1.0`)**: Prevents the residual linear skip from hoarding all capacity before the nonlinear MLP trunk engages.
-4. **NGVI / `MuonNGVI` Precision Ceiling (`min_prior_std_ratio = 0.05`)**: Both PyTorch (`NaturalGradientVI`, `MuonNGVI`, `SOAPBNN`) and MLX (`_ngvi_update_precision_mx`) bound updated precision BEFORE damping/lerp:
+4. **NGVI / `MuonNGVI` Precision Ceiling (`min_prior_std_ratio = 0.05`)**: Both PyTorch (`MuonNGVI`) and MLX (`_ngvi_update_precision_mx`) bound updated precision BEFORE damping/lerp:
    $$S_{\text{target}} = \min\!\left(s_{\text{prior}}^{-2} + \frac{1}{\eta_{\mathrm{KL}}} \hat{s}_t,\; S_{\max}\right), \qquad S_{\max} = \frac{1}{(\text{min\_prior\_std\_ratio})^2 \, s_{\text{prior}}^2}, \qquad \sigma_{\text{new}} \ge \text{min\_prior\_std\_ratio} \cdot s_{\text{prior}}.$$
    Because precision cannot diverge to $\infty$, `*_rho` never decays toward `std_floor = 1e-4`, preventing deterministic variance collapse permanently (verified by `tests/laws/test_kl_and_variance_health.py`).
 
@@ -135,4 +128,4 @@ For `N` split examples, window length `W`, dynamic features `F`, flattened input
 | **ZCA whitening & precompute chunking** | Full $O(N W F + N D)$ float64 temporaries | $16,384$-row streaming `sum_s`, `sum_ss` -> $O(B W F + D^2)$ | Avoids `W=180` / `W=360` swap spikes |
 | **Per-epoch shuffle (`train_epoch`, `train_mlx`)** | Full $O(N D)$ per-epoch copy via `permute` / whole-epoch Metal gather | PyTorch indexes `O(N)` `permutation[s:e]` (`O(BD)`); MLX gathers `<= 16,384`-row chunks (`O(CD)`) + `mx.clear_cache()` | **`mlx_peak` `2368.5 -> 760.3 MiB` (`W=61`), `5591.5 -> 1736.6 MiB` (`W=180`)** |
 | **GH16 Batch Pricing (`pricing/position.py`)** | Global `O(16 N)` float64 quadrature arrays | `_GH16_CHUNK = 4096` loop into preallocated `O(N)` outputs (`O(1)` GH16 scratch) | Python peak `91.91 -> 17.37 MiB` (`-81.1%` at `39,531` bars) |
-| **CLI & Module Isolation (`cli/commands.py`, `__init__.py`)** | CLI locked to Torch + mandatory `ProgressStore`; eager `torch` import on `pricing` | `--backend auto` reaches MLX/Native (`ProgressStore` explicit for `--resume`/`torch`); PEP 562 lazy `__getattr__` | `pricing` & `core.config` import cleanly with `'torch' not in sys.modules` |
+| **CLI & Module Isolation (`cli/commands.py`, `__init__.py`)** | CLI locked to Torch + mandatory `ProgressStore`; eager `torch` import on `pricing` | `--backend auto` routes to MLX/Torch (`progress.py` removed); PEP 562 lazy `__getattr__`; `core/mlx/` modular split; C11 inference-only | `pricing` & `core.config` import cleanly with `'torch' not in sys.modules`; `-7,898` package LOC |
