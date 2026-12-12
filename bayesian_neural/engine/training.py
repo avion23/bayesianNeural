@@ -805,6 +805,7 @@ def train_model(
                 hidden_sizes=tuple(config.hidden_sizes),
                 method="wsp2",
                 use_swim=config.wsp2_use_swim,
+                num_static_features=actual_static,
             )
             model.train()
         else:

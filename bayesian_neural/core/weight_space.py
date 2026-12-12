@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 import numpy as np
@@ -251,6 +251,7 @@ def _resolve_model_config(
     rho_init: float = -4.0,
     std_floor: float = 1e-4,
     variance_floor: float = 1e-6,
+    num_static_features: int | None = None,
 ) -> ModelConfig:
     if window_x.ndim != 3:
         raise ValueError(f"window_x must be 3D [N, W, D], got {tuple(window_x.shape)}")
@@ -287,11 +288,15 @@ def _resolve_model_config(
             f"window_x shape {tuple(window_x.shape[1:])} does not match config "
             f"({mcfg.window_size}, {mcfg.dynamic_features})"
         )
-    if mcfg.static_features != num_static:
+    expected_static = (
+        mcfg.static_features if num_static_features is None else int(num_static_features)
+    )
+    if expected_static != num_static:
         raise ValueError(
-            f"static_x width {num_static} does not match config static_features "
-            f"{mcfg.static_features}"
+            f"static_x width {num_static} does not match config static_features {expected_static}"
         )
+    if expected_static != mcfg.static_features:
+        mcfg = replace(mcfg, static_features=expected_static)
     return mcfg
 
 
@@ -1926,6 +1931,7 @@ def compile_analytical_weights(
     input_leak: float = 0.05,
     method: Literal["wsp2"] = "wsp2",
     use_swim: bool = True,
+    num_static_features: int | None = None,
 ) -> BayesianReturnModel:
     """Compile weights analytically via WSP-2 (supervised PLS+OMP+SWIM + EB)."""
     if method != "wsp2":
@@ -1958,6 +1964,7 @@ def compile_analytical_weights(
         prior_std=prior_std,
         std_floor=std_floor,
         variance_floor=variance_floor,
+        num_static_features=num_static_features,
     )
     model = _build_model_from_config(mcfg)
     model.eval()

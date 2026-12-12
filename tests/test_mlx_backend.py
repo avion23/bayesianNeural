@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -11,6 +13,7 @@ from bayesian_neural.core import (
     RunConfig,
     compile_analytical_weights,
     elbo_gaussian_nll,
+    override_config,
     predictive_gaussian_nll,
     predictive_nll_crps_hybrid,
 )
@@ -1051,3 +1054,21 @@ def test_mlx_training_history_clamp_stats_are_none_and_exog_width_override() -> 
         assert row["variance_floor_clamp_fraction"] is None
     serialized = json.dumps(list(res.history), allow_nan=False)
     assert '"log_variance_clamp_fraction": null' in serialized
+
+    from bayesian_neural.market import ExogenousSeries
+
+    exog = ExogenousSeries(
+        timestamp_ns=market.timestamp_ns[::4],
+        values=rng.normal(0.0, 1.0, size=(len(market.timestamp_ns[::4]), 3)).astype(np.float32),
+        feature_names=("funding", "basis", "oi_delta"),
+    )
+    exog_data = prepare_data(market, cfg, exogenous=exog)
+    exog_cfg = override_config(
+        cfg,
+        init_method="wsp2",
+        optimizer="muon_ngvi",
+        loss_mode="hybrid_predictive_crps",
+    )
+    exog_res = train_model(exog_cfg, exog_data, close=market.close, backend="mlx")
+    assert exog_res.model.num_static_features == 5
+    assert math.isfinite(float(exog_res.test.metrics["predictive_nll_normalized"]))
