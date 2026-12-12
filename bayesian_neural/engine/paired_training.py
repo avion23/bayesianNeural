@@ -20,6 +20,7 @@ from ..core.paired import (
 )
 from ..market import (
     ExampleSplit,
+    ExogenousSeries,
     InferenceWindow,
     MarketSeries,
     PreparedData,
@@ -36,6 +37,70 @@ from ..pricing.position import (
 )
 from .checkpoint import BayesianPredictor
 from .training import TrainingResult, _normalized_tensors, predict_split, train_model
+
+_NATIVE_SPLIT_CHUNK = 16_384
+
+
+def _predict_split_native(
+    model: Any,
+    split_data: ExampleSplit,
+    data: PreparedData,
+    *,
+    chunk_size: int = _NATIVE_SPLIT_CHUNK,
+) -> ModelOutput:
+    from ..core.native_backend import NativePfpEngine
+
+    count = len(split_data)
+    if count == 0:
+        raise ValueError("cannot predict an empty split")
+    step = min(count, chunk_size)
+    out_mean = np.empty(count, dtype=np.float32)
+    out_ale = np.empty(count, dtype=np.float32)
+    out_epi = np.empty(count, dtype=np.float32)
+    out_tot = np.empty(count, dtype=np.float32)
+
+    win_buf = np.empty((step, *split_data.inputs.shape[1:]), dtype=np.float32)
+    has_static = model.num_static_features > 0
+    if has_static:
+        assert split_data.static_inputs is not None
+        stat_buf: np.ndarray | None = np.empty(
+            (step, split_data.static_inputs.shape[1]), dtype=np.float32
+        )
+    else:
+        stat_buf = None
+
+    engine = NativePfpEngine.from_pytorch_model(model, initial_batch_cap=step)
+    try:
+        for start in range(0, count, chunk_size):
+            end = min(count, start + chunk_size)
+            n = end - start
+            win_chunk = data.normalizer.normalize_inputs(
+                split_data.inputs[start:end], out=win_buf[:n]
+            )
+            if has_static:
+                assert split_data.static_inputs is not None and stat_buf is not None
+                stat_chunk: np.ndarray | None = data.normalizer.normalize_static(
+                    split_data.static_inputs[start:end], out=stat_buf[:n]
+                )
+            else:
+                stat_chunk = None
+            engine.predict_into(
+                win_chunk,
+                stat_chunk,
+                out_mean=out_mean[start:end],
+                out_aleatoric=out_ale[start:end],
+                out_epistemic=out_epi[start:end],
+                out_total=out_tot[start:end],
+            )
+    finally:
+        engine.close()
+
+    return ModelOutput(
+        mean=torch.from_numpy(out_mean),
+        aleatoric_variance=torch.from_numpy(out_ale),
+        epistemic_variance=torch.from_numpy(out_epi),
+        total_variance=torch.from_numpy(out_tot),
+    )
 
 
 def _validate_paired_split_alignment(
@@ -74,47 +139,75 @@ class PairedTrainingResult:
             "volatility": self.vol_result.summary(),
         }
 
-    def predict_split(self, split: str = "test") -> JointForecastOutput:
+    def predict_split(
+        self,
+        split: str = "test",
+        *,
+        backend: BackendName = "auto",
+    ) -> JointForecastOutput:
         """Predict raw joint moments on a chronological split without MC sampling."""
         if split not in ("train", "validation", "test"):
             raise ValueError("split must be 'train', 'validation', or 'test'")
+        if backend not in ("auto", "torch", "native"):
+            raise ValueError("predict_split supports 'auto', 'torch', or 'native'")
         ret_split = getattr(self.return_result.data, split)
         vol_split = getattr(self.vol_result.data, split)
         _validate_paired_split_alignment(ret_split, vol_split, split)
 
-        ret_win, ret_static, ret_target = _normalized_tensors(ret_split, self.return_result.data)
-        vol_win, vol_static, vol_target = _normalized_tensors(vol_split, self.vol_result.data)
         ret_device = next(self.return_result.model.parameters()).device
         vol_device = next(self.vol_result.model.parameters()).device
 
-        ret_pred = predict_split(
-            self.return_result.model,
-            ret_win,
-            ret_target,
-            self.return_config.batch_size,
-            ret_device,
-            static_inputs=ret_static,
-        )
-        vol_pred = predict_split(
-            self.vol_result.model,
-            vol_win,
-            vol_target,
-            self.vol_config.batch_size,
-            vol_device,
-            static_inputs=vol_static,
-        )
-        ret_out = ModelOutput(
-            mean=torch.from_numpy(ret_pred.location),
-            aleatoric_variance=torch.from_numpy(ret_pred.aleatoric_variance),
-            epistemic_variance=torch.from_numpy(ret_pred.epistemic_variance),
-            total_variance=torch.from_numpy(ret_pred.total_variance),
-        )
-        vol_out = ModelOutput(
-            mean=torch.from_numpy(vol_pred.location),
-            aleatoric_variance=torch.from_numpy(vol_pred.aleatoric_variance),
-            epistemic_variance=torch.from_numpy(vol_pred.epistemic_variance),
-            total_variance=torch.from_numpy(vol_pred.total_variance),
-        )
+        use_native = False
+        if backend != "torch":
+            from ..core.native_backend import is_native_available
+
+            if backend == "native":
+                if ret_device.type != "cpu" or vol_device.type != "cpu":
+                    raise ValueError("backend='native' requires CPU models")
+                if not is_native_available():
+                    raise RuntimeError("Native C11 backend is unavailable")
+                use_native = True
+            elif ret_device.type == "cpu" and vol_device.type == "cpu" and is_native_available():
+                use_native = True
+
+        if use_native:
+            ret_out = _predict_split_native(
+                self.return_result.model, ret_split, self.return_result.data
+            )
+            vol_out = _predict_split_native(self.vol_result.model, vol_split, self.vol_result.data)
+        else:
+            ret_win, ret_static, ret_target = _normalized_tensors(
+                ret_split, self.return_result.data
+            )
+            vol_win, vol_static, vol_target = _normalized_tensors(vol_split, self.vol_result.data)
+            ret_pred = predict_split(
+                self.return_result.model,
+                ret_win,
+                ret_target,
+                self.return_config.batch_size,
+                ret_device,
+                static_inputs=ret_static,
+            )
+            vol_pred = predict_split(
+                self.vol_result.model,
+                vol_win,
+                vol_target,
+                self.vol_config.batch_size,
+                vol_device,
+                static_inputs=vol_static,
+            )
+            ret_out = ModelOutput(
+                mean=torch.from_numpy(ret_pred.location),
+                aleatoric_variance=torch.from_numpy(ret_pred.aleatoric_variance),
+                epistemic_variance=torch.from_numpy(ret_pred.epistemic_variance),
+                total_variance=torch.from_numpy(ret_pred.total_variance),
+            )
+            vol_out = ModelOutput(
+                mean=torch.from_numpy(vol_pred.location),
+                aleatoric_variance=torch.from_numpy(vol_pred.aleatoric_variance),
+                epistemic_variance=torch.from_numpy(vol_pred.epistemic_variance),
+                total_variance=torch.from_numpy(vol_pred.total_variance),
+            )
         return joint_output_from_model_outputs(
             ret_out,
             vol_out,
@@ -132,6 +225,7 @@ class PairedTrainingResult:
         position: PositionSpec | None = None,
         policy: DecisionPolicy | None = None,
         vol_window: InferenceWindow | None = None,
+        exogenous: ExogenousSeries | None = None,
     ) -> PositionAssessment:
         """Assess a position on the latest market window or supplied InferenceWindow."""
         resolved_policy = DecisionPolicy() if policy is None else policy
@@ -156,6 +250,7 @@ class PairedTrainingResult:
             position=position,
             policy=resolved_policy,
             vol_window=vol_window,
+            exogenous=exogenous,
         )
 
 
@@ -253,6 +348,7 @@ def train_paired_model(
     *,
     return_data: PreparedData | None = None,
     vol_data: PreparedData | None = None,
+    exogenous: ExogenousSeries | None = None,
     backend: BackendName = "auto",
 ) -> PairedTrainingResult:
     """Train paired horizon-return and log-realized-volatility BNNs with raw unscaling."""
@@ -276,8 +372,16 @@ def train_paired_model(
             f"vol_config={resolved_vol_config.horizon}"
         )
 
-    ret_prepared = prepare_data(market, return_config) if return_data is None else return_data
-    vol_prepared = prepare_data(market, resolved_vol_config) if vol_data is None else vol_data
+    ret_prepared = (
+        prepare_data(market, return_config, exogenous=exogenous)
+        if return_data is None
+        else return_data
+    )
+    vol_prepared = (
+        prepare_data(market, resolved_vol_config, exogenous=exogenous)
+        if vol_data is None
+        else vol_data
+    )
     for split_name in ("train", "validation", "test"):
         _validate_paired_split_alignment(
             getattr(ret_prepared, split_name),
@@ -322,11 +426,12 @@ def _normalize_window_for_predictor(
     window: InferenceWindow,
 ) -> tuple[Any, Any | None]:
     norm_win = predictor.normalizer.normalize_inputs(window.inputs)
-    norm_static = (
-        predictor.normalizer.normalize_static(window.static_inputs)
-        if predictor.config.resolved_static_features > 0
-        else None
-    )
+    if predictor.model.num_static_features > 0:
+        norm_static: Any | None = predictor.normalizer.normalize_static(window.static_inputs)
+    elif len(window.static_inputs) != 0:
+        raise ValueError(f"expected 0 static features, got {len(window.static_inputs)}")
+    else:
+        norm_static = None
     return norm_win, norm_static
 
 
@@ -336,6 +441,7 @@ def forecast_from_predictors(
     window_or_series: MarketSeries | InferenceWindow,
     *,
     vol_window: InferenceWindow | None = None,
+    exogenous: ExogenousSeries | None = None,
 ) -> ReturnForecast:
     """Produce a raw-unit ``ReturnForecast`` from a return predictor and optional vol predictor."""
     if return_predictor.config.target_mode != "horizon_return":
@@ -360,6 +466,7 @@ def forecast_from_predictors(
             window_or_series,
             return_predictor.config,
             return_predictor.expected_interval_ns,
+            exogenous=exogenous,
         )
     elif isinstance(window_or_series, InferenceWindow):
         ret_win = window_or_series
@@ -396,6 +503,7 @@ def forecast_from_predictors(
             window_or_series,
             vol_predictor_or_none.config,
             vol_predictor_or_none.expected_interval_ns,
+            exogenous=exogenous,
         )
     else:
         v_win = ret_win
@@ -423,6 +531,7 @@ def predict_position_from_predictor(
     position: PositionSpec | None = None,
     policy: DecisionPolicy | None = None,
     vol_window: InferenceWindow | None = None,
+    exogenous: ExogenousSeries | None = None,
 ) -> PositionAssessment:
     """Assess a position using a return predictor and optional volatility predictor."""
     resolved_policy = DecisionPolicy() if policy is None else policy
@@ -445,6 +554,7 @@ def predict_position_from_predictor(
         vol_predictor_or_none,
         window_or_series,
         vol_window=vol_window,
+        exogenous=exogenous,
     )
     return assess_position(resolved_position, forecast, resolved_policy)
 

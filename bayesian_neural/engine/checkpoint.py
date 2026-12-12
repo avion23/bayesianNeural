@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -12,8 +13,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-from ..core import BayesianReturnModel, ModelOutput, RunConfig, normal_quantile
+from ..core import BackendName, BayesianReturnModel, ModelOutput, RunConfig, normal_quantile
 from ..market import (
+    ExogenousSeries,
     InferenceWindow,
     MarketSeries,
     Normalizer,
@@ -57,6 +59,30 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _resolve_static_feature_names(result: TrainingResult) -> list[str]:
+    base_static = static_feature_names_for_config(result.config)
+    static_center = result.data.normalizer.static_center
+    actual_static = 0 if static_center is None else len(static_center)
+    if actual_static < len(base_static):
+        raise ValueError(
+            f"normalizer static feature width {actual_static} is smaller than "
+            f"config static width {len(base_static)}"
+        )
+    if actual_static == len(base_static):
+        return base_static
+    extra = getattr(result.data, "static_feature_names", None)
+    if (
+        isinstance(extra, Sequence)
+        and not isinstance(extra, (str, bytes))
+        and len(extra) == actual_static
+        and all(type(item) is str for item in extra)
+        and list(extra[: len(base_static)]) == base_static
+        and len(set(extra)) == len(extra)
+    ):
+        return list(extra)
+    return base_static + [f"exog_{i}" for i in range(actual_static - len(base_static))]
+
+
 def save_checkpoint(path: str | Path, result: TrainingResult) -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -64,7 +90,7 @@ def save_checkpoint(path: str | Path, result: TrainingResult) -> None:
         "schema_version": SCHEMA_VERSION,
         "model_type": MODEL_TYPE,
         "window_feature_names": window_feature_names_for_config(result.config),
-        "static_feature_names": static_feature_names_for_config(result.config),
+        "static_feature_names": _resolve_static_feature_names(result),
         "config": result.config.to_dict(),
         "normalizer": result.data.normalizer.to_dict(),
         "expected_interval_ns": int(result.data.expected_interval_ns),
@@ -119,14 +145,22 @@ def load_checkpoint_payload(path: str | Path) -> dict[str, Any]:
         raise ValueError("checkpoint static_feature_names must be a list of strings")
     if raw_win_names != window_feature_names_for_config(config):
         raise ValueError("checkpoint window_feature_names contract is incompatible")
-    if raw_static_names != static_feature_names_for_config(config):
+    base_static = static_feature_names_for_config(config)
+    if (
+        len(raw_static_names) < len(base_static)
+        or raw_static_names[: len(base_static)] != base_static
+        or len(set(raw_static_names)) != len(raw_static_names)
+        or any(not item.strip() for item in raw_static_names)
+    ):
         raise ValueError("checkpoint static_feature_names contract is incompatible")
 
     normalizer = Normalizer.from_dict(payload["normalizer"])
     if len(normalizer.feature_center) != config.resolved_dynamic_features:
         raise ValueError("checkpoint normalizer dynamic feature width is incompatible")
-    assert normalizer.static_center is not None
-    if len(normalizer.static_center) != config.resolved_static_features:
+    if normalizer.static_center is None:
+        if len(raw_static_names) > 0:
+            raise ValueError("checkpoint normalizer static feature width is incompatible")
+    elif len(normalizer.static_center) != len(raw_static_names):
         raise ValueError("checkpoint normalizer static feature width is incompatible")
 
     interval_ns = payload["expected_interval_ns"]
@@ -178,53 +212,116 @@ class BayesianPredictor:
     normalizer: Normalizer
     expected_interval_ns: int
     device: torch.device
+    native_engine: Any = None
 
     @classmethod
-    def load(cls, path: str | Path, device: str = "cpu") -> BayesianPredictor:
+    def load(
+        cls,
+        path: str | Path,
+        device: str = "cpu",
+        *,
+        backend: BackendName = "auto",
+    ) -> BayesianPredictor:
+        if backend not in ("auto", "torch", "native", "mlx"):
+            raise ValueError(
+                f"Unsupported backend {backend!r}; expected 'auto', 'torch', or 'native'"
+            )
+        if backend == "mlx":
+            raise ValueError("BayesianPredictor supports 'auto', 'torch', or 'native'")
         payload = load_checkpoint_payload(path)
         config = RunConfig.from_dict(payload["config"])
+        normalizer = Normalizer.from_dict(payload["normalizer"])
+        num_static = 0 if normalizer.static_center is None else len(normalizer.static_center)
         state_dict = dict(payload["model_state_dict"])
         concept_priors, concept_stds = _extract_concept_buffers(state_dict)
         model = build_model(
             config,
             concept_priors=concept_priors,
             concept_prior_stds=concept_stds,
+            num_static_features=num_static,
         )
         model.load_state_dict(state_dict, strict=True)
         target_device = resolve_device(device)
         model.to(target_device).eval()
         model.validate()
+
+        native_engine: Any = None
+        if backend in ("auto", "native"):
+            from ..core.native_backend import NativePfpEngine, is_native_available
+
+            use_native = False
+            if backend == "native":
+                if target_device.type != "cpu":
+                    raise ValueError("backend='native' requires CPU device")
+                if not is_native_available():
+                    raise RuntimeError("Native C11 backend is unavailable")
+                use_native = True
+            elif target_device.type == "cpu" and is_native_available():
+                use_native = True
+            if use_native:
+                native_engine = NativePfpEngine.from_pytorch_model(model, initial_batch_cap=16)
+
         return cls(
             model=model,
             config=config,
-            normalizer=Normalizer.from_dict(payload["normalizer"]),
+            normalizer=normalizer,
             expected_interval_ns=int(payload["expected_interval_ns"]),
             device=target_device,
+            native_engine=native_engine,
         )
 
-    def _tensors(
+    def close(self) -> None:
+        """Release any attached native C11 inference engine."""
+        engine = self.native_engine
+        if engine is not None:
+            engine.close()
+            self.native_engine = None
+
+    def _validate_numpy_inputs(
         self,
         normalized_window: np.ndarray,
         normalized_static: np.ndarray | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        win = np.asarray(normalized_window, dtype=np.float32)
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        win = (
+            normalized_window
+            if isinstance(normalized_window, np.ndarray)
+            and normalized_window.dtype == np.float32
+            and normalized_window.flags.c_contiguous
+            else np.ascontiguousarray(normalized_window, dtype=np.float32)
+        )
         expected_win = (
             self.config.window_size,
             self.config.resolved_dynamic_features,
         )
         if win.shape != expected_win:
             raise ValueError(f"expected normalized window {expected_win}, got {win.shape}")
-        win_t = torch.from_numpy(win).unsqueeze(0).to(self.device)
-        expected_static = self.config.resolved_static_features
+        expected_static = self.model.num_static_features
         if expected_static == 0:
-            if normalized_static is not None and normalized_static.size != 0:
+            if normalized_static is not None and np.asarray(normalized_static).size != 0:
                 raise ValueError("unexpected non-empty normalized_static")
-            return win_t, None
+            return win, None
         if normalized_static is None:
             raise ValueError(f"normalized_static of length {expected_static} is required")
-        static = np.asarray(normalized_static, dtype=np.float32)
+        static = (
+            normalized_static
+            if isinstance(normalized_static, np.ndarray)
+            and normalized_static.dtype == np.float32
+            and normalized_static.flags.c_contiguous
+            else np.ascontiguousarray(normalized_static, dtype=np.float32)
+        )
         if static.shape != (expected_static,):
             raise ValueError(f"expected normalized static ({expected_static},), got {static.shape}")
+        return win, static
+
+    def _tensors(
+        self,
+        normalized_window: np.ndarray,
+        normalized_static: np.ndarray | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        win, static = self._validate_numpy_inputs(normalized_window, normalized_static)
+        win_t = torch.from_numpy(win).unsqueeze(0).to(self.device)
+        if static is None:
+            return win_t, None
         static_t = torch.from_numpy(static).unsqueeze(0).to(self.device)
         return win_t, static_t
 
@@ -234,18 +331,41 @@ class BayesianPredictor:
         normalized_window: np.ndarray,
         normalized_static: np.ndarray | None = None,
     ) -> ModelOutput:
+        if self.native_engine is not None:
+            win, static = self._validate_numpy_inputs(normalized_window, normalized_static)
+            out = self.native_engine.predict_numpy(
+                win[None, ...],
+                None if static is None else static[None, ...],
+            )
+            return ModelOutput(
+                mean=torch.from_numpy(out.mean),
+                aleatoric_variance=torch.from_numpy(out.aleatoric_variance),
+                epistemic_variance=torch.from_numpy(out.epistemic_variance),
+                total_variance=torch.from_numpy(out.total_variance),
+            )
         win_t, static_t = self._tensors(normalized_window, normalized_static)
         return self.model.predict(win_t, static_t)
 
     @torch.inference_mode()
-    def predict_market(self, market: MarketSeries) -> dict[str, float | None]:
-        window = latest_window(market, self.config, self.expected_interval_ns)
-        norm_win = self.normalizer.normalize_inputs(window.inputs)
-        norm_static = (
-            self.normalizer.normalize_static(window.static_inputs)
-            if self.config.resolved_static_features > 0
-            else None
+    def predict_market(
+        self,
+        market: MarketSeries,
+        *,
+        exogenous: ExogenousSeries | None = None,
+    ) -> dict[str, float | None]:
+        window = latest_window(
+            market,
+            self.config,
+            self.expected_interval_ns,
+            exogenous=exogenous,
         )
+        norm_win = self.normalizer.normalize_inputs(window.inputs)
+        if self.model.num_static_features > 0:
+            norm_static = self.normalizer.normalize_static(window.static_inputs)
+        elif len(window.static_inputs) != 0:
+            raise ValueError(f"expected 0 static features, got {len(window.static_inputs)}")
+        else:
+            norm_static = None
         output = self.predict_normalized(norm_win, norm_static)
         scale = self.normalizer.target_scale
         mean = float(
@@ -300,6 +420,7 @@ class BayesianPredictor:
         policy: DecisionPolicy | None = None,
         vol_predictor: BayesianPredictor | None = None,
         vol_window: InferenceWindow | None = None,
+        exogenous: ExogenousSeries | None = None,
     ) -> PositionAssessment:
         """Assess a trading position using this return predictor and an optional vol predictor."""
         from .paired_training import predict_position_from_predictor
@@ -311,6 +432,7 @@ class BayesianPredictor:
             position=position,
             policy=policy,
             vol_window=vol_window,
+            exogenous=exogenous,
         )
 
 

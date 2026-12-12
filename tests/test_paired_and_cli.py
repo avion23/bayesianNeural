@@ -19,6 +19,7 @@ import torch.nn as nn
 import bayesian_neural.engine.paired_training as paired_training_mod
 from bayesian_neural.cli import main as cli_main
 from bayesian_neural.core import BayesianReturnModel, ModelOutput, RunConfig
+from bayesian_neural.core.native_backend import is_native_available
 from bayesian_neural.core.paired import (
     _LOG_ALE_MAX,
     _LOG_ALE_MIN,
@@ -30,18 +31,22 @@ from bayesian_neural.engine import (
     BayesianPredictor,
     PredictionArrays,
     evaluate_predictions,
+    load_checkpoint_payload,
     save_checkpoint,
+    train_model,
 )
 from bayesian_neural.engine.calibration import asymmetric_conformal_multipliers
 from bayesian_neural.engine.paired_training import (
     PairedTrainingResult,
     assess_paired_model_position,
+    forecast_from_predictors,
     joint_output_to_return_forecast,
     predict_position_from_predictor,
     train_paired_model,
 )
 from bayesian_neural.market import (
     ExampleSplit,
+    ExogenousSeries,
     MarketSeries,
     PreparedData,
     latest_window,
@@ -250,52 +255,76 @@ def test_train_paired_model_and_predict_position_from_predictor(tmp_path: Path) 
     save_checkpoint(ret_ckpt, paired_res.return_result)
     save_checkpoint(vol_ckpt, paired_res.vol_result)
 
+    ret_predictor_torch = BayesianPredictor.load(ret_ckpt, backend="torch")
+    vol_predictor_torch = BayesianPredictor.load(vol_ckpt, backend="torch")
     ret_predictor = BayesianPredictor.load(ret_ckpt)
     vol_predictor = BayesianPredictor.load(vol_ckpt)
+    try:
+        pos = PositionSpec(
+            side=PositionSide.LONG,
+            size=0.5,
+            entry_price=float(market.close[-5]),
+            current_price=float(market.close[-1]),
+            fee_bps=4.0,
+            horizon=4,
+        )
+        policy = DecisionPolicy(max_epistemic_share=0.95, min_edge_prob=0.50)
 
-    pos = PositionSpec(
-        side=PositionSide.LONG,
-        size=0.5,
-        entry_price=float(market.close[-5]),
-        current_price=float(market.close[-1]),
-        fee_bps=4.0,
-        horizon=4,
-    )
-    policy = DecisionPolicy(max_epistemic_share=0.95, min_edge_prob=0.50)
+        paired_assessment = paired_res.assess_position(market, position=pos, policy=policy)
+        from_torch = predict_position_from_predictor(
+            ret_predictor_torch, vol_predictor_torch, market, position=pos, policy=policy
+        )
+        via_torch_method = ret_predictor_torch.predict_position(
+            market, position=pos, policy=policy, vol_predictor=vol_predictor_torch
+        )
+        assert from_torch == paired_assessment
+        assert via_torch_method == paired_assessment
 
-    paired_assessment = paired_res.assess_position(market, position=pos, policy=policy)
-    from_predictors = predict_position_from_predictor(
-        ret_predictor, vol_predictor, market, position=pos, policy=policy
-    )
-    via_method = ret_predictor.predict_position(
-        market, position=pos, policy=policy, vol_predictor=vol_predictor
-    )
-    assert from_predictors == paired_assessment
-    assert via_method == paired_assessment
+        from_predictors = predict_position_from_predictor(
+            ret_predictor, vol_predictor, market, position=pos, policy=policy
+        )
+        via_method = ret_predictor.predict_position(
+            market, position=pos, policy=policy, vol_predictor=vol_predictor
+        )
+        assert from_predictors == via_method
+        assert from_predictors.signal == paired_assessment.signal
+        assert from_predictors.expected_net_pnl == pytest.approx(
+            paired_assessment.expected_net_pnl, rel=1e-5, abs=1e-5
+        )
+        assert from_predictors.total_pnl_variance == pytest.approx(
+            paired_assessment.total_pnl_variance, rel=1e-5, abs=1e-5
+        )
 
-    # Single return predictor fallback works without a volatility predictor.
-    ret_only = predict_position_from_predictor(
-        ret_predictor, None, market, position=pos, policy=policy
-    )
-    assert ret_predictor.predict_position(market, position=pos, policy=policy) == ret_only
-    assert math.isfinite(ret_only.expected_net_pnl)
-    assert ret_only.aleatoric_pnl_variance + ret_only.epistemic_pnl_variance == pytest.approx(
-        ret_only.total_pnl_variance, rel=1e-12
-    )
+        # Single return predictor fallback works without a volatility predictor.
+        ret_only = predict_position_from_predictor(
+            ret_predictor, None, market, position=pos, policy=policy
+        )
+        assert ret_predictor.predict_position(market, position=pos, policy=policy) == ret_only
+        assert math.isfinite(ret_only.expected_net_pnl)
+        assert ret_only.aleatoric_pnl_variance + ret_only.epistemic_pnl_variance == pytest.approx(
+            ret_only.total_pnl_variance, rel=1e-12
+        )
 
-    # InferenceWindow path also works cleanly when configs share static features.
-    ret_win = latest_window(market, ret_cfg, paired_res.return_result.data.expected_interval_ns)
-    ret_only_win = predict_position_from_predictor(
-        ret_predictor, None, ret_win, position=pos, policy=policy
-    )
-    assert ret_only_win == ret_only
+        # InferenceWindow path also works cleanly when configs share static features.
+        ret_win = latest_window(market, ret_cfg, paired_res.return_result.data.expected_interval_ns)
+        ret_only_win = predict_position_from_predictor(
+            ret_predictor, None, ret_win, position=pos, policy=policy
+        )
+        assert ret_only_win == ret_only
 
-    # Fail closed on wrong target_mode or horizon mismatch.
-    with pytest.raises(ValueError, match="horizon_return"):
-        predict_position_from_predictor(vol_predictor, None, market, position=pos)
-    wrong_h_pos = PositionSpec(PositionSide.FLAT, 1.0, 100.0, 100.0, horizon=15)
-    with pytest.raises(ValueError, match="horizon mismatch"):
-        predict_position_from_predictor(ret_predictor, vol_predictor, market, position=wrong_h_pos)
+        # Fail closed on wrong target_mode or horizon mismatch.
+        with pytest.raises(ValueError, match="horizon_return"):
+            predict_position_from_predictor(vol_predictor, None, market, position=pos)
+        wrong_h_pos = PositionSpec(PositionSide.FLAT, 1.0, 100.0, 100.0, horizon=15)
+        with pytest.raises(ValueError, match="horizon mismatch"):
+            predict_position_from_predictor(
+                ret_predictor, vol_predictor, market, position=wrong_h_pos
+            )
+    finally:
+        ret_predictor_torch.close()
+        vol_predictor_torch.close()
+        ret_predictor.close()
+        vol_predictor.close()
 
 
 def test_asymmetric_conformal_multipliers_skewed_coverage_and_validation() -> None:
@@ -762,3 +791,396 @@ def test_joint_output_ltv_aggregation_and_log_ale_clamp_laws() -> None:
         joint_output_from_model_outputs(ret_one, vol_out, horizon=horizon)
     with pytest.raises(ValueError, match="all be floats or all be tensors"):
         JointForecastOutput(0.0, torch.tensor([1.0]), 0.0, 1.0, -10.0, 0.1)
+
+
+@pytest.mark.skipif(not is_native_available(), reason="Native C11 backend unavailable")
+def test_bayesian_predictor_native_vs_torch_parity_with_rv_and_gk(tmp_path: Path) -> None:
+    """Native predictor matches PyTorch < 1e-5 even when num_rv_static_features < num_static_features."""
+    market = _synthetic_market(420, seed=55)
+    cfg = RunConfig(
+        window_size=8,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 15),
+        gk_horizons=(5, 15),
+        hidden_sizes=(16, 8),
+        epochs=3,
+        min_epochs=1,
+        patience=3,
+        batch_size=64,
+        seed=11,
+    )
+    data = prepare_data(market, cfg)
+    result = train_model(cfg, data, close=market.close, backend="torch")
+    assert result.model.num_rv_static_features == 2
+    assert result.model.num_static_features == 4
+
+    ckpt_path = tmp_path / "rv_gk.pt"
+    save_checkpoint(ckpt_path, result)
+
+    with pytest.raises(ValueError, match="supports 'auto', 'torch', or 'native'"):
+        BayesianPredictor.load(ckpt_path, backend="mlx")
+
+    pred_native = BayesianPredictor.load(ckpt_path, device="cpu", backend="native")
+    pred_torch = BayesianPredictor.load(ckpt_path, device="cpu", backend="torch")
+    pred_auto = BayesianPredictor.load(ckpt_path, device="cpu", backend="auto")
+    try:
+        assert pred_native.native_engine is not None
+        assert pred_auto.native_engine is not None
+        assert pred_torch.native_engine is None
+
+        norm_win = data.normalizer.normalize_inputs(data.test.inputs[0])
+        assert data.test.static_inputs is not None
+        norm_static = data.normalizer.normalize_static(data.test.static_inputs[0])
+
+        out_native = pred_native.predict_normalized(norm_win, norm_static)
+        out_torch = pred_torch.predict_normalized(norm_win, norm_static)
+        out_auto = pred_auto.predict_normalized(norm_win, norm_static)
+        for field in ("mean", "aleatoric_variance", "epistemic_variance", "total_variance"):
+            diff = float((getattr(out_native, field) - getattr(out_torch, field)).abs().max())
+            assert diff < 1e-5
+            assert torch.equal(getattr(out_native, field), getattr(out_auto, field))
+
+        mkt_native = pred_native.predict_market(market)
+        mkt_torch = pred_torch.predict_market(market)
+        for key in (
+            "mean",
+            "aleatoric_variance",
+            "epistemic_variance",
+            "total_variance",
+            "predicted_volatility_median",
+        ):
+            assert abs(float(mkt_native[key] or 0.0) - float(mkt_torch[key] or 0.0)) < 1e-5
+    finally:
+        pred_native.close()
+        pred_torch.close()
+        pred_auto.close()
+
+
+def test_schema8_exogenous_checkpoint_roundtrip_and_trust_boundaries(tmp_path: Path) -> None:
+    """Schema-8 checkpoints support exogenous static features while preserving fail-closed checks."""
+    market = _synthetic_market(420, seed=77)
+    rng = np.random.default_rng(77)
+    exog_vals = rng.normal(0.0, 1.0, size=(market.bars, 2)).astype(np.float32)
+    exog = ExogenousSeries(market.timestamp_ns, exog_vals, ("funding_rate", "basis_bps"))
+
+    cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 15),
+        gk_horizons=(5,),
+        hidden_sizes=(12, 6),
+        epochs=3,
+        min_epochs=1,
+        patience=3,
+        batch_size=64,
+        seed=7,
+    )
+    data = prepare_data(market, cfg, exogenous=exog)
+    assert data.normalizer.static_center is not None
+    assert len(data.normalizer.static_center) == cfg.resolved_static_features + 2
+
+    result = train_model(cfg, data, close=market.close, backend="torch")
+    ckpt_path = tmp_path / "exog.pt"
+    save_checkpoint(ckpt_path, result)
+
+    payload = load_checkpoint_payload(ckpt_path)
+    assert payload["static_feature_names"] == [
+        "log_rv_5",
+        "log_rv_15",
+        "log_gk_5",
+        "exog_0",
+        "exog_1",
+    ]
+
+    pred_torch = BayesianPredictor.load(ckpt_path, device="cpu", backend="torch")
+    try:
+        assert pred_torch.model.num_static_features == 5
+        mkt_out = pred_torch.predict_market(market, exogenous=exog)
+        assert math.isfinite(float(mkt_out["mean"] or 0.0))
+        assert float(mkt_out["total_variance"] or 0.0) > 0.0
+
+        # Omitting exogenous for an exogenous-trained checkpoint fails closed.
+        with pytest.raises(ValueError, match="static features"):
+            pred_torch.predict_market(market)
+    finally:
+        pred_torch.close()
+
+    if is_native_available():
+        pred_native = BayesianPredictor.load(ckpt_path, device="cpu", backend="native")
+        pred_torch_cmp = BayesianPredictor.load(ckpt_path, device="cpu", backend="torch")
+        try:
+            mkt_n = pred_native.predict_market(market, exogenous=exog)
+            mkt_t = pred_torch_cmp.predict_market(market, exogenous=exog)
+            assert abs(float(mkt_n["mean"] or 0.0) - float(mkt_t["mean"] or 0.0)) < 1e-5
+            assert (
+                abs(float(mkt_n["total_variance"] or 0.0) - float(mkt_t["total_variance"] or 0.0))
+                < 1e-5
+            )
+        finally:
+            pred_native.close()
+            pred_torch_cmp.close()
+
+    # Trust boundaries still reject tampered base names, duplicate names, or mismatched normalizer width.
+    bad_base = dict(payload)
+    bad_base["static_feature_names"] = [
+        "tampered_rv_5",
+        "log_rv_15",
+        "log_gk_5",
+        "exog_0",
+        "exog_1",
+    ]
+    torch.save(bad_base, tmp_path / "bad_base.pt")
+    with pytest.raises(ValueError, match="contract"):
+        load_checkpoint_payload(tmp_path / "bad_base.pt")
+
+    bad_dup = dict(payload)
+    bad_dup["static_feature_names"] = ["log_rv_5", "log_rv_15", "log_gk_5", "exog_0", "exog_0"]
+    torch.save(bad_dup, tmp_path / "bad_dup.pt")
+    with pytest.raises(ValueError, match="contract"):
+        load_checkpoint_payload(tmp_path / "bad_dup.pt")
+
+    bad_short = dict(payload)
+    bad_short["static_feature_names"] = ["log_rv_5", "log_rv_15", "log_gk_5"]
+    torch.save(bad_short, tmp_path / "bad_short.pt")
+    with pytest.raises(ValueError, match="static feature width"):
+        load_checkpoint_payload(tmp_path / "bad_short.pt")
+
+
+@pytest.mark.skipif(not is_native_available(), reason="Native C11 backend unavailable")
+def test_paired_predict_split_native_vs_torch_parity() -> None:
+    """PairedTrainingResult.predict_split('test', backend='native') matches 'torch' within <= 1e-5."""
+    market = _synthetic_market(380, seed=88)
+    ret_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(5, 15),
+        gk_horizons=(5,),
+        hidden_sizes=(12, 6),
+        epochs=3,
+        min_epochs=1,
+        patience=3,
+        batch_size=64,
+        seed=8,
+    )
+    vol_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 15),
+        gk_horizons=(5, 15),
+        hidden_sizes=(12, 6),
+        epochs=3,
+        min_epochs=1,
+        patience=3,
+        batch_size=64,
+        seed=8,
+    )
+    paired_res = train_paired_model(market, ret_cfg, vol_cfg, backend="torch")
+    out_native = paired_res.predict_split("test", backend="native")
+    out_torch = paired_res.predict_split("test", backend="torch")
+    out_auto = paired_res.predict_split("test", backend="auto")
+
+    for field in (
+        "return_mean",
+        "return_aleatoric_variance",
+        "return_epistemic_variance",
+        "return_total_variance",
+        "vol_log_var_mean",
+        "vol_log_var_std",
+    ):
+        native_t = getattr(out_native, field)
+        torch_t = getattr(out_torch, field)
+        auto_t = getattr(out_auto, field)
+        assert isinstance(native_t, torch.Tensor)
+        assert isinstance(torch_t, torch.Tensor)
+        assert isinstance(auto_t, torch.Tensor)
+        assert float((native_t - torch_t).abs().max()) <= 1e-5
+        assert torch.equal(native_t, auto_t)
+
+    with pytest.raises(ValueError, match="supports 'auto', 'torch', or 'native'"):
+        paired_res.predict_split("test", backend="mlx")
+
+
+def test_train_paired_model_and_forecast_with_exogenous_smoke(tmp_path: Path) -> None:
+    """train_paired_model(..., exogenous=...) and forecast_from_predictors(..., exogenous=...) work end-to-end."""
+    market = _synthetic_market(360, seed=99)
+    rng = np.random.default_rng(99)
+    exog = ExogenousSeries(
+        market.timestamp_ns,
+        rng.normal(0.0, 1.0, size=(market.bars, 2)).astype(np.float32),
+        ("oi_z", "funding_z"),
+    )
+    ret_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(5, 15),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=64,
+        seed=12,
+    )
+    vol_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 15),
+        gk_horizons=(5,),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=64,
+        seed=12,
+    )
+
+    paired_res = train_paired_model(market, ret_cfg, vol_cfg, exogenous=exog, backend="torch")
+    assert paired_res.return_result.model.num_static_features == 4
+    assert paired_res.vol_result.model.num_static_features == 5
+
+    split_out = paired_res.predict_split("test", backend="torch")
+    assert len(split_out.return_mean) == len(paired_res.return_result.data.test)
+
+    ret_ckpt = tmp_path / "ret_exog.pt"
+    vol_ckpt = tmp_path / "vol_exog.pt"
+    save_checkpoint(ret_ckpt, paired_res.return_result)
+    save_checkpoint(vol_ckpt, paired_res.vol_result)
+
+    ret_pred = BayesianPredictor.load(ret_ckpt)
+    vol_pred = BayesianPredictor.load(vol_ckpt)
+    try:
+        ret_mkt = ret_pred.predict_market(market, exogenous=exog)
+        assert math.isfinite(float(ret_mkt["mean"] or 0.0))
+
+        forecast = forecast_from_predictors(ret_pred, vol_pred, market, exogenous=exog)
+        assert forecast.horizon == 4
+        assert math.isfinite(forecast.mean)
+        assert forecast.aleatoric_variance > 0.0
+
+        pos = PositionSpec(
+            side=PositionSide.LONG,
+            size=1.0,
+            entry_price=float(market.close[-5]),
+            current_price=float(market.close[-1]),
+            horizon=4,
+        )
+        assessment = ret_pred.predict_position(
+            market, position=pos, vol_predictor=vol_pred, exogenous=exog
+        )
+        assert math.isfinite(assessment.expected_net_pnl)
+    finally:
+        ret_pred.close()
+        vol_pred.close()
+
+
+def test_cli_predict_and_position_backend_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI predict, fair-value, and position forward --backend cleanly."""
+    market = _synthetic_market(320, seed=105)
+    ret_cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=64,
+    )
+    paired_res = train_paired_model(market, ret_cfg, backend="torch")
+    ret_ckpt = tmp_path / "ret.pt"
+    vol_ckpt = tmp_path / "vol.pt"
+    save_checkpoint(ret_ckpt, paired_res.return_result)
+    save_checkpoint(vol_ckpt, paired_res.vol_result)
+
+    parquet_path = tmp_path / "market.parquet"
+    pl.DataFrame(
+        {
+            "timestamp_ns": market.timestamp_ns,
+            "open": market.open,
+            "high": market.high,
+            "low": market.low,
+            "close": market.close,
+            "volume": market.volume,
+        }
+    ).write_parquet(parquet_path)
+
+    assert (
+        cli_main(
+            [
+                "predict",
+                str(vol_ckpt),
+                "--data",
+                str(parquet_path),
+                "--backend",
+                "torch",
+            ]
+        )
+        == 0
+    )
+    pred_torch_json = json.loads(capsys.readouterr().out)
+
+    if is_native_available():
+        assert (
+            cli_main(
+                [
+                    "predict",
+                    str(vol_ckpt),
+                    "--data",
+                    str(parquet_path),
+                    "--backend",
+                    "native",
+                ]
+            )
+            == 0
+        )
+        pred_native_json = json.loads(capsys.readouterr().out)
+        assert abs(pred_native_json["mean"] - pred_torch_json["mean"]) < 1e-5
+
+        assert (
+            cli_main(
+                [
+                    "fair-value",
+                    "--strike",
+                    str(float(market.close[-1])),
+                    "--minutes-left",
+                    "7.5",
+                    "--checkpoint",
+                    str(vol_ckpt),
+                    "--data",
+                    str(parquet_path),
+                    "--backend",
+                    "native",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        fv_json = json.loads(capsys.readouterr().out)
+        assert 0.0 < fv_json["p_up"] < 1.0
+
+        assert (
+            cli_main(
+                [
+                    "position",
+                    str(ret_ckpt),
+                    "--vol-checkpoint",
+                    str(vol_ckpt),
+                    "--data",
+                    str(parquet_path),
+                    "--backend",
+                    "native",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        pos_json = json.loads(capsys.readouterr().out)
+        assert pos_json["signal"] in ("HOLD", "EXIT", "ABSTAIN")

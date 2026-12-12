@@ -132,9 +132,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_predict(args: argparse.Namespace) -> int:
-    predictor = BayesianPredictor.load(args.checkpoint, args.device)
-    market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
-    print(json.dumps(predictor.predict_market(market), indent=2, sort_keys=True))
+    backend: BackendName = getattr(args, "backend", "auto")
+    predictor = BayesianPredictor.load(args.checkpoint, args.device, backend=backend)
+    try:
+        market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
+        print(json.dumps(predictor.predict_market(market), indent=2, sort_keys=True))
+    finally:
+        predictor.close()
     return 0
 
 
@@ -142,13 +146,17 @@ def cmd_fair_value(args: argparse.Namespace) -> int:
     if args.checkpoint is not None:
         if args.data is None:
             raise ValueError("--data is required when --checkpoint is supplied")
-        predictor = BayesianPredictor.load(args.checkpoint, args.device)
-        if predictor.config.target_mode != "log_realized_volatility":
-            raise ValueError(
-                "fair-value --checkpoint must use target_mode='log_realized_volatility'"
-            )
-        market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
-        pred = predictor.predict_market(market)
+        backend: BackendName = getattr(args, "backend", "auto")
+        predictor = BayesianPredictor.load(args.checkpoint, args.device, backend=backend)
+        try:
+            if predictor.config.target_mode != "log_realized_volatility":
+                raise ValueError(
+                    "fair-value --checkpoint must use target_mode='log_realized_volatility'"
+                )
+            market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
+            pred = predictor.predict_market(market)
+        finally:
+            predictor.close()
         current = float(market.close[-1]) if args.current is None else float(args.current)
         assert pred["predicted_volatility_median"] is not None
         assert pred["log_sigma_std"] is not None
@@ -211,49 +219,60 @@ def cmd_position(args: argparse.Namespace) -> int:
     if ckpt_path is not None:
         if market is None:
             raise ValueError("--data is required when assessing a checkpoint")
-        primary = BayesianPredictor.load(ckpt_path, args.device)
-        if primary.config.target_mode == "horizon_return":
-            vol_predictor = (
-                BayesianPredictor.load(args.vol_checkpoint, args.device)
-                if args.vol_checkpoint is not None
-                else None
-            )
-            horizon = primary.config.horizon if args.horizon is None else int(args.horizon)
-            forecast = forecast_from_predictors(primary, vol_predictor, market)
-        else:
-            if args.vol_checkpoint is not None:
-                raise ValueError(
-                    "primary checkpoint already uses log_realized_volatility; "
-                    "pass a horizon_return primary checkpoint when pairing with --vol-checkpoint"
+        backend: BackendName = getattr(args, "backend", "auto")
+        primary = BayesianPredictor.load(ckpt_path, args.device, backend=backend)
+        vol_predictor: BayesianPredictor | None = None
+        try:
+            if primary.config.target_mode == "horizon_return":
+                vol_predictor = (
+                    BayesianPredictor.load(args.vol_checkpoint, args.device, backend=backend)
+                    if args.vol_checkpoint is not None
+                    else None
                 )
-            if args.mean is None:
-                raise ValueError(
-                    "log_realized_volatility checkpoint requires --mean "
-                    "(or pair with a horizon_return checkpoint)"
+                horizon = primary.config.horizon if args.horizon is None else int(args.horizon)
+                forecast = forecast_from_predictors(primary, vol_predictor, market)
+            else:
+                if args.vol_checkpoint is not None:
+                    raise ValueError(
+                        "primary checkpoint already uses log_realized_volatility; "
+                        "pass a horizon_return primary checkpoint when pairing with --vol-checkpoint"
+                    )
+                if args.mean is None:
+                    raise ValueError(
+                        "log_realized_volatility checkpoint requires --mean "
+                        "(or pair with a horizon_return checkpoint)"
+                    )
+                vol_pred = primary.predict_market(market)
+                assert vol_pred["predicted_volatility_median"] is not None
+                assert vol_pred["log_sigma_std"] is not None
+                median_vol = float(vol_pred["predicted_volatility_median"])
+                horizon = primary.config.horizon if args.horizon is None else int(args.horizon)
+                forecast = ReturnForecast(
+                    mean=float(args.mean),
+                    aleatoric_variance=median_vol * median_vol,
+                    epistemic_variance=(
+                        0.0 if args.epistemic_var is None else float(args.epistemic_var)
+                    ),
+                    horizon=primary.config.horizon,
+                    log_sigma_std=float(vol_pred["log_sigma_std"]),
                 )
-            vol_pred = primary.predict_market(market)
-            assert vol_pred["predicted_volatility_median"] is not None
-            assert vol_pred["log_sigma_std"] is not None
-            median_vol = float(vol_pred["predicted_volatility_median"])
-            horizon = primary.config.horizon if args.horizon is None else int(args.horizon)
-            forecast = ReturnForecast(
-                mean=float(args.mean),
-                aleatoric_variance=median_vol * median_vol,
-                epistemic_variance=(
-                    0.0 if args.epistemic_var is None else float(args.epistemic_var)
-                ),
-                horizon=primary.config.horizon,
-                log_sigma_std=float(vol_pred["log_sigma_std"]),
-            )
+        finally:
+            primary.close()
+            if vol_predictor is not None:
+                vol_predictor.close()
     elif args.vol_checkpoint is not None:
         if market is None or args.mean is None:
             raise ValueError(
                 "--vol-checkpoint without a return checkpoint requires --data and --mean"
             )
-        vol_predictor = BayesianPredictor.load(args.vol_checkpoint, args.device)
-        if vol_predictor.config.target_mode != "log_realized_volatility":
-            raise ValueError("--vol-checkpoint must use target_mode='log_realized_volatility'")
-        vol_pred = vol_predictor.predict_market(market)
+        backend = getattr(args, "backend", "auto")
+        vol_predictor = BayesianPredictor.load(args.vol_checkpoint, args.device, backend=backend)
+        try:
+            if vol_predictor.config.target_mode != "log_realized_volatility":
+                raise ValueError("--vol-checkpoint must use target_mode='log_realized_volatility'")
+            vol_pred = vol_predictor.predict_market(market)
+        finally:
+            vol_predictor.close()
         assert vol_pred["predicted_volatility_median"] is not None
         assert vol_pred["log_sigma_std"] is not None
         median_vol = float(vol_pred["predicted_volatility_median"])
@@ -354,6 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict.add_argument("--exchange")
     predict.add_argument("--symbol")
     predict.add_argument("--device", default="cpu", choices=("auto", "cpu", "cuda", "mps"))
+    predict.add_argument("--backend", default="auto", choices=("auto", "native", "torch"))
     predict.set_defaults(function=cmd_predict)
 
     fv = subparsers.add_parser("fair-value")
@@ -369,6 +389,7 @@ def build_parser() -> argparse.ArgumentParser:
     fv.add_argument("--exchange")
     fv.add_argument("--symbol")
     fv.add_argument("--device", default="cpu", choices=("auto", "cpu", "cuda", "mps"))
+    fv.add_argument("--backend", default="auto", choices=("auto", "native", "torch"))
     fv.add_argument("--json", action="store_true")
     fv.set_defaults(function=cmd_fair_value)
 
@@ -380,6 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     pos.add_argument("--exchange")
     pos.add_argument("--symbol")
     pos.add_argument("--device", default="cpu", choices=("auto", "cpu", "cuda", "mps"))
+    pos.add_argument("--backend", default="auto", choices=("auto", "native", "torch"))
     pos.add_argument(
         "--side",
         type=lambda value: value.lower(),
