@@ -272,7 +272,13 @@ def evaluate_variance_calibration(
     epistemic_variance: np.ndarray | None = None,
     bins: int = 10,
 ) -> dict[str, float | None]:
-    """Evaluate dispersion, QLIKE, Mincer-Zarnowitz, ENCE, and Spearman rank."""
+    """Evaluate dispersion, QLIKE, Mincer-Zarnowitz, ENCE, and Spearman rank.
+
+    Note: ``homoscedastic_oracle_delta_nll`` (also emitted as
+    ``homoscedastic_delta_nll`` for backwards compatibility) compares against an
+    oracle homoscedastic baseline fitted to the evaluation split's realized MSE,
+    not a train-fitted baseline.
+    """
     if isinstance(bins, bool) or not isinstance(bins, (int, np.integer)) or int(bins) < 1:
         raise ValueError(f"bins must be a positive integer, got {bins!r}")
     mu = _as_finite_1d(mean_net, "mean_net")
@@ -291,12 +297,13 @@ def evaluate_variance_calibration(
     dispersion_ratio = float(np.mean(err_sq / var))
     qlike_proxy = float(np.mean(np.log(var) + err_sq / var))
 
+    # Oracle comparator: uses the evaluation split's realized MSE (not a train-fitted baseline).
     homo_var = max(float(np.mean(err_sq)), 1e-24)
     nll_hetero = 0.5 * float(np.mean(math.log(2.0 * math.pi) + np.log(var) + err_sq / var))
     nll_homo = 0.5 * float(
         math.log(2.0 * math.pi) + math.log(homo_var) + np.mean(err_sq) / homo_var
     )
-    homoscedastic_delta_nll = nll_hetero - nll_homo
+    homoscedastic_oracle_delta_nll = nll_hetero - nll_homo
 
     # Mincer-Zarnowitz regression: e^2 = intercept + slope * total_variance
     v_mean = float(np.mean(var))
@@ -315,15 +322,15 @@ def evaluate_variance_calibration(
         mz_slope = None
         mz_r2 = None
 
-    # Expected Normalized Calibration Error (ENCE) over quantile bins of predicted std.
+    # Expected Normalized Calibration Error (ENCE) over quantile bins of predicted variance/std.
     order = np.argsort(std, kind="stable")
     ence_accum = 0.0
     n = mu.size
     for group in np.array_split(order, min(int(bins), n)):
         if group.size:
-            mstd = float(np.mean(std[group]))
+            rmv = float(np.sqrt(np.mean(var[group])))
             rmse = float(np.sqrt(np.mean(err_sq[group])))
-            ence_accum += (group.size / n) * abs(mstd - rmse) / max(mstd, 1e-24)
+            ence_accum += (group.size / n) * abs(rmv - rmse) / max(rmv, 1e-24)
 
     spearman_total = _safe_spearman(var, abs_err)
     spearman_aleatoric: float | None = None
@@ -343,7 +350,8 @@ def evaluate_variance_calibration(
     return {
         "dispersion_ratio": dispersion_ratio,
         "qlike_proxy": qlike_proxy,
-        "homoscedastic_delta_nll": homoscedastic_delta_nll,
+        "homoscedastic_oracle_delta_nll": homoscedastic_oracle_delta_nll,
+        "homoscedastic_delta_nll": homoscedastic_oracle_delta_nll,
         "mz_intercept": float(mz_intercept),
         "mz_slope": mz_slope,
         "mz_r2": mz_r2,

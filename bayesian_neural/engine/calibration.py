@@ -6,15 +6,19 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.optimize import minimize
 
 __all__ = [
     "CalibratedIntervals",
+    "LogVarianceCalibrator",
     "apply_dispersion_scale",
+    "apply_log_variance_calibrator",
     "asymmetric_conformal_multipliers",
     "calibrate_intervals",
     "conformal_multipliers",
     "fit_center_offset",
     "fit_dispersion_scale",
+    "fit_log_variance_calibrator",
 ]
 
 _DEFAULT_LEVELS = (0.5, 0.8, 0.95)
@@ -166,3 +170,83 @@ def calibrate_intervals(
         scale=scale,
         multipliers=multipliers,
     )
+
+
+@dataclass(frozen=True)
+class LogVarianceCalibrator:
+    """2-parameter positive log-variance calibrator: ``scale * exp(a + b * log(var))``."""
+
+    intercept: float
+    slope: float
+    scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        a = float(self.intercept)
+        b = float(self.slope)
+        s = float(self.scale)
+        if not np.isfinite(a):
+            raise ValueError(f"intercept must be finite, got {self.intercept!r}")
+        if not np.isfinite(b) or b <= 0.0:
+            raise ValueError(f"slope must be finite and > 0, got {self.slope!r}")
+        if not np.isfinite(s) or s <= 0.0:
+            raise ValueError(f"scale must be finite and > 0, got {self.scale!r}")
+        object.__setattr__(self, "intercept", a)
+        object.__setattr__(self, "slope", b)
+        object.__setattr__(self, "scale", s)
+
+
+def fit_log_variance_calibrator(
+    pred_mean: np.ndarray,
+    pred_var: np.ndarray,
+    target: np.ndarray,
+) -> LogVarianceCalibrator:
+    """Fit ``v_cal = exp(a + b * log(max(pred_var, 1e-12)))`` by minimizing Gaussian NLL."""
+    mu = _validated_vector(pred_mean, "pred_mean")
+    var = _validated_vector(pred_var, "pred_var")
+    y = _validated_vector(target, "target")
+    if var.size != mu.size or y.size != mu.size:
+        raise ValueError("pred_mean, pred_var, and target must have equal lengths")
+    if np.any(var < 0.0):
+        raise ValueError("pred_var must be non-negative")
+
+    err_sq = (y - mu) ** 2
+    log_v = np.log(np.maximum(var, 1e-12))
+
+    def _nll_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+        a = float(params[0])
+        b = float(params[1])
+        eta = np.clip(a + b * log_v, -60.0, 60.0)
+        v_cal = np.exp(eta)
+        ratio = err_sq / v_cal
+        loss = 0.5 * float(np.mean(eta + ratio))
+        grad_eta = 0.5 * (1.0 - ratio) / mu.size
+        grad_a = float(np.sum(grad_eta))
+        grad_b = float(np.dot(grad_eta, log_v))
+        return loss, np.array([grad_a, grad_b], dtype=np.float64)
+
+    result = minimize(
+        _nll_and_grad,
+        x0=np.array([0.0, 1.0], dtype=np.float64),
+        method="L-BFGS-B",
+        jac=True,
+        bounds=[(-50.0, 50.0), (1e-4, 100.0)],
+        options={"ftol": 1e-12, "gtol": 1e-9},
+    )
+    return LogVarianceCalibrator(
+        intercept=float(result.x[0]),
+        slope=max(float(result.x[1]), 1e-4),
+        scale=1.0,
+    )
+
+
+def apply_log_variance_calibrator(
+    pred_var: np.ndarray,
+    cal: LogVarianceCalibrator,
+) -> np.ndarray:
+    """Apply a fitted ``LogVarianceCalibrator`` to predicted variances."""
+    var = _validated_vector(pred_var, "pred_var")
+    if np.any(var < 0.0):
+        raise ValueError("pred_var must be non-negative")
+    log_v = np.log(np.maximum(var, 1e-12))
+    eta = np.clip(cal.intercept + cal.slope * log_v, -60.0, 60.0)
+    return np.ascontiguousarray(cal.scale * np.exp(eta), dtype=np.float64)
