@@ -595,3 +595,89 @@ def test_wsp2_zero_dead_neurons_high_active_snr_compact_kl_and_ood(use_swim: boo
     test_nll = float(gaussian_nll(out_base.mean, out_base.total_variance, ds["test_y"]).item())
     assert math.isfinite(test_nll)
     assert test_nll < 1.2
+
+
+def test_wsp2_two_layer_circuits_outgoing_connectivity_compact_kl_and_backend_parity() -> None:
+    """WSP-2 2-layer circuits keep 0 dead in/out neurons, compact KL, and <1e-4 backend parity."""
+    from bayesian_neural.core.mlx_backend import MlxBNN, MlxModelConfig, is_mlx_available
+    from bayesian_neural.core.native_backend import NativePfpEngine, is_native_available
+
+    ds = _make_nonlinear_heteroscedastic_dataset(
+        n_train=240,
+        n_val=60,
+        n_test=80,
+        window_size=61,
+        num_features=6,
+        num_static=4,
+        seed=62,
+    )
+    cfg = RunConfig(
+        window_size=61,
+        horizon=15,
+        input_features=6,
+        rv_horizons=(5, 30),
+        gk_horizons=(5,),
+        semivariance_horizons=(15,),
+        hidden_sizes=(64, 32),
+    )
+    static_names = ["log_rv_5", "log_gk_5", "log_semivar_15", "log_rv_30"]
+    model = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        config=cfg,
+        static_names=static_names,
+        method="wsp2",
+        use_swim=True,
+    )
+    model.validate()
+
+    aud = audit_model_weights(model, static_names=static_names)
+    assert aud.hidden_dead_neuron_count == 0
+    total_weights = sum(la.in_features * la.out_features for la in aud.layers)
+    kl_per_weight = aud.total_kl_divergence / float(total_weights)
+    assert 0.05 <= kl_per_weight <= 0.45, f"unexpected kl_per_weight={kl_per_weight}"
+
+    # Verify both Layer 0 and Layer 1 have non-dead outgoing connectivity into the next layer.
+    for idx in range(len(model.bnn_layers) - 1):
+        next_layer = model.bnn_layers[idx + 1]
+        next_w_mu = next_layer.weight_mu.detach()
+        next_w_std, _ = next_layer.posterior_std()
+        col_l2 = torch.linalg.vector_norm(next_w_mu, dim=0)
+        col_max_snr = (next_w_mu.abs() / next_w_std.clamp_min(1e-8)).amax(dim=0)
+        assert torch.all(col_l2 >= 1e-2), f"layer {idx} has dead outgoing L2 column"
+        assert torch.all(col_max_snr >= 1.0), f"layer {idx} has dead outgoing SNR column"
+
+    assert aud.layers[1].effective_svd_rank > 2.0
+
+    with torch.inference_mode():
+        pt_out = model(ds["test_win"], ds["test_static"])
+        assert float(pt_out.epistemic_variance.mean().item()) > 0.0
+        ood_10x = model(ds["test_win"] * 10.0, ds["test_static"] * 10.0)
+        assert float(ood_10x.epistemic_variance.mean().item()) > float(
+            pt_out.epistemic_variance.mean().item()
+        )
+
+    if is_native_available():
+        eng = NativePfpEngine.from_pytorch_model(model, initial_batch_cap=len(ds["test_win"]))
+        try:
+            nat_out = eng.predict_numpy(ds["test_win"].numpy(), ds["test_static"].numpy())
+        finally:
+            eng.close()
+        assert np.max(np.abs(nat_out.mean - pt_out.mean.numpy())) < 1e-4
+        assert np.max(np.abs(nat_out.total_variance - pt_out.total_variance.numpy())) < 1e-4
+
+    if is_mlx_available():
+        import mlx.core as mx
+
+        mlx_m = MlxBNN(MlxModelConfig.from_run_config(cfg), seed=0)
+        mlx_m.load_state_dict(model.state_dict())
+        mx_out = mlx_m.predict(
+            mx.array(ds["test_win"].numpy()),
+            mx.array(ds["test_static"].numpy()),
+        )
+        mx.eval(mx_out.mean, mx_out.total_variance)
+        assert np.max(np.abs(np.array(mx_out.mean) - pt_out.mean.numpy())) < 1e-4
+        assert (
+            np.max(np.abs(np.array(mx_out.total_variance) - pt_out.total_variance.numpy())) < 1e-4
+        )
