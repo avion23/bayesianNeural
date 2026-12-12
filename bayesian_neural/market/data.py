@@ -210,6 +210,22 @@ def _quantiles_from_buffer(buf: np.ndarray, probs: tuple[float, ...]) -> tuple[f
     )
 
 
+def _fit_views_in_pool(
+    views: Sequence[np.ndarray],
+    pool: ThreadPoolExecutor,
+    *,
+    max_in_flight: int,
+) -> list[tuple[float, float]]:
+    stats: list[tuple[float, float]] = []
+    for start in range(0, len(views), max_in_flight):
+        futures = [
+            pool.submit(_fit_column_stats, view) for view in views[start : start + max_in_flight]
+        ]
+        for fut in futures:
+            stats.append(fut.result())
+    return stats
+
+
 def _fit_column_stats(sample_1d: np.ndarray) -> tuple[float, float]:
     buf = np.array(sample_1d, copy=True)
     std_val = float(np.std(buf, dtype=np.float64))
@@ -322,10 +338,8 @@ class Normalizer:
         total_cols = num_features + num_static
         if arr.size >= _PARALLEL_ELEMS_THRESHOLD and total_cols > 1:
             pool = _get_shared_pool()
-            dyn_futures = [pool.submit(_fit_column_stats, view) for view in dyn_views]
-            static_futures = [pool.submit(_fit_column_stats, view) for view in static_views]
-            dyn_stats = [fut.result() for fut in dyn_futures]
-            static_stats = [fut.result() for fut in static_futures]
+            dyn_stats = _fit_views_in_pool(dyn_views, pool, max_in_flight=2)
+            static_stats = _fit_views_in_pool(static_views, pool, max_in_flight=4)
         else:
             dyn_stats = [_fit_column_stats(view) for view in dyn_views]
             static_stats = [_fit_column_stats(view) for view in static_views]
@@ -536,34 +550,41 @@ def read_parquet(
     except ImportError as error:
         raise RuntimeError("Parquet input requires 'polars'") from error
 
-    frame = pl.read_parquet(path)
-    if exchange is not None:
-        if "exchange" not in frame.columns:
-            raise ValueError("exchange filter requested but column is absent")
-        frame = frame.filter(pl.col("exchange") == exchange)
-    if symbol is not None:
-        if "symbol" not in frame.columns:
-            raise ValueError("symbol filter requested but column is absent")
-        frame = frame.filter(pl.col("symbol") == symbol)
-    if frame.height == 0:
-        raise ValueError("market filter produced no rows")
-    for identity in ("exchange", "symbol", "timeframe"):
-        if identity in frame.columns and frame[identity].n_unique() != 1:
-            raise ValueError(f"Parquet contains multiple {identity} values")
+    lf = pl.scan_parquet(path)
+    schema_names = set(lf.collect_schema().names())
+    if exchange is not None and "exchange" not in schema_names:
+        raise ValueError("exchange filter requested but column is absent")
+    if symbol is not None and "symbol" not in schema_names:
+        raise ValueError("symbol filter requested but column is absent")
     timestamp = next(
         (
             name
             for name in ("timestamp_ns", "timestamp", "time", "open_time")
-            if name in frame.columns
+            if name in schema_names
         ),
         None,
     )
     if timestamp is None:
         raise ValueError("Parquet requires timestamp, time, or open_time")
     required = ("open", "high", "low", "close", "volume")
-    missing = [name for name in required if name not in frame.columns]
+    missing = [name for name in required if name not in schema_names]
     if missing:
         raise ValueError("missing OHLCV columns: " + ", ".join(missing))
+
+    if exchange is not None:
+        lf = lf.filter(pl.col("exchange") == exchange)
+    if symbol is not None:
+        lf = lf.filter(pl.col("symbol") == symbol)
+
+    identities = tuple(
+        identity for identity in ("exchange", "symbol", "timeframe") if identity in schema_names
+    )
+    frame = lf.select([timestamp, *required, *identities]).collect()
+    if frame.height == 0:
+        raise ValueError("market filter produced no rows")
+    for identity in identities:
+        if frame[identity].n_unique() != 1:
+            raise ValueError(f"Parquet contains multiple {identity} values")
     if not frame[timestamp].is_sorted():
         frame = frame.sort(timestamp)
     return MarketSeries.from_mapping(
@@ -802,11 +823,12 @@ def _gather_harq_bv_jump_columns(
         p_bv_end = prefix_bv[rows]
         for raw_h in bv_horizons:
             h = int(raw_h)
-            start = np.maximum(rows - h, 0)
             mean_rv = _window_mean_rv(h)
-            # At start == 0, bv_rate[0] is 0.0 so only (rows - 1) adjacent return pairs exist.
-            bv_counts = np.where(start == 0, np.maximum(rows - 1, 1), np.maximum(rows - start, 1))
-            mean_bv = (p_bv_end - prefix_bv[start]) / bv_counts
+            # Window [rows - h, rows) holds returns [max(rows - h, 0), rows);
+            # internal adjacent products start at max(rows - h + 1, 1) -> h - 1 pairs.
+            start_prod = np.minimum(np.maximum(rows - h + 1, 1), rows)
+            bv_counts = np.maximum(rows - start_prod, 1)
+            mean_bv = (p_bv_end - prefix_bv[start_prod]) / bv_counts
             bv_safe = np.maximum(mean_bv, RV_VARIANCE_FLOOR)
             jv_excess = np.maximum(mean_rv - mean_bv, 0.0)
             out[:, col] = np.log(bv_safe)
@@ -990,8 +1012,143 @@ def realized_vol_targets(close: np.ndarray, *, horizon: int) -> np.ndarray:
     return _realized_vol_targets_from_sq(returns * returns, horizon=horizon)
 
 
-def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
-    """Build causal windows, mode-selected targets, purged splits, and scaling."""
+@dataclass(frozen=True, slots=True)
+class ExogenousSeries:
+    """Validated, chronologically ordered causal exogenous feature series."""
+
+    timestamp_ns: np.ndarray
+    values: np.ndarray
+    feature_names: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        ts = np.asarray(self.timestamp_ns, dtype=np.int64)
+        if ts.ndim != 1:
+            raise ValueError("timestamp_ns must be one-dimensional")
+        if len(ts) < 1:
+            raise ValueError("ExogenousSeries must not be empty")
+        if not np.all(np.diff(ts) > 0):
+            raise ValueError("exogenous timestamps must be strictly increasing and unique")
+
+        vals = np.asarray(self.values, dtype=np.float32)
+        if vals.ndim != 2:
+            raise ValueError("values must be 2D [rows, features]")
+        if vals.shape[0] != len(ts):
+            raise ValueError("timestamp_ns and values must have equal row count")
+        if vals.shape[1] < 1:
+            raise ValueError("values must have at least one feature column")
+        if not np.isfinite(vals).all():
+            raise ValueError("exogenous values contain non-finite entries")
+
+        if isinstance(self.feature_names, str):
+            raise ValueError("feature_names must be a sequence of feature names, not str")
+        names = tuple(self.feature_names)
+        if len(names) != vals.shape[1]:
+            raise ValueError("feature_names length must match values column count")
+        if any(not isinstance(name, str) or not name.strip() for name in names):
+            raise ValueError("feature_names must contain non-empty strings")
+        if len(set(names)) != len(names):
+            raise ValueError("feature_names must be unique")
+
+        object.__setattr__(self, "timestamp_ns", np.ascontiguousarray(ts, dtype=np.int64))
+        object.__setattr__(self, "values", np.ascontiguousarray(vals, dtype=np.float32))
+        object.__setattr__(self, "feature_names", names)
+
+
+def align_exogenous_asof(
+    market_timestamp_ns: np.ndarray,
+    exogenous: ExogenousSeries,
+    *,
+    max_staleness_ns: int | None = None,
+    fill_value: float = 0.0,
+) -> np.ndarray:
+    """Backward-only causal as-of join (t_exog <= t_market) onto market timestamps."""
+    ts = np.asarray(market_timestamp_ns, dtype=np.int64)
+    if ts.ndim != 1:
+        raise ValueError("market_timestamp_ns must be one-dimensional")
+    if max_staleness_ns is not None and (
+        isinstance(max_staleness_ns, bool) or max_staleness_ns < 0
+    ):
+        raise ValueError("max_staleness_ns must be non-negative")
+    fill_f32 = np.float32(fill_value)
+    if not math.isfinite(fill_value) or not np.isfinite(fill_f32):
+        raise ValueError("fill_value must be finite")
+
+    num_features = exogenous.values.shape[1]
+    if len(ts) == 0:
+        return np.empty((0, num_features), dtype=np.float32)
+
+    idx = np.searchsorted(exogenous.timestamp_ns, ts, side="right") - 1
+    valid = idx >= 0
+    safe_idx = np.maximum(idx, 0)
+    if max_staleness_ns is not None:
+        valid &= (ts - exogenous.timestamp_ns[safe_idx]) <= max_staleness_ns
+
+    out = np.full((len(ts), num_features), fill_f32, dtype=np.float32)
+    if np.any(valid):
+        out[valid] = exogenous.values[safe_idx[valid]]
+    return out
+
+
+def _gather_example_split(
+    market: MarketSeries,
+    config: RunConfig,
+    *,
+    rows: np.ndarray,
+    windows: np.ndarray,
+    all_targets: np.ndarray,
+    prefixes: _MultiscalePrefixes | None,
+    has_multiscale: bool,
+    interval_ns: int,
+    exogenous: ExogenousSeries | None,
+    exogenous_max_staleness_ns: int | None,
+) -> ExampleSplit:
+    wh = config.window_size + config.horizon
+    row_anchors = rows + config.window_size
+    split_targets = all_targets[row_anchors]
+    split_inputs = np.ascontiguousarray(windows[rows], dtype=np.float32)
+    if has_multiscale:
+        split_static = multiscale_volatility_features(
+            market,
+            rv_horizons=config.rv_horizons,
+            gk_horizons=config.gk_horizons,
+            semivariance_horizons=config.semivariance_horizons,
+            bv_horizons=config.bv_horizons,
+            harq_horizons=config.harq_horizons,
+            anchors=row_anchors,
+            interval_ns=interval_ns,
+            _prefixes=prefixes,
+            _dtype=np.float32,
+        )
+    else:
+        split_static = np.empty((len(rows), 0), dtype=np.float32)
+    if exogenous is not None:
+        exog_static = align_exogenous_asof(
+            market.timestamp_ns[row_anchors],
+            exogenous,
+            max_staleness_ns=exogenous_max_staleness_ns,
+        )
+        split_static = (
+            exog_static if split_static.shape[1] == 0 else np.hstack((split_static, exog_static))
+        )
+    return ExampleSplit(
+        split_inputs,
+        split_targets,
+        rows,
+        row_anchors,
+        rows + wh,
+        market.timestamp_ns[row_anchors],
+        static_inputs=split_static,
+    )
+
+
+def _build_prepared_splits(
+    market: MarketSeries,
+    config: RunConfig,
+    *,
+    exogenous: ExogenousSeries | None,
+    exogenous_max_staleness_ns: int | None,
+) -> tuple[tuple[ExampleSplit, ExampleSplit, ExampleSplit], int, dict[str, int]]:
+    """Compute features, prefixes, targets, and sequential splits so buffers free before Normalizer.fit."""
     if market.bars <= config.window_size + config.horizon:
         raise ValueError("not enough bars for one complete example")
 
@@ -1107,41 +1264,61 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         features, config.window_size, axis=0
     ).transpose(0, 2, 1)[:count]
 
-    def gather(rows: np.ndarray) -> ExampleSplit:
-        row_anchors = rows + config.window_size
-        split_targets = all_targets[row_anchors]
-        split_inputs = np.ascontiguousarray(windows[rows], dtype=np.float32)
-        if has_multiscale:
-            split_static = multiscale_volatility_features(
-                market,
-                rv_horizons=config.rv_horizons,
-                gk_horizons=config.gk_horizons,
-                semivariance_horizons=config.semivariance_horizons,
-                bv_horizons=config.bv_horizons,
-                harq_horizons=config.harq_horizons,
-                anchors=row_anchors,
-                interval_ns=int(interval),
-                _prefixes=prefixes,
-                _dtype=np.float32,
-            )
-        else:
-            split_static = np.empty((len(rows), 0), dtype=np.float32)
-        return ExampleSplit(
-            split_inputs,
-            split_targets,
-            rows,
-            row_anchors,
-            rows + wh,
-            market.timestamp_ns[row_anchors],
-            static_inputs=split_static,
-        )
+    splits = (
+        _gather_example_split(
+            market,
+            config,
+            rows=train_rows,
+            windows=windows,
+            all_targets=all_targets,
+            prefixes=prefixes,
+            has_multiscale=has_multiscale,
+            interval_ns=int(interval),
+            exogenous=exogenous,
+            exogenous_max_staleness_ns=exogenous_max_staleness_ns,
+        ),
+        _gather_example_split(
+            market,
+            config,
+            rows=validation_rows,
+            windows=windows,
+            all_targets=all_targets,
+            prefixes=prefixes,
+            has_multiscale=has_multiscale,
+            interval_ns=int(interval),
+            exogenous=exogenous,
+            exogenous_max_staleness_ns=exogenous_max_staleness_ns,
+        ),
+        _gather_example_split(
+            market,
+            config,
+            rows=test_rows,
+            windows=windows,
+            all_targets=all_targets,
+            prefixes=prefixes,
+            has_multiscale=has_multiscale,
+            interval_ns=int(interval),
+            exogenous=exogenous,
+            exogenous_max_staleness_ns=exogenous_max_staleness_ns,
+        ),
+    )
+    return splits, int(interval), gap_dropped_examples
 
-    if market.bars >= _PARALLEL_BARS_THRESHOLD:
-        pool = _get_shared_pool()
-        f_splits = [pool.submit(gather, rows) for rows in (train_rows, validation_rows, test_rows)]
-        splits = (f_splits[0].result(), f_splits[1].result(), f_splits[2].result())
-    else:
-        splits = (gather(train_rows), gather(validation_rows), gather(test_rows))
+
+def prepare_data(
+    market: MarketSeries,
+    config: RunConfig,
+    *,
+    exogenous: ExogenousSeries | None = None,
+    exogenous_max_staleness_ns: int | None = None,
+) -> PreparedData:
+    """Build causal windows, mode-selected targets, purged splits, and scaling."""
+    splits, interval_ns, gap_dropped_examples = _build_prepared_splits(
+        market,
+        config,
+        exogenous=exogenous,
+        exogenous_max_staleness_ns=exogenous_max_staleness_ns,
+    )
 
     eval_splits = (
         splits if config.resolved_train_stride >= config.horizon else (splits[1], splits[2])
@@ -1155,13 +1332,16 @@ def prepare_data(market: MarketSeries, config: RunConfig) -> PreparedData:
         static_inputs=splits[0].static_inputs,
         center_targets=(config.target_mode == "log_realized_volatility"),
     )
-    return PreparedData(*splits, normalizer, int(interval), gap_dropped_examples)
+    return PreparedData(*splits, normalizer, interval_ns, gap_dropped_examples)
 
 
 def latest_window(
     market: MarketSeries,
     config: RunConfig,
     expected_interval_ns: int,
+    *,
+    exogenous: ExogenousSeries | None = None,
+    exogenous_max_staleness_ns: int | None = None,
 ) -> InferenceWindow:
     """Return the latest unnormalized dynamic window and static features after gap validation."""
     if expected_interval_ns <= 0:
@@ -1212,18 +1392,27 @@ def latest_window(
         )[0].astype(np.float32, copy=False)
     else:
         static = np.empty(0, dtype=np.float32)
+    if exogenous is not None:
+        exog_static = align_exogenous_asof(
+            market.timestamp_ns[-1:],
+            exogenous,
+            max_staleness_ns=exogenous_max_staleness_ns,
+        )[0]
+        static = exog_static if len(static) == 0 else np.hstack((static, exog_static))
     return InferenceWindow(inputs=window, static_inputs=static)
 
 
 __all__ = [
     "DYNAMIC_FEATURES",
     "ExampleSplit",
+    "ExogenousSeries",
     "FEATURE_NAMES",
     "InferenceWindow",
     "MarketSeries",
     "Normalizer",
     "PreparedData",
     "RV_VARIANCE_FLOOR",
+    "align_exogenous_asof",
     "compute_features",
     "feature_names_for_config",
     "horizon_return_targets",

@@ -7,7 +7,9 @@ import torch
 
 from bayesian_neural.core import BayesianReturnModel, RunConfig
 from bayesian_neural.market import (
+    ExogenousSeries,
     MarketSeries,
+    align_exogenous_asof,
     compute_features,
     horizon_return_targets,
     latest_window,
@@ -282,3 +284,126 @@ def test_harq_bv_static_features_and_prepared_splits_bitwise_causal() -> None:
         _slice_prefix(altered_at_t, anchor_t), cfg, prep_orig.expected_interval_ns
     )
     assert not np.array_equal(lw_orig.static_inputs, lw_altered.static_inputs)
+
+
+def test_exogenous_alpha_ingestion_strictly_causal_bitwise() -> None:
+    """Perturbing exogenous values after t_anchor leaves splits, normalizer, and latest_window bitwise equal."""
+    market = _synthetic_market(320, seed=41)
+    exog_ts = (np.arange(0, 320, 4, dtype=np.int64) * 60_000_000_000) + 15_000_000_000
+    rng = np.random.default_rng(41)
+    exog_vals = rng.normal(0.0, 1.0, size=(len(exog_ts), 2)).astype(np.float32)
+    exog = ExogenousSeries(
+        timestamp_ns=exog_ts,
+        values=exog_vals,
+        feature_names=("funding_rate", "orderbook_imbalance"),
+    )
+
+    cfg = RunConfig(
+        window_size=10,
+        horizon=6,
+        target_mode="log_realized_volatility",
+        rv_horizons=(5, 15),
+        bv_horizons=(5,),
+        train_fraction=0.50,
+        validation_fraction=0.25,
+    )
+    staleness_ns = 300_000_000_000
+    prep_orig = prepare_data(
+        market,
+        cfg,
+        exogenous=exog,
+        exogenous_max_staleness_ns=staleness_ns,
+    )
+    anchor_t = int(prep_orig.validation.end_bar[0])
+    t_anchor_ns = int(market.timestamp_ns[anchor_t])
+
+    # Mutate all exogenous observations strictly after t_anchor_ns (including 1ns after).
+    # Ensure at least one observation lies right after t_anchor_ns.
+    assert np.any(exog.timestamp_ns > t_anchor_ns)
+    mutated_vals = exog.values.copy()
+    mutated_vals[exog.timestamp_ns > t_anchor_ns] += 999.0
+    exog_future_mut = ExogenousSeries(
+        timestamp_ns=exog.timestamp_ns,
+        values=mutated_vals,
+        feature_names=exog.feature_names,
+    )
+    prep_mut = prepare_data(
+        market,
+        cfg,
+        exogenous=exog_future_mut,
+        exogenous_max_staleness_ns=staleness_ns,
+    )
+
+    assert prep_orig.train.static_inputs is not None and prep_mut.train.static_inputs is not None
+    assert (
+        prep_orig.validation.static_inputs is not None
+        and prep_mut.validation.static_inputs is not None
+    )
+    assert np.array_equal(prep_orig.train.static_inputs, prep_mut.train.static_inputs)
+    assert np.array_equal(prep_orig.normalizer.static_center, prep_mut.normalizer.static_center)
+    assert np.array_equal(prep_orig.normalizer.static_scale, prep_mut.normalizer.static_scale)
+    assert np.array_equal(
+        prep_orig.validation.static_inputs[0], prep_mut.validation.static_inputs[0]
+    )
+
+    lw_orig = latest_window(
+        _slice_prefix(market, anchor_t),
+        cfg,
+        prep_orig.expected_interval_ns,
+        exogenous=exog,
+        exogenous_max_staleness_ns=staleness_ns,
+    )
+    lw_mut = latest_window(
+        _slice_prefix(market, anchor_t),
+        cfg,
+        prep_orig.expected_interval_ns,
+        exogenous=exog_future_mut,
+        exogenous_max_staleness_ns=staleness_ns,
+    )
+    assert np.array_equal(lw_orig.static_inputs, lw_mut.static_inputs)
+
+    # Negative control: perturbing the causal observation <= t_anchor_ns changes validation[0] and latest_window.
+    causal_idx = int(np.searchsorted(exog.timestamp_ns, t_anchor_ns, side="right") - 1)
+    assert causal_idx >= 0
+    causal_mut_vals = exog.values.copy()
+    causal_mut_vals[causal_idx] += 50.0
+    exog_causal_mut = ExogenousSeries(
+        timestamp_ns=exog.timestamp_ns,
+        values=causal_mut_vals,
+        feature_names=exog.feature_names,
+    )
+    prep_causal_mut = prepare_data(
+        market,
+        cfg,
+        exogenous=exog_causal_mut,
+        exogenous_max_staleness_ns=staleness_ns,
+    )
+    lw_causal_mut = latest_window(
+        _slice_prefix(market, anchor_t),
+        cfg,
+        prep_orig.expected_interval_ns,
+        exogenous=exog_causal_mut,
+        exogenous_max_staleness_ns=staleness_ns,
+    )
+    assert prep_causal_mut.validation.static_inputs is not None
+    assert not np.array_equal(
+        prep_orig.validation.static_inputs[0], prep_causal_mut.validation.static_inputs[0]
+    )
+    assert not np.array_equal(lw_orig.static_inputs, lw_causal_mut.static_inputs)
+
+    # Exact-timestamp alignment at t_exog == t_anchor_ns is permitted, whereas t_exog == t_anchor_ns + 1 is ignored.
+    boundary_ts = np.array([t_anchor_ns, t_anchor_ns + 1], dtype=np.int64)
+    boundary_exog_a = ExogenousSeries(
+        boundary_ts,
+        np.array([[1.25, -0.5], [10.0, 20.0]], dtype=np.float32),
+        ("f1", "f2"),
+    )
+    boundary_exog_b = ExogenousSeries(
+        boundary_ts,
+        np.array([[1.25, -0.5], [-99.0, 88.0]], dtype=np.float32),
+        ("f1", "f2"),
+    )
+    aligned_a = align_exogenous_asof(np.array([t_anchor_ns], dtype=np.int64), boundary_exog_a)
+    aligned_b = align_exogenous_asof(np.array([t_anchor_ns], dtype=np.int64), boundary_exog_b)
+    assert np.array_equal(aligned_a, aligned_b)
+    np.testing.assert_array_equal(aligned_a, np.array([[1.25, -0.5]], dtype=np.float32))
