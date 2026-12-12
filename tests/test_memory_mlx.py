@@ -13,7 +13,11 @@ from bayesian_neural.core import (
     RunConfig,
     predictive_nll_crps_hybrid,
 )
-from bayesian_neural.core.mlx.train import _SHUFFLE_EPOCH_STRIDE, _score_selection_mx
+from bayesian_neural.core.mlx.train import (
+    _SHUFFLE_EPOCH_STRIDE,
+    _fit_summary_whitening_streaming,
+    _score_selection_mx,
+)
 from bayesian_neural.core.mlx_backend import (
     MlxBNN,
     MlxModelConfig,
@@ -572,3 +576,157 @@ def test_train_mlx_multi_chunk_epoch_gather_reproducibility() -> None:
     assert abs(res_sync.best_val_score - res_async.best_val_score) <= 2e-5
     for arr_a, arr_b in zip(res_sync.test_predictions, res_async.test_predictions, strict=True):
         assert np.array_equal(arr_a, arr_b)
+
+
+@pytest.mark.parametrize("s_dim", [0, 4])
+def test_streaming_fit_summary_whitening_parity_multi_chunk(s_dim: int) -> None:
+    rng = np.random.default_rng(101 + s_dim)
+    n_rows = 16500
+    cfg = MlxModelConfig(
+        window_size=6,
+        num_features=4,
+        num_static_features=s_dim,
+        hidden_sizes=(8, 4),
+        use_summary_skip=True,
+    )
+    w_raw = rng.normal(2.5, 3.0, size=(n_rows, 6, 4)).astype(np.float32)
+    s_raw = rng.normal(-1.5, 2.0, size=(n_rows, s_dim)).astype(np.float32) if s_dim > 0 else None
+
+    w_center = rng.normal(0.0, 1.0, size=(1, 1, 4)).astype(np.float32)
+    w_inv_scale = rng.uniform(0.2, 1.5, size=(1, 1, 4)).astype(np.float32)
+    s_center = rng.normal(0.0, 1.0, size=(1, s_dim)).astype(np.float32)
+    s_inv_scale = rng.uniform(0.2, 1.5, size=(1, s_dim)).astype(np.float32)
+
+    chunk_sizes_in: list[int] = []
+    chunk_sizes_st: list[int] = []
+
+    def norm_in(arr: np.ndarray) -> np.ndarray:
+        chunk_sizes_in.append(int(arr.shape[0]))
+        return ((arr - w_center) * w_inv_scale).astype(np.float32)
+
+    def norm_st(arr: np.ndarray) -> np.ndarray:
+        chunk_sizes_st.append(int(arr.shape[0]))
+        return ((arr - s_center) * s_inv_scale).astype(np.float32)
+
+    m_stream = MlxBNN(cfg, seed=0)
+    _fit_summary_whitening_streaming(
+        m_stream,
+        w_raw,
+        s_raw,
+        normalize_inputs=norm_in,
+        normalize_static=norm_st if s_dim > 0 else None,
+    )
+    assert max(chunk_sizes_in) <= 16384
+    assert len(chunk_sizes_in) == 2
+    if s_dim > 0:
+        assert max(chunk_sizes_st) <= 16384
+        assert len(chunk_sizes_st) == 2
+
+    m_eager = MlxBNN(cfg, seed=0)
+    w_norm = ((w_raw - w_center) * w_inv_scale).astype(np.float32)
+    s_norm = ((s_raw - s_center) * s_inv_scale).astype(np.float32) if s_raw is not None else None
+    m_eager.fit_summary_whitening(w_norm, s_norm)
+
+    assert m_stream.summary_mean is not None and m_eager.summary_mean is not None
+    assert m_stream.summary_whiten is not None and m_eager.summary_whiten is not None
+    assert (
+        float(np.max(np.abs(np.array(m_stream.summary_mean) - np.array(m_eager.summary_mean))))
+        <= 1e-5
+    )
+    assert (
+        float(np.max(np.abs(np.array(m_stream.summary_whiten) - np.array(m_eager.summary_whiten))))
+        <= 1e-5
+    )
+
+
+@pytest.mark.parametrize("s_dim", [0, 2])
+def test_train_mlx_streaming_normalization_parity(s_dim: int) -> None:
+    rng = np.random.default_rng(202 + s_dim)
+    n_train = 16500
+    cfg = MlxModelConfig(
+        window_size=4,
+        num_features=4,
+        num_static_features=s_dim,
+        hidden_sizes=(8, 4),
+        use_summary_skip=True,
+    )
+    tr_w = rng.normal(1.2, 2.0, size=(n_train, 4, 4)).astype(np.float32)
+    tr_s = rng.normal(-0.8, 1.5, size=(n_train, s_dim)).astype(np.float32)
+    tr_y = (0.25 * tr_w[:, -1, 0] + rng.normal(0.0, 0.3, size=(n_train,))).astype(np.float32)
+    va_w = rng.normal(1.2, 2.0, size=(256, 4, 4)).astype(np.float32)
+    va_s = rng.normal(-0.8, 1.5, size=(256, s_dim)).astype(np.float32)
+    va_y = (0.25 * va_w[:, -1, 0] + rng.normal(0.0, 0.3, size=(256,))).astype(np.float32)
+    te_w = rng.normal(1.2, 2.0, size=(128, 4, 4)).astype(np.float32)
+    te_s = rng.normal(-0.8, 1.5, size=(128, s_dim)).astype(np.float32)
+    te_y = (0.25 * te_w[:, -1, 0] + rng.normal(0.0, 0.3, size=(128,))).astype(np.float32)
+
+    w_center = rng.normal(0.0, 1.0, size=(1, 1, 4)).astype(np.float32)
+    w_inv_scale = rng.uniform(0.3, 1.4, size=(1, 1, 4)).astype(np.float32)
+    s_center = rng.normal(0.0, 1.0, size=(1, s_dim)).astype(np.float32)
+    s_inv_scale = rng.uniform(0.3, 1.4, size=(1, s_dim)).astype(np.float32)
+
+    call_sizes: list[int] = []
+
+    def norm_in(arr: np.ndarray) -> np.ndarray:
+        call_sizes.append(int(arr.shape[0]))
+        return ((arr - w_center) * w_inv_scale).astype(np.float32)
+
+    def norm_st(arr: np.ndarray) -> np.ndarray:
+        return ((arr - s_center) * s_inv_scale).astype(np.float32)
+
+    common: dict[str, Any] = dict(
+        config=cfg,
+        horizon=4,
+        batch_size=256,
+        epochs=3,
+        min_epochs=1,
+        patience=3,
+        optimizer="muon_ngvi",
+        loss_mode="hybrid_predictive_crps",
+        selection_val_tail_fraction=0.5,
+        seed=31,
+        device="gpu",
+    )
+    res_eager = train_mlx(
+        train_win=((tr_w - w_center) * w_inv_scale).astype(np.float32),
+        train_static=((tr_s - s_center) * s_inv_scale).astype(np.float32) if s_dim > 0 else None,
+        train_target=tr_y,
+        val_win=((va_w - w_center) * w_inv_scale).astype(np.float32),
+        val_static=((va_s - s_center) * s_inv_scale).astype(np.float32) if s_dim > 0 else None,
+        val_target=va_y,
+        test_win=((te_w - w_center) * w_inv_scale).astype(np.float32),
+        test_static=((te_s - s_center) * s_inv_scale).astype(np.float32) if s_dim > 0 else None,
+        test_target=te_y,
+        **common,
+    )
+    res_stream = train_mlx(
+        train_win=tr_w,
+        train_static=tr_s,
+        train_target=tr_y,
+        val_win=va_w,
+        val_static=va_s,
+        val_target=va_y,
+        test_win=te_w,
+        test_static=te_s,
+        test_target=te_y,
+        normalize_inputs=norm_in,
+        normalize_static=norm_st,
+        **common,
+    )
+
+    assert max(call_sizes) <= 16384
+    assert res_stream.best_epoch == res_eager.best_epoch
+    assert abs(res_stream.best_val_score - res_eager.best_val_score) <= 1e-5
+    for row_s, row_e in zip(res_stream.history, res_eager.history, strict=True):
+        for key in ("train_nll", "objective", "kl", "validation_nll", "selection_metric"):
+            assert abs(row_s[key] - row_e[key]) <= 1e-5
+    sd_stream = res_stream.model.state_dict()
+    sd_eager = res_eager.model.state_dict()
+    for key in sd_eager:
+        assert float(np.max(np.abs(sd_stream[key] - sd_eager[key]))) <= 1e-5
+    for arr_s, arr_e in zip(
+        res_stream.validation_predictions, res_eager.validation_predictions, strict=True
+    ):
+        assert float(np.max(np.abs(arr_s - arr_e))) <= 1e-5
+    for arr_s, arr_e in zip(res_stream.test_predictions, res_eager.test_predictions, strict=True):
+        assert float(np.max(np.abs(arr_s - arr_e))) <= 1e-5

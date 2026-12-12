@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from .kernels import (
+    _INPUT_SOFT_CLIP,
     _INV_SQRT_2,
     _INV_SQRT_2PI,
     _INV_SQRT_PI,
@@ -19,11 +20,14 @@ from .kernels import (
     _OPTIMIZERS,
     _require_mlx,
     _resolve_stream,
+    _skip_source,
     _softplus,
+    _summary_features_mx,
 )
 from .model import _EB_BURNIN_EPOCHS, MlxBNN, MlxModelConfig, MlxPrecomputedInputs
 
 _SHUFFLE_EPOCH_STRIDE = 1_000_003
+_STREAMING_CHUNK_SIZE = 16384
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +180,162 @@ def _validate_train_mlx_args(
         raise ValueError("free_bits_per_neuron must be non-negative and finite")
 
 
+def _normalize_static_slice(
+    static: np.ndarray | None,
+    start: int,
+    end: int,
+    *,
+    normalize_static: Callable[[np.ndarray], np.ndarray] | None,
+) -> np.ndarray | None:
+    if static is None or static.shape[1] == 0:
+        return None
+    s_raw = static[start:end]
+    if normalize_static is not None:
+        return np.asarray(normalize_static(s_raw), dtype=np.float32)
+    return np.asarray(s_raw, dtype=np.float32)
+
+
+def _fit_summary_whitening_streaming(
+    model: MlxBNN,
+    train_win: np.ndarray,
+    train_static: np.ndarray | None,
+    *,
+    normalize_inputs: Callable[[np.ndarray], np.ndarray],
+    normalize_static: Callable[[np.ndarray], np.ndarray] | None,
+    reg: float = 1e-3,
+    chunk_size: int = _STREAMING_CHUNK_SIZE,
+) -> None:
+    """Fit centered ZCA Mahalanobis whitening over chunked normalized slices (float64 cov)."""
+    if not model.config.use_summary_skip:
+        return
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    n_rows = len(train_win)
+    if n_rows < 2:
+        return
+    has_static = train_static is not None and train_static.shape[1] > 0
+    if model.config.num_static_features > 0 and not has_static:
+        raise ValueError(
+            f"expected static_inputs [B, {model.config.num_static_features}], got "
+            f"{None if train_static is None else tuple(train_static.shape)}"
+        )
+
+    mx = model.mx
+    use_gpu = n_rows >= 1024 and mx.metal.is_available()
+    d_sum = model.config.summary_dim
+    sum_s = np.zeros((d_sum,), dtype=np.float64)
+    sum_ss = np.zeros((d_sum, d_sum), dtype=np.float64)
+
+    for start in range(0, n_rows, chunk_size):
+        end = min(n_rows, start + chunk_size)
+        w_slice = np.asarray(normalize_inputs(train_win[start:end]), dtype=np.float32)
+        s_slice = _normalize_static_slice(
+            train_static, start, end, normalize_static=normalize_static
+        )
+        if use_gpu:
+            w_arr, s_arr = model._validate_inputs_np_or_mx(w_slice, s_slice)
+            with mx.stream(mx.gpu):
+                win_skip = _skip_source(mx, w_arr)
+                static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
+                summary_mx = _summary_features_mx(mx, win_skip, static_skip)
+            mx.eval(summary_mx)
+            s_chunk_64 = np.array(summary_mx, dtype=np.float64)
+            del w_arr, s_arr, win_skip, static_skip, summary_mx
+        else:
+            w_np = np.asarray(w_slice, dtype=np.float64)
+            w_skip = _INPUT_SOFT_CLIP * np.arcsinh(w_np / _INPUT_SOFT_CLIP)
+            win_mean = w_skip.mean(axis=1)
+            win_log_rms = 0.5 * np.log(np.mean(w_skip * w_skip, axis=1) + 1e-4)
+            win_latest = w_skip[:, -1, :]
+            if model.config.num_static_features > 0:
+                if s_slice is None:
+                    raise ValueError("static_inputs required when num_static_features > 0")
+                s_np = np.asarray(s_slice, dtype=np.float64)
+                s_skip = _INPUT_SOFT_CLIP * np.arcsinh(s_np / _INPUT_SOFT_CLIP)
+                s_log_rms = 0.5 * np.log(s_skip * s_skip + 1e-4)
+                s_chunk_64 = np.concatenate(
+                    [win_mean, win_log_rms, win_latest, s_skip, s_log_rms], axis=-1
+                )
+            else:
+                if s_slice is not None:
+                    raise ValueError(
+                        f"expected empty static_inputs when num_static_features=0, got {s_slice.shape}"
+                    )
+                s_chunk_64 = np.concatenate([win_mean, win_log_rms, win_latest], axis=-1)
+        sum_s += s_chunk_64.sum(axis=0)
+        sum_ss += s_chunk_64.T @ s_chunk_64
+        del w_slice, s_slice, s_chunk_64
+
+    s_mean_1d = sum_s / float(n_rows)
+    cov = (
+        sum_ss / float(n_rows)
+        - np.outer(s_mean_1d, s_mean_1d)
+        + reg * np.eye(d_sum, dtype=np.float64)
+    )
+    cov = 0.5 * (cov + cov.T)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    inv_sqrt = 1.0 / np.sqrt(np.maximum(eigvals, reg))
+    whiten = (eigvecs * inv_sqrt[None, :]) @ eigvecs.T
+
+    model.summary_mean = mx.array(s_mean_1d.astype(np.float32), dtype=mx.float32)
+    model.summary_whiten = mx.array(whiten.astype(np.float32), dtype=mx.float32)
+    mx.eval(model.summary_mean, model.summary_whiten)
+
+
+def _precompute_normalized_split(
+    model: MlxBNN,
+    win: np.ndarray,
+    static: np.ndarray | None,
+    *,
+    normalize_inputs: Callable[[np.ndarray], np.ndarray],
+    normalize_static: Callable[[np.ndarray], np.ndarray] | None,
+    device: str,
+    chunk_size: int = _STREAMING_CHUNK_SIZE,
+) -> MlxPrecomputedInputs:
+    """Normalize and precompute a split in bounded chunks without holding full normalized arrays."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    n_rows = len(win)
+    if n_rows <= chunk_size:
+        w_norm = np.asarray(normalize_inputs(win), dtype=np.float32)
+        s_norm = _normalize_static_slice(static, 0, n_rows, normalize_static=normalize_static)
+        pre = model.precompute_inputs(w_norm, s_norm, device=device, chunk_size=chunk_size)
+        del w_norm, s_norm
+        return pre
+
+    chunks: list[MlxPrecomputedInputs] = []
+    for start in range(0, n_rows, chunk_size):
+        end = min(n_rows, start + chunk_size)
+        w_norm = np.asarray(normalize_inputs(win[start:end]), dtype=np.float32)
+        s_norm = _normalize_static_slice(static, start, end, normalize_static=normalize_static)
+        chunks.append(model.precompute_inputs(w_norm, s_norm, device=device, chunk_size=chunk_size))
+        del w_norm, s_norm
+
+    mx = model.mx
+    stream = _resolve_stream(mx, device)
+    with mx.stream(stream):
+        flat_bounded = mx.concatenate([c.flat_bounded for c in chunks], axis=0)
+        summary_x = (
+            mx.concatenate([c.summary_x for c in chunks], axis=0)
+            if chunks[0].summary_x is not None
+            else None
+        )
+        vov_x = (
+            mx.concatenate([c.vov_x for c in chunks], axis=0)
+            if chunks[0].vov_x is not None
+            else None
+        )
+    to_eval = [arr for arr in (flat_bounded, summary_x, vov_x) if arr is not None]
+    mx.eval(*to_eval)
+    chunks.clear()
+    mx.clear_cache()
+    return MlxPrecomputedInputs(
+        flat_bounded=flat_bounded,
+        summary_x=summary_x,
+        vov_x=vov_x,
+    )
+
+
 def train_mlx(
     *,
     train_win: np.ndarray,
@@ -216,6 +376,8 @@ def train_mlx(
     device: str = "auto",
     eval_every_batches: int = 64,
     async_eval: bool = True,
+    normalize_inputs: Callable[[np.ndarray], np.ndarray] | None = None,
+    normalize_static: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> MlxTrainingResult:
     """End-to-end compiled MLX training + validation selection + test evaluation."""
     _validate_train_mlx_args(
@@ -235,16 +397,37 @@ def train_mlx(
 
     started = time.perf_counter()
     model = MlxBNN(config, seed=seed)
-    if initial_state_dict is not None:
-        if config.use_summary_skip and (
-            "summary_mean" not in initial_state_dict or "summary_whiten" not in initial_state_dict
-        ):
+    need_whitening = config.use_summary_skip and (
+        initial_state_dict is None
+        or "summary_mean" not in initial_state_dict
+        or "summary_whiten" not in initial_state_dict
+    )
+    if need_whitening:
+        if normalize_inputs is not None:
+            _fit_summary_whitening_streaming(
+                model,
+                train_win,
+                train_static,
+                normalize_inputs=normalize_inputs,
+                normalize_static=normalize_static,
+            )
+        else:
             model.fit_summary_whitening(train_win, train_static)
+    if initial_state_dict is not None:
         model.load_state_dict(initial_state_dict)
-    else:
-        model.fit_summary_whitening(train_win, train_static)
 
-    pre_train = model.precompute_inputs(train_win, train_static, device=device)
+    if normalize_inputs is not None:
+        pre_train = _precompute_normalized_split(
+            model,
+            train_win,
+            train_static,
+            normalize_inputs=normalize_inputs,
+            normalize_static=normalize_static,
+            device=device,
+        )
+    else:
+        pre_train = model.precompute_inputs(train_win, train_static, device=device)
+
     val_count = len(val_target)
     tail_count = (
         math.ceil(selection_val_tail_fraction * val_count)
@@ -255,7 +438,18 @@ def train_mlx(
     sel_win = val_win[sel_start:]
     sel_static = None if val_static is None else val_static[sel_start:]
     sel_target_np = np.asarray(val_target[sel_start:], dtype=np.float32).reshape(-1)
-    pre_sel = model.precompute_inputs(sel_win, sel_static, device=device)
+    if normalize_inputs is not None:
+        pre_sel = _precompute_normalized_split(
+            model,
+            sel_win,
+            sel_static,
+            normalize_inputs=normalize_inputs,
+            normalize_static=normalize_static,
+            device=device,
+        )
+    else:
+        pre_sel = model.precompute_inputs(sel_win, sel_static, device=device)
+    del sel_win, sel_static
 
     with mx.stream(stream):
         dev_train_target = mx.array(
@@ -636,11 +830,19 @@ def train_mlx(
     mx.clear_cache()
 
     t_fin0 = time.perf_counter()
-    pre_val = (
-        pre_sel
-        if selection_val_tail_fraction >= 1.0
-        else model.precompute_inputs(val_win, val_static, device=device)
-    )
+    if sel_start == 0:
+        pre_val = pre_sel
+    elif normalize_inputs is not None:
+        pre_val = _precompute_normalized_split(
+            model,
+            val_win,
+            val_static,
+            normalize_inputs=normalize_inputs,
+            normalize_static=normalize_static,
+            device=device,
+        )
+    else:
+        pre_val = model.precompute_inputs(val_win, val_static, device=device)
     val_preds = model.predict_split(pre_val, eval_batch_size, device=device)
     val_metrics = _eval_split_metrics(
         *val_preds, np.asarray(val_target, dtype=np.float32).reshape(-1)
@@ -648,7 +850,17 @@ def train_mlx(
     del pre_val, pre_sel
     mx.clear_cache()
 
-    pre_test = model.precompute_inputs(test_win, test_static, device=device)
+    if normalize_inputs is not None:
+        pre_test = _precompute_normalized_split(
+            model,
+            test_win,
+            test_static,
+            normalize_inputs=normalize_inputs,
+            normalize_static=normalize_static,
+            device=device,
+        )
+    else:
+        pre_test = model.precompute_inputs(test_win, test_static, device=device)
     test_preds = model.predict_split(pre_test, eval_batch_size, device=device)
     test_metrics = _eval_split_metrics(
         *test_preds, np.asarray(test_target, dtype=np.float32).reshape(-1)
