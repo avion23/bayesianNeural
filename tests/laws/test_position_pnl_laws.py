@@ -150,7 +150,8 @@ def test_mc_oracle_matches_lognormal_and_gh16_moments_and_probs(
     m_draws = rng.normal(mu, math.sqrt(epi_var), size=(n_outer, 1))
     if log_sigma_std > 0.0:
         z_sigma = rng.normal(0.0, 1.0, size=(n_outer, 1))
-        sigma_a = math.sqrt(ale_var) * np.exp(log_sigma_std * z_sigma)
+        bounded_dev = 3.0 * np.tanh((log_sigma_std * z_sigma) / 3.0)
+        sigma_a = math.sqrt(ale_var) * np.exp(bounded_dev)
     else:
         sigma_a = np.full((n_outer, 1), math.sqrt(ale_var))
     eps_draws = rng.normal(0.0, 1.0, size=(n_outer, n_inner)) * sigma_a
@@ -234,8 +235,8 @@ def test_fee_monotonicity_and_sunk_entry_fee_separation() -> None:
 
 
 @pytest.mark.parametrize("ale_var", [1e-4, 0.09])
-def test_flat_at_zero_mean_and_positive_fee_is_negative_pnl_and_abstain(ale_var: float) -> None:
-    """FLAT with mean=0 and fee_bps>0 must yield expected_net_pnl < 0 and ABSTAIN."""
+def test_flat_at_zero_mean_abstains_is_continuous_and_matches_batch(ale_var: float) -> None:
+    """FLAT at mean=0 must ABSTAIN with kelly=0, match mean->0+ limit, and match batch."""
     pos = PositionSpec(
         side=PositionSide.FLAT,
         size=10.0,
@@ -244,14 +245,89 @@ def test_flat_at_zero_mean_and_positive_fee_is_negative_pnl_and_abstain(ale_var:
         fee_bps=10.0,
         horizon=15,
     )
-    fc = ReturnForecast(mean=0.0, aleatoric_variance=ale_var, epistemic_variance=1e-5, horizon=15)
-    res = assess_position(pos, fc)
-    assert res.expected_net_pnl < 0.0
-    assert res.signal is PositionSignal.ABSTAIN
-    assert res.kelly_fraction == 0.0
-    assert res.aleatoric_pnl_variance + res.epistemic_pnl_variance == pytest.approx(
-        res.total_pnl_variance, rel=1e-13
+    fc_zero = ReturnForecast(
+        mean=0.0, aleatoric_variance=ale_var, epistemic_variance=1e-5, horizon=15
     )
+    fc_eps = ReturnForecast(
+        mean=1e-12, aleatoric_variance=ale_var, epistemic_variance=1e-5, horizon=15
+    )
+    res_zero = assess_position(pos, fc_zero)
+    res_eps = assess_position(pos, fc_eps)
+
+    assert res_zero.signal is PositionSignal.ABSTAIN
+    assert res_zero.kelly_fraction == 0.0
+    assert abs(res_zero.expected_net_pnl - res_eps.expected_net_pnl) < 1e-6
+    assert abs(res_zero.expected_incremental_pnl - res_eps.expected_incremental_pnl) < 1e-6
+    assert res_zero.aleatoric_pnl_variance + res_zero.epistemic_pnl_variance == pytest.approx(
+        res_zero.total_pnl_variance, rel=1e-13
+    )
+
+    batch = assess_positions_batch([0.0], [ale_var], [1e-5], position=pos, forecast_horizon=15)
+    _assert_batch_matches_scalar(batch, [res_zero], atol=1e-11, rtol=1e-13)
+
+
+@pytest.mark.parametrize("log_sigma_std", [0.1, 0.25, 0.5, 1.0])
+def test_gh16_converges_to_gh64_under_bounded_volatility(log_sigma_std: float) -> None:
+    """GH16 matches an independent 64-node Gauss-Hermite oracle under bounded volatility."""
+    mu = 0.004
+    ale_var = 0.0016
+    epi_var = 0.0009
+    pos = PositionSpec(
+        side=PositionSide.LONG,
+        size=2.0,
+        entry_price=100.0,
+        current_price=102.0,
+        fee_bps=5.0,
+        horizon=15,
+    )
+    fc = ReturnForecast(
+        mean=mu,
+        aleatoric_variance=ale_var,
+        epistemic_variance=epi_var,
+        horizon=15,
+        log_sigma_std=log_sigma_std,
+    )
+    res = assess_position(pos, fc)
+    batch = assess_positions_batch(
+        [mu],
+        [ale_var],
+        [epi_var],
+        log_sigma_std=[log_sigma_std],
+        position=pos,
+        forecast_horizon=15,
+    )
+    _assert_batch_matches_scalar(batch, [res], atol=1e-11, rtol=1e-13)
+
+    raw_nodes, raw_weights = np.polynomial.hermite.hermgauss(64)
+    z64 = raw_nodes * math.sqrt(2.0)
+    w64 = raw_weights / math.sqrt(math.pi)
+    max_dev = 3.0
+    bounded_dev = max_dev * np.tanh((log_sigma_std * z64) / max_dev)
+    ale_nodes = ale_var * np.exp(2.0 * bounded_dev)
+
+    exp_mu_nodes = np.exp(mu + 0.5 * (ale_nodes + epi_var))
+    mean_y_64 = float(np.dot(w64, exp_mu_nodes))
+    ale_var_y_64 = float(
+        np.dot(w64, np.exp(2.0 * mu + 2.0 * epi_var + ale_nodes) * np.expm1(ale_nodes))
+    )
+    epi_var_y_64 = float(
+        np.dot(w64, np.exp(2.0 * mu + ale_nodes + epi_var) * np.expm1(epi_var))
+        + np.dot(w64, (exp_mu_nodes - mean_y_64) ** 2)
+    )
+
+    fee_rate = pos.fee_bps / 10_000.0
+    scale = pos.size * pos.current_price * (1.0 - fee_rate)
+    fixed_offset = -pos.size * pos.entry_price - pos.entry_fee_paid
+    expected_net_pnl_64 = scale * mean_y_64 + fixed_offset
+
+    mean_y_16 = (res.expected_net_pnl - fixed_offset) / scale
+    ale_var_y_16 = res.aleatoric_pnl_variance / (scale * scale)
+    epi_var_y_16 = res.epistemic_pnl_variance / (scale * scale)
+
+    assert mean_y_16 == pytest.approx(mean_y_64, rel=1e-5, abs=0.0)
+    assert ale_var_y_16 == pytest.approx(ale_var_y_64, rel=1e-5, abs=0.0)
+    assert epi_var_y_16 == pytest.approx(epi_var_y_64, rel=1e-5, abs=0.0)
+    assert res.expected_net_pnl == pytest.approx(expected_net_pnl_64, rel=1e-5, abs=0.0)
 
 
 def test_size_scaling_epistemic_abstain_and_direction_signals() -> None:

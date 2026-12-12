@@ -19,6 +19,9 @@ _GH_WEIGHTS = np.ascontiguousarray(_GH_RAW_WEIGHTS / math.sqrt(math.pi), dtype=n
 _GH_WEIGHTS_INV_SQRT2PI = np.ascontiguousarray(
     _GH_WEIGHTS / math.sqrt(2.0 * math.pi), dtype=np.float64
 )
+# Bounded volatility shock half-width: log S_a(Z) = log(sigma_a) + s_max * tanh((s * Z) / s_max),
+# bounding S_a in [sigma_a * exp(-3), sigma_a * exp(+3)] so E[exp(k * R)] < inf for all k in R.
+_MAX_LOG_SIGMA_DEV: float = 3.0
 
 _INTERVAL_LEVELS: tuple[tuple[str, float], ...] = (
     ("pnl_interval_50", 0.50),
@@ -240,10 +243,18 @@ class PositionAssessment:
 def _gh_sigma_nodes(
     aleatoric_variance: float, log_sigma_std: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return quadrature weights and node-wise aleatoric variances."""
+    """Return quadrature weights and node-wise aleatoric variances.
+
+    Volatility shock follows ``log S_a(Z) = log(sigma_a) + s_max * tanh((s * Z) / s_max)``
+    where ``s = log_sigma_std`` and ``s_max = _MAX_LOG_SIGMA_DEV = 3.0``, so
+    ``S_a in [sigma_a * exp(-3), sigma_a * exp(+3)]``. It matches lognormal for
+    ``|s * Z| << 3`` and guarantees finite exponential moments ``E[exp(k * R)] < inf``
+    for all ``k`` in ``R`` and all ``log_sigma_std >= 0``.
+    """
     if log_sigma_std == 0.0 or aleatoric_variance == 0.0:
         return np.array([1.0], dtype=np.float64), np.array([aleatoric_variance], dtype=np.float64)
-    ale_var_nodes = aleatoric_variance * np.exp(2.0 * log_sigma_std * _GH_Z_NODES)
+    bounded_dev = _MAX_LOG_SIGMA_DEV * np.tanh((log_sigma_std * _GH_Z_NODES) / _MAX_LOG_SIGMA_DEV)
+    ale_var_nodes = aleatoric_variance * np.exp(2.0 * bounded_dev)
     return _GH_WEIGHTS, ale_var_nodes
 
 
@@ -256,8 +267,10 @@ def _exp_return_moments(
     """Exact moments & Law-of-Total-Variance decomposition of Y = exp(R).
 
     For R = M + eps with M ~ N(mean, sigma_e^2) and eps | S_a ~ N(0, S_a^2),
-    where S_a = sigma_a * exp(log_sigma_std * Z) on 16-node Gauss-Hermite
-    quadrature:
+    where ``log S_a(Z) = log(sigma_a) + s_max * tanh((log_sigma_std * Z) / s_max)``
+    (``s_max = _MAX_LOG_SIGMA_DEV = 3.0``, so ``S_a in [sigma_a * exp(-3), sigma_a * exp(+3)]``)
+    on 16-node Gauss-Hermite quadrature, matching lognormal for ``|log_sigma_std * Z| << 3``
+    while guaranteeing finite exponential moments ``E[exp(k * R)] < inf`` for all ``k`` in ``R``:
       E[Y | M, S_a]   = exp(M + 0.5 * S_a^2)
       Var(Y | M, S_a) = exp(2*M + S_a^2) * expm1(S_a^2)
     Integrating analytically over M and via GH16 over S_a preserves
@@ -417,8 +430,9 @@ def assess_position(
         increasing_in_r = False
     else:
         # FLAT: evaluate entering a candidate position at current_price.
-        if forecast.mean > 0.0:
-            direction = 1
+        if forecast.mean >= 0.0:
+            # Keep PnL moments continuous as mean -> 0+; direction == 0 enforces ABSTAIN in policy.
+            direction = 1 if forecast.mean > 0.0 else 0
             scale = notional_now * (1.0 - fee_rate)
             entry_cost = notional_now * (1.0 + fee_rate)
             expected_net_pnl = scale * mean_y - entry_cost
@@ -432,7 +446,7 @@ def assess_position(
             )
             prob_hold_beats_exit = prob_profitable
             increasing_in_r = True
-        elif forecast.mean < 0.0:
+        else:
             direction = -1
             scale = notional_now * (1.0 + fee_rate)
             entry_proceeds = notional_now * (1.0 - fee_rate)
@@ -445,19 +459,6 @@ def assess_position(
             )
             prob_hold_beats_exit = prob_profitable
             increasing_in_r = False
-        else:
-            # Zero directional drift: no directional free lunch from lognormal convexity.
-            direction = 0
-            scale = notional_now * (1.0 - fee_rate)
-            expected_net_pnl = -2.0 * fee_rate * notional_now
-            expected_incremental_pnl = expected_net_pnl
-            pnl_fn = lambda r: scale * math.expm1(r) - 2.0 * fee_rate * notional_now  # noqa: E731
-            hurdle = math.log((1.0 + fee_rate) / (1.0 - fee_rate))
-            prob_profitable = (
-                _prob_exceeds(0.0, hurdle, weights, total_std_nodes) if scale > 0.0 else 0.0
-            )
-            prob_hold_beats_exit = prob_profitable
-            increasing_in_r = True
 
     scale_sq = scale * scale
     aleatoric_pnl_variance = scale_sq * ale_var_y
@@ -773,7 +774,10 @@ def _assess_positions_chunk(
     # 1. Exact moments & LTV decomposition of Y = exp(R).
     has_lss = bool(np.any(lss > 0.0))
     if has_lss:
-        ale_nodes = ale[:, None] * np.exp(2.0 * lss[:, None] * _GH_Z_NODES[None, :])
+        bounded_dev = _MAX_LOG_SIGMA_DEV * np.tanh(
+            (lss[:, None] * _GH_Z_NODES[None, :]) / _MAX_LOG_SIGMA_DEV
+        )
+        ale_nodes = ale[:, None] * np.exp(2.0 * bounded_dev)
         total_std_nodes = np.sqrt(ale_nodes + epi[:, None])
         exp_mu_nodes = np.exp(mu[:, None] + 0.5 * (ale_nodes + epi[:, None]))
         mean_y = exp_mu_nodes @ _GH_WEIGHTS
@@ -835,11 +839,8 @@ def _assess_positions_chunk(
         ),
     )
 
-    is_zero_flat = is_flat & (direction == 0)
     expected_net_pnl = np.where(
-        is_zero_flat,
-        -2.0 * fee_rate * notional_now,
-        np.where(increasing_in_r, scale * mean_y + fixed_offset, fixed_offset - scale * mean_y),
+        increasing_in_r, scale * mean_y + fixed_offset, fixed_offset - scale * mean_y
     )
     expected_incremental_pnl = np.where(
         is_long,
@@ -905,13 +906,9 @@ def _assess_positions_chunk(
 
     exp_q = np.exp(q_ret)
     pnl_q = np.where(
-        is_zero_flat[:, None],
-        scale[:, None] * np.expm1(q_ret) - (2.0 * fee_rate * notional_now)[:, None],
-        np.where(
-            increasing_in_r[:, None],
-            scale[:, None] * exp_q + fixed_offset[:, None],
-            fixed_offset[:, None] - scale[:, None] * exp_q,
-        ),
+        increasing_in_r[:, None],
+        scale[:, None] * exp_q + fixed_offset[:, None],
+        fixed_offset[:, None] - scale[:, None] * exp_q,
     )
     # Swap (lo, hi) columns for SHORT / bearish FLAT where PnL decreases with R.
     flip = ~increasing_in_r
