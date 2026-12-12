@@ -456,16 +456,16 @@ class PrecomputedInputs:
     """Contiguous pre-transformed tensors for zero-redundancy epoch/eval loops."""
 
     flat_bounded: torch.Tensor
-    flat_bounded_sq: torch.Tensor
-    summary_x: torch.Tensor | None
-    summary_x_sq: torch.Tensor | None
-    vov_x: torch.Tensor | None
-    vov_x_sq: torch.Tensor | None
+    flat_bounded_sq: torch.Tensor | None = None
+    summary_x: torch.Tensor | None = None
+    summary_x_sq: torch.Tensor | None = None
+    vov_x: torch.Tensor | None = None
+    vov_x_sq: torch.Tensor | None = None
 
     def slice_batch(self, index: slice | torch.Tensor) -> PrecomputedInputs:
         return PrecomputedInputs(
             flat_bounded=self.flat_bounded[index],
-            flat_bounded_sq=self.flat_bounded_sq[index],
+            flat_bounded_sq=None if self.flat_bounded_sq is None else self.flat_bounded_sq[index],
             summary_x=None if self.summary_x is None else self.summary_x[index],
             summary_x_sq=None if self.summary_x_sq is None else self.summary_x_sq[index],
             vov_x=None if self.vov_x is None else self.vov_x[index],
@@ -475,7 +475,11 @@ class PrecomputedInputs:
     def permute(self, permutation: torch.Tensor) -> PrecomputedInputs:
         return PrecomputedInputs(
             flat_bounded=self.flat_bounded.index_select(0, permutation).contiguous(),
-            flat_bounded_sq=self.flat_bounded_sq.index_select(0, permutation).contiguous(),
+            flat_bounded_sq=(
+                None
+                if self.flat_bounded_sq is None
+                else self.flat_bounded_sq.index_select(0, permutation).contiguous()
+            ),
             summary_x=(
                 None
                 if self.summary_x is None
@@ -828,54 +832,63 @@ class BayesianReturnModel(nn.Module):
             return
         win_in, static_in = self._validate_inputs(train_window_inputs, train_static_inputs)
         first_layer = cast(BayesianLinear, self.bnn_layers[0])
-        cpu_win = win_in.detach().to(device="cpu", dtype=torch.float32)
-        cpu_static = (
-            None if static_in is None else static_in.detach().to(device="cpu", dtype=torch.float32)
+        chunk_size = 16384
+        n = len(win_in)
+        sum_dim = int(self.summary_mean.shape[0])
+        sum_s = torch.zeros(sum_dim, dtype=torch.float64)
+        sum_ss = torch.zeros((sum_dim, sum_dim), dtype=torch.float64)
+        for start in range(0, n, chunk_size):
+            end = min(n, start + chunk_size)
+            cpu_win = win_in[start:end].detach().to(device="cpu", dtype=torch.float32)
+            cpu_static = (
+                None
+                if static_in is None
+                else static_in[start:end].detach().to(device="cpu", dtype=torch.float32)
+            )
+            summary_chunk = self._summary_features(
+                self._skip_source(cpu_win),
+                None if cpu_static is None else self._skip_source(cpu_static),
+            ).to(dtype=torch.float64)
+            sum_s.add_(summary_chunk.sum(dim=0))
+            sum_ss.add_(summary_chunk.T @ summary_chunk)
+        mean = sum_s / float(n)
+        cov = (
+            sum_ss / float(n)
+            - torch.outer(mean, mean)
+            + reg * torch.eye(sum_dim, dtype=torch.float64)
         )
-        summary = self._summary_features(
-            self._skip_source(cpu_win),
-            None if cpu_static is None else self._skip_source(cpu_static),
-        ).to(dtype=torch.float64)
-        s_mean = summary.mean(dim=0, keepdim=True)
-        centered = summary - s_mean
-        cov = (centered.T @ centered) / float(len(centered)) + reg * torch.eye(
-            centered.shape[1], dtype=torch.float64
-        )
-        eigvals, eigvecs = torch.linalg.eigh(cov)
+        sym = 0.5 * (cov + cov.T)
+        eigvals, eigvecs = torch.linalg.eigh(sym)
         whiten = (eigvecs @ torch.diag(eigvals.clamp_min(reg).rsqrt()) @ eigvecs.T).to(
             device=first_layer.weight_mu.device,
             dtype=first_layer.weight_mu.dtype,
         )
         self.summary_mean.copy_(
-            s_mean.squeeze(0).to(
+            mean.to(
                 device=first_layer.weight_mu.device,
                 dtype=first_layer.weight_mu.dtype,
             )
         )
         self.summary_whiten.copy_(whiten)
 
-    @torch.no_grad()
-    def precompute_inputs(
+    def _transform_precompute_chunk(
         self,
-        window_inputs: torch.Tensor,
-        static_inputs: torch.Tensor | None = None,
-    ) -> PrecomputedInputs:
-        """Transform static dataset inputs once outside multi-epoch training loops."""
-        win_in, static_in = self._validate_inputs(window_inputs, static_inputs)
-        first_layer = cast(BayesianLinear, self.bnn_layers[0])
-        device = first_layer.weight_mu.device
-        dtype = first_layer.weight_mu.dtype
-        typed_win = win_in.to(device=device, dtype=dtype)
+        win_chunk: torch.Tensor,
+        static_chunk: torch.Tensor | None,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        typed_win = win_chunk.to(device=device, dtype=dtype)
         bounded_win = self._bound_inputs(typed_win)
-        if static_in is not None:
-            typed_static = static_in.to(device=device, dtype=dtype)
-            bounded_static = self._bound_inputs(typed_static)
+        if static_chunk is not None:
+            typed_static: torch.Tensor | None = static_chunk.to(device=device, dtype=dtype)
+            bounded_static: torch.Tensor | None = self._bound_inputs(typed_static)
+            assert bounded_static is not None
             flat_bounded = torch.cat((bounded_win.flatten(1), bounded_static), dim=-1).contiguous()
         else:
             typed_static = None
             bounded_static = None
             flat_bounded = bounded_win.flatten(1).contiguous()
-        flat_bounded_sq = flat_bounded.square()
 
         if self.summary_skip is not None:
             summary_raw = (
@@ -885,18 +898,92 @@ class BayesianReturnModel(nn.Module):
                 )
                 - self.summary_mean
             )
-            summary_x = (summary_raw @ self.summary_whiten).contiguous()
-            summary_x_sq = summary_x.square()
+            summary_x: torch.Tensor | None = (summary_raw @ self.summary_whiten).contiguous()
+        else:
+            summary_x = None
+
+        if self.vov_head is not None:
+            vov_x: torch.Tensor | None = self._vov_features(
+                bounded_win, bounded_static
+            ).contiguous()
+        else:
+            vov_x = None
+        return flat_bounded, summary_x, vov_x
+
+    @torch.no_grad()
+    def precompute_inputs(
+        self,
+        window_inputs: torch.Tensor,
+        static_inputs: torch.Tensor | None = None,
+        include_squares: bool = False,
+    ) -> PrecomputedInputs:
+        """Transform static dataset inputs once outside multi-epoch training loops."""
+        win_in, static_in = self._validate_inputs(window_inputs, static_inputs)
+        first_layer = cast(BayesianLinear, self.bnn_layers[0])
+        device = first_layer.weight_mu.device
+        dtype = first_layer.weight_mu.dtype
+        chunk_size = 32768
+        n = len(win_in)
+
+        if n <= chunk_size:
+            flat_bounded, summary_x, vov_x = self._transform_precompute_chunk(
+                win_in, static_in, device, dtype
+            )
+            flat_bounded_sq = flat_bounded.square() if include_squares else None
+            summary_x_sq = summary_x.square() if include_squares and summary_x is not None else None
+            vov_x_sq = vov_x.square() if include_squares and vov_x is not None else None
+            return PrecomputedInputs(
+                flat_bounded=flat_bounded,
+                flat_bounded_sq=flat_bounded_sq,
+                summary_x=summary_x,
+                summary_x_sq=summary_x_sq,
+                vov_x=vov_x,
+                vov_x_sq=vov_x_sq,
+            )
+
+        layer0_w = first_layer.in_features
+        flat_bounded = torch.empty((n, layer0_w), device=device, dtype=dtype)
+        flat_bounded_sq = (
+            torch.empty((n, layer0_w), device=device, dtype=dtype) if include_squares else None
+        )
+        if self.summary_skip is not None:
+            sum_dim = int(self.summary_mean.shape[0])
+            summary_x = torch.empty((n, sum_dim), device=device, dtype=dtype)
+            summary_x_sq = (
+                torch.empty((n, sum_dim), device=device, dtype=dtype) if include_squares else None
+            )
         else:
             summary_x = None
             summary_x_sq = None
-
         if self.vov_head is not None:
-            vov_x = self._vov_features(bounded_win, bounded_static).contiguous()
-            vov_x_sq = vov_x.square()
+            vov_dim = self.vov_head.in_features
+            vov_x = torch.empty((n, vov_dim), device=device, dtype=dtype)
+            vov_x_sq = (
+                torch.empty((n, vov_dim), device=device, dtype=dtype) if include_squares else None
+            )
         else:
             vov_x = None
             vov_x_sq = None
+
+        for start in range(0, n, chunk_size):
+            end = min(n, start + chunk_size)
+            fb_c, sx_c, vx_c = self._transform_precompute_chunk(
+                win_in[start:end],
+                None if static_in is None else static_in[start:end],
+                device,
+                dtype,
+            )
+            flat_bounded[start:end].copy_(fb_c)
+            if flat_bounded_sq is not None:
+                torch.square(fb_c, out=flat_bounded_sq[start:end])
+            if summary_x is not None and sx_c is not None:
+                summary_x[start:end].copy_(sx_c)
+                if summary_x_sq is not None:
+                    torch.square(sx_c, out=summary_x_sq[start:end])
+            if vov_x is not None and vx_c is not None:
+                vov_x[start:end].copy_(vx_c)
+                if vov_x_sq is not None:
+                    torch.square(vx_c, out=vov_x_sq[start:end])
 
         return PrecomputedInputs(
             flat_bounded=flat_bounded,

@@ -1636,10 +1636,31 @@ def _compute_post_layer_oof_residuals(
     return r_after, z_after, imp_m, imp_v
 
 
+def _forward_layer0_moments_chunked(
+    layer: BayesianLinear,
+    x: torch.Tensor,
+    input_sq: torch.Tensor | None,
+    *,
+    chunk_size: int = 16384,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if input_sq is not None or len(x) <= chunk_size:
+        return layer.forward_moments(x, None, input_sq=input_sq)
+    n_rows = len(x)
+    out_dim = layer.out_features
+    out_mean = torch.empty((n_rows, out_dim), device=x.device, dtype=x.dtype)
+    out_var = torch.empty((n_rows, out_dim), device=x.device, dtype=x.dtype)
+    for start in range(0, n_rows, chunk_size):
+        end = min(n_rows, start + chunk_size)
+        z_m, z_v = layer.forward_moments(x[start:end], None, input_sq=None)
+        out_mean[start:end].copy_(z_m)
+        out_var[start:end].copy_(z_v)
+    return out_mean, out_var
+
+
 def _compile_wsp2_hidden_layers(
     model: BayesianReturnModel,
     flat_bounded: torch.Tensor,
-    flat_bounded_sq: torch.Tensor,
+    flat_bounded_sq: torch.Tensor | None,
     y64: torch.Tensor,
     r_skip: torch.Tensor,
     z_var: torch.Tensor,
@@ -1747,7 +1768,7 @@ def _compile_wsp2_hidden_layers(
                 taper_decay=3.2 if cap_l > 8 else 0.0,
             )
             cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel, b_sel)
-            z_mean, z_v = layer_l.forward_moments(cur_act, None, input_sq=flat_bounded_sq)
+            z_mean, z_v = _forward_layer0_moments_chunked(layer_l, cur_act, flat_bounded_sq)
             cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
             continue
 
@@ -2704,7 +2725,7 @@ def compile_analytical_weights(
     for l_idx in range(num_bnn - 1):
         layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
         if l_idx == 0:
-            z_mean, z_var = layer_l.forward_moments(cur_act, None, input_sq=pre.flat_bounded_sq)
+            z_mean, z_var = _forward_layer0_moments_chunked(layer_l, cur_act, pre.flat_bounded_sq)
             cur_act, cur_var = model.activation.forward_moments(z_mean, z_var)
             continue
 
@@ -2776,11 +2797,10 @@ def compile_analytical_weights(
     h_var: torch.Tensor | None = None
     for idx in range(num_bnn - 1):
         layer_m = cast(BayesianLinear, model.bnn_layers[idx])
-        h_val, h_var = layer_m.forward_moments(
-            h_val,
-            h_var,
-            input_sq=pre.flat_bounded_sq if idx == 0 else None,
-        )
+        if idx == 0:
+            h_val, h_var = _forward_layer0_moments_chunked(layer_m, h_val, pre.flat_bounded_sq)
+        else:
+            h_val, h_var = layer_m.forward_moments(h_val, h_var)
         h_val, h_var = model.activation.forward_moments(h_val, h_var)
     h_pen = h_val.to(dtype=torch.float64)
 
@@ -2913,12 +2933,30 @@ def _lognormal_aleatoric_and_deriv(
         d_ale = LOG_VARIANCE_RANGE * sig * (1.0 - sig) * ale_core
         return ale, d_ale
     z_nodes, w_nodes = _gh_standard_normal_rule(11, rm.device, torch.float64)
-    std = _safe_sqrt(rv).unsqueeze(-1)
-    sig = torch.sigmoid(rm.unsqueeze(-1) + std * z_nodes)
-    ale_nodes = torch.exp(LOG_VARIANCE_RANGE * sig) * math.exp(LOG_VARIANCE_MIN)
-    ale = torch.matmul(ale_nodes, w_nodes) + float(variance_floor)
-    d_ale_nodes = LOG_VARIANCE_RANGE * sig * (1.0 - sig) * ale_nodes
-    d_ale = torch.matmul(d_ale_nodes, w_nodes)
+    exp_min = math.exp(LOG_VARIANCE_MIN)
+    vfloor = float(variance_floor)
+
+    def _gh_chunk(rm_c: torch.Tensor, rv_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        std_c = _safe_sqrt(rv_c).unsqueeze(-1)
+        sig_c = torch.sigmoid(rm_c.unsqueeze(-1) + std_c * z_nodes)
+        ale_nodes_c = torch.exp(LOG_VARIANCE_RANGE * sig_c) * exp_min
+        ale_c = torch.matmul(ale_nodes_c, w_nodes) + vfloor
+        d_ale_nodes_c = LOG_VARIANCE_RANGE * sig_c * (1.0 - sig_c) * ale_nodes_c
+        d_ale_c = torch.matmul(d_ale_nodes_c, w_nodes)
+        return ale_c, d_ale_c
+
+    chunk_size = 16384
+    n = len(rm)
+    if n <= chunk_size:
+        return _gh_chunk(rm, rv)
+
+    ale = torch.empty_like(rm)
+    d_ale = torch.empty_like(rm)
+    for start in range(0, n, chunk_size):
+        end = min(n, start + chunk_size)
+        ale_c, d_ale_c = _gh_chunk(rm[start:end], rv[start:end])
+        ale[start:end].copy_(ale_c)
+        d_ale[start:end].copy_(d_ale_c)
     return ale, d_ale
 
 

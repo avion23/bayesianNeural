@@ -570,7 +570,7 @@ def train_epoch(
     shuffle: bool = False,
     precomputed: PrecomputedInputs | None = None,
 ) -> tuple[float, float, float]:
-    """Run one mini-batch epoch with contiguous per-epoch shuffle and single host sync."""
+    """Run one mini-batch epoch with indexed per-epoch shuffle and single host sync."""
     model.train()
     total_examples = len(target)
     beta = kl_weight_for_epoch(config, epoch)
@@ -592,26 +592,11 @@ def train_epoch(
     )
     dev_target = target if target.device == device else target.to(device)
 
+    permutation: torch.Tensor | None = None
     if shuffle and total_examples > config.batch_size:
         gen = torch.Generator()
         gen.manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE * int(epoch))
         permutation = torch.randperm(total_examples, generator=gen).to(device)
-        epoch_target = dev_target.index_select(0, permutation).contiguous()
-        if precomputed is not None:
-            epoch_precomputed: PrecomputedInputs | None = precomputed.permute(permutation)
-            epoch_inputs = dev_inputs
-            epoch_static = None
-        else:
-            epoch_precomputed = None
-            epoch_inputs = dev_inputs.index_select(0, permutation).contiguous()
-            epoch_static = (
-                None if dev_static is None else dev_static.index_select(0, permutation).contiguous()
-            )
-    else:
-        epoch_target = dev_target
-        epoch_precomputed = precomputed
-        epoch_inputs = dev_inputs
-        epoch_static = dev_static
 
     accum_dtype = torch.float32 if device.type == "mps" else torch.float64
     nll_accum = torch.zeros((), dtype=accum_dtype, device=device)
@@ -620,13 +605,15 @@ def train_epoch(
 
     for start, end in _train_ranges(total_examples, config.batch_size):
         optimizer.zero_grad(set_to_none=True)
-        batch_slice = slice(start, end)
-        batch_target = epoch_target[batch_slice]
-        if epoch_precomputed is not None:
-            output = model.forward_precomputed(epoch_precomputed.slice_batch(batch_slice))
+        batch_idx: slice | torch.Tensor = (
+            slice(start, end) if permutation is None else permutation[start:end]
+        )
+        batch_target = dev_target[batch_idx]
+        if precomputed is not None:
+            output = model.forward_precomputed(precomputed.slice_batch(batch_idx))
         else:
-            batch_static = None if epoch_static is None else epoch_static[batch_slice]
-            output = model(epoch_inputs[batch_slice], batch_static)
+            batch_static = None if dev_static is None else dev_static[batch_idx]
+            output = model(dev_inputs[batch_idx], batch_static)
         batch_nll = _compute_batch_data_loss(output, batch_target, config)
 
         likelihood_weight = (end - start) / total_examples
@@ -883,7 +870,7 @@ def _train_mlx_loop(
     test_win: torch.Tensor,
     test_static: torch.Tensor | None,
     test_target: torch.Tensor,
-) -> tuple[list[dict[str, float | str]], int]:
+) -> tuple[list[dict[str, float | str]], int, PredictionArrays, PredictionArrays]:
     from ..core.mlx_backend import MlxModelConfig, train_mlx
 
     mlx_cfg = MlxModelConfig.from_run_config(config)
@@ -976,7 +963,23 @@ def _train_mlx_loop(
         }
         for row in mlx_res.history
     ]
-    return history, int(mlx_res.best_epoch)
+    val_mean, val_ale, val_epi, val_tot = mlx_res.validation_predictions
+    test_mean, test_ale, test_epi, test_tot = mlx_res.test_predictions
+    val_preds = PredictionArrays(
+        location=val_mean,
+        aleatoric_variance=val_ale,
+        epistemic_variance=val_epi,
+        total_variance=val_tot,
+        target=val_target.detach().cpu().numpy(),
+    )
+    test_preds = PredictionArrays(
+        location=test_mean,
+        aleatoric_variance=test_ale,
+        epistemic_variance=test_epi,
+        total_variance=test_tot,
+        target=test_target.detach().cpu().numpy(),
+    )
+    return history, int(mlx_res.best_epoch), val_preds, test_preds
 
 
 def train_model(
@@ -1019,9 +1022,11 @@ def train_model(
     try:
         train_win, train_static, train_target = _normalized_tensors(data.train, data)
         val_win, val_static, val_target = _normalized_tensors(data.validation, data)
-        test_win, test_static, test_target = _normalized_tensors(data.test, data)
+        n_train = len(train_target)
+        n_val = len(val_target)
+        n_test = len(data.test)
 
-        tail_count = len(val_target)
+        tail_count = n_val
         if config.selection_val_tail_fraction < 1.0:
             tail_count = int(math.ceil(config.selection_val_tail_fraction * tail_count))
         sel_offset = len(val_win) - tail_count
@@ -1040,77 +1045,66 @@ def train_model(
             if resume_snapshot is not None:
                 elapsed_offset = float(resume_snapshot.elapsed_seconds)
 
-        dev_train_win = train_win.to(device)
-        dev_train_static = None if train_static is None else train_static.to(device)
-        dev_train_target = train_target.to(device)
-        dev_sel_win = sel_win.to(device)
-        dev_sel_static = None if sel_static is None else sel_static.to(device)
-        dev_sel_target = sel_target.to(device)
-
         init_method = config.init_method
         if init_method not in ("random", "wsp2"):
             raise ValueError(f"unsupported init_method: {init_method!r}")
+
+        will_run_native = False
+        if resolved_backend == "native":
+            if _native_training_supported(
+                config,
+                device,
+                progress=progress,
+                resume=resume,
+                progress_callback=progress_callback,
+                concept_priors=concept_priors,
+                concept_prior_stds=concept_prior_stds,
+            ):
+                will_run_native = True
+            elif backend != "auto":
+                raise ValueError(
+                    "backend='native' requires device='cpu' without resume/progress/concept_priors"
+                )
+        will_run_mlx = False
+        if not will_run_native and (
+            resolved_backend == "mlx" or (backend == "auto" and is_backend_available("mlx"))
+        ):
+            if _mlx_training_supported(
+                config,
+                device,
+                progress=progress,
+                resume=resume,
+                progress_callback=progress_callback,
+                concept_priors=concept_priors,
+                concept_prior_stds=concept_prior_stds,
+            ):
+                will_run_mlx = True
+            elif resolved_backend == "mlx" and backend != "auto":
+                raise ValueError(
+                    "backend='mlx' requires cpu/mps device without resume/progress/concept_priors"
+                )
 
         if resume_snapshot is None and init_method == "wsp2":
             if concept_priors is not None or concept_prior_stds is not None:
                 raise ValueError("init_method='wsp2' cannot be combined with concept_priors")
             model = compile_analytical_weights(
-                dev_train_win.cpu(),
-                dev_train_target.cpu(),
-                None if dev_train_static is None else dev_train_static.cpu(),
+                train_win.cpu(),
+                train_target.cpu(),
+                None if train_static is None else train_static.cpu(),
                 config=config,
                 hidden_sizes=tuple(config.hidden_sizes),
                 method="wsp2",
                 use_swim=config.wsp2_use_swim,
-            ).to(device)
+            )
             model.train()
         else:
             model = build_model(
                 config,
                 concept_priors=concept_priors,
                 concept_prior_stds=concept_prior_stds,
-            ).to(device)
-            if resume_snapshot is None:
-                model.fit_summary_whitening(train_win, train_static)
-
-        hidden_prior_floors: tuple[float, ...] | None = None
-        if init_method == "wsp2":
-            hidden_prior_floors = tuple(
-                min(
-                    float(config.eb_prior_floor),
-                    max(0.015, 0.34 / math.sqrt(max(layer.in_features, 1))),
-                    float(layer.prior_std.item()),
-                )
-                if resume_snapshot is None
-                else min(
-                    float(config.eb_prior_floor),
-                    max(0.015, 0.34 / math.sqrt(max(layer.in_features, 1))),
-                )
-                for layer in model.bnn_layers[:-1]
             )
-
-        optimizer = _optimizer(model, config)
-        history: list[dict[str, float | str]] = []
-        best_state: dict[str, torch.Tensor] | None = None
-        best_metric = float("inf")
-        best_epoch = 0
-        stale = 0
-        phase = "training"
-        start_epoch = 1
-        if resume_snapshot is not None:
-            phase = resume_snapshot.phase
-            if resume_snapshot.model_state_dict:
-                model.load_state_dict(resume_snapshot.model_state_dict, strict=True)
-            if resume_snapshot.optimizer_state_dict is not None:
-                optimizer.load_state_dict(resume_snapshot.optimizer_state_dict)
-            if resume_snapshot.best_state is not None:
-                best_state = clone_state_dict(resume_snapshot.best_state)
-            if resume_snapshot.best_metric is not None:
-                best_metric = float(resume_snapshot.best_metric)
-            best_epoch = int(resume_snapshot.best_epoch)
-            stale = int(resume_snapshot.stale_count)
-            history = [dict(row) for row in resume_snapshot.history]
-            start_epoch = int(resume_snapshot.epoch) + 1
+            if resume_snapshot is None and not will_run_mlx:
+                model.fit_summary_whitening(train_win, train_static)
 
         baseline = fit_unconditional_gaussian(train_target.numpy())
         har_baseline: HarRvOls | None = None
@@ -1123,225 +1117,288 @@ def train_model(
                 targets=train_target.numpy(),
             )
 
-        if store is not None and resume_snapshot is None:
-            assert identity is not None
-            model.validate()
-            event_payload = store.apply(
-                StartRun(),
-                identity=identity,
-                model_state_dict=clone_state_dict(model.state_dict()),
-                optimizer_state_dict=cpu_tree(optimizer.state_dict()),
-                best_state=None,
-            )
-            if progress_callback is not None:
-                progress_callback(dict(event_payload))
-        elif progress_callback is not None and resume_snapshot is None:
-            progress_callback(
-                {
-                    "status": "running",
-                    "phase": "training",
-                    "epoch": 0,
-                    "elapsed_seconds": 0.0,
-                    "last_step_seconds": 0.0,
-                    "epoch_duration_seconds": 0.0,
-                    "examples_per_second": 0.0,
-                }
-            )
-
-        precomputed_train = model.precompute_inputs(dev_train_win, dev_train_static)
-        precomputed_sel = model.precompute_inputs(dev_sel_win, dev_sel_static)
+        history: list[dict[str, float | str]] = []
+        best_state: dict[str, torch.Tensor] | None = None
+        best_metric = float("inf")
+        best_epoch = 0
+        stale = 0
+        phase = "training"
+        start_epoch = 1
+        last_epoch = 0
+        optimizer: torch.optim.Optimizer | None = None
+        precomputed_sel: PrecomputedInputs | None = None
+        mlx_val_preds: PredictionArrays | None = None
+        mlx_test_preds: PredictionArrays | None = None
 
         ran_accelerated = False
-        if resolved_backend == "native":
-            if _native_training_supported(
+        if will_run_native:
+            history, best_epoch = _train_native_loop(
+                model,
                 config,
-                device,
-                progress=progress,
-                resume=resume,
-                progress_callback=progress_callback,
-                concept_priors=concept_priors,
-                concept_prior_stds=concept_prior_stds,
-            ):
-                history, best_epoch = _train_native_loop(
-                    model,
-                    config,
-                    train_win,
-                    train_static,
-                    train_target,
-                    sel_win,
-                    sel_static,
-                    sel_target,
-                )
-                ran_accelerated = True
-            elif backend != "auto":
-                raise ValueError(
-                    "backend='native' requires device='cpu' without resume/progress/concept_priors"
-                )
-        if not ran_accelerated and (
-            resolved_backend == "mlx" or (backend == "auto" and is_backend_available("mlx"))
-        ):
-            if _mlx_training_supported(
+                train_win,
+                train_static,
+                train_target,
+                sel_win,
+                sel_static,
+                sel_target,
+            )
+            ran_accelerated = True
+        elif will_run_mlx:
+            test_win, test_static, test_target = _normalized_tensors(data.test, data)
+            mlx_result = _train_mlx_loop(
+                model,
                 config,
-                device,
-                progress=progress,
-                resume=resume,
-                progress_callback=progress_callback,
-                concept_priors=concept_priors,
-                concept_prior_stds=concept_prior_stds,
-            ):
-                history, best_epoch = _train_mlx_loop(
-                    model,
-                    config,
-                    train_win,
-                    train_static,
-                    train_target,
-                    val_win,
-                    val_static,
-                    val_target,
-                    test_win,
-                    test_static,
-                    test_target,
-                )
-                ran_accelerated = True
-            elif resolved_backend == "mlx" and backend != "auto":
-                raise ValueError(
-                    "backend='mlx' requires cpu/mps device without resume/progress/concept_priors"
-                )
+                train_win,
+                train_static,
+                train_target,
+                val_win,
+                val_static,
+                val_target,
+                test_win,
+                test_static,
+                test_target,
+            )
+            if len(mlx_result) == 4:
+                history, best_epoch, mlx_val_preds, mlx_test_preds = mlx_result
+            else:
+                history, best_epoch = mlx_result[0], mlx_result[1]
+            del test_win, test_static, test_target
+            ran_accelerated = True
+
         if ran_accelerated:
             best_state = clone_state_dict(model.state_dict())
             phase = "final"
             start_epoch = config.epochs + 1
             last_epoch = best_epoch
         else:
+            model = model.to(device)
+            dev_train_win = train_win.to(device)
+            dev_train_static = None if train_static is None else train_static.to(device)
+            dev_train_target = train_target.to(device)
+            dev_sel_win = sel_win.to(device)
+            dev_sel_static = None if sel_static is None else sel_static.to(device)
+            dev_sel_target = sel_target.to(device)
+
+            hidden_prior_floors: tuple[float, ...] | None = None
+            if init_method == "wsp2":
+                hidden_prior_floors = tuple(
+                    min(
+                        float(config.eb_prior_floor),
+                        max(0.015, 0.34 / math.sqrt(max(layer.in_features, 1))),
+                        float(layer.prior_std.item()),
+                    )
+                    if resume_snapshot is None
+                    else min(
+                        float(config.eb_prior_floor),
+                        max(0.015, 0.34 / math.sqrt(max(layer.in_features, 1))),
+                    )
+                    for layer in model.bnn_layers[:-1]
+                )
+
+            optimizer = _optimizer(model, config)
+            if resume_snapshot is not None:
+                phase = resume_snapshot.phase
+                if resume_snapshot.model_state_dict:
+                    model.load_state_dict(resume_snapshot.model_state_dict, strict=True)
+                if resume_snapshot.optimizer_state_dict is not None:
+                    optimizer.load_state_dict(resume_snapshot.optimizer_state_dict)
+                if resume_snapshot.best_state is not None:
+                    best_state = clone_state_dict(resume_snapshot.best_state)
+                if resume_snapshot.best_metric is not None:
+                    best_metric = float(resume_snapshot.best_metric)
+                best_epoch = int(resume_snapshot.best_epoch)
+                stale = int(resume_snapshot.stale_count)
+                history = [dict(row) for row in resume_snapshot.history]
+                start_epoch = int(resume_snapshot.epoch) + 1
+
+            if store is not None and resume_snapshot is None:
+                assert identity is not None
+                model.validate()
+                event_payload = store.apply(
+                    StartRun(),
+                    identity=identity,
+                    model_state_dict=clone_state_dict(model.state_dict()),
+                    optimizer_state_dict=cpu_tree(optimizer.state_dict()),
+                    best_state=None,
+                )
+                if progress_callback is not None:
+                    progress_callback(dict(event_payload))
+            elif progress_callback is not None and resume_snapshot is None:
+                progress_callback(
+                    {
+                        "status": "running",
+                        "phase": "training",
+                        "epoch": 0,
+                        "elapsed_seconds": 0.0,
+                        "last_step_seconds": 0.0,
+                        "epoch_duration_seconds": 0.0,
+                        "examples_per_second": 0.0,
+                    }
+                )
+
+            precomputed_train = model.precompute_inputs(
+                dev_train_win, dev_train_static, include_squares=False
+            )
+            precomputed_sel = model.precompute_inputs(
+                dev_sel_win, dev_sel_static, include_squares=False
+            )
+
             last_epoch = start_epoch - 1
-        if phase != "final" and (stale < config.patience or last_epoch < config.min_epochs):
-            for epoch in range(start_epoch, config.epochs + 1):
-                step_started = time.perf_counter()
-                epoch_lr = lr_for_epoch(config, epoch)
-                for group in optimizer.param_groups:
-                    group["lr"] = epoch_lr * float(group.get("lr_scale", 1.0))
+            if phase != "final" and (stale < config.patience or last_epoch < config.min_epochs):
+                for epoch in range(start_epoch, config.epochs + 1):
+                    step_started = time.perf_counter()
+                    epoch_lr = lr_for_epoch(config, epoch)
+                    for group in optimizer.param_groups:
+                        group["lr"] = epoch_lr * float(group.get("lr_scale", 1.0))
 
-                train_nll, kl_value, objective = train_epoch(
-                    model,
-                    dev_train_win,
-                    dev_train_target,
-                    optimizer,
-                    config,
-                    epoch,
-                    device,
-                    static_inputs=dev_train_static,
-                    shuffle=True,
-                    precomputed=precomputed_train,
-                )
-                beta = kl_weight_for_epoch(config, epoch)
-                if config.eb_enabled and epoch >= config.eb_burnin_epochs:
-                    _apply_eb_update(
+                    train_nll, kl_value, objective = train_epoch(
                         model,
+                        dev_train_win,
+                        dev_train_target,
+                        optimizer,
                         config,
-                        beta,
-                        hidden_prior_floors=hidden_prior_floors,
+                        epoch,
+                        device,
+                        static_inputs=dev_train_static,
+                        shuffle=True,
+                        precomputed=precomputed_train,
                     )
+                    beta = kl_weight_for_epoch(config, epoch)
+                    if config.eb_enabled and epoch >= config.eb_burnin_epochs:
+                        _apply_eb_update(
+                            model,
+                            config,
+                            beta,
+                            hidden_prior_floors=hidden_prior_floors,
+                        )
 
-                model.reset_clamp_stats()
-                selection_nll, selection_score = _score_selection_on_device(
-                    model,
-                    dev_sel_win,
-                    dev_sel_static,
-                    dev_sel_target,
-                    config.batch_size,
-                    device,
-                    config,
-                    precomputed=precomputed_sel,
-                )
-                clamp = model.clamp_stats
-                row: dict[str, float | str] = {
-                    "stage": "training",
-                    "epoch": float(epoch),
-                    "train_nll": train_nll,
-                    "objective": objective,
-                    "kl": kl_value,
-                    "kl_weight": beta,
-                    "validation_nll": selection_nll,
-                    "selection_metric": selection_score,
-                    "learning_rate": float(epoch_lr),
-                    "log_variance_clamp_fraction": (clamp.log_variance_max_clamp_fraction),
-                    "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
-                }
-                history.append(row)
-                last_epoch = epoch
-                if epoch >= config.min_epochs:
-                    if selection_score < best_metric:
-                        best_metric = selection_score
-                        best_epoch = epoch
-                        stale = 0
-                        best_state = clone_state_dict(model.state_dict())
-                    else:
-                        stale += 1
-
-                # Pure compute time excluding disk/fsync serialization overhead.
-                step_seconds = max(0.0, time.perf_counter() - step_started)
-                if store is not None:
-                    assert identity is not None
-                    model.validate()
-                    event_payload = store.apply(
-                        RecordEpoch(
-                            epoch=epoch,
-                            best_epoch=best_epoch,
-                            best_metric=(None if not math.isfinite(best_metric) else best_metric),
-                            stale_count=stale,
-                            step_seconds=step_seconds,
-                            examples=len(train_target),
-                            history_row=row,
-                        ),
-                        identity=identity,
-                        model_state_dict=clone_state_dict(model.state_dict()),
-                        optimizer_state_dict=cpu_tree(optimizer.state_dict()),
-                        best_state=(None if best_state is None else clone_state_dict(best_state)),
+                    model.reset_clamp_stats()
+                    selection_nll, selection_score = _score_selection_on_device(
+                        model,
+                        dev_sel_win,
+                        dev_sel_static,
+                        dev_sel_target,
+                        config.batch_size,
+                        device,
+                        config,
+                        precomputed=precomputed_sel,
                     )
-                    if progress_callback is not None:
-                        progress_callback(dict(event_payload))
-                elif progress_callback is not None:
-                    elapsed_now = elapsed_offset + max(0.0, time.perf_counter() - started)
-                    rate = float(len(train_target)) / step_seconds if step_seconds > 0.0 else 0.0
-                    progress_callback(
-                        {
-                            "status": "running",
-                            "phase": "training",
-                            "epoch": int(epoch),
-                            "elapsed_seconds": elapsed_now,
-                            "last_step_seconds": step_seconds,
-                            "epoch_duration_seconds": step_seconds,
-                            "examples_per_second": rate,
-                        }
-                    )
+                    clamp = model.clamp_stats
+                    row: dict[str, float | str] = {
+                        "stage": "training",
+                        "epoch": float(epoch),
+                        "train_nll": train_nll,
+                        "objective": objective,
+                        "kl": kl_value,
+                        "kl_weight": beta,
+                        "validation_nll": selection_nll,
+                        "selection_metric": selection_score,
+                        "learning_rate": float(epoch_lr),
+                        "log_variance_clamp_fraction": (clamp.log_variance_max_clamp_fraction),
+                        "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
+                    }
+                    history.append(row)
+                    last_epoch = epoch
+                    if epoch >= config.min_epochs:
+                        if selection_score < best_metric:
+                            best_metric = selection_score
+                            best_epoch = epoch
+                            stale = 0
+                            best_state = clone_state_dict(model.state_dict())
+                        else:
+                            stale += 1
 
-                if epoch >= config.min_epochs and stale >= config.patience:
-                    break
+                    # Pure compute time excluding disk/fsync serialization overhead.
+                    step_seconds = max(0.0, time.perf_counter() - step_started)
+                    if store is not None:
+                        assert identity is not None
+                        model.validate()
+                        event_payload = store.apply(
+                            RecordEpoch(
+                                epoch=epoch,
+                                best_epoch=best_epoch,
+                                best_metric=(
+                                    None if not math.isfinite(best_metric) else best_metric
+                                ),
+                                stale_count=stale,
+                                step_seconds=step_seconds,
+                                examples=n_train,
+                                history_row=row,
+                            ),
+                            identity=identity,
+                            model_state_dict=clone_state_dict(model.state_dict()),
+                            optimizer_state_dict=cpu_tree(optimizer.state_dict()),
+                            best_state=(
+                                None if best_state is None else clone_state_dict(best_state)
+                            ),
+                        )
+                        if progress_callback is not None:
+                            progress_callback(dict(event_payload))
+                    elif progress_callback is not None:
+                        elapsed_now = elapsed_offset + max(0.0, time.perf_counter() - started)
+                        rate = float(n_train) / step_seconds if step_seconds > 0.0 else 0.0
+                        progress_callback(
+                            {
+                                "status": "running",
+                                "phase": "training",
+                                "epoch": int(epoch),
+                                "elapsed_seconds": elapsed_now,
+                                "last_step_seconds": step_seconds,
+                                "epoch_duration_seconds": step_seconds,
+                                "examples_per_second": rate,
+                            }
+                        )
 
-        if best_state is None:
-            best_state = clone_state_dict(model.state_dict())
-            if best_epoch == 0:
-                best_epoch = max(0, last_epoch)
-        model.load_state_dict(best_state, strict=True)
+                    if epoch >= config.min_epochs and stale >= config.patience:
+                        break
+
+            del (
+                dev_train_win,
+                dev_train_static,
+                dev_train_target,
+                precomputed_train,
+                dev_sel_win,
+                dev_sel_static,
+                dev_sel_target,
+            )
+
+        del train_win, train_static, train_target, sel_win, sel_static, sel_target
+
+        if not ran_accelerated:
+            if best_state is None:
+                best_state = clone_state_dict(model.state_dict())
+                if best_epoch == 0:
+                    best_epoch = max(0, last_epoch)
+            model.load_state_dict(best_state, strict=True)
 
         eval_started = time.perf_counter()
-        validation_predictions = predict_split(
-            model,
-            val_win,
-            val_target,
-            config.batch_size,
-            device,
-            static_inputs=val_static,
-            precomputed=(precomputed_sel if config.selection_val_tail_fraction >= 1.0 else None),
-        )
-        test_predictions = predict_split(
-            model,
-            test_win,
-            test_target,
-            config.batch_size,
-            device,
-            static_inputs=test_static,
-        )
+        if mlx_val_preds is not None and mlx_test_preds is not None:
+            validation_predictions = mlx_val_preds
+            test_predictions = mlx_test_preds
+            test_target_np = mlx_test_preds.target
+        else:
+            test_win, test_static, test_target = _normalized_tensors(data.test, data)
+            validation_predictions = predict_split(
+                model,
+                val_win,
+                val_target,
+                config.batch_size,
+                device,
+                static_inputs=val_static,
+                precomputed=(
+                    precomputed_sel if config.selection_val_tail_fraction >= 1.0 else None
+                ),
+            )
+            test_predictions = predict_split(
+                model,
+                test_win,
+                test_target,
+                config.batch_size,
+                device,
+                static_inputs=test_static,
+            )
+            test_target_np = test_target.detach().cpu().numpy()
+
         validation_result = evaluate_predictions(
             validation_predictions,
             data.normalizer,
@@ -1363,14 +1420,16 @@ def train_model(
                 aleatoric_variance=np.full(count, har_baseline.residual_variance),
                 epistemic_variance=np.zeros(count),
                 total_variance=np.full(count, har_baseline.residual_variance),
-                target=test_target.detach().cpu().numpy(),
+                target=test_target_np,
             )
             har_result = evaluate_predictions(har_predictions, data.normalizer, config)
 
         final_step_seconds = max(0.0, time.perf_counter() - eval_started)
-        total_eval_examples = len(train_target) + len(val_target) + len(test_target)
+        total_eval_examples = n_train + n_val + n_test
         if store is not None and phase != "final":
             assert identity is not None
+            assert optimizer is not None
+            assert best_state is not None
             model.validate()
             event_payload = store.apply(
                 FinalizeRun(
