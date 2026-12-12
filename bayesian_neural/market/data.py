@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ import numpy as np
 from ..core import DYNAMIC_FEATURES, FEATURE_NAMES, RunConfig
 
 _VOLUME_FLOOR = 1e-12
+_EXOG_RV_FLOOR = 1e-12
 _NORMAL_IQR_FACTOR = 1.3489795003921634
 _GK_CLOSE_OPEN_COEFF = 2.0 * math.log(2.0) - 1.0
 _PARALLEL_BARS_THRESHOLD = 100_000
@@ -1019,6 +1021,7 @@ class ExogenousSeries:
     timestamp_ns: np.ndarray
     values: np.ndarray
     feature_names: tuple[str, ...]
+    max_staleness_ns: int | None = None
 
     def __post_init__(self) -> None:
         ts = np.asarray(self.timestamp_ns, dtype=np.int64)
@@ -1048,10 +1051,301 @@ class ExogenousSeries:
             raise ValueError("feature_names must contain non-empty strings")
         if len(set(names)) != len(names):
             raise ValueError("feature_names must be unique")
+        staleness = _validate_optional_non_negative_ns(
+            self.max_staleness_ns, name="max_staleness_ns"
+        )
 
         object.__setattr__(self, "timestamp_ns", np.ascontiguousarray(ts, dtype=np.int64))
         object.__setattr__(self, "values", np.ascontiguousarray(vals, dtype=np.float32))
         object.__setattr__(self, "feature_names", names)
+        object.__setattr__(self, "max_staleness_ns", staleness)
+
+
+def _validate_optional_non_negative_ns(value: int | None, *, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer or None")
+    ival = int(value)
+    if ival < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return ival
+
+
+def _sanitize_asset_prefix(asset_name: str) -> str:
+    if not isinstance(asset_name, str) or not asset_name.strip():
+        raise ValueError("asset_name must be a non-empty string")
+    prefix = re.sub(r"[^a-z0-9]+", "_", asset_name.strip().lower()).strip("_")
+    if not prefix:
+        raise ValueError("asset_name must contain alphanumeric characters")
+    return prefix
+
+
+def _validate_horizons(horizons: Sequence[int], *, name: str) -> tuple[int, ...]:
+    if isinstance(horizons, (str, bytes)):
+        raise ValueError(f"{name} must be a sequence of positive integers")
+    parsed: list[int] = []
+    for raw in horizons:
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            raise ValueError(f"{name} entries must be integers")
+        val = int(raw)
+        if val <= 0:
+            raise ValueError(f"{name} entries must be positive")
+        parsed.append(val)
+    if len(set(parsed)) != len(parsed):
+        raise ValueError(f"{name} must not contain duplicates")
+    return tuple(parsed)
+
+
+def _validate_optional_bar_series(
+    values: np.ndarray | None,
+    *,
+    expected_len: int,
+    name: str,
+) -> np.ndarray | None:
+    if values is None:
+        return None
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim != 1 or len(arr) != expected_len:
+        raise ValueError(f"{name} must be 1D with length {expected_len}")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name} contains non-finite values")
+    if np.any(arr < 0.0):
+        raise ValueError(f"{name} must be non-negative")
+    return np.ascontiguousarray(arr)
+
+
+def build_market_exogenous_series(
+    asset_name: str,
+    market: MarketSeries,
+    *,
+    rv_horizons: Sequence[int] = (15, 60, 240, 1440),
+    return_horizons: Sequence[int] = (15, 60),
+    taker_buy_volume: np.ndarray | None = None,
+    num_trades: np.ndarray | None = None,
+    order_flow_horizons: Sequence[int] = (15, 60),
+    expected_interval_ns: int = 0,
+    max_staleness_ns: int | None = None,
+) -> ExogenousSeries:
+    """Build causal O(N) spillover & order-flow features from a secondary ``MarketSeries``.
+
+    Emits rows for bars ``t = 1 .. N - 1`` with zero lookahead; passing an explicit
+    ``expected_interval_ns > 0`` avoids inferring bar spacing from future timestamps.
+    """
+    prefix = _sanitize_asset_prefix(asset_name)
+    rv_h = _validate_horizons(rv_horizons, name="rv_horizons")
+    ret_h = _validate_horizons(return_horizons, name="return_horizons")
+    of_h = _validate_horizons(order_flow_horizons, name="order_flow_horizons")
+    tbv = _validate_optional_bar_series(
+        taker_buy_volume, expected_len=market.bars, name="taker_buy_volume"
+    )
+    trades = _validate_optional_bar_series(num_trades, expected_len=market.bars, name="num_trades")
+    if (tbv is not None or trades is not None) and not of_h:
+        raise ValueError(
+            "order_flow_horizons must not be empty when order-flow arrays are provided"
+        )
+    resolved_staleness = _validate_optional_non_negative_ns(
+        max_staleness_ns, name="max_staleness_ns"
+    )
+    if isinstance(expected_interval_ns, bool) or not isinstance(
+        expected_interval_ns, (int, np.integer)
+    ):
+        raise ValueError("expected_interval_ns must be an integer")
+    interval_arg = int(expected_interval_ns)
+    if interval_arg < 0:
+        raise ValueError("expected_interval_ns must be non-negative")
+    interval_ns = interval_arg or infer_interval_ns(market.timestamp_ns)
+
+    total_cols = (
+        len(rv_h)
+        + len(ret_h)
+        + (len(of_h) if tbv is not None else 0)
+        + (len(of_h) if trades is not None else 0)
+    )
+    if total_cols == 0:
+        raise ValueError("at least one exogenous feature must be configured")
+
+    n = market.bars
+    rows = np.arange(1, n, dtype=np.int64)
+    out = np.empty((n - 1, total_cols), dtype=np.float32)
+    feature_names: list[str] = []
+    col = 0
+
+    log_close: np.ndarray | None = None
+    if rv_h or ret_h:
+        with np.errstate(divide="raise", invalid="raise"):
+            log_close = np.log(market.close)
+
+    if rv_h:
+        assert log_close is not None
+        returns = np.subtract(log_close[1:], log_close[:-1])
+        dt_bars = np.maximum(np.diff(market.timestamp_ns) / float(interval_ns), 1.0)
+        p_rv = _cumsum_with_zero((returns * returns) / dt_bars)
+        p_end = p_rv[1:]
+        for h in rv_h:
+            start = np.maximum(rows - h, 0)
+            counts = rows - start
+            mean_rv = np.maximum((p_end - p_rv[start]) / counts, 0.0)
+            out[:, col] = np.log(mean_rv + _EXOG_RV_FLOOR)
+            feature_names.append(f"{prefix}_log_rv_{h}")
+            col += 1
+
+    if ret_h:
+        assert log_close is not None
+        log_c_end = log_close[1:]
+        for h in ret_h:
+            start = np.maximum(rows - h, 0)
+            out[:, col] = log_c_end - log_close[start]
+            feature_names.append(f"{prefix}_log_ret_{h}")
+            col += 1
+
+    if tbv is not None:
+        p_vol = _cumsum_with_zero(market.volume)
+        p_tbv = _cumsum_with_zero(tbv)
+        end_idx = rows + 1
+        p_vol_end = p_vol[end_idx]
+        p_tbv_end = p_tbv[end_idx]
+        for w in of_h:
+            start_idx = np.maximum(rows - w + 1, 0)
+            sum_vol = p_vol_end - p_vol[start_idx]
+            sum_tbv = np.maximum(p_tbv_end - p_tbv[start_idx], 0.0)
+            imbalance = np.where(
+                sum_vol > 0.0,
+                (2.0 * sum_tbv - sum_vol) / np.maximum(sum_vol, _VOLUME_FLOOR),
+                0.0,
+            )
+            np.clip(imbalance, -1.0, 1.0, out=imbalance)
+            out[:, col] = imbalance
+            feature_names.append(f"{prefix}_taker_imbalance_{w}")
+            col += 1
+
+    if trades is not None:
+        p_trades = _cumsum_with_zero(trades)
+        end_idx = rows + 1
+        p_trades_end = p_trades[end_idx]
+        for w in of_h:
+            start_idx = np.maximum(rows - w + 1, 0)
+            counts = end_idx - start_idx
+            mean_trades = (p_trades_end - p_trades[start_idx]) / counts
+            out[:, col] = np.log1p(np.maximum(mean_trades, 0.0))
+            feature_names.append(f"{prefix}_log_trades_{w}")
+            col += 1
+
+    return ExogenousSeries(
+        timestamp_ns=market.timestamp_ns[1:],
+        values=out,
+        feature_names=tuple(feature_names),
+        max_staleness_ns=resolved_staleness,
+    )
+
+
+def merge_exogenous_series(
+    target_timestamps_ns: np.ndarray,
+    series_list: Sequence[ExogenousSeries],
+    *,
+    max_staleness_ns: int | None = None,
+    fill_value: float = 0.0,
+) -> ExogenousSeries:
+    """Backward-align and concatenate multiple ``ExogenousSeries`` onto ``target_timestamps_ns``."""
+    target_ts = np.asarray(target_timestamps_ns, dtype=np.int64)
+    if target_ts.ndim != 1 or len(target_ts) == 0:
+        raise ValueError("target_timestamps_ns must be a non-empty 1D array")
+    if not np.all(np.diff(target_ts) > 0):
+        raise ValueError("target_timestamps_ns must be strictly increasing and unique")
+    if not series_list:
+        raise ValueError("series_list must not be empty")
+    resolved_staleness = _validate_optional_non_negative_ns(
+        max_staleness_ns, name="max_staleness_ns"
+    )
+
+    merged_names: list[str] = []
+    seen_names: set[str] = set()
+    for series in series_list:
+        if not isinstance(series, ExogenousSeries):
+            raise TypeError("series_list must contain ExogenousSeries instances")
+        for name in series.feature_names:
+            if name in seen_names:
+                raise ValueError(f"duplicate exogenous feature name across series: {name}")
+            seen_names.add(name)
+            merged_names.append(name)
+
+    aligned_blocks = [
+        align_exogenous_asof(
+            target_ts,
+            series,
+            max_staleness_ns=(
+                series.max_staleness_ns if resolved_staleness is None else resolved_staleness
+            ),
+            fill_value=fill_value,
+        )
+        for series in series_list
+    ]
+    merged_values = aligned_blocks[0] if len(aligned_blocks) == 1 else np.hstack(aligned_blocks)
+    return ExogenousSeries(
+        timestamp_ns=target_ts,
+        values=merged_values,
+        feature_names=tuple(merged_names),
+        max_staleness_ns=resolved_staleness,
+    )
+
+
+def build_cross_asset_exogenous(
+    target_timestamps_ns: np.ndarray,
+    secondary_markets: Mapping[str, MarketSeries],
+    *,
+    rv_horizons: Sequence[int] = (15, 60, 240, 1440),
+    return_horizons: Sequence[int] = (15, 60),
+    order_flow: Mapping[str, Mapping[str, np.ndarray]] | None = None,
+    order_flow_horizons: Sequence[int] = (15, 60),
+    expected_interval_ns: int = 0,
+    max_staleness_ns: int | None = None,
+) -> ExogenousSeries:
+    """Build and backward-align causal cross-asset spillover & order-flow features."""
+    if not isinstance(secondary_markets, Mapping) or not secondary_markets:
+        raise ValueError("secondary_markets must be a non-empty mapping")
+    if order_flow is not None:
+        if not isinstance(order_flow, Mapping):
+            raise TypeError("order_flow must be a mapping or None")
+        unknown_assets = set(order_flow) - set(secondary_markets)
+        if unknown_assets:
+            raise ValueError(
+                "order_flow references unknown secondary assets: "
+                + ", ".join(sorted(unknown_assets))
+            )
+        allowed_of_keys = frozenset({"taker_buy_volume", "num_trades"})
+        for asset_key, fields in order_flow.items():
+            if not isinstance(fields, Mapping):
+                raise TypeError(f"order_flow[{asset_key!r}] must be a mapping")
+            unknown_fields = set(fields) - allowed_of_keys
+            if unknown_fields:
+                raise ValueError(
+                    f"order_flow[{asset_key!r}] contains unsupported fields: "
+                    + ", ".join(sorted(unknown_fields))
+                )
+
+    series_list: list[ExogenousSeries] = []
+    for asset_name, market in secondary_markets.items():
+        asset_of = order_flow.get(asset_name) if order_flow is not None else None
+        series_list.append(
+            build_market_exogenous_series(
+                asset_name,
+                market,
+                rv_horizons=rv_horizons,
+                return_horizons=return_horizons,
+                taker_buy_volume=(
+                    asset_of.get("taker_buy_volume") if asset_of is not None else None
+                ),
+                num_trades=asset_of.get("num_trades") if asset_of is not None else None,
+                order_flow_horizons=order_flow_horizons,
+                expected_interval_ns=expected_interval_ns,
+                max_staleness_ns=max_staleness_ns,
+            )
+        )
+    return merge_exogenous_series(
+        target_timestamps_ns,
+        series_list,
+        max_staleness_ns=max_staleness_ns,
+    )
 
 
 def align_exogenous_asof(
@@ -1065,10 +1359,11 @@ def align_exogenous_asof(
     ts = np.asarray(market_timestamp_ns, dtype=np.int64)
     if ts.ndim != 1:
         raise ValueError("market_timestamp_ns must be one-dimensional")
-    if max_staleness_ns is not None and (
-        isinstance(max_staleness_ns, bool) or max_staleness_ns < 0
-    ):
-        raise ValueError("max_staleness_ns must be non-negative")
+    resolved_staleness = (
+        exogenous.max_staleness_ns
+        if max_staleness_ns is None
+        else _validate_optional_non_negative_ns(max_staleness_ns, name="max_staleness_ns")
+    )
     fill_f32 = np.float32(fill_value)
     if not math.isfinite(fill_value) or not np.isfinite(fill_f32):
         raise ValueError("fill_value must be finite")
@@ -1080,8 +1375,8 @@ def align_exogenous_asof(
     idx = np.searchsorted(exogenous.timestamp_ns, ts, side="right") - 1
     valid = idx >= 0
     safe_idx = np.maximum(idx, 0)
-    if max_staleness_ns is not None:
-        valid &= (ts - exogenous.timestamp_ns[safe_idx]) <= max_staleness_ns
+    if resolved_staleness is not None:
+        valid &= (ts - exogenous.timestamp_ns[safe_idx]) <= resolved_staleness
 
     out = np.full((len(ts), num_features), fill_f32, dtype=np.float32)
     if np.any(valid):
@@ -1413,11 +1708,14 @@ __all__ = [
     "PreparedData",
     "RV_VARIANCE_FLOOR",
     "align_exogenous_asof",
+    "build_cross_asset_exogenous",
+    "build_market_exogenous_series",
     "compute_features",
     "feature_names_for_config",
     "horizon_return_targets",
     "infer_interval_ns",
     "latest_window",
+    "merge_exogenous_series",
     "multiscale_volatility_features",
     "prepare_data",
     "read_parquet",
