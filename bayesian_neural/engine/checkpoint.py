@@ -75,12 +75,12 @@ def _resolve_static_feature_names(result: TrainingResult) -> list[str]:
         isinstance(extra, Sequence)
         and not isinstance(extra, (str, bytes))
         and len(extra) == actual_static
-        and all(type(item) is str for item in extra)
+        and all(type(item) is str and bool(item.strip()) for item in extra)
         and list(extra[: len(base_static)]) == base_static
         and len(set(extra)) == len(extra)
     ):
         return list(extra)
-    return base_static + [f"exog_{i}" for i in range(actual_static - len(base_static))]
+    raise ValueError("exogenous static feature names are missing from TrainingResult.data")
 
 
 def save_checkpoint(path: str | Path, result: TrainingResult) -> None:
@@ -213,6 +213,57 @@ class BayesianPredictor:
     expected_interval_ns: int
     device: torch.device
     native_engine: Any = None
+    static_feature_names: tuple[str, ...] = ()
+    exogenous_feature_names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        base_static = tuple(static_feature_names_for_config(self.config))
+        if not self.static_feature_names:
+            if self.model.num_static_features != len(base_static):
+                raise ValueError(
+                    "static_feature_names is required when model has exogenous static features"
+                )
+            self.static_feature_names = base_static
+        else:
+            self.static_feature_names = tuple(self.static_feature_names)
+            if (
+                len(self.static_feature_names) != self.model.num_static_features
+                or self.static_feature_names[: len(base_static)] != base_static
+                or len(set(self.static_feature_names)) != len(self.static_feature_names)
+                or any(not name.strip() for name in self.static_feature_names)
+            ):
+                raise ValueError("static_feature_names does not match config/model static schema")
+        derived_exog = tuple(self.static_feature_names[len(base_static) :])
+        if self.exogenous_feature_names:
+            self.exogenous_feature_names = tuple(self.exogenous_feature_names)
+            if self.exogenous_feature_names != derived_exog:
+                raise ValueError(
+                    "exogenous_feature_names does not match static_feature_names suffix"
+                )
+        else:
+            self.exogenous_feature_names = derived_exog
+
+    @property
+    def horizon_minutes(self) -> float:
+        """Forecast horizon converted to minutes from bars and expected bar interval."""
+        return float(self.config.horizon * self.expected_interval_ns) / 60_000_000_000.0
+
+    def validate_exogenous(self, exogenous: ExogenousSeries | None) -> None:
+        """Verify exogenous columns match the checkpoint's ordered exogenous schema."""
+        if self.exogenous_feature_names:
+            if exogenous is None:
+                raise ValueError(
+                    "exogenous series is required for checkpoint expecting exogenous static features "
+                    f"{self.exogenous_feature_names}"
+                )
+            actual = tuple(exogenous.feature_names)
+            if actual != self.exogenous_feature_names:
+                raise ValueError(
+                    "exogenous feature schema mismatch: "
+                    f"expected {self.exogenous_feature_names}, got {actual}"
+                )
+        elif exogenous is not None:
+            raise ValueError("unexpected exogenous features supplied for non-exogenous checkpoint")
 
     @classmethod
     def load(
@@ -261,6 +312,10 @@ class BayesianPredictor:
             if use_native:
                 native_engine = NativePfpEngine.from_pytorch_model(model, initial_batch_cap=16)
 
+        static_feature_names = tuple(payload["static_feature_names"])
+        base_static = static_feature_names_for_config(config)
+        exogenous_feature_names = tuple(static_feature_names[len(base_static) :])
+
         return cls(
             model=model,
             config=config,
@@ -268,6 +323,8 @@ class BayesianPredictor:
             expected_interval_ns=int(payload["expected_interval_ns"]),
             device=target_device,
             native_engine=native_engine,
+            static_feature_names=static_feature_names,
+            exogenous_feature_names=exogenous_feature_names,
         )
 
     def close(self) -> None:
@@ -353,6 +410,7 @@ class BayesianPredictor:
         *,
         exogenous: ExogenousSeries | None = None,
     ) -> dict[str, float | None]:
+        self.validate_exogenous(exogenous)
         window = latest_window(
             market,
             self.config,
@@ -424,6 +482,15 @@ class BayesianPredictor:
     ) -> PositionAssessment:
         """Assess a trading position using this return predictor and an optional vol predictor."""
         from .paired_training import predict_position_from_predictor
+
+        if isinstance(window_or_series, MarketSeries):
+            self.validate_exogenous(exogenous)
+            if vol_predictor is not None and vol_window is None:
+                vol_predictor.validate_exogenous(exogenous)
+        elif exogenous is not None:
+            raise ValueError(
+                "exogenous cannot be supplied when window_or_series is an InferenceWindow"
+            )
 
         return predict_position_from_predictor(
             self,

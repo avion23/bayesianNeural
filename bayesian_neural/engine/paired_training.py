@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +25,7 @@ from ..market import (
     PreparedData,
     latest_window,
     prepare_data,
+    window_feature_names_for_config,
 )
 from ..pricing.position import (
     DecisionPolicy,
@@ -35,7 +35,7 @@ from ..pricing.position import (
     ReturnForecast,
     assess_position,
 )
-from .checkpoint import BayesianPredictor
+from .checkpoint import BayesianPredictor, _resolve_static_feature_names
 from .training import TrainingResult, _normalized_tensors, predict_split, train_model
 
 _NATIVE_SPLIT_CHUNK = 16_384
@@ -235,6 +235,7 @@ class PairedTrainingResult:
             normalizer=self.return_result.data.normalizer,
             expected_interval_ns=self.return_result.data.expected_interval_ns,
             device=next(self.return_result.model.parameters()).device,
+            static_feature_names=tuple(_resolve_static_feature_names(self.return_result)),
         )
         vol_predictor = BayesianPredictor(
             model=self.vol_result.model,
@@ -242,6 +243,7 @@ class PairedTrainingResult:
             normalizer=self.vol_result.data.normalizer,
             expected_interval_ns=self.vol_result.data.expected_interval_ns,
             device=next(self.vol_result.model.parameters()).device,
+            static_feature_names=tuple(_resolve_static_feature_names(self.vol_result)),
         )
         return predict_position_from_predictor(
             ret_predictor,
@@ -263,10 +265,9 @@ def joint_output_to_return_forecast(
     """Convert one element of ``JointForecastOutput`` into a ``ReturnForecast``.
 
     ``return_aleatoric_variance`` stores ``E[sigma_H^2] = H * exp(mu_V + 0.5 * sigma_V^2)``
-    in raw log-return units; ``ReturnForecast.aleatoric_variance`` receives the
-    corresponding median ``exp(-0.5 * sigma_V^2) * return_aleatoric_variance`` so
-    that ``ReturnForecast``'s GH16 log-normal volatility quadrature recovers
-    the exact same expected aleatoric variance and higher PnL moments.
+    in raw log-return units; ``ReturnForecast.aleatoric_variance`` receives this
+    expected aleatoric variance directly so that normalized GH16 quadrature weights
+    conserve ``aleatoric_variance`` and ``total_variance`` exactly.
     """
     if horizon is None:
         if joint.horizon is None:
@@ -283,10 +284,9 @@ def joint_output_to_return_forecast(
     ret_ale = _extract_scalar(joint.return_aleatoric_variance, index, "return_aleatoric_variance")
     ret_epi = _extract_scalar(joint.return_epistemic_variance, index, "return_epistemic_variance")
     vol_std = _extract_scalar(joint.vol_log_var_std, index, "vol_log_var_std")
-    median_ale = ret_ale * math.exp(-0.5 * vol_std * vol_std) if vol_std > 0.0 else ret_ale
     return ReturnForecast(
         mean=ret_mean,
-        aleatoric_variance=median_ale,
+        aleatoric_variance=ret_ale,
         epistemic_variance=ret_epi,
         horizon=resolved_horizon,
         log_sigma_std=0.5 * vol_std,
@@ -435,6 +435,20 @@ def _normalize_window_for_predictor(
     return norm_win, norm_static
 
 
+def _predictors_share_window_schema(
+    return_predictor: BayesianPredictor,
+    vol_predictor: BayesianPredictor,
+) -> bool:
+    return (
+        window_feature_names_for_config(return_predictor.config)
+        == window_feature_names_for_config(vol_predictor.config)
+        and return_predictor.static_feature_names == vol_predictor.static_feature_names
+        and return_predictor.exogenous_feature_names == vol_predictor.exogenous_feature_names
+        and return_predictor.expected_interval_ns == vol_predictor.expected_interval_ns
+        and return_predictor.config.window_size == vol_predictor.config.window_size
+    )
+
+
 def forecast_from_predictors(
     return_predictor: BayesianPredictor,
     vol_predictor_or_none: BayesianPredictor | None,
@@ -462,6 +476,7 @@ def forecast_from_predictors(
             )
 
     if isinstance(window_or_series, MarketSeries):
+        return_predictor.validate_exogenous(exogenous)
         ret_win = latest_window(
             window_or_series,
             return_predictor.config,
@@ -469,6 +484,10 @@ def forecast_from_predictors(
             exogenous=exogenous,
         )
     elif isinstance(window_or_series, InferenceWindow):
+        if exogenous is not None:
+            raise ValueError(
+                "exogenous cannot be supplied when window_or_series is an InferenceWindow"
+            )
         ret_win = window_or_series
     else:
         raise TypeError(
@@ -499,14 +518,23 @@ def forecast_from_predictors(
     if vol_window is not None:
         v_win = vol_window
     elif isinstance(window_or_series, MarketSeries):
-        v_win = latest_window(
-            window_or_series,
-            vol_predictor_or_none.config,
-            vol_predictor_or_none.expected_interval_ns,
-            exogenous=exogenous,
-        )
-    else:
+        vol_predictor_or_none.validate_exogenous(exogenous)
+        if _predictors_share_window_schema(return_predictor, vol_predictor_or_none):
+            v_win = ret_win
+        else:
+            v_win = latest_window(
+                window_or_series,
+                vol_predictor_or_none.config,
+                vol_predictor_or_none.expected_interval_ns,
+                exogenous=exogenous,
+            )
+    elif _predictors_share_window_schema(return_predictor, vol_predictor_or_none):
         v_win = ret_win
+    else:
+        raise ValueError(
+            "vol_window is required when return_predictor and vol_predictor "
+            "do not share an identical InferenceWindow schema"
+        )
 
     norm_vol_win, norm_vol_static = _normalize_window_for_predictor(vol_predictor_or_none, v_win)
     vol_out = vol_predictor_or_none.predict_normalized(norm_vol_win, norm_vol_static)
