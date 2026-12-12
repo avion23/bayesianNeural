@@ -115,10 +115,14 @@ def build_model(
     resolved_static = (
         config.resolved_static_features if num_static_features is None else int(num_static_features)
     )
+    rv_static = config.model_config.num_rv_static_features
+    if rv_static is not None and rv_static > resolved_static:
+        rv_static = None
     return BayesianReturnModel(
         window_size=config.window_size,
         num_features=config.resolved_dynamic_features,
         num_static_features=resolved_static,
+        num_rv_static_features=rv_static,
         prior_std=config.prior_std,
         rho_init=config.rho_init,
         std_floor=config.std_floor,

@@ -34,6 +34,7 @@ npfp_engine_t *npfp_engine_create(
     int32_t window_size,
     int32_t num_features,
     int32_t num_static,
+    int32_t num_rv_static,
     int32_t num_layers,
     const int32_t *layer_widths,
     int32_t use_summary_skip,
@@ -112,6 +113,7 @@ typedef struct {
     int32_t window_size;
     int32_t num_features;
     int32_t num_static;
+    int32_t num_rv_static;
     int32_t hidden_widths[14];
     int32_t num_hidden;
     int32_t use_summary_skip;
@@ -138,6 +140,7 @@ static npfp_engine_t *create_engine_from_config(const test_config_t *cfg) {
         cfg->window_size,
         cfg->num_features,
         cfg->num_static,
+        cfg->num_rv_static,
         num_layers,
         widths,
         cfg->use_summary_skip,
@@ -200,7 +203,7 @@ static int populate_engine_weights(npfp_engine_t *e, const test_config_t *cfg) {
 
     if (cfg->use_summary_skip) {
         int32_t sd = 3 * cfg->num_features + 2 * cfg->num_static;
-        int32_t vd = 2 * cfg->num_features + (cfg->num_static > 0 ? 3 : 0);
+        int32_t vd = 2 * cfg->num_features + (cfg->num_rv_static > 0 ? 3 : 0);
         size_t sdz = (size_t)sd;
         size_t vdz = (size_t)vd;
 
@@ -404,7 +407,8 @@ static int run_precompute_parity(const test_config_t *cfg) {
     const int32_t s_dim = cfg->num_static;
     const int32_t in_w = wd + s_dim;
     const int32_t sd = cfg->use_summary_skip ? (3 * cfg->num_features + 2 * s_dim) : 0;
-    const int32_t vd = cfg->use_summary_skip ? (2 * cfg->num_features + (s_dim > 0 ? 3 : 0)) : 0;
+    const int32_t vd =
+        cfg->use_summary_skip ? (2 * cfg->num_features + (cfg->num_rv_static > 0 ? 3 : 0)) : 0;
 
     for (int bi = 0; bi < 3; ++bi) {
         const int32_t B = batches[bi];
@@ -489,27 +493,35 @@ static int run_precompute_parity(const test_config_t *cfg) {
 static int run_negative_tests(void) {
     int32_t valid_widths[4] = {24, 8, 4, 2};
     ASSERT_TRUE(
-        npfp_engine_create(0, 6, 0, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        npfp_engine_create(0, 6, 0, 0, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
         "create should reject W <= 0"
     );
     ASSERT_TRUE(
-        npfp_engine_create(4, 0, 0, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        npfp_engine_create(4, 0, 0, 0, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
         "create should reject F <= 0"
     );
     ASSERT_TRUE(
-        npfp_engine_create(4, 6, -1, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        npfp_engine_create(4, 6, -1, 0, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
         "create should reject S < 0"
     );
     ASSERT_TRUE(
-        npfp_engine_create(4, 6, 0, 1, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        npfp_engine_create(4, 6, 4, -1, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        "create should reject num_rv_static < 0"
+    );
+    ASSERT_TRUE(
+        npfp_engine_create(4, 6, 4, 5, 3, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        "create should reject num_rv_static > num_static"
+    );
+    ASSERT_TRUE(
+        npfp_engine_create(4, 6, 0, 0, 1, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
         "create should reject num_layers < 2"
     );
     ASSERT_TRUE(
-        npfp_engine_create(4, 6, 0, 17, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        npfp_engine_create(4, 6, 0, 0, 17, valid_widths, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
         "create should reject num_layers > 16"
     );
     ASSERT_TRUE(
-        npfp_engine_create(4, 6, 0, 3, NULL, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
+        npfp_engine_create(4, 6, 0, 0, 3, NULL, 0, 1e-4f, 1e-6f, 0.1f, 0.0f, 4) == NULL,
         "create should reject NULL layer_widths"
     );
 
@@ -525,6 +537,7 @@ static int run_negative_tests(void) {
         .window_size = 4,
         .num_features = 6,
         .num_static = 3,
+        .num_rv_static = 3,
         .hidden_widths = {8, 4},
         .num_hidden = 2,
         .use_summary_skip = 1,
@@ -580,12 +593,13 @@ static int run_negative_tests(void) {
 }
 
 int main(void) {
-    const test_config_t configs[6] = {
+    const test_config_t configs[8] = {
         {
             .name = "small_no_skip",
             .window_size = 4,
             .num_features = 6,
             .num_static = 0,
+            .num_rv_static = 0,
             .hidden_widths = {8, 4},
             .num_hidden = 2,
             .use_summary_skip = 0,
@@ -600,6 +614,7 @@ int main(void) {
             .window_size = 61,
             .num_features = 6,
             .num_static = 7,
+            .num_rv_static = 7,
             .hidden_widths = {64, 32},
             .num_hidden = 2,
             .use_summary_skip = 1,
@@ -610,10 +625,41 @@ int main(void) {
             .initial_batch_cap = 16,
         },
         {
+            .name = "rv_subset_15m",
+            .window_size = 61,
+            .num_features = 6,
+            .num_static = 41,
+            .num_rv_static = 7,
+            .hidden_widths = {64, 32},
+            .num_hidden = 2,
+            .use_summary_skip = 1,
+            .std_floor = 1e-4f,
+            .variance_floor = 1e-6f,
+            .stein_alpha = 0.10f,
+            .input_leak = 0.05f,
+            .initial_batch_cap = 16,
+        },
+        {
+            .name = "exog_only_no_rv",
+            .window_size = 16,
+            .num_features = 6,
+            .num_static = 4,
+            .num_rv_static = 0,
+            .hidden_widths = {32, 16},
+            .num_hidden = 2,
+            .use_summary_skip = 1,
+            .std_floor = 1e-4f,
+            .variance_floor = 1e-6f,
+            .stein_alpha = 0.10f,
+            .input_leak = 0.05f,
+            .initial_batch_cap = 8,
+        },
+        {
             .name = "large_skip",
             .window_size = 180,
             .num_features = 6,
             .num_static = 41,
+            .num_rv_static = 7,
             .hidden_widths = {128, 64},
             .num_hidden = 2,
             .use_summary_skip = 1,
@@ -628,6 +674,7 @@ int main(void) {
             .window_size = 16,
             .num_features = 6,
             .num_static = 4,
+            .num_rv_static = 4,
             .hidden_widths = {64, 160},
             .num_hidden = 2,
             .use_summary_skip = 1,
@@ -642,6 +689,7 @@ int main(void) {
             .window_size = 4,
             .num_features = 10,
             .num_static = 1,
+            .num_rv_static = 1,
             .hidden_widths = {16, 8},
             .num_hidden = 2,
             .use_summary_skip = 1,
@@ -656,6 +704,7 @@ int main(void) {
             .window_size = 4,
             .num_features = 20,
             .num_static = 2,
+            .num_rv_static = 2,
             .hidden_widths = {16, 8},
             .num_hidden = 2,
             .use_summary_skip = 1,
