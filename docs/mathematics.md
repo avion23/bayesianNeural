@@ -78,6 +78,8 @@ ret_tot_var = ret_ale_var + ret_epi_var
 log_sigma_std = 0.5 * sqrt(vol_log_var_var)
 ```
 
+Scaling the per-bar variance $\exp(V)$ by $H$ assumes conditionally uncorrelated, zero-drift sub-bar returns across the $H$ bars (zero autocovariance and zero sub-bar drift contribution); this identity is exact under zero-mean uncorrelated increments and an approximation when momentum, mean reversion, or non-trivial conditional drift variance is present.
+
 ## 5. Gauss–Hermite Binary Option Pricing & Position Engine (`pricing/`)
 
 - **`pricing/fair_value.py`**: Integrates $\Phi(\Delta \log S / \sigma_{\text{rem}})$ over $\log \sigma \sim \mathcal{N}(\log \sigma_{\text{rem}}, s_{\log\sigma}^2)$ using 16-node deterministic Gauss–Hermite quadrature (zero Monte Carlo sampling).
@@ -103,10 +105,10 @@ Every weight $w_{ij}$ in this BNN is a Gaussian bell curve $\mathcal{N}(\mu_{ij}
 
 $$D_{\mathrm{KL}}\!\left(q(w) \,\|\, p(w)\right) = \frac{1}{2} \sum_{i,j} \left[\frac{(\mu_{ij} - \mu_{0,ij})^2 + \sigma_{ij}^2}{s_{\text{prior}}^2} - 1 + \log\frac{s_{\text{prior}}^2}{\sigma_{ij}^2}\right] \quad (\text{nats}).$$
 
-Think of **KL as the network's information budget**: how many nats of pattern information the posterior weights store above the uninformative prior:
-1. **Too low ($\mathrm{KL} \to 0$, `< 0.13 nats/weight`) = deterministic / dead-neuron collapse**: the ELBO penalty pushes $\mu_{ij} \to \mu_{0,ij}$ and shrinks $\sigma_{ij} \to s_{\text{prior}}$ (or EB shrinks $s_{\text{prior}}$ aggressively), turning off `58–75 / 96` hidden neurons and draining epistemic variance to nearly zero (`mean_epi = 0.00165`).
-2. **Too high ($\mathrm{KL} \to 300\text{k}+$, `> 10 nats/weight` as in uncalibrated `WSP-1`) = brittle overconfidence**: the log-variance ratio $\log(s_{\text{prior}}^2 / \sigma_{ij}^2)$ explodes when posterior $\sigma_{ij}$ is slammed far below the prior.
-3. **Healthy band (`KL/weight ~ 0.15–0.55 nats/weight` on BTC `15m`/`9h`)**: weights preserve sharp signal where supported (`SNR >= 1`) while keeping broad honest posterior width everywhere else, yielding `0/96` dead neurons, `6.8x` higher in-distribution epistemic variance, and strictly monotone OOD growth (`39.2x` at `10x` scale).
+Think of **KL as the network's parameter divergence budget** relative to the prior $p(w)$:
+1. **Low KL ($\mathrm{KL} \to 0$, e.g. `< 0.13 nats/weight`)**: Strictly speaking, $\mathrm{KL} = 0$ simply means $q(w) = p(w)$ (the posterior matches the prior: $\mu_{ij} = \mu_{0,ij}$ and $\sigma_{ij} = s_{\text{prior}}$). It is **not** automatically deterministic collapse. Collapse happens when weight means remain near zero ($\mu_{ij} \approx 0$) while EB or a tight prior shrinks $s_{\text{prior}}$ aggressively, or when $\sigma_{ij}$ collapses toward `std_floor` (`1e-4`), turning off `58–75 / 96` hidden neurons and draining epistemic variance (`mean_epi = 0.00165`).
+2. **High KL ($\mathrm{KL} \to 300\text{k}+$, `> 10 nats/weight` as in uncalibrated `WSP-1`)**: Large KL can come from **displaced weight means** $(\mu_{ij} - \mu_{0,ij})^2 / s_{\text{prior}}^2$ (weights moving far from $\mu_{0,ij}$ relative to $s_{\text{prior}}$) as well as **shrunken posterior scales** $\log(s_{\text{prior}}^2 / \sigma_{ij}^2)$ when $\sigma_{ij}$ is slammed far below $s_{\text{prior}}$ (brittle overconfidence).
+3. **Empirical BTC `15m`/`9h` operating range (`KL/weight ~ 0.15–0.55 nats/weight`)**: This is an empirical operating range observed on BTC `15m`/`9h` under `WSP-2 -> MuonNGVI` rather than a universal law across priors, architectures, or assets; within this band, weights preserve signal where supported (`SNR >= 1`) while keeping broad posterior width elsewhere, yielding `0/96` dead neurons, `6.8x` higher in-distribution epistemic variance, and strictly monotone OOD growth (`39.2x` at `10x` scale).
 
 ### Four Structural Guards That Lock KL & Prevent Variance Decay
 

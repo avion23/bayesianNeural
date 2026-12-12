@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import gc
+import inspect
 import math
 import os
 import random
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -598,18 +600,41 @@ def _mlx_training_supported(
     )
 
 
+def _supports_streaming_mlx_args(fn: Any) -> bool:
+    params = inspect.signature(fn).parameters.values()
+    return any(
+        p.name == "normalize_inputs" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
+
+
+def _to_np_f32(value: torch.Tensor | np.ndarray) -> np.ndarray:
+    raw = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
+    return np.ascontiguousarray(raw, dtype=np.float32)
+
+
+def _optional_static_np_f32(value: torch.Tensor | np.ndarray | None) -> np.ndarray | None:
+    if value is None:
+        return None
+    if value.ndim == 2 and value.shape[1] == 0:
+        return None
+    return _to_np_f32(value)
+
+
 def _train_mlx_loop(
     model: BayesianReturnModel,
     config: RunConfig,
-    train_win: torch.Tensor,
-    train_static: torch.Tensor | None,
-    train_target: torch.Tensor,
-    val_win: torch.Tensor,
-    val_static: torch.Tensor | None,
-    val_target: torch.Tensor,
-    test_win: torch.Tensor,
-    test_static: torch.Tensor | None,
-    test_target: torch.Tensor,
+    train_win: torch.Tensor | np.ndarray,
+    train_static: torch.Tensor | np.ndarray | None,
+    train_target: torch.Tensor | np.ndarray,
+    val_win: torch.Tensor | np.ndarray,
+    val_static: torch.Tensor | np.ndarray | None,
+    val_target: torch.Tensor | np.ndarray,
+    test_win: torch.Tensor | np.ndarray,
+    test_static: torch.Tensor | np.ndarray | None,
+    test_target: torch.Tensor | np.ndarray,
+    *,
+    normalize_inputs: Callable[[np.ndarray], np.ndarray] | None = None,
+    normalize_static: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> tuple[list[dict[str, float | str | None]], int, PredictionArrays, PredictionArrays]:
     from ..core.mlx_backend import MlxModelConfig, train_mlx
 
@@ -629,28 +654,18 @@ def _train_mlx_loop(
             )
             for layer in model.bnn_layers[:-1]
         )
+    val_target_np = _to_np_f32(val_target).reshape(-1)
+    test_target_np = _to_np_f32(test_target).reshape(-1)
     mlx_res = train_mlx(
-        train_win=np.ascontiguousarray(train_win.numpy(), dtype=np.float32),
-        train_static=(
-            None
-            if train_static is None
-            else np.ascontiguousarray(train_static.numpy(), dtype=np.float32)
-        ),
-        train_target=np.ascontiguousarray(train_target.numpy(), dtype=np.float32),
-        val_win=np.ascontiguousarray(val_win.numpy(), dtype=np.float32),
-        val_static=(
-            None
-            if val_static is None
-            else np.ascontiguousarray(val_static.numpy(), dtype=np.float32)
-        ),
-        val_target=np.ascontiguousarray(val_target.numpy(), dtype=np.float32),
-        test_win=np.ascontiguousarray(test_win.numpy(), dtype=np.float32),
-        test_static=(
-            None
-            if test_static is None
-            else np.ascontiguousarray(test_static.numpy(), dtype=np.float32)
-        ),
-        test_target=np.ascontiguousarray(test_target.numpy(), dtype=np.float32),
+        train_win=_to_np_f32(train_win),
+        train_static=_optional_static_np_f32(train_static),
+        train_target=_to_np_f32(train_target).reshape(-1),
+        val_win=_to_np_f32(val_win),
+        val_static=_optional_static_np_f32(val_static),
+        val_target=val_target_np,
+        test_win=_to_np_f32(test_win),
+        test_static=_optional_static_np_f32(test_static),
+        test_target=test_target_np,
         config=mlx_cfg,
         horizon=config.horizon,
         train_stride=config.resolved_train_stride,
@@ -682,6 +697,8 @@ def _train_mlx_loop(
         selection_val_tail_fraction=config.selection_val_tail_fraction,
         seed=config.seed,
         device=mlx_device,
+        normalize_inputs=normalize_inputs,
+        normalize_static=normalize_static,
     )
     state = {k: torch.from_numpy(v) for k, v in mlx_res.model.state_dict().items()}
     model.load_state_dict(state, strict=False)
@@ -710,14 +727,14 @@ def _train_mlx_loop(
         aleatoric_variance=val_ale,
         epistemic_variance=val_epi,
         total_variance=val_tot,
-        target=val_target.detach().cpu().numpy(),
+        target=val_target_np,
     )
     test_preds = PredictionArrays(
         location=test_mean,
         aleatoric_variance=test_ale,
         epistemic_variance=test_epi,
         total_variance=test_tot,
-        target=test_target.detach().cpu().numpy(),
+        target=test_target_np,
     )
     return history, int(mlx_res.best_epoch), val_preds, test_preds
 
@@ -761,18 +778,6 @@ def train_model(
 
     started = time.perf_counter()
     try:
-        train_win, train_static, train_target = _normalized_tensors(data.train, data)
-        val_win, val_static, val_target = _normalized_tensors(data.validation, data)
-        n_val = len(val_target)
-
-        tail_count = n_val
-        if config.selection_val_tail_fraction < 1.0:
-            tail_count = int(math.ceil(config.selection_val_tail_fraction * tail_count))
-        sel_offset = len(val_win) - tail_count
-        sel_win = val_win[sel_offset:]
-        sel_static = None if val_static is None else val_static[sel_offset:]
-        sel_target = val_target[sel_offset:]
-
         init_method = config.init_method
         if init_method not in ("random", "wsp2"):
             raise ValueError(f"unsupported init_method: {init_method!r}")
@@ -789,36 +794,20 @@ def train_model(
             elif resolved_backend == "mlx" and backend != "auto":
                 raise ValueError("backend='mlx' requires cpu/mps device without concept_priors")
 
+        if init_method == "wsp2" and (concept_priors is not None or concept_prior_stds is not None):
+            raise ValueError("init_method='wsp2' cannot be combined with concept_priors")
+
         actual_static = (
             int(data.train.static_inputs.shape[1])
             if data.train.static_inputs is not None
             else config.resolved_static_features
         )
-        if init_method == "wsp2":
-            if concept_priors is not None or concept_prior_stds is not None:
-                raise ValueError("init_method='wsp2' cannot be combined with concept_priors")
-            model = compile_analytical_weights(
-                train_win.cpu(),
-                train_target.cpu(),
-                None if train_static is None else train_static.cpu(),
-                config=config,
-                hidden_sizes=tuple(config.hidden_sizes),
-                method="wsp2",
-                use_swim=config.wsp2_use_swim,
-                num_static_features=actual_static,
-            )
-            model.train()
-        else:
-            model = build_model(
-                config,
-                concept_priors=concept_priors,
-                concept_prior_stds=concept_prior_stds,
-                num_static_features=actual_static,
-            )
-            if not will_run_mlx:
-                model.fit_summary_whitening(train_win, train_static)
 
-        baseline = fit_unconditional_gaussian(train_target.numpy())
+        train_target_np = np.ascontiguousarray(
+            data.normalizer.normalize_targets(data.train.targets),
+            dtype=np.float32,
+        ).reshape(-1)
+        baseline = fit_unconditional_gaussian(train_target_np)
         har_baseline: HarRvOls | None = None
         if config.target_mode == "log_realized_volatility":
             assert close is not None
@@ -826,7 +815,7 @@ def train_model(
                 close,
                 horizon=config.horizon,
                 anchors=data.train.end_bar,
-                targets=train_target.numpy(),
+                targets=train_target_np,
             )
 
         history: list[dict[str, float | str | None]] = []
@@ -836,38 +825,126 @@ def train_model(
         stale = 0
         last_epoch = 0
         precomputed_sel: PrecomputedInputs | None = None
+        val_target: torch.Tensor | None = None
         mlx_val_preds: PredictionArrays | None = None
         mlx_test_preds: PredictionArrays | None = None
 
         if will_run_mlx:
-            test_win, test_static, test_target = _normalized_tensors(data.test, data)
-            mlx_result = _train_mlx_loop(
-                model,
-                config,
-                train_win,
-                train_static,
-                train_target,
-                val_win,
-                val_static,
-                val_target,
-                test_win,
-                test_static,
-                test_target,
-            )
+            supports_streaming = _supports_streaming_mlx_args(_train_mlx_loop)
+            if init_method == "wsp2":
+                train_win, train_static, train_target = _normalized_tensors(data.train, data)
+                model = compile_analytical_weights(
+                    train_win.cpu(),
+                    train_target.cpu(),
+                    None if train_static is None else train_static.cpu(),
+                    config=config,
+                    hidden_sizes=tuple(config.hidden_sizes),
+                    method="wsp2",
+                    use_swim=config.wsp2_use_swim,
+                    num_static_features=actual_static,
+                )
+                model.train()
+                if supports_streaming:
+                    del train_win, train_static, train_target
+                    gc.collect()
+            else:
+                model = build_model(
+                    config,
+                    concept_priors=concept_priors,
+                    concept_prior_stds=concept_prior_stds,
+                    num_static_features=actual_static,
+                )
+
+            if supports_streaming:
+                val_target_np = np.ascontiguousarray(
+                    data.normalizer.normalize_targets(data.validation.targets),
+                    dtype=np.float32,
+                ).reshape(-1)
+                test_target_np = np.ascontiguousarray(
+                    data.normalizer.normalize_targets(data.test.targets),
+                    dtype=np.float32,
+                ).reshape(-1)
+                mlx_result = _train_mlx_loop(
+                    model,
+                    config,
+                    data.train.inputs,
+                    data.train.static_inputs,
+                    train_target_np,
+                    data.validation.inputs,
+                    data.validation.static_inputs,
+                    val_target_np,
+                    data.test.inputs,
+                    data.test.static_inputs,
+                    test_target_np,
+                    normalize_inputs=data.normalizer.normalize_inputs,
+                    normalize_static=data.normalizer.normalize_static,
+                )
+            else:
+                if init_method != "wsp2":
+                    train_win, train_static, train_target = _normalized_tensors(data.train, data)
+                val_win_tmp, val_static_tmp, val_target_tmp = _normalized_tensors(
+                    data.validation, data
+                )
+                test_win_tmp, test_static_tmp, test_target_tmp = _normalized_tensors(
+                    data.test, data
+                )
+                mlx_result = _train_mlx_loop(
+                    model,
+                    config,
+                    train_win,
+                    train_static,
+                    train_target,
+                    val_win_tmp,
+                    val_static_tmp,
+                    val_target_tmp,
+                    test_win_tmp,
+                    test_static_tmp,
+                    test_target_tmp,
+                )
+                del (
+                    train_win,
+                    train_static,
+                    train_target,
+                    val_win_tmp,
+                    val_static_tmp,
+                    val_target_tmp,
+                    test_win_tmp,
+                    test_static_tmp,
+                    test_target_tmp,
+                )
+
             if len(mlx_result) == 4:
                 history, best_epoch, mlx_val_preds, mlx_test_preds = mlx_result
             else:
                 history, best_epoch = mlx_result[0], mlx_result[1]
-            del test_win, test_static, test_target
             best_state = _clone_state_dict(model.state_dict())
         else:
+            train_win, train_static, train_target = _normalized_tensors(data.train, data)
+            if init_method == "wsp2":
+                model = compile_analytical_weights(
+                    train_win.cpu(),
+                    train_target.cpu(),
+                    None if train_static is None else train_static.cpu(),
+                    config=config,
+                    hidden_sizes=tuple(config.hidden_sizes),
+                    method="wsp2",
+                    use_swim=config.wsp2_use_swim,
+                    num_static_features=actual_static,
+                )
+                model.train()
+            else:
+                model = build_model(
+                    config,
+                    concept_priors=concept_priors,
+                    concept_prior_stds=concept_prior_stds,
+                    num_static_features=actual_static,
+                )
+                model.fit_summary_whitening(train_win, train_static)
+
             model = model.to(device)
             dev_train_win = train_win.to(device)
             dev_train_static = None if train_static is None else train_static.to(device)
             dev_train_target = train_target.to(device)
-            dev_sel_win = sel_win.to(device)
-            dev_sel_static = None if sel_static is None else sel_static.to(device)
-            dev_sel_target = sel_target.to(device)
 
             hidden_prior_floors: tuple[float, ...] | None = None
             if init_method == "wsp2":
@@ -884,10 +961,25 @@ def train_model(
             precomputed_train = model.precompute_inputs(
                 dev_train_win, dev_train_static, include_squares=False
             )
+            del train_win, train_static, train_target, dev_train_win, dev_train_static
+
+            val_win, val_static, val_target = _normalized_tensors(data.validation, data)
+            n_val = len(val_target)
+            tail_count = n_val
+            if config.selection_val_tail_fraction < 1.0:
+                tail_count = int(math.ceil(config.selection_val_tail_fraction * tail_count))
+            sel_offset = n_val - tail_count
+            sel_win = val_win[sel_offset:]
+            sel_static = None if val_static is None else val_static[sel_offset:]
+            dev_sel_win = sel_win.to(device)
+            dev_sel_static = None if sel_static is None else sel_static.to(device)
+            dev_sel_target = val_target[sel_offset:].to(device)
             precomputed_sel = model.precompute_inputs(
                 dev_sel_win, dev_sel_static, include_squares=False
             )
+            del val_win, val_static, sel_win, sel_static, dev_sel_win, dev_sel_static
 
+            dummy_inputs = torch.empty((0,), dtype=torch.float32, device=device)
             for epoch in range(1, config.epochs + 1):
                 epoch_lr = lr_for_epoch(config, epoch)
                 for group in optimizer.param_groups:
@@ -895,13 +987,13 @@ def train_model(
 
                 train_nll, kl_value, objective = train_epoch(
                     model,
-                    dev_train_win,
+                    dummy_inputs,
                     dev_train_target,
                     optimizer,
                     config,
                     epoch,
                     device,
-                    static_inputs=dev_train_static,
+                    static_inputs=None,
                     shuffle=True,
                     precomputed=precomputed_train,
                 )
@@ -917,8 +1009,8 @@ def train_model(
                 model.reset_clamp_stats()
                 selection_nll, selection_score = _score_selection_on_device(
                     model,
-                    dev_sel_win,
-                    dev_sel_static,
+                    dummy_inputs,
+                    None,
                     dev_sel_target,
                     config.batch_size,
                     device,
@@ -953,17 +1045,7 @@ def train_model(
                 if epoch >= config.min_epochs and stale >= config.patience:
                     break
 
-            del (
-                dev_train_win,
-                dev_train_static,
-                dev_train_target,
-                precomputed_train,
-                dev_sel_win,
-                dev_sel_static,
-                dev_sel_target,
-            )
-
-        del train_win, train_static, train_target, sel_win, sel_static, sel_target
+            del dev_train_target, precomputed_train, dev_sel_target, dummy_inputs
 
         if not will_run_mlx:
             if best_state is None:
@@ -977,18 +1059,34 @@ def train_model(
             test_predictions = mlx_test_preds
             test_target_np = mlx_test_preds.target
         else:
-            test_win, test_static, test_target = _normalized_tensors(data.test, data)
+            if (
+                precomputed_sel is not None
+                and val_target is not None
+                and config.selection_val_tail_fraction >= 1.0
+            ):
+                val_inputs_arg = torch.empty(
+                    (len(val_target), 0), dtype=torch.float32, device=device
+                )
+                val_static_arg: torch.Tensor | None = None
+                val_target_arg = val_target
+            else:
+                val_inputs_arg, val_static_arg, val_target_arg = _normalized_tensors(
+                    data.validation, data
+                )
             validation_predictions = predict_split(
                 model,
-                val_win,
-                val_target,
+                val_inputs_arg,
+                val_target_arg,
                 config.batch_size,
                 device,
-                static_inputs=val_static,
+                static_inputs=val_static_arg,
                 precomputed=(
                     precomputed_sel if config.selection_val_tail_fraction >= 1.0 else None
                 ),
             )
+            del val_inputs_arg, val_static_arg, val_target_arg, precomputed_sel, val_target
+
+            test_win, test_static, test_target = _normalized_tensors(data.test, data)
             test_predictions = predict_split(
                 model,
                 test_win,
@@ -998,6 +1096,7 @@ def train_model(
                 static_inputs=test_static,
             )
             test_target_np = test_target.detach().cpu().numpy()
+            del test_win, test_static, test_target
 
         validation_result = evaluate_predictions(
             validation_predictions,

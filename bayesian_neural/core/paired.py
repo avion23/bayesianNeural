@@ -112,6 +112,8 @@ class JointForecastOutput:
                 shapes.add(tuple(val.shape))
         if has_tensor and len(shapes) != 1:
             raise ValueError("JointForecastOutput tensor fields must have equal shapes")
+        if has_tensor and any(not isinstance(val, torch.Tensor) for _, val, _ in fields):
+            raise ValueError("JointForecastOutput fields must all be floats or all be tensors")
 
     @property
     def mean(self) -> torch.Tensor | float:
@@ -154,12 +156,34 @@ def joint_output_from_model_outputs(
     vol_target_scale: float = 1.0,
     vol_target_center: float = 0.0,
 ) -> JointForecastOutput:
-    """Combine normalized return and log-RV outputs analytically via Law of Total Variance."""
+    """Combine normalized return and log-RV outputs analytically via Law of Total Variance.
+
+    Assumes ``R = M + eps`` with ``M ~ N(mu_R, sigma_epi^2)`` and
+    ``eps | V ~ N(0, H * exp(V))`` for ``V ~ N(mu_V, sigma_V^2)``, yielding
+    ``E[Var(R | M, V)] = H * exp(mu_V + 0.5 * sigma_V^2)`` and
+    ``Var(E[R | M, V]) = sigma_epi^2``. Scaling the per-bar variance ``exp(V)`` by
+    ``H`` assumes conditionally uncorrelated, zero-drift sub-bar returns across the
+    ``H`` bars (zero autocovariance and zero sub-bar drift contribution); this
+    identity is exact under zero-mean uncorrelated increments and an approximation
+    when momentum, mean reversion, or non-trivial conditional drift variance is
+    present.
+    """
     resolved_horizon = _require_positive_int(horizon, "horizon")
     ret_scale = _require_positive_float(return_target_scale, "return_target_scale")
     ret_center = _require_finite_float(return_target_center, "return_target_center")
     vol_scale = _require_positive_float(vol_target_scale, "vol_target_scale")
     vol_center = _require_finite_float(vol_target_center, "vol_target_center")
+
+    if return_output.mean.shape != vol_output.mean.shape:
+        raise ValueError(
+            "return_output and vol_output shapes must match, "
+            f"got {tuple(return_output.mean.shape)} vs {tuple(vol_output.mean.shape)}"
+        )
+    if return_output.mean.device != vol_output.mean.device:
+        raise ValueError(
+            "return_output and vol_output devices must match, "
+            f"got {return_output.mean.device} vs {vol_output.mean.device}"
+        )
 
     ret_mean = return_output.mean.to(dtype=torch.float64) * ret_scale + ret_center
     ret_epi_var = return_output.epistemic_variance.to(dtype=torch.float64).clamp_min(0.0) * (
@@ -176,6 +200,10 @@ def joint_output_from_model_outputs(
     # and V ~ N(mu_V, sigma_V^2):
     #   E[Var(R | M, V)] = H * exp(mu_V + 0.5 * sigma_V^2)
     #   Var(E[R | M, V]) = Var(M) = sigma_epi^2
+    # Assumes conditionally uncorrelated, zero-drift sub-bar returns across the H bars
+    # (zero autocovariance and zero sub-bar drift contribution; exact under zero-mean
+    # uncorrelated increments, an approximation when momentum, mean reversion, or
+    # non-trivial conditional drift variance is present).
     log_ale_arg = (vol_log_var_mean + 0.5 * vol_log_var_var).clamp(_LOG_ALE_MIN, _LOG_ALE_MAX)
     ret_ale_var = float(resolved_horizon) * torch.exp(log_ale_arg)
     ret_tot_var = ret_ale_var + ret_epi_var
@@ -192,7 +220,19 @@ def joint_output_from_model_outputs(
 
 
 class PairedReturnVolatilityModel(nn.Module):
-    """Analytical pairing of a return BNN and a log-realized-volatility BNN."""
+    """Analytical pairing of a return BNN and a log-realized-volatility BNN.
+
+    Composes return predictive mean/epistemic moments with log-realized-volatility
+    moments into raw ``H``-bar log-return units via the Law of Total Variance:
+    ``E[Var(R | M, V)] = H * exp(mu_V + 0.5 * sigma_V^2)`` and
+    ``Var(R) = E[Var(R | M, V)] + sigma_epi^2``.
+
+    Honesty contract: aggregating per-bar variance by ``H`` assumes conditionally
+    uncorrelated, zero-drift sub-bar returns across the ``H`` bars (zero
+    autocovariance and zero sub-bar drift contribution). This is exact under
+    zero-mean uncorrelated increments and an approximation when momentum, mean
+    reversion, or non-trivial conditional drift variance is present.
+    """
 
     def __init__(
         self,
@@ -258,6 +298,10 @@ class PairedReturnVolatilityModel(nn.Module):
             v_win, v_static_default = ret_win, ret_static
         else:
             v_win, v_static_default = _as_batched_window(vol_window_x, vol_static_x, "vol_window_x")
+            if v_win.shape[0] != ret_win.shape[0]:
+                raise ValueError(
+                    f"batch size mismatch: window_x={ret_win.shape[0]} vs vol_window_x={v_win.shape[0]}"
+                )
 
         if vol_static_x is not None:
             if window_x.ndim == 2 and vol_window_x is None and vol_static_x.ndim == 1:
@@ -292,6 +336,10 @@ class PairedReturnVolatilityModel(nn.Module):
         *,
         vol_window_x: torch.Tensor | None = None,
         vol_static_x: torch.Tensor | None = None,
+        input_variance: torch.Tensor | None = None,
+        static_variance: torch.Tensor | None = None,
+        vol_input_variance: torch.Tensor | None = None,
+        vol_static_variance: torch.Tensor | None = None,
         horizon: int | None = None,
     ) -> JointForecastOutput:
         return self.forward_joint(
@@ -299,6 +347,10 @@ class PairedReturnVolatilityModel(nn.Module):
             static_x,
             vol_window_x=vol_window_x,
             vol_static_x=vol_static_x,
+            input_variance=input_variance,
+            static_variance=static_variance,
+            vol_input_variance=vol_input_variance,
+            vol_static_variance=vol_static_variance,
             horizon=horizon,
         )
 

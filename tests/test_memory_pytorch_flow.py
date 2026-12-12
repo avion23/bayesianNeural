@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import copy
+import gc
 import math
+import tracemalloc
+import weakref
+from typing import Any
 
 import numpy as np
 import pytest
@@ -17,7 +21,13 @@ from bayesian_neural.core.weight_space import (
     _lognormal_aleatoric_and_deriv,
 )
 from bayesian_neural.engine.training import _train_ranges, train_epoch, train_model
-from bayesian_neural.market import MarketSeries, prepare_data
+from bayesian_neural.market import (
+    ExampleSplit,
+    MarketSeries,
+    Normalizer,
+    PreparedData,
+    prepare_data,
+)
 
 
 def _market(count: int = 360, seed: int = 7) -> MarketSeries:
@@ -283,3 +293,282 @@ def test_weight_space_chunked_layer0_and_gh_parity() -> None:
     torch.testing.assert_close(ale_chunk[16384:], ale_part2, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(d_ale_chunk[:16384], d_ale_part1, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(d_ale_chunk[16384:], d_ale_part2, atol=1e-12, rtol=1e-12)
+
+
+def _synthetic_large_prepared_data(
+    *,
+    n_train: int,
+    n_val: int,
+    n_test: int,
+    window_size: int = 16,
+    num_features: int = 6,
+    num_static: int = 2,
+    seed: int = 51,
+) -> PreparedData:
+    rng = np.random.default_rng(seed)
+
+    def _split(count: int, offset: int) -> ExampleSplit:
+        win = rng.normal(0.4, 1.5, size=(count, window_size, num_features)).astype(np.float32)
+        st = rng.normal(-0.2, 1.2, size=(count, num_static)).astype(np.float32)
+        tgt = (0.25 * win[:, -1, 0] + rng.normal(0.0, 0.3, size=(count,))).astype(np.float32)
+        start_bar = np.arange(offset, offset + count, dtype=np.int64)
+        end_bar = start_bar + window_size
+        target_end_bar = end_bar + 1
+        end_time_ns = (end_bar + 1) * 60_000_000_000
+        return ExampleSplit(
+            inputs=win,
+            targets=tgt,
+            start_bar=start_bar,
+            end_bar=end_bar,
+            target_end_bar=target_end_bar,
+            end_time_ns=end_time_ns,
+            static_inputs=st,
+        )
+
+    tr = _split(n_train, 0)
+    va = _split(n_val, n_train + window_size + 10)
+    te = _split(n_test, n_train + n_val + 2 * (window_size + 10))
+    norm = Normalizer(
+        feature_center=np.full(num_features, 0.4, dtype=np.float32),
+        feature_scale=np.full(num_features, 1.5, dtype=np.float32),
+        target_scale=0.5,
+        target_center=0.0,
+        static_center=np.full(num_static, -0.2, dtype=np.float32),
+        static_scale=np.full(num_static, 1.2, dtype=np.float32),
+    )
+    return PreparedData(
+        train=tr,
+        validation=va,
+        test=te,
+        normalizer=norm,
+        expected_interval_ns=60_000_000_000,
+    )
+
+
+def test_mlx_random_streams_bounded_chunks_without_full_split_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not is_backend_available("mlx"):
+        pytest.skip("MLX backend is unavailable")
+
+    data = _synthetic_large_prepared_data(
+        n_train=17000,
+        n_val=17000,
+        n_test=17000,
+        window_size=6,
+        num_features=6,
+        num_static=2,
+        seed=61,
+    )
+    cfg = RunConfig(
+        window_size=6,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=512,
+        init_method="random",
+        selection_val_tail_fraction=0.5,
+        seed=7,
+    )
+
+    def _forbid_normalized_tensors(*args, **kwargs):
+        raise AssertionError("_normalized_tensors must not be called for MLX init_method='random'")
+
+    monkeypatch.setattr(training_mod, "_normalized_tensors", _forbid_normalized_tensors)
+
+    orig_norm_in = Normalizer.normalize_inputs
+    orig_norm_st = Normalizer.normalize_static
+    in_sizes: list[int] = []
+    st_sizes: list[int] = []
+
+    def _spy_norm_in(
+        self: Normalizer, inputs: np.ndarray, *, out: np.ndarray | None = None
+    ) -> np.ndarray:
+        in_sizes.append(int(inputs.shape[0]))
+        return orig_norm_in(self, inputs, out=out)
+
+    def _spy_norm_st(
+        self: Normalizer, static_inputs: np.ndarray, *, out: np.ndarray | None = None
+    ) -> np.ndarray:
+        st_sizes.append(int(static_inputs.shape[0]))
+        return orig_norm_st(self, static_inputs, out=out)
+
+    monkeypatch.setattr(Normalizer, "normalize_inputs", _spy_norm_in)
+    monkeypatch.setattr(Normalizer, "normalize_static", _spy_norm_st)
+
+    res = train_model(cfg, data, backend="mlx")
+    assert res.best_epoch >= 1
+    assert math.isfinite(res.validation.metrics["predictive_nll_normalized"])
+    assert math.isfinite(res.test.metrics["predictive_nll_normalized"])
+    assert in_sizes and max(in_sizes) <= 16384
+    assert st_sizes and max(st_sizes) <= 16384
+    assert len(in_sizes) >= 7  # 2x train (whiten+pre) + sel + val(2) + test(2)
+
+
+def test_mlx_wsp2_releases_train_tensors_and_reduces_tracemalloc_peak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not is_backend_available("mlx"):
+        pytest.skip("MLX backend is unavailable")
+
+    data = _synthetic_large_prepared_data(
+        n_train=17000,
+        n_val=17000,
+        n_test=17000,
+        window_size=16,
+        num_features=6,
+        num_static=2,
+        seed=71,
+    )
+    cfg = RunConfig(
+        window_size=16,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=512,
+        init_method="wsp2",
+        selection_val_tail_fraction=0.5,
+        seed=11,
+    )
+
+    orig_norm_tensors = training_mod._normalized_tensors
+    orig_norm_in = Normalizer.normalize_inputs
+    orig_mlx_loop = training_mod._train_mlx_loop
+
+    norm_tensor_calls: list[int] = []
+    train_win_refs: list[weakref.ref[torch.Tensor]] = []
+    stream_chunk_sizes: list[int] = []
+    in_mlx_loop = False
+
+    def _spy_norm_tensors(split, prep_data):
+        norm_tensor_calls.append(len(split))
+        win, st, tgt = orig_norm_tensors(split, prep_data)
+        train_win_refs.append(weakref.ref(win))
+        return win, st, tgt
+
+    def _spy_norm_in(
+        self: Normalizer, inputs: np.ndarray, *, out: np.ndarray | None = None
+    ) -> np.ndarray:
+        if in_mlx_loop:
+            stream_chunk_sizes.append(int(inputs.shape[0]))
+        return orig_norm_in(self, inputs, out=out)
+
+    def _spy_mlx_loop(*args, **kwargs):
+        nonlocal in_mlx_loop
+        gc.collect()
+        assert train_win_refs and train_win_refs[0]() is None, (
+            "train_win must be freed before _train_mlx_loop starts"
+        )
+        in_mlx_loop = True
+        try:
+            return orig_mlx_loop(*args, **kwargs)
+        finally:
+            in_mlx_loop = False
+
+    monkeypatch.setattr(training_mod, "_normalized_tensors", _spy_norm_tensors)
+    monkeypatch.setattr(Normalizer, "normalize_inputs", _spy_norm_in)
+    monkeypatch.setattr(training_mod, "_train_mlx_loop", _spy_mlx_loop)
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        res = train_model(cfg, data, backend="mlx")
+        _, peak_wsp2 = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert res.best_epoch >= 1
+    assert len(norm_tensor_calls) == 1  # Only data.train for compile_analytical_weights
+    assert stream_chunk_sizes and max(stream_chunk_sizes) <= 16384
+
+    # Measure baseline peak when simultaneously holding normalized train/val/test splits
+    gc.collect()
+    tracemalloc.start()
+    try:
+        sim_tr = orig_norm_tensors(data.train, data)
+        sim_va = orig_norm_tensors(data.validation, data)
+        sim_te = orig_norm_tensors(data.test, data)
+        _, peak_simultaneous = tracemalloc.get_traced_memory()
+        del sim_tr, sim_va, sim_te
+    finally:
+        tracemalloc.stop()
+
+    assert peak_wsp2 < peak_simultaneous
+
+
+def test_pytorch_flow_releases_intermediates_before_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _synthetic_large_prepared_data(
+        n_train=1024,
+        n_val=256,
+        n_test=256,
+        window_size=8,
+        num_features=6,
+        num_static=2,
+        seed=81,
+    )
+    cfg = RunConfig(
+        window_size=8,
+        horizon=4,
+        target_mode="horizon_return",
+        rv_horizons=(4, 12),
+        hidden_sizes=(8, 4),
+        epochs=2,
+        min_epochs=1,
+        patience=2,
+        batch_size=128,
+        init_method="random",
+        seed=5,
+    )
+
+    orig_norm_tensors = training_mod._normalized_tensors
+    orig_train_epoch = training_mod.train_epoch
+    orig_predict_split = training_mod.predict_split
+
+    train_win_refs: list[weakref.ref[torch.Tensor]] = []
+    pre_refs: list[weakref.ref[Any]] = []
+    orig_precompute = BayesianReturnModel.precompute_inputs
+
+    def _spy_norm_tensors(split, prep_data):
+        win, st, tgt = orig_norm_tensors(split, prep_data)
+        if len(split) == len(data.train):
+            train_win_refs.append(weakref.ref(win))
+        return win, st, tgt
+
+    def _spy_precompute(self, *args, **kwargs):
+        pre = orig_precompute(self, *args, **kwargs)
+        pre_refs.append(weakref.ref(pre.flat_bounded))
+        return pre
+
+    def _spy_train_epoch(*args, **kwargs):
+        gc.collect()
+        assert train_win_refs and train_win_refs[0]() is None
+        return orig_train_epoch(*args, **kwargs)
+
+    predict_calls = 0
+
+    def _spy_predict_split(*args, **kwargs):
+        nonlocal predict_calls
+        predict_calls += 1
+        if predict_calls == 2:  # test split evaluation
+            gc.collect()
+            assert all(ref() is None for ref in pre_refs)
+        return orig_predict_split(*args, **kwargs)
+
+    monkeypatch.setattr(training_mod, "_normalized_tensors", _spy_norm_tensors)
+    monkeypatch.setattr(BayesianReturnModel, "precompute_inputs", _spy_precompute)
+    monkeypatch.setattr(training_mod, "train_epoch", _spy_train_epoch)
+    monkeypatch.setattr(training_mod, "predict_split", _spy_predict_split)
+
+    res = train_model(cfg, data, backend="torch")
+    assert res.best_epoch >= 1
+    assert predict_calls == 2

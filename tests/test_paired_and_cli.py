@@ -18,10 +18,13 @@ import torch.nn as nn
 
 import bayesian_neural.engine.paired_training as paired_training_mod
 from bayesian_neural.cli import main as cli_main
-from bayesian_neural.core import BayesianReturnModel, RunConfig
+from bayesian_neural.core import BayesianReturnModel, ModelOutput, RunConfig
 from bayesian_neural.core.paired import (
+    _LOG_ALE_MAX,
+    _LOG_ALE_MIN,
     JointForecastOutput,
     PairedReturnVolatilityModel,
+    joint_output_from_model_outputs,
 )
 from bayesian_neural.engine import (
     BayesianPredictor,
@@ -650,3 +653,112 @@ def test_train_paired_model_backend_passthrough_and_alignment_guards(
     )
     with pytest.raises(ValueError, match="start_bar mismatch"):
         bad_paired.predict_split("test")
+
+
+def test_joint_output_ltv_aggregation_and_log_ale_clamp_laws() -> None:
+    """Verify exact H*exp(mu_V + 0.5*sigma_V^2) + sigma_epi^2 law, clamp safety, and shape guards."""
+    ret_scale = 0.004
+    ret_center = -0.0001
+    vol_scale = 0.8
+    vol_center = -10.5
+    horizon = 15
+
+    ret_out = ModelOutput(
+        mean=torch.tensor([0.25, -0.50]),
+        aleatoric_variance=torch.tensor([0.8, 1.2]),
+        epistemic_variance=torch.tensor([0.15, 0.30]),
+        total_variance=torch.tensor([0.95, 1.50]),
+    )
+    vol_out = ModelOutput(
+        mean=torch.tensor([-0.4, 0.7]),
+        aleatoric_variance=torch.tensor([0.20, 0.45]),
+        epistemic_variance=torch.tensor([0.05, 0.15]),
+        total_variance=torch.tensor([0.25, 0.60]),
+    )
+
+    out_h = joint_output_from_model_outputs(
+        ret_out,
+        vol_out,
+        horizon=horizon,
+        return_target_scale=ret_scale,
+        return_target_center=ret_center,
+        vol_target_scale=vol_scale,
+        vol_target_center=vol_center,
+    )
+    out_1 = joint_output_from_model_outputs(
+        ret_out,
+        vol_out,
+        horizon=1,
+        return_target_scale=ret_scale,
+        return_target_center=ret_center,
+        vol_target_scale=vol_scale,
+        vol_target_center=vol_center,
+    )
+
+    mu_r = ret_out.mean.to(torch.float64) * ret_scale + ret_center
+    epi_r = ret_out.epistemic_variance.to(torch.float64) * (ret_scale**2)
+    mu_v = vol_out.mean.to(torch.float64) * vol_scale + vol_center
+    var_v = vol_out.total_variance.to(torch.float64) * (vol_scale**2)
+    expected_ale = float(horizon) * torch.exp(mu_v + 0.5 * var_v)
+    expected_tot = expected_ale + epi_r
+
+    torch.testing.assert_close(out_h.return_mean, mu_r, rtol=1e-12, atol=1e-15)
+    torch.testing.assert_close(
+        out_h.return_aleatoric_variance, expected_ale, rtol=1e-12, atol=1e-15
+    )
+    torch.testing.assert_close(out_h.return_epistemic_variance, epi_r, rtol=1e-12, atol=1e-15)
+    torch.testing.assert_close(out_h.return_total_variance, expected_tot, rtol=1e-12, atol=1e-15)
+    torch.testing.assert_close(out_h.vol_log_var_mean, mu_v, rtol=1e-12, atol=1e-15)
+    torch.testing.assert_close(out_h.vol_log_var_std, torch.sqrt(var_v), rtol=1e-12, atol=1e-15)
+    torch.testing.assert_close(
+        out_h.return_aleatoric_variance,
+        float(horizon) * out_1.return_aleatoric_variance,
+        rtol=1e-12,
+        atol=1e-15,
+    )
+
+    # Extreme mu_V + 0.5 * sigma_V^2 values must clamp cleanly without overflow or underflow.
+    ret_ext = ModelOutput(
+        mean=torch.zeros(3),
+        aleatoric_variance=torch.ones(3) * 0.1,
+        epistemic_variance=torch.tensor([1e-6, 2e-6, 3e-6]),
+        total_variance=torch.tensor([0.1 + 1e-6, 0.1 + 2e-6, 0.1 + 3e-6]),
+    )
+    vol_ext = ModelOutput(
+        mean=torch.tensor([-200.0, 100.0, -50.0]),
+        aleatoric_variance=torch.tensor([0.0, 0.0, 300.0]),
+        epistemic_variance=torch.tensor([0.0, 0.0, 100.0]),
+        total_variance=torch.tensor([0.0, 0.0, 400.0]),
+    )
+    out_ext = joint_output_from_model_outputs(ret_ext, vol_ext, horizon=horizon)
+    assert torch.isfinite(out_ext.return_aleatoric_variance).all()
+    assert torch.isfinite(out_ext.return_total_variance).all()
+    expected_clamped = torch.tensor(
+        [
+            horizon * math.exp(_LOG_ALE_MIN),
+            horizon * math.exp(_LOG_ALE_MAX),
+            horizon * math.exp(_LOG_ALE_MAX),
+        ],
+        dtype=torch.float64,
+    )
+    torch.testing.assert_close(
+        out_ext.return_aleatoric_variance, expected_clamped, rtol=1e-12, atol=0.0
+    )
+    torch.testing.assert_close(
+        out_ext.return_total_variance,
+        out_ext.return_aleatoric_variance + out_ext.return_epistemic_variance,
+        rtol=1e-12,
+        atol=0.0,
+    )
+
+    # Shape mismatch guard prevents silent [1] vs [3] broadcasting.
+    ret_one = ModelOutput(
+        mean=torch.zeros(1),
+        aleatoric_variance=torch.ones(1),
+        epistemic_variance=torch.ones(1),
+        total_variance=torch.full((1,), 2.0),
+    )
+    with pytest.raises(ValueError, match="shapes must match"):
+        joint_output_from_model_outputs(ret_one, vol_out, horizon=horizon)
+    with pytest.raises(ValueError, match="all be floats or all be tensors"):
+        JointForecastOutput(0.0, torch.tensor([1.0]), 0.0, 1.0, -10.0, 0.1)
