@@ -1072,3 +1072,182 @@ def test_mlx_training_history_clamp_stats_are_none_and_exog_width_override() -> 
     exog_res = train_model(exog_cfg, exog_data, close=market.close, backend="mlx")
     assert exog_res.model.num_static_features == 5
     assert math.isfinite(float(exog_res.test.metrics["predictive_nll_normalized"]))
+
+
+def test_mlx_vov_rv_curve_invariance_and_config() -> None:
+    from bayesian_neural.core import ModelConfig
+
+    cfg_mix = RunConfig(
+        window_size=6,
+        horizon=4,
+        rv_horizons=(4, 12, 24),
+        gk_horizons=(4,),
+        bv_horizons=(4,),
+        harq_horizons=(4,),
+    )
+    mcfg = MlxModelConfig.from_run_config(cfg_mix)
+    assert mcfg.num_static_features == 9
+    assert mcfg.num_rv_static_features == 3
+    assert mcfg.resolved_rv_static_features == 3
+    assert mcfg.vov_dim == 15
+
+    mcfg_ext = MlxModelConfig.from_run_config(cfg_mix, num_static_features=12)
+    assert mcfg_ext.num_static_features == 12
+    assert mcfg_ext.num_rv_static_features == 3
+
+    pt_mcfg_zero = ModelConfig(
+        window_size=6,
+        dynamic_features=6,
+        static_features=4,
+        hidden_sizes=(8, 4),
+        use_summary_skip=True,
+        stein_alpha=0.1,
+        input_leak=0.05,
+        prior_std=0.1,
+        rho_init=-4.0,
+        std_floor=1e-4,
+        variance_floor=1e-6,
+        num_rv_static_features=0,
+    )
+    mlx_zero = MlxModelConfig.from_run_config(pt_mcfg_zero)
+    assert mlx_zero.num_static_features == 4
+    assert mlx_zero.num_rv_static_features == 0
+    assert mlx_zero.resolved_rv_static_features == 0
+    assert mlx_zero.vov_dim == 12
+
+    with pytest.raises(ValueError, match="num_rv_static_features"):
+        MlxModelConfig(num_static_features=4, num_rv_static_features=-1)
+    with pytest.raises(ValueError, match="num_rv_static_features"):
+        MlxModelConfig(num_static_features=4, num_rv_static_features=5)
+
+    # Invariance: with S=10, R=3, changing static[:, 3:] leaves the 3 RV VoV outputs unchanged
+    # on both CPU and Metal GPU paths.
+    rng = np.random.default_rng(77)
+    mlx_cfg = MlxModelConfig(
+        window_size=8,
+        num_features=6,
+        num_static_features=10,
+        num_rv_static_features=3,
+        hidden_sizes=(16, 8),
+    )
+    mlx_m = MlxBNN(mlx_cfg, seed=0)
+    win = rng.normal(0.0, 1.0, size=(12, 8, 6)).astype(np.float32)
+    stat_a = rng.normal(0.0, 1.0, size=(12, 10)).astype(np.float32)
+    stat_b = stat_a.copy()
+    stat_b[:, 3:] = rng.normal(0.0, 4.0, size=(12, 7)).astype(np.float32)
+
+    devices = ("cpu", "gpu") if mx.metal.is_available() else ("cpu",)
+    for dev in devices:
+        pre_a = mlx_m.precompute_inputs(win, stat_a, device=dev)
+        pre_b = mlx_m.precompute_inputs(win, stat_b, device=dev)
+        assert pre_a.vov_x is not None and pre_b.vov_x is not None
+        assert tuple(pre_a.vov_x.shape) == (12, 15)
+        np.testing.assert_allclose(
+            np.array(pre_a.vov_x)[:, -3:],
+            np.array(pre_b.vov_x)[:, -3:],
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+
+@pytest.mark.parametrize("rv_count,s_dim", [(0, 4), (1, 4), (3, 10), (7, 41)])
+def test_vov_rv_curve_cross_backend_parity(rv_count: int, s_dim: int) -> None:
+    from bayesian_neural.core.native_backend import NativePfpEngine, is_native_available
+
+    seed = 200 + rv_count * 10 + s_dim
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    win_size = 12
+    pt = BayesianReturnModel(
+        window_size=win_size,
+        num_features=6,
+        num_static_features=s_dim,
+        num_rv_static_features=rv_count,
+        hidden_sizes=(32, 16),
+        use_summary_skip=True,
+        prior_std=0.1,
+        rho_init=-4.0,
+        std_floor=1e-4,
+        variance_floor=1e-6,
+        stein_alpha=0.10,
+        input_leak=0.05,
+    )
+    m_cfg = MlxModelConfig(
+        window_size=win_size,
+        num_features=6,
+        num_static_features=s_dim,
+        num_rv_static_features=rv_count,
+        hidden_sizes=(32, 16),
+        use_summary_skip=True,
+        prior_std=0.1,
+        rho_init=-4.0,
+        std_floor=1e-4,
+        variance_floor=1e-6,
+        stein_alpha=0.10,
+        input_leak=0.05,
+    )
+    mlx_m = MlxBNN(m_cfg, seed=0)
+
+    with torch.no_grad():
+        assert pt.summary_skip is not None and pt.vov_head is not None
+        pt.summary_skip.weight_mu.normal_(0.0, 0.15)
+        pt.summary_skip.bias_mu.normal_(0.0, 0.15)
+        pt.vov_head.weight_mu.normal_(0.0, 0.15)
+        pt.vov_head.bias_mu.normal_(0.0, 0.15)
+        fit_w = torch.from_numpy(rng.normal(0.0, 1.0, size=(128, win_size, 6)).astype(np.float32))
+        fit_s = torch.from_numpy(rng.normal(0.0, 1.0, size=(128, s_dim)).astype(np.float32))
+        pt.fit_summary_whitening(fit_w, fit_s)
+
+    mlx_m.load_state_dict(pt.state_dict())
+    pt.eval()
+
+    expected_vov_dim = 2 * 6 + (3 if rv_count > 0 else 0)
+    assert pt.vov_head.in_features == expected_vov_dim
+    assert m_cfg.vov_dim == expected_vov_dim
+
+    w_np = rng.normal(0.0, 1.5, size=(16, win_size, 6)).astype(np.float32)
+    s_np = rng.normal(0.0, 1.5, size=(16, s_dim)).astype(np.float32)
+    with torch.no_grad():
+        w_t = torch.from_numpy(w_np)
+        s_t = torch.from_numpy(s_np)
+        pt_out = pt(w_t, s_t)
+        pt_pre = pt.precompute_inputs(w_t, s_t)
+    assert pt_pre.vov_x is not None
+    pt_vov = pt_pre.vov_x.numpy()
+    assert pt_vov.shape == (16, expected_vov_dim)
+
+    devices = ("cpu", "gpu") if mx.metal.is_available() else ("cpu",)
+    for dev in devices:
+        for compiled in (True, False):
+            out = mlx_m.predict(w_np, s_np, device=dev, compiled=compiled)
+            for field in ("mean", "aleatoric_variance", "epistemic_variance", "total_variance"):
+                assert (
+                    _max_rel(np.array(getattr(out, field)), getattr(pt_out, field).numpy()) < 1e-5
+                )
+
+        pre_mx = mlx_m.precompute_inputs(w_np, s_np, device=dev)
+        assert pre_mx.vov_x is not None
+        assert _max_rel(np.array(pre_mx.vov_x), pt_vov) < 1e-5
+        pre_out = mlx_m.predict_precomputed(pre_mx, device=dev)
+        for field in ("mean", "aleatoric_variance", "epistemic_variance", "total_variance"):
+            assert (
+                _max_rel(np.array(getattr(pre_out, field)), getattr(pt_out, field).numpy()) < 1e-5
+            )
+
+    if is_native_available():
+        eng = NativePfpEngine.from_pytorch_model(pt, initial_batch_cap=16)
+        try:
+            assert eng.vov_dim == expected_vov_dim
+            assert eng.num_rv_static == rv_count
+            nat_out = eng.predict_numpy(w_np, s_np)
+            for field in ("mean", "aleatoric_variance", "epistemic_variance", "total_variance"):
+                assert _max_rel(getattr(nat_out, field), getattr(pt_out, field).numpy()) < 1e-5
+
+            fb, sx, vx = eng.precompute_inputs(w_np, s_np)
+            assert vx is not None
+            assert _max_rel(vx, pt_vov) < 1e-5
+            nat_pre = eng.predict_precomputed(fb, sx, vx)
+            for field in ("mean", "aleatoric_variance", "epistemic_variance", "total_variance"):
+                assert _max_rel(getattr(nat_pre, field), getattr(pt_out, field).numpy()) < 1e-5
+        finally:
+            eng.close()

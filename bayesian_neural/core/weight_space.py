@@ -296,6 +296,14 @@ def _resolve_model_config(
             f"static_x width {num_static} does not match config static_features {expected_static}"
         )
     if expected_static != mcfg.static_features:
+        if (
+            mcfg.num_rv_static_features is not None
+            and mcfg.num_rv_static_features > expected_static
+        ):
+            raise ValueError(
+                f"config num_rv_static_features ({mcfg.num_rv_static_features}) exceeds "
+                f"resolved static_features ({expected_static})"
+            )
         mcfg = replace(mcfg, static_features=expected_static)
     return mcfg
 
@@ -305,6 +313,7 @@ def _build_model_from_config(mcfg: ModelConfig) -> BayesianReturnModel:
         window_size=mcfg.window_size,
         num_features=mcfg.dynamic_features,
         num_static_features=mcfg.static_features,
+        num_rv_static_features=mcfg.num_rv_static_features,
         prior_std=mcfg.prior_std,
         rho_init=mcfg.rho_init,
         std_floor=mcfg.std_floor,
@@ -496,7 +505,7 @@ def audit_model_weights(
         kl_by_module["vov_head"] = audit.kl_divergence
 
         vov_w = model.vov_head.weight_mu.detach().cpu().reshape(-1)
-        vov_names = _vov_channel_names(feat_names, model.num_static_features)
+        vov_names = _vov_channel_names(feat_names, model.num_rv_static_features)
         vov_dict = {vov_names[i]: float(vov_w[i].item()) for i in range(len(vov_names))}
         vov_bias = float(model.vov_head.bias_mu.detach().cpu()[0].item())
     else:

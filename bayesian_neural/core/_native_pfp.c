@@ -479,6 +479,7 @@ typedef struct {
     int32_t window_size;
     int32_t num_features;
     int32_t num_static;
+    int32_t num_rv_static;
     int32_t in_width;
     int32_t num_layers;
     int32_t layer_widths[NPFP_MAX_LAYERS + 1];
@@ -723,6 +724,7 @@ npfp_engine_t *npfp_engine_create(
     int32_t window_size,
     int32_t num_features,
     int32_t num_static,
+    int32_t num_rv_static,
     int32_t num_layers,
     const int32_t *layer_widths,
     int32_t use_summary_skip,
@@ -733,6 +735,7 @@ npfp_engine_t *npfp_engine_create(
     int32_t initial_batch_cap
 ) {
     if (window_size <= 0 || num_features <= 0 || num_static < 0 ||
+        num_rv_static < 0 || num_rv_static > num_static ||
         num_layers < 2 || num_layers > NPFP_MAX_LAYERS || layer_widths == NULL) {
         return NULL;
     }
@@ -742,6 +745,7 @@ npfp_engine_t *npfp_engine_create(
     e->window_size = window_size;
     e->num_features = num_features;
     e->num_static = num_static;
+    e->num_rv_static = num_rv_static;
     e->in_width = window_size * num_features + num_static;
     e->num_layers = num_layers;
     e->use_summary_skip = use_summary_skip ? 1 : 0;
@@ -763,7 +767,7 @@ npfp_engine_t *npfp_engine_create(
     }
     if (e->use_summary_skip) {
         e->summary_dim = 3 * num_features + 2 * num_static;
-        e->vov_dim = 2 * num_features + (num_static > 0 ? 3 : 0);
+        e->vov_dim = 2 * num_features + (num_rv_static > 0 ? 3 : 0);
         if (e->summary_dim > max_lin) max_lin = e->summary_dim;
         if (e->vov_dim > max_lin) max_lin = e->vov_dim;
     }
@@ -968,12 +972,13 @@ static void preprocess_inputs_worker(
     const int32_t W = e->window_size;
     const int32_t D = e->num_features;
     const int32_t S = e->num_static;
+    const int32_t S_rv = e->num_rv_static;
     const int32_t WD = W * D;
     const int32_t in_w = e->in_width;
     const float leak = e->input_leak;
     const float inv_w = 1.0f / (float)W;
     const int has_var = (win_var != NULL || stat_var != NULL);
-    const float inv_s = (S > 0) ? (1.0f / (float)S) : 0.0f;
+    const float inv_rv = (S_rv > 0) ? (1.0f / (float)S_rv) : 0.0f;
 
     float *wa = e->tile_win_a + worker_id * e->tile_win_stride;
     float *wb = e->tile_win_b + worker_id * e->tile_win_stride;
@@ -1304,26 +1309,30 @@ static void preprocess_inputs_worker(
                     const float *sc_r = sc + (size_t)r * (size_t)S;
                     float *sr_s = e->summary_raw + (size_t)b * (size_t)e->summary_dim + 3 * D;
                     const float *sm_s = e->summary_mean + 3 * D;
-                    float *vx_s = e->vov_x + (size_t)b * (size_t)e->vov_dim + 2 * D;
 
-                    float rv_sum = 0.0f;
                     for (int32_t s = 0; s < S; ++s) {
                         float sv = NPFP_INPUT_CLIP * sc_r[s];
                         sr_s[s]     = sv - sm_s[s];
                         sr_s[S + s] = 0.5f * logf(sv * sv + NPFP_EPS) - sm_s[S + s];
-                        rv_sum += fb_s[s];
                     }
-                    float rv_mean = rv_sum * inv_s;
-                    float rv_dev_sq = 0.0f, rv_max = 0.0f;
-                    for (int32_t s = 0; s < S; ++s) {
-                        float dev = fb_s[s] - rv_mean;
-                        float adev = fabsf(dev);
-                        rv_dev_sq += dev * dev;
-                        if (adev > rv_max) rv_max = adev;
+                    if (S_rv > 0) {
+                        float *vx_s = e->vov_x + (size_t)b * (size_t)e->vov_dim + 2 * D;
+                        float rv_sum = 0.0f;
+                        for (int32_t s = 0; s < S_rv; ++s) {
+                            rv_sum += fb_s[s];
+                        }
+                        float rv_mean = rv_sum * inv_rv;
+                        float rv_dev_sq = 0.0f, rv_max = 0.0f;
+                        for (int32_t s = 0; s < S_rv; ++s) {
+                            float dev = fb_s[s] - rv_mean;
+                            float adev = fabsf(dev);
+                            rv_dev_sq += dev * dev;
+                            if (adev > rv_max) rv_max = adev;
+                        }
+                        vx_s[0] = sqrtf(rv_dev_sq * inv_rv + NPFP_EPS);
+                        vx_s[1] = fabsf(fb_s[0] - fb_s[S_rv - 1]);
+                        vx_s[2] = rv_max;
                     }
-                    vx_s[0] = sqrtf(rv_dev_sq * inv_s + NPFP_EPS);
-                    vx_s[1] = fabsf(fb_s[0] - fb_s[S - 1]);
-                    vx_s[2] = rv_max;
 
                     if (has_var) {
                         float *svr_s = e->summary_var_raw + (size_t)b * (size_t)e->summary_dim + 3 * D;

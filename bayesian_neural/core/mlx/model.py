@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -62,12 +63,25 @@ class MlxModelConfig:
     rho_init: float = -4.0
     std_floor: float = 1e-4
     variance_floor: float = 1e-6
+    num_rv_static_features: int | None = None
 
     def __post_init__(self) -> None:
         if self.window_size <= 0 or self.num_features <= 0:
             raise ValueError("window_size and num_features must be positive")
         if self.num_static_features < 0:
             raise ValueError("num_static_features must be non-negative")
+        if self.num_rv_static_features is not None:
+            if isinstance(self.num_rv_static_features, bool):
+                raise ValueError("num_rv_static_features must be an integer or None")
+            try:
+                rv_count = int(operator.index(self.num_rv_static_features))
+            except TypeError as exc:
+                raise ValueError("num_rv_static_features must be an integer or None") from exc
+            if not 0 <= rv_count <= self.num_static_features:
+                raise ValueError(
+                    f"num_rv_static_features ({rv_count}) must be in [0, {self.num_static_features}]"
+                )
+            object.__setattr__(self, "num_rv_static_features", rv_count)
         if not self.hidden_sizes or any(w <= 0 for w in self.hidden_sizes):
             raise ValueError("hidden_sizes must contain positive widths")
         if self.prior_std <= 0.0 or self.std_floor <= 0.0 or self.variance_floor <= 0.0:
@@ -90,8 +104,16 @@ class MlxModelConfig:
         return 3 * self.num_features + 2 * self.num_static_features
 
     @property
+    def resolved_rv_static_features(self) -> int:
+        return (
+            self.num_static_features
+            if self.num_rv_static_features is None
+            else self.num_rv_static_features
+        )
+
+    @property
     def vov_dim(self) -> int:
-        return 2 * self.num_features + (3 if self.num_static_features > 0 else 0)
+        return 2 * self.num_features + (3 if self.resolved_rv_static_features > 0 else 0)
 
     @classmethod
     def from_run_config(
@@ -130,6 +152,13 @@ class MlxModelConfig:
                 dyn = 6
             if num_static_features is not None:
                 static = int(num_static_features)
+        raw_rv = getattr(config, "num_rv_static_features", None)
+        if raw_rv is not None:
+            rv_static: int | None = int(raw_rv)
+        else:
+            rv_horizons = getattr(config, "rv_horizons", ())
+            rv_count = len(rv_horizons)
+            rv_static = rv_count if 0 < rv_count <= static else None
         return cls(
             window_size=int(config.window_size),
             num_features=dyn,
@@ -142,6 +171,7 @@ class MlxModelConfig:
             rho_init=float(config.rho_init),
             std_floor=float(config.std_floor),
             variance_floor=float(config.variance_floor),
+            num_rv_static_features=rv_static,
         )
 
 
@@ -670,6 +700,7 @@ class MlxBNN:
                         self.config.window_size,
                         self.config.num_features,
                         self.config.num_static_features,
+                        self.config.resolved_rv_static_features,
                         self.config.input_leak,
                         self.config.use_summary_skip,
                     )
@@ -696,7 +727,12 @@ class MlxBNN:
                             _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
                         )
                         summary_x = summary_raw @ self.summary_whiten
-                        vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
+                        vov_x = _vov_features_mx(
+                            mx,
+                            bounded_win,
+                            bounded_static,
+                            num_rv_static=self.config.resolved_rv_static_features,
+                        )
 
             to_eval = [arr for arr in (flat_bounded, summary_x, vov_x) if arr is not None]
             mx.eval(*to_eval)
@@ -760,6 +796,7 @@ class MlxBNN:
                 cfg.window_size,
                 cfg.num_features,
                 cfg.num_static_features,
+                cfg.resolved_rv_static_features,
                 cfg.input_leak,
                 cfg.use_summary_skip,
             )
@@ -795,7 +832,12 @@ class MlxBNN:
                     static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
                     summary_raw = _summary_features_mx(mx, win_skip, static_skip) - summary_mean
                     summary_x = summary_raw @ summary_whiten
-                    vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
+                    vov_x = _vov_features_mx(
+                        mx,
+                        bounded_win,
+                        bounded_static,
+                        num_rv_static=cfg.resolved_rv_static_features,
+                    )
                 else:
                     win_skip = None
                     static_skip = None
@@ -1054,7 +1096,12 @@ class MlxBNN:
                         _summary_features_mx(mx, win_skip, static_skip) - self.summary_mean
                     )
                     summary_x = summary_raw @ self.summary_whiten
-                    vov_x = _vov_features_mx(mx, bounded_win, bounded_static)
+                    vov_x = _vov_features_mx(
+                        mx,
+                        bounded_win,
+                        bounded_static,
+                        num_rv_static=self.config.resolved_rv_static_features,
+                    )
                 else:
                     win_skip = None
                     static_skip = None

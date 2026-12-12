@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import operator
 import os
 import subprocess
 import sys
@@ -137,6 +138,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_i32,  # window_size
         c_i32,  # num_features
         c_i32,  # num_static
+        c_i32,  # num_rv_static
         c_i32,  # num_layers
         c_i32_p,  # layer_widths
         c_i32,  # use_summary_skip
@@ -337,6 +339,7 @@ class NativePfpEngine:
         window_size: int = 61,
         num_features: int = 6,
         num_static: int = 0,
+        num_rv_static: int | None = None,
         hidden_sizes: tuple[int, ...] = (64, 32),
         use_summary_skip: bool = True,
         std_floor: float = 1e-4,
@@ -349,6 +352,20 @@ class NativePfpEngine:
         self.window_size = int(window_size)
         self.num_features = int(num_features)
         self.num_static = int(num_static)
+        if self.num_static < 0:
+            raise ValueError("num_static must be non-negative")
+        if num_rv_static is None:
+            self.num_rv_static = self.num_static
+        else:
+            if isinstance(num_rv_static, bool):
+                raise ValueError("num_rv_static must be an integer or None")
+            try:
+                rv_count = int(operator.index(num_rv_static))
+            except TypeError as exc:
+                raise ValueError("num_rv_static must be an integer or None") from exc
+            if not 0 <= rv_count <= self.num_static:
+                raise ValueError(f"num_rv_static ({rv_count}) must be in [0, {self.num_static}]")
+            self.num_rv_static = rv_count
         self.hidden_sizes = tuple(int(w) for w in hidden_sizes)
         self.use_summary_skip = bool(use_summary_skip)
         self.std_floor = float(std_floor)
@@ -362,7 +379,7 @@ class NativePfpEngine:
             3 * self.num_features + 2 * self.num_static if self.use_summary_skip else 0
         )
         self.vov_dim = (
-            2 * self.num_features + (3 if self.num_static > 0 else 0)
+            2 * self.num_features + (3 if self.num_rv_static > 0 else 0)
             if self.use_summary_skip
             else 0
         )
@@ -372,6 +389,7 @@ class NativePfpEngine:
             self.window_size,
             self.num_features,
             self.num_static,
+            self.num_rv_static,
             self.num_layers,
             widths_arr,
             1 if self.use_summary_skip else 0,
@@ -481,10 +499,13 @@ class NativePfpEngine:
     def from_pytorch_model(cls, model: Any, *, initial_batch_cap: int = 256) -> NativePfpEngine:
         """Create and pack a NativePfpEngine from a PyTorch BayesianReturnModel."""
         num_static = int(getattr(model, "num_static_features", 0))
+        raw_rv = getattr(model, "num_rv_static_features", None)
+        num_rv_static = num_static if raw_rv is None else int(raw_rv)
         engine = cls(
             window_size=int(model.window_size),
             num_features=int(model.num_features),
             num_static=num_static,
+            num_rv_static=num_rv_static,
             hidden_sizes=tuple(int(w) for w in model.hidden_sizes),
             use_summary_skip=bool(model.use_summary_skip),
             std_floor=float(model.std_floor),

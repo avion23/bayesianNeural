@@ -107,6 +107,14 @@ class ModelConfig:
     rho_init: float
     std_floor: float
     variance_floor: float
+    num_rv_static_features: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.num_rv_static_features is not None:
+            rv_count = _require_int(self.num_rv_static_features, "num_rv_static_features")
+            if not 0 <= rv_count <= self.static_features:
+                raise ValueError("num_rv_static_features must be in [0, static_features]")
+            object.__setattr__(self, "num_rv_static_features", rv_count)
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,10 +435,13 @@ class RunConfig:
 
     @property
     def model_config(self) -> ModelConfig:
+        static = self.resolved_static_features
+        rv_count = len(self.rv_horizons)
+        num_rv = rv_count if 0 < rv_count <= static else None
         return ModelConfig(
             window_size=self.window_size,
             dynamic_features=self.resolved_dynamic_features,
-            static_features=self.resolved_static_features,
+            static_features=static,
             hidden_sizes=self.hidden_sizes,
             use_summary_skip=self.use_summary_skip,
             stein_alpha=self.stein_alpha,
@@ -439,6 +450,7 @@ class RunConfig:
             rho_init=self.rho_init,
             std_floor=self.std_floor,
             variance_floor=self.variance_floor,
+            num_rv_static_features=num_rv,
         )
 
     @property

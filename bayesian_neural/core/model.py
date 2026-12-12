@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from dataclasses import dataclass
 from typing import cast
 
@@ -538,6 +539,7 @@ class BayesianReturnModel(nn.Module):
         num_features: int = 6,
         *,
         num_static_features: int = 0,
+        num_rv_static_features: int | None = None,
         prior_std: float = 0.1,
         rho_init: float = -4.0,
         std_floor: float = 1e-4,
@@ -570,6 +572,20 @@ class BayesianReturnModel(nn.Module):
         self.window_size = int(window_size)
         self.num_features = int(num_features)
         self.num_static_features = int(num_static_features)
+        if num_rv_static_features is None:
+            rv_count = self.num_static_features
+        else:
+            if isinstance(num_rv_static_features, bool):
+                raise ValueError("num_rv_static_features must be an integer or None")
+            try:
+                rv_count = int(operator.index(num_rv_static_features))
+            except TypeError as exc:
+                raise ValueError("num_rv_static_features must be an integer or None") from exc
+            if not 0 <= rv_count <= self.num_static_features:
+                raise ValueError(
+                    f"num_rv_static_features ({rv_count}) must be in [0, {self.num_static_features}]"
+                )
+        self.num_rv_static_features = rv_count
         self.hidden_sizes = tuple(int(width) for width in hidden_sizes)
         self.std_floor = float(std_floor)
         self.variance_floor = float(variance_floor)
@@ -654,7 +670,7 @@ class BayesianReturnModel(nn.Module):
             self.summary_skip = summary_layer
             self.register_buffer("summary_mean", torch.zeros(summary_dim, dtype=torch.float32))
             self.register_buffer("summary_whiten", torch.eye(summary_dim, dtype=torch.float32))
-            vov_dim = 2 * self.num_features + (3 if self.num_static_features > 0 else 0)
+            vov_dim = 2 * self.num_features + (3 if self.num_rv_static_features > 0 else 0)
             vov_layer = BayesianLinear(
                 vov_dim,
                 1,
@@ -705,11 +721,12 @@ class BayesianReturnModel(nn.Module):
         msq = bounded_win.square().mean(dim=1)
         vov = torch.log((abs_bx - abs_bx.mean(dim=1, keepdim=True)).square().mean(dim=1) + 1e-4)
         max_jump = abs_bx.amax(dim=1) - torch.sqrt(msq + 1e-4)
-        if self.num_static_features > 0:
+        if self.num_rv_static_features > 0:
             assert bounded_static is not None
-            rv_dev = bounded_static - bounded_static.mean(dim=-1, keepdim=True)
+            rv_static = bounded_static[:, : self.num_rv_static_features]
+            rv_dev = rv_static - rv_static.mean(dim=-1, keepdim=True)
             rv_std = torch.sqrt(rv_dev.square().mean(dim=-1, keepdim=True) + 1e-4)
-            rv_slope = (bounded_static[:, 0] - bounded_static[:, -1]).abs().unsqueeze(-1)
+            rv_slope = (rv_static[:, 0] - rv_static[:, -1]).abs().unsqueeze(-1)
             rv_max = rv_dev.abs().amax(dim=-1, keepdim=True)
             return torch.cat((vov, max_jump, rv_std, rv_slope, rv_max), dim=-1)
         return torch.cat((vov, max_jump), dim=-1)

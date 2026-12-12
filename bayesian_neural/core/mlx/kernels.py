@@ -679,48 +679,58 @@ def _get_raw_features_metal_fn(
     win_len: int,
     num_features: int,
     num_static: int,
+    num_rv_static: int,
     input_leak: float,
     use_summary_skip: bool,
 ) -> Any:
+    if not 0 <= num_rv_static <= num_static:
+        raise ValueError(f"num_rv_static ({num_rv_static}) must be in [0, {num_static}]")
     mx = _require_mlx()
     clip_s = _f32_lit(_INPUT_SOFT_CLIP)
     leak_s = _f32_lit(input_leak)
     layer0_w = win_len * num_features + num_static
     sum_dim = 3 * num_features + 2 * num_static
-    vov_dim = 2 * num_features + (3 if num_static > 0 else 0)
+    vov_dim = 2 * num_features + (3 if num_rv_static > 0 else 0)
     tg = 64 if max(num_features, num_static) > 32 else 32
     skip_flag = 1 if use_summary_skip else 0
 
     if num_static > 0:
         if use_summary_skip:
+            sh_store = (
+                f"\n                if (j < {num_rv_static}u) sh_s[j] = bx;"
+                if num_rv_static > 0
+                else ""
+            )
             static_skip_inner = f"""
                 float sx = {clip_s} * exact_asinh(x / {clip_s});
                 sum_raw[b * {sum_dim}u + {3 * num_features}u + j] = sx;
                 sum_raw[b * {sum_dim}u + {3 * num_features + num_static}u + j] =
-                    0.5f * metal::log(sx * sx + 1.0e-4f);
-                sh_s[j] = bx;
+                    0.5f * metal::log(sx * sx + 1.0e-4f);{sh_store}
             """
-            static_skip_tail = f"""
+            if num_rv_static > 0:
+                static_skip_tail = f"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {{
             float sum_bx = 0.0f;
-            for (uint j = 0; j < {num_static}u; ++j) sum_bx += sh_s[j];
-            float mean_bx = sum_bx / {float(num_static):.9e}f;
+            for (uint j = 0; j < {num_rv_static}u; ++j) sum_bx += sh_s[j];
+            float mean_bx = sum_bx / {float(num_rv_static):.9e}f;
             float sum_dev_sq = 0.0f;
             float max_dev = 0.0f;
-            for (uint j = 0; j < {num_static}u; ++j) {{
+            for (uint j = 0; j < {num_rv_static}u; ++j) {{
                 float dev = sh_s[j] - mean_bx;
                 sum_dev_sq += dev * dev;
                 max_dev = metal::fmax(max_dev, metal::fabs(dev));
             }}
-            float rv_std = metal::sqrt(sum_dev_sq / {float(num_static):.9e}f + 1.0e-4f);
-            float rv_slope = metal::fabs(sh_s[0] - sh_s[{num_static - 1}u]);
+            float rv_std = metal::sqrt(sum_dev_sq / {float(num_rv_static):.9e}f + 1.0e-4f);
+            float rv_slope = metal::fabs(sh_s[0] - sh_s[{num_rv_static - 1}u]);
             uint vo = b * {vov_dim}u;
             vov_out[vo + {2 * num_features}u] = rv_std;
             vov_out[vo + {2 * num_features + 1}u] = rv_slope;
             vov_out[vo + {2 * num_features + 2}u] = max_dev;
         }}
             """
+            else:
+                static_skip_tail = ""
         else:
             static_skip_inner = ""
             static_skip_tail = ""
@@ -740,8 +750,8 @@ def _get_raw_features_metal_fn(
         static_block = ""
 
     sh_decl = (
-        f"threadgroup float sh_s[{max(num_static, 1)}];"
-        if (num_static > 0 and use_summary_skip)
+        f"threadgroup float sh_s[{num_rv_static}];"
+        if (num_rv_static > 0 and use_summary_skip)
         else ""
     )
     asinh_header = (
@@ -809,7 +819,7 @@ def _get_raw_features_metal_fn(
     output_names = ["flat_b", "sum_raw", "vov_out"] if use_summary_skip else ["flat_b"]
 
     kernel = mx.fast.metal_kernel(
-        name=f"bnn_raw_feats_{win_len}_{num_features}_{num_static}_{skip_flag}",
+        name=f"bnn_raw_feats_{win_len}_{num_features}_{num_static}_{num_rv_static}_{skip_flag}",
         input_names=["w_in", "s_in"] if num_static > 0 else ["w_in"],
         output_names=output_names,
         header=asinh_header,
@@ -983,19 +993,30 @@ def _compute_input_variances_mx(
     return flat_var, summary_var
 
 
-def _vov_features_mx(mx: Any, bounded_win: Any, bounded_static: Any | None) -> Any:
+def _vov_features_mx(
+    mx: Any,
+    bounded_win: Any,
+    bounded_static: Any | None,
+    num_rv_static: int | None = None,
+) -> Any:
     abs_bx = mx.abs(bounded_win)
     msq = mx.mean(bounded_win * bounded_win, axis=1)
     abs_dev = abs_bx - mx.mean(abs_bx, axis=1, keepdims=True)
     vov = mx.log(mx.mean(abs_dev * abs_dev, axis=1) + 1e-4)
     max_jump = mx.max(abs_bx, axis=1) - mx.sqrt(msq + 1e-4)
     if bounded_static is not None and bounded_static.shape[-1] > 0:
-        rv = bounded_static
-        rv_dev = rv - mx.mean(rv, axis=-1, keepdims=True)
-        rv_std = mx.sqrt(mx.mean(rv_dev * rv_dev, axis=-1, keepdims=True) + 1e-4)
-        rv_slope = mx.abs(rv[:, 0] - rv[:, -1])[:, None]
-        rv_max = mx.max(mx.abs(rv_dev), axis=-1, keepdims=True)
-        return mx.concatenate([vov, max_jump, rv_std, rv_slope, rv_max], axis=-1)
+        rv_count = int(bounded_static.shape[-1]) if num_rv_static is None else int(num_rv_static)
+        if rv_count < 0 or rv_count > int(bounded_static.shape[-1]):
+            raise ValueError(
+                f"num_rv_static ({rv_count}) must be in [0, {bounded_static.shape[-1]}]"
+            )
+        if rv_count > 0:
+            rv = bounded_static[:, :rv_count]
+            rv_dev = rv - mx.mean(rv, axis=-1, keepdims=True)
+            rv_std = mx.sqrt(mx.mean(rv_dev * rv_dev, axis=-1, keepdims=True) + 1e-4)
+            rv_slope = mx.abs(rv[:, 0] - rv[:, -1])[:, None]
+            rv_max = mx.max(mx.abs(rv_dev), axis=-1, keepdims=True)
+            return mx.concatenate([vov, max_jump, rv_std, rv_slope, rv_max], axis=-1)
     return mx.concatenate([vov, max_jump], axis=-1)
 
 
