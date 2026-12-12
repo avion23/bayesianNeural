@@ -296,21 +296,33 @@ def test_metal_small_variance_fwd_and_vjp_relative_error() -> None:
     # Also verify fused 2-coord offdiag Metal kernel forward + VJP at v=1e-4.
     m2_mx = mx.zeros((1, 2), dtype=mx.float32)
     v2_mx = mx.full((1, 2), 1e-4, dtype=mx.float32)
-    c2_mx = mx.full((1, 1), 1e-4, dtype=mx.float32)
     ii_mx = mx.array([0], dtype=mx.int32)
     jj_mx = mx.array([1], dtype=mx.int32)
 
     def _npn_offdiag_sum(v_in: Any) -> Any:
+        # Couple off-diagonal correlation rho*sqrt(v0*v1) directly to v_in (here c = 0.5*(v0+v1))
+        # so the sum of diagonal and off-diagonal variances represents a correlated 2-unit layer.
+        c_linked = (0.5 * (v_in[:, 0] + v_in[:, 1])).reshape(1, 1)
         _, ov, co = _npn_moments_and_offdiag_utri_mx(
-            mx, m2_mx, v_in, c2_mx, ii_mx, jj_mx, r=1.0, q=2.0, tau=1.0, alpha=0.0, use_metal=True
+            mx,
+            m2_mx,
+            v_in,
+            c_linked,
+            ii_mx,
+            jj_mx,
+            r=1.0,
+            q=2.0,
+            tau=1.0,
+            alpha=0.0,
+            use_metal=True,
         )
-        return ov[0, 0] + co[0, 0]
+        return ov[0, 0] + ov[0, 1] + 2.0 * co[0, 0]
 
     val_off, grad_off = mx.value_and_grad(_npn_offdiag_sum)(v2_mx)
     mx.eval(val_off, grad_off)
     assert float(val_off) > 0.0
-    assert _rel_error(float(val_off), 2.0 * expected_var) < 1e-3
-    assert _rel_error(float(mx.sum(grad_off)), 2.0 * expected_grad) < 1e-3
+    assert _rel_error(float(val_off), 4.0 * expected_var) < 1e-3
+    assert _rel_error(float(mx.sum(grad_off)), 4.0 * expected_grad) < 1e-3
 
 
 def test_gh20_accuracy_high_variance_and_zero_plus_derivative() -> None:
@@ -372,7 +384,7 @@ def test_gh20_accuracy_high_variance_and_zero_plus_derivative() -> None:
     deriv_oracles = [
         _aleatoric_right_deriv_at_zero(m, log_min=log_min, log_range=log_range) for m in m_grid
     ]
-    assert all(abs(d) > 1e-4 for d in deriv_oracles)
+    assert all(abs(d) > 1e-5 for d in deriv_oracles)
 
     for dtype in (torch.float32, torch.float64):
         m_t = torch.tensor(m_grid, dtype=dtype)

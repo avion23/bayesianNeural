@@ -664,7 +664,19 @@ def test_wsp2_chunked_gram_omp_and_purged_oof_folds() -> None:
     # Unpurged fit sees [25..30) in training and under-residuals [30..35); purged excludes [21..30).
     assert float(r_purged[30:35].abs().mean().item()) > float(r_unpurged[30:35].abs().mean().item())
 
-    # Extreme overlap_factor edge fallback must remain finite.
+    # Extreme infeasible overlap_factor=100 fails closed by default; explicit opt-in stays finite.
+    with pytest.raises(ValueError, match="Cannot construct"):
+        _compute_post_layer_oof_residuals(
+            h_p[:40],
+            None,
+            None,
+            y_p[:40],
+            w_p[:40],
+            lam_s=1.0,
+            lam_v=2.0,
+            ov_s=1.0,
+            overlap_factor=100.0,
+        )
     r_ext, z_ext, imp_m_ext, imp_v_ext = _compute_post_layer_oof_residuals(
         h_p[:40],
         None,
@@ -675,6 +687,7 @@ def test_wsp2_chunked_gram_omp_and_purged_oof_folds() -> None:
         lam_v=2.0,
         ov_s=1.0,
         overlap_factor=100.0,
+        allow_small_sample_fallback=True,
     )
     assert torch.isfinite(r_ext).all()
     assert torch.isfinite(z_ext).all()

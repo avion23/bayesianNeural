@@ -162,7 +162,7 @@ def test_num_rv_static_features_config_and_validation():
 
     cfg_no_rv = RunConfig(window_size=6, horizon=4, gk_horizons=(4, 12))
     assert cfg_no_rv.resolved_static_features == 2
-    assert cfg_no_rv.model_config.num_rv_static_features is None
+    assert cfg_no_rv.model_config.num_rv_static_features == 0
 
     # ModelConfig validation.
     with pytest.raises(ValueError, match="num_rv_static_features"):

@@ -822,17 +822,43 @@ class BayesianReturnModel(nn.Module):
             g_stat = g_trunk[:, :, win_dim:] * static_deriv.unsqueeze(1)
 
         inv_w = 1.0 / float(self.window_size)
+        skip_var_out: torch.Tensor | None = None
         if self.summary_skip is not None:
             g_raw = self.summary_skip.weight_mu @ self.summary_whiten.T
             win_msq = win_skip.square().mean(dim=1, keepdim=True) + 1e-4
             win_skip_deriv = torch.rsqrt(1.0 + (typed_win / _INPUT_SOFT_CLIP).square())
-            g_win_skip = g_raw[:, :d_feat].view(1, 2, 1, d_feat) * inv_w + g_raw[
+            k_mean_w = win_skip_deriv * inv_w
+            k_lrms_w = (win_skip * (inv_w / win_msq)) * win_skip_deriv
+            g_win_skip = g_raw[:, :d_feat].view(1, 2, 1, d_feat) * k_mean_w.unsqueeze(1) + g_raw[
                 :, d_feat : 2 * d_feat
-            ].view(1, 2, 1, d_feat) * (win_skip * (inv_w / win_msq)).unsqueeze(1)
+            ].view(1, 2, 1, d_feat) * k_lrms_w.unsqueeze(1)
             latest_w = g_raw[:, 2 * d_feat : 3 * d_feat].view(1, 2, 1, d_feat)
             if self.window_size > 1:
                 latest_w = F.pad(latest_w, (0, 0, self.window_size - 1, 0))
-            g_win = g_win + (g_win_skip + latest_w) * win_skip_deriv.unsqueeze(1)
+            g_win = g_win + g_win_skip + latest_w * win_skip_deriv.unsqueeze(1)
+
+            skip_w_std, _ = self.summary_skip.posterior_std()
+            skip_w_var = skip_w_std.square()
+            sum_var = torch.zeros((batch, self.summary_whiten.shape[1]), device=device, dtype=dtype)
+            if typed_win_var is not None:
+                k_lat_w = torch.zeros_like(k_mean_w)
+                k_lat_w[:, -1, :] = win_skip_deriv[:, -1, :]
+                a00 = (typed_win_var * k_mean_w * k_mean_w).sum(dim=1)
+                a11 = (typed_win_var * k_lrms_w * k_lrms_w).sum(dim=1)
+                a22 = (typed_win_var * k_lat_w * k_lat_w).sum(dim=1)
+                a01 = (typed_win_var * k_mean_w * k_lrms_w).sum(dim=1)
+                a02 = (typed_win_var * k_mean_w * k_lat_w).sum(dim=1)
+                a12 = (typed_win_var * k_lrms_w * k_lat_w).sum(dim=1)
+                w0 = self.summary_whiten[:d_feat]
+                w1 = self.summary_whiten[d_feat : 2 * d_feat]
+                w2 = self.summary_whiten[2 * d_feat : 3 * d_feat]
+                sum_var = (
+                    sum_var
+                    + a00 @ (w0 * w0)
+                    + a11 @ (w1 * w1)
+                    + a22 @ (w2 * w2)
+                    + 2.0 * (a01 @ (w0 * w1) + a02 @ (w0 * w2) + a12 @ (w1 * w2))
+                )
 
             if self.num_static_features > 0:
                 assert typed_static is not None and static_skip is not None and g_stat is not None
@@ -840,13 +866,28 @@ class BayesianReturnModel(nn.Module):
                 off = 3 * d_feat
                 stat_msq = static_skip.square() + 1e-4
                 stat_skip_deriv = torch.rsqrt(1.0 + (typed_static / _INPUT_SOFT_CLIP).square())
-                g_stat_skip = g_raw[:, off : off + s_feat].unsqueeze(0) + g_raw[
+                k_s0 = stat_skip_deriv
+                k_s1 = (static_skip / stat_msq) * stat_skip_deriv
+                g_stat_skip = g_raw[:, off : off + s_feat].unsqueeze(0) * k_s0.unsqueeze(1) + g_raw[
                     :, off + s_feat : off + 2 * s_feat
-                ].unsqueeze(0) * (static_skip / stat_msq).unsqueeze(1)
-                g_stat = g_stat + g_stat_skip * stat_skip_deriv.unsqueeze(1)
+                ].unsqueeze(0) * k_s1.unsqueeze(1)
+                g_stat = g_stat + g_stat_skip
+                if typed_static_var is not None:
+                    b00 = typed_static_var * k_s0 * k_s0
+                    b11 = typed_static_var * k_s1 * k_s1
+                    b01 = typed_static_var * k_s0 * k_s1
+                    ws0 = self.summary_whiten[off : off + s_feat]
+                    ws1 = self.summary_whiten[off + s_feat : off + 2 * s_feat]
+                    sum_var = (
+                        sum_var + b00 @ (ws0 * ws0) + b11 @ (ws1 * ws1) + 2.0 * (b01 @ (ws0 * ws1))
+                    )
+            skip_var_out = torch.matmul(sum_var.clamp_min(0.0), skip_w_var.T)
 
+        vov_var_out: torch.Tensor | None = None
         if self.vov_head is not None:
             w_vov = self.vov_head.weight_mu.squeeze(0)
+            vov_w_std, _ = self.vov_head.posterior_std()
+            vov_w_var = vov_w_std.squeeze(0).square()
             abs_bx = bounded_win.abs()
             sign_bx = bounded_win.sign()
             dev = abs_bx - abs_bx.mean(dim=1, keepdim=True)
@@ -855,12 +896,22 @@ class BayesianReturnModel(nn.Module):
             max_abs = abs_bx.amax(dim=1, keepdim=True)
             is_max = (abs_bx == max_abs).to(dtype=dtype)
             amax_mask = is_max / is_max.sum(dim=1, keepdim=True).clamp_min(1.0)
+            j_vov0 = (2.0 * dev * (inv_w / var_abs)) * sign_bx * win_deriv
+            j_vov1 = (amax_mask * sign_bx - bounded_win * (inv_w / rms)) * win_deriv
             g_vov_win = (
-                w_vov[:d_feat].view(1, 1, d_feat) * (2.0 * dev * (inv_w / var_abs)) * sign_bx
-                + w_vov[d_feat : 2 * d_feat].view(1, 1, d_feat)
-                * (amax_mask * sign_bx - bounded_win * (inv_w / rms))
-            ) * win_deriv
+                w_vov[:d_feat].view(1, 1, d_feat) * j_vov0
+                + w_vov[d_feat : 2 * d_feat].view(1, 1, d_feat) * j_vov1
+            )
             g_win = torch.stack((g_win[:, 0], g_win[:, 1] + g_vov_win), dim=1)
+            vov_var_acc = torch.zeros(batch, device=device, dtype=dtype)
+            if typed_win_var is not None:
+                v0_var = (j_vov0.square() * typed_win_var).sum(dim=1)
+                v1_var = (j_vov1.square() * typed_win_var).sum(dim=1)
+                vov_var_acc = (
+                    vov_var_acc
+                    + torch.matmul(v0_var, vov_w_var[:d_feat])
+                    + torch.matmul(v1_var, vov_w_var[d_feat : 2 * d_feat])
+                )
 
             if self.num_rv_static_features > 0:
                 assert (
@@ -878,33 +929,43 @@ class BayesianReturnModel(nn.Module):
                 u_rv = rv_max_mask * rv_dev.sign()
                 d_rv_max = u_rv - u_rv.mean(dim=-1, keepdim=True)
 
-                g_rv = (
-                    w_vov[2 * d_feat] * (rv_dev * (inv_rv / rv_std))
-                    + w_vov[2 * d_feat + 2] * d_rv_max
-                )
+                j_rv_std = (rv_dev * (inv_rv / rv_std)) * static_deriv[:, :r_cnt]
+                j_rv_max = d_rv_max * static_deriv[:, :r_cnt]
+                g_rv_raw = w_vov[2 * d_feat] * j_rv_std + w_vov[2 * d_feat + 2] * j_rv_max
+                j_rv_slope: torch.Tensor | None = None
                 if r_cnt > 1:
-                    slope_vec = w_vov[2 * d_feat + 1] * (
-                        rv_static[:, 0] - rv_static[:, -1]
-                    ).sign().unsqueeze(-1)
+                    s_sgn = (rv_static[:, 0] - rv_static[:, -1]).sign().unsqueeze(-1)
                     if r_cnt == 2:
-                        slope_grad = torch.cat((slope_vec, -slope_vec), dim=-1)
+                        slope_unit = torch.cat((s_sgn, -s_sgn), dim=-1)
                     else:
-                        slope_grad = torch.cat(
+                        slope_unit = torch.cat(
                             (
-                                slope_vec,
+                                s_sgn,
                                 torch.zeros((batch, r_cnt - 2), device=device, dtype=dtype),
-                                -slope_vec,
+                                -s_sgn,
                             ),
                             dim=-1,
                         )
-                    g_rv = g_rv + slope_grad
-                g_rv_raw = g_rv * static_deriv[:, :r_cnt]
+                    j_rv_slope = slope_unit * static_deriv[:, :r_cnt]
+                    g_rv_raw = g_rv_raw + w_vov[2 * d_feat + 1] * j_rv_slope
                 g_vov_stat = (
                     F.pad(g_rv_raw, (0, self.num_static_features - r_cnt))
                     if r_cnt < self.num_static_features
                     else g_rv_raw
                 )
                 g_stat = torch.stack((g_stat[:, 0], g_stat[:, 1] + g_vov_stat), dim=1)
+                if typed_static_var is not None:
+                    sv_r = typed_static_var[:, :r_cnt]
+                    vov_var_acc = (
+                        vov_var_acc
+                        + vov_w_var[2 * d_feat] * (j_rv_std.square() * sv_r).sum(dim=1)
+                        + vov_w_var[2 * d_feat + 2] * (j_rv_max.square() * sv_r).sum(dim=1)
+                    )
+                    if j_rv_slope is not None:
+                        vov_var_acc = vov_var_acc + vov_w_var[2 * d_feat + 1] * (
+                            j_rv_slope.square() * sv_r
+                        ).sum(dim=1)
+            vov_var_out = vov_var_acc
 
         out_var = torch.zeros((batch, 2), device=device, dtype=dtype)
         if typed_win_var is not None:
@@ -912,6 +973,10 @@ class BayesianReturnModel(nn.Module):
         if self.num_static_features > 0 and typed_static_var is not None:
             assert g_stat is not None
             out_var = out_var + (g_stat.square() * typed_static_var.unsqueeze(1)).sum(dim=2)
+        if skip_var_out is not None:
+            out_var = out_var + skip_var_out
+        if vov_var_out is not None:
+            return out_var[:, 0], out_var[:, 1] + vov_var_out
         return out_var[:, 0], out_var[:, 1]
 
     def _validate_inputs(

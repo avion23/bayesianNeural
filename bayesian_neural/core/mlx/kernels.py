@@ -1053,7 +1053,7 @@ def _compute_input_variances_mx(
     if w_var_arr is not None:
         clamped_w_var = mx.maximum(w_var_arr, 0.0)
         sech_sq_w = 1.0 - mx.square(mx.tanh(w_arr / _INPUT_SOFT_CLIP))
-        deriv_w = sech_sq_w + input_leak
+        deriv_w = sech_sq_w + input_leak * mx.where(mx.abs(w_arr) < 1.0e4, 1.0, 0.0)
         flat_var_w = (deriv_w * deriv_w * clamped_w_var).reshape(batch, -1)
     else:
         clamped_w_var = mx.zeros_like(w_arr)
@@ -1062,7 +1062,7 @@ def _compute_input_variances_mx(
     if s_arr is not None:
         if s_var_arr is not None:
             sech_sq_s = 1.0 - mx.square(mx.tanh(s_arr / _INPUT_SOFT_CLIP))
-            deriv_s = sech_sq_s + input_leak
+            deriv_s = sech_sq_s + input_leak * mx.where(mx.abs(s_arr) < 1.0e4, 1.0, 0.0)
             flat_var_s = deriv_s * deriv_s * mx.maximum(s_var_arr, 0.0)
         else:
             flat_var_s = mx.zeros_like(s_arr)

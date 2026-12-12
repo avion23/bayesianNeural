@@ -33,6 +33,7 @@ from bayesian_neural.pricing.position import (
     ReturnForecast,
     assess_position,
     assess_positions_batch,
+    bounded_lognormal_variance_factor,
 )
 from bayesian_neural.pricing.position import (
     main as position_main,
@@ -151,7 +152,8 @@ def test_mc_oracle_matches_lognormal_and_gh16_moments_and_probs(
     if log_sigma_std > 0.0:
         z_sigma = rng.normal(0.0, 1.0, size=(n_outer, 1))
         bounded_dev = 3.0 * np.tanh((log_sigma_std * z_sigma) / 3.0)
-        sigma_a = math.sqrt(ale_var) * np.exp(bounded_dev)
+        norm_factor = bounded_lognormal_variance_factor(log_sigma_std)
+        sigma_a = math.sqrt(ale_var / norm_factor) * np.exp(bounded_dev)
     else:
         sigma_a = np.full((n_outer, 1), math.sqrt(ale_var))
     eps_draws = rng.normal(0.0, 1.0, size=(n_outer, n_inner)) * sigma_a
@@ -303,7 +305,8 @@ def test_gh16_converges_to_gh64_under_bounded_volatility(log_sigma_std: float) -
     w64 = raw_weights / math.sqrt(math.pi)
     max_dev = 3.0
     bounded_dev = max_dev * np.tanh((log_sigma_std * z64) / max_dev)
-    ale_nodes = ale_var * np.exp(2.0 * bounded_dev)
+    raw_factors = np.exp(2.0 * bounded_dev)
+    ale_nodes = (ale_var / float(np.dot(w64, raw_factors))) * raw_factors
 
     exp_mu_nodes = np.exp(mu + 0.5 * (ale_nodes + epi_var))
     mean_y_64 = float(np.dot(w64, exp_mu_nodes))

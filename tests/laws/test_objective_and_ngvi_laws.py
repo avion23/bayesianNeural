@@ -117,7 +117,7 @@ def _call_exact_gaussian_fisher_diag(
     if len(names) >= 3 and ("model" in names[0] or "param" in names[0]):
         if "mean" in names[1] or "mu" in names[1]:
             return _extract_param_tensor(fn([param], output.mean, output.total_variance), param)
-        return _extract_param_tensor(fn(model, inputs, output.total_variance), param)
+        return _extract_param_tensor(fn(model, inputs), param)
     if len(names) == 2:
         if "output" in names[0] or "pred" in names[0]:
             return _extract_param_tensor(fn(output, [param]), param)
@@ -397,8 +397,8 @@ def test_inactive_free_bits_produces_zero_data_curvature() -> None:
     assert "data_grads" in step_sig.parameters or "kl_active_masks" in step_sig.parameters
     if "data_grads" in step_sig.parameters:
         data_grads = {
-            layer.weight_mu: torch.zeros_like(layer.weight_mu),
-            layer.bias_mu: torch.zeros_like(layer.bias_mu),
+            id(layer.weight_mu): torch.zeros_like(layer.weight_mu),
+            id(layer.bias_mu): torch.zeros_like(layer.bias_mu),
         }
         opt_data_zero.step(data_grads=data_grads)
         assert torch.equal(
@@ -419,8 +419,8 @@ def test_inactive_free_bits_produces_zero_data_curvature() -> None:
         layer_fb.weight_mu.grad = torch.zeros_like(layer_fb.weight_mu)
         layer_fb.bias_mu.grad = torch.zeros_like(layer_fb.bias_mu)
         kl_active_masks = {
-            layer_fb.weight_mu: torch.zeros_like(layer_fb.weight_mu, dtype=torch.bool),
-            layer_fb.bias_mu: torch.zeros_like(layer_fb.bias_mu, dtype=torch.bool),
+            id(layer_fb.weight_mu): torch.zeros_like(layer_fb.weight_mu, dtype=torch.bool),
+            id(layer_fb.bias_mu): torch.zeros_like(layer_fb.bias_mu, dtype=torch.bool),
         }
         opt_fb.step(kl_active_masks=kl_active_masks)
         assert torch.equal(
@@ -442,6 +442,7 @@ def test_inactive_free_bits_produces_zero_data_curvature() -> None:
         use_summary_skip=False,
         batch_size=4,
         epochs=1,
+        min_epochs=1,
         learning_rate=1e-3,
         kl_weight=0.5,
         kl_warmup_epochs=0,
@@ -745,16 +746,19 @@ def test_direct_adam_mode_updates_rho_exactly() -> None:
     assert torch.all(w_delta * w_grad_sign < 0)
     assert torch.all(b_delta * b_grad_sign < 0)
 
-    # 2. Zero rho.grad leaves rho strictly unchanged (not overwritten by NGVI closed-form precision).
-    w_rho_before = layer.weight_rho.detach().clone()
-    b_rho_before = layer.bias_rho.detach().clone()
-    layer.weight_mu.grad = torch.ones_like(layer.weight_mu)
-    layer.bias_mu.grad = torch.ones_like(layer.bias_mu)
-    layer.weight_rho.grad = torch.zeros_like(layer.weight_rho)
-    layer.bias_rho.grad = torch.zeros_like(layer.bias_rho)
-    opt.step()
-    assert torch.equal(layer.weight_rho.detach(), w_rho_before)
-    assert torch.equal(layer.bias_rho.detach(), b_rho_before)
+    # 2. Zero rho.grad on a fresh optimizer state leaves rho strictly unchanged
+    #    (not overwritten by NGVI closed-form precision).
+    layer_zero = BayesianLinear(4, 2, prior_std=0.2, rho_init=-2.0, std_floor=1e-4)
+    opt_zero = MuonNGVI(layer_zero, lr=0.05, kl_scale=1e-3, rho_update_mode="direct_adam")
+    w_rho_before = layer_zero.weight_rho.detach().clone()
+    b_rho_before = layer_zero.bias_rho.detach().clone()
+    layer_zero.weight_mu.grad = torch.ones_like(layer_zero.weight_mu)
+    layer_zero.bias_mu.grad = torch.ones_like(layer_zero.bias_mu)
+    layer_zero.weight_rho.grad = torch.zeros_like(layer_zero.weight_rho)
+    layer_zero.bias_rho.grad = torch.zeros_like(layer_zero.bias_rho)
+    opt_zero.step()
+    assert torch.equal(layer_zero.weight_rho.detach(), w_rho_before)
+    assert torch.equal(layer_zero.bias_rho.detach(), b_rho_before)
 
     # 3. Extreme positive rho.grad trying to shrink posterior_std below floor is clamped cleanly.
     opt_clamp = MuonNGVI(

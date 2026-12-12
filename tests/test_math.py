@@ -166,7 +166,6 @@ def test_gh11_aleatoric_moments_monotone_and_bounded():
 
 
 def test_elbo_losses_match_mc_and_exact_formulas():
-    gen = torch.Generator().manual_seed(19)
     mean = torch.tensor([0.3, -0.8, 1.2])
     ale = torch.tensor([0.25, 0.64, 1.10])
     epi = torch.tensor([0.16, 0.36, 0.49])
@@ -176,16 +175,14 @@ def test_elbo_losses_match_mc_and_exact_formulas():
     expected_gnll = gaussian_nll(mean, ale, target) + (0.5 * epi / ale).mean()
     torch.testing.assert_close(elbo_gaussian_nll(mean, ale, epi, target), expected_gnll)
 
-    # CRPS ELBO (crps_weight=1.0 endpoint of hybrid) matches MC expectation over q(mu_W).
-    mu_draws = mean.unsqueeze(0) + epi.sqrt().unsqueeze(0) * torch.randn((80_000, 3), generator=gen)
-    mc_crps = gaussian_crps(
-        mu_draws, ale.sqrt().unsqueeze(0).expand_as(mu_draws), target.unsqueeze(0)
-    ).mean()
+    # Predictive CRPS (crps_weight=1.0 endpoint of hybrid) uses total predictive std sqrt(ale + epi).
+    tot_std = (ale + epi).sqrt()
+    expected_crps = gaussian_crps(mean, tot_std, target).mean()
     torch.testing.assert_close(
         predictive_nll_crps_hybrid(mean, ale, epi, target, crps_weight=1.0),
-        mc_crps,
-        rtol=0.01,
-        atol=0.005,
+        expected_crps,
+        rtol=1e-6,
+        atol=1e-6,
     )
 
 

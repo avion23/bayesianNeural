@@ -205,12 +205,15 @@ class LogVarianceCalibrator:
         object.__setattr__(self, "scale", s)
 
 
+_LOG_VAR_TINY = float(np.finfo(np.float64).tiny)
+
+
 def fit_log_variance_calibrator(
     pred_mean: np.ndarray,
     pred_var: np.ndarray,
     target: np.ndarray,
 ) -> LogVarianceCalibrator:
-    """Fit ``v_cal = exp(a + b * log(max(pred_var, 1e-12)))`` by minimizing Gaussian NLL."""
+    """Fit ``v_cal = exp(a + b * log(max(pred_var, tiny)))`` by minimizing Gaussian NLL."""
     mu = _validated_vector(pred_mean, "pred_mean")
     var = _validated_vector(pred_var, "pred_var")
     y = _validated_vector(target, "target")
@@ -224,7 +227,7 @@ def fit_log_variance_calibrator(
     if not np.any(nz):
         raise ValueError("cannot fit log-variance calibrator when all residuals are zero")
 
-    log_v = np.log(np.maximum(var, 1e-12))
+    log_v = np.log(np.maximum(var, _LOG_VAR_TINY))
     mean_log_v = float(np.mean(log_v))
     log_err_nz = 2.0 * np.log(abs_err[nz])
     centered_log_v_nz = log_v[nz] - mean_log_v
@@ -272,6 +275,6 @@ def apply_log_variance_calibrator(
     var = _validated_vector(pred_var, "pred_var")
     if np.any(var < 0.0):
         raise ValueError("pred_var must be non-negative")
-    log_v = np.log(np.maximum(var, 1e-12))
+    log_v = np.log(np.maximum(var, _LOG_VAR_TINY))
     eta = np.clip(cal.intercept + cal.slope * log_v, -60.0, 60.0)
     return np.ascontiguousarray(cal.scale * np.exp(eta), dtype=np.float64)

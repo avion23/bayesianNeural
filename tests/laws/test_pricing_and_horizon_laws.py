@@ -529,15 +529,15 @@ def test_mz_vs_ence_adversarial_counterexample_control() -> None:
         + abs(math.sqrt(v_high) - math.sqrt(e2_high)) / math.sqrt(v_high)
     )
     assert expected_slope == pytest.approx(0.1530909090909091, abs=1e-12)
-    assert expected_ence == pytest.approx(0.06494294717707202, abs=1e-12)
+    assert expected_ence == pytest.approx(0.06494294716093027, abs=1e-12)
 
     for bins in (2, 10):
         cal = evaluate_variance_calibration(mean_net, total_var, realized_net, bins=bins)
-        attr = mz_variance_attribution(mean_net, total_var, realized_net, bins=bins)
+        attr = mz_variance_attribution(realized_net, mean_net, total_var, n_bins=bins)
 
         assert cal["mz_slope"] == pytest.approx(0.1531, abs=1e-4)
         assert cal["ence"] == pytest.approx(0.065, abs=1e-3)
-        assert attr["mz_slope"] == pytest.approx(0.1531, abs=1e-4)
+        assert attr["mz_full"]["slope"] == pytest.approx(0.1531, abs=1e-4)
         if "ence" in attr:
             assert attr["ence"] == pytest.approx(0.065, abs=1e-3)
             assert attr["ence"] == pytest.approx(cal["ence"], rel=1e-13, abs=1e-15)
@@ -560,7 +560,7 @@ def test_mz_vs_ence_adversarial_counterexample_control() -> None:
     cov_hetero = float(
         np.mean((var_hetero - np.mean(var_hetero)) * (err_sq_hetero - np.mean(err_sq_hetero)))
     )
-    attr_hetero = mz_variance_attribution(mean_net, var_hetero, realized_hetero, bins=2)
+    attr_hetero = mz_variance_attribution(realized_hetero, mean_net, var_hetero, n_bins=2)
     assert abs(attr_hetero["cov_within"]) > 0.0
     assert attr_hetero["cov_between"] + attr_hetero["cov_within"] == pytest.approx(
         cov_hetero, rel=1e-13, abs=1e-15

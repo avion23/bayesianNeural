@@ -234,11 +234,15 @@ def test_precompute_onthefly_squares_forward_and_10step_muon_ngvi_parity(
         nll_t = predictive_nll_crps_hybrid(
             po.mean, po.aleatoric_variance, po.epistemic_variance, y_t, crps_weight=0.35
         )
+        nll_t.backward()
+        data_grads = {id(p): p.grad.detach().clone() for p in pt.parameters() if p.grad is not None}
+        for layer in pt._all_bayesian_layers():
+            layer._step_moments = None
         kl_t = _model_kl_divergence(pt, run_cfg)
+        (kl_scale * kl_t).backward()
         obj_t = nll_t + kl_scale * kl_t
-        obj_t.backward()
         torch.nn.utils.clip_grad_norm_(pt.parameters(), 10.0, error_if_nonfinite=True)
-        opt.step()
+        opt.step(data_grads=data_grads)
 
         priors_no, _ = mlx_m._prior_tuple_and_means()
         with mx.stream(mx.gpu):

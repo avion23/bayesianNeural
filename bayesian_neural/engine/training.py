@@ -318,7 +318,6 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
     is_wsp2 = config.init_method == "wsp2"
     matrix_lr_mult = 0.02 if is_wsp2 else 1.0
     if config.optimizer == "muon_ngvi":
-        rho_update_mode = getattr(config, "rho_update_mode", "ngvi_corrected")
         return MuonNGVI(
             model,
             lr=config.learning_rate,
@@ -326,7 +325,7 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
             curvature_batch_scale=float(config.batch_size),
             weight_decay=0.0,
             skip_mu_lr_scale=config.skip_mu_lr_scale,
-            rho_update_mode=rho_update_mode,
+            rho_update_mode=config.rho_update_mode,
         )
     if config.optimizer != "adamw":
         raise ValueError(f"unsupported optimizer: {config.optimizer!r}")

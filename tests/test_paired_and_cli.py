@@ -104,7 +104,7 @@ def test_joint_forecast_output_and_to_return_forecast_adapter() -> None:
     assert fc.mean == pytest.approx(0.0025)
     assert fc.epistemic_variance == pytest.approx(epi)
     assert fc.log_sigma_std == pytest.approx(0.5 * vol_std)
-    assert fc.aleatoric_variance == pytest.approx(horizon * math.exp(vol_mean), rel=1e-12)
+    assert fc.aleatoric_variance == pytest.approx(expected_ale, rel=1e-12)
 
     batched = JointForecastOutput(
         return_mean=torch.tensor([0.001, -0.002]),
@@ -890,8 +890,8 @@ def test_schema8_exogenous_checkpoint_roundtrip_and_trust_boundaries(tmp_path: P
         "log_rv_5",
         "log_rv_15",
         "log_gk_5",
-        "exog_0",
-        "exog_1",
+        "funding_rate",
+        "basis_bps",
     ]
 
     pred_torch = BayesianPredictor.load(ckpt_path, device="cpu", backend="torch")

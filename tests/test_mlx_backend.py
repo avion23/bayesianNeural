@@ -743,11 +743,15 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch() -> None:
         nll_t = predictive_nll_crps_hybrid(
             po.mean, po.aleatoric_variance, po.epistemic_variance, yt, crps_weight=0.35
         )
+        nll_t.backward()
+        data_grads = {id(p): p.grad.detach().clone() for p in pt.parameters() if p.grad is not None}
+        for layer in pt._all_bayesian_layers():
+            layer._step_moments = None
         kl_t = _model_kl_divergence(pt, cfg)
+        (kl_scale * kl_t).backward()
         obj_t = nll_t + kl_scale * kl_t
-        obj_t.backward()
         torch.nn.utils.clip_grad_norm_(pt.parameters(), cfg.gradient_clip, error_if_nonfinite=True)
-        opt.step()
+        opt.step(data_grads=data_grads)
 
         with mx.stream(mx.gpu):
             (

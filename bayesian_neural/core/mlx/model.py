@@ -27,8 +27,11 @@ from .kernels import (
     _get_raw_features_metal_fn,
     _layer_lr_scale,
     _layer_moments_and_kl,
+    _lognormal_aleatoric_moments_mx,
     _newton_schulz_5_mx,
     _ngvi_update_mu_mx,
+    _npn_moments_and_offdiag_utri_mx,
+    _npn_moments_mx,
     _predictive_gaussian_nll_mx,
     _predictive_nll_crps_hybrid_mx,
     _require_mlx,
@@ -1107,6 +1110,322 @@ class MlxBNN:
         self._compiled_eval_selection[cache_key] = compiled
         return compiled
 
+    def _predict_uncertain_composite_mx(
+        self,
+        cache_tup: tuple[Any, ...],
+        w_arr: Any,
+        s_arr: Any | None,
+        w_var_arr: Any | None,
+        s_var_arr: Any | None,
+        *,
+        use_metal: bool,
+    ) -> tuple[Any, Any, Any, Any]:
+        """Uncertain-input forward matching PyTorch composite Jacobian delta-method parity."""
+        mx = self.mx
+        cfg = self.config
+        batch = int(w_arr.shape[0])
+        d_feat = cfg.num_features
+        w_len = cfg.window_size
+        inv_w = 1.0 / float(w_len)
+        tanh_w = mx.tanh(w_arr / _INPUT_SOFT_CLIP)
+        bounded_win = _INPUT_SOFT_CLIP * tanh_w
+        win_deriv = 1.0 - tanh_w * tanh_w
+        if cfg.input_leak > 0.0:
+            bounded_win = bounded_win + cfg.input_leak * mx.clip(w_arr, -1.0e4, 1.0e4)
+            win_deriv = win_deriv + cfg.input_leak * mx.where(mx.abs(w_arr) < 1.0e4, 1.0, 0.0)
+
+        flat_win = bounded_win.reshape(batch, -1)
+        if s_arr is not None:
+            tanh_s = mx.tanh(s_arr / _INPUT_SOFT_CLIP)
+            bounded_static = _INPUT_SOFT_CLIP * tanh_s
+            static_deriv = 1.0 - tanh_s * tanh_s
+            if cfg.input_leak > 0.0:
+                bounded_static = bounded_static + cfg.input_leak * mx.clip(s_arr, -1.0e4, 1.0e4)
+                static_deriv = static_deriv + cfg.input_leak * mx.where(
+                    mx.abs(s_arr) < 1.0e4, 1.0, 0.0
+                )
+            flat_bounded = mx.concatenate([flat_win, bounded_static], axis=-1)
+        else:
+            bounded_static = None
+            static_deriv = None
+            flat_bounded = flat_win
+
+        assert self.summary_mean is not None and self.summary_whiten is not None
+        win_skip = _skip_source(mx, w_arr)
+        static_skip = _skip_source(mx, s_arr) if s_arr is not None else None
+        summary_x = (_summary_features_mx(mx, win_skip, static_skip) - self.summary_mean) @ (
+            self.summary_whiten
+        )
+        vov_x = _vov_features_mx(
+            mx,
+            bounded_win,
+            bounded_static,
+            num_rv_static=cfg.resolved_rv_static_features,
+        )
+
+        value = flat_bounded
+        value_sq = flat_bounded * flat_bounded
+        variance: Any | None = None
+        last_idx = self.num_bnn_layers - 1
+        penultimate_idx = last_idx - 1
+        offdiag_cov_utri: Any | None = None
+        has_utri = self.utri_idx_i is not None and self.utri_idx_j is not None
+        utri_base = (self.num_bnn_layers + (2 if cfg.use_summary_skip else 0)) * 5
+        h_mean = flat_bounded
+        act_derivs: list[Any] = []
+        for idx in range(self.num_bnn_layers):
+            off = idx * 5
+            w_mu_t = cache_tup[off]
+            b_mu = cache_tup[off + 1]
+            w_var_t = cache_tup[off + 2]
+            b_var = cache_tup[off + 3]
+            prev_var = variance
+            out_mean = value @ w_mu_t + b_mu
+            if variance is None:
+                out_var = value_sq @ w_var_t + b_var
+            else:
+                var_pair_t = cache_tup[off + 4]
+                out_var = (
+                    mx.concatenate([mx.maximum(variance, 0.0), value_sq], axis=-1) @ var_pair_t
+                    + b_var
+                )
+            value = out_mean
+            variance = mx.maximum(out_var, 0.0)
+            z_mean = h_mean @ w_mu_t + b_mu
+            if idx < last_idx:
+                if idx == penultimate_idx and prev_var is not None and has_utri:
+                    p_utri_t = cache_tup[utri_base]
+                    cov_z_utri = mx.maximum(prev_var, 0.0) @ p_utri_t
+                    value, variance, offdiag_cov_utri = _npn_moments_and_offdiag_utri_mx(
+                        mx,
+                        value,
+                        variance,
+                        cov_z_utri,
+                        self.utri_idx_i,
+                        self.utri_idx_j,
+                        r=1.0,
+                        q=2.0,
+                        tau=1.0,
+                        alpha=cfg.stein_alpha,
+                        use_metal=use_metal,
+                    )
+                else:
+                    value, variance = _npn_moments_mx(
+                        mx,
+                        value,
+                        variance,
+                        r=1.0,
+                        q=2.0,
+                        tau=1.0,
+                        alpha=cfg.stein_alpha,
+                        use_metal=use_metal,
+                    )
+                value_sq = value * value
+                exp_t = mx.exp(-0.5 * z_mean * z_mean)
+                h_mean = 1.0 - 2.0 * exp_t + (cfg.stein_alpha * z_mean if cfg.stein_alpha else 0.0)
+                act_derivs.append(2.0 * z_mean * exp_t + cfg.stein_alpha)
+            elif offdiag_cov_utri is not None and has_utri:
+                w_out_utri_t = cache_tup[utri_base + 1]
+                offdiag_out_var = 2.0 * (offdiag_cov_utri @ w_out_utri_t)
+                variance = mx.maximum(variance + offdiag_out_var, 0.0)
+        assert variance is not None
+
+        s_off = self.num_bnn_layers * 5
+        sw_mu_t = cache_tup[s_off]
+        sb_mu = cache_tup[s_off + 1]
+        sw_var_t = cache_tup[s_off + 2]
+        sb_var = cache_tup[s_off + 3]
+        s_mean = summary_x @ sw_mu_t + sb_mu
+        s_var = (summary_x * summary_x) @ sw_var_t + sb_var
+        value = value + s_mean
+        variance = variance + mx.maximum(s_var, 0.0)
+
+        mean_col = value[:, 0]
+        raw_var_mean = value[:, 1]
+        raw_epistemic = variance[:, 0]
+        raw_var_variance = variance[:, 1]
+
+        v_off = (self.num_bnn_layers + 1) * 5
+        vw_mu_t = cache_tup[v_off]
+        vb_mu = cache_tup[v_off + 1]
+        vw_var_t = cache_tup[v_off + 2]
+        vb_var = cache_tup[v_off + 3]
+        v_mean = vov_x @ vw_mu_t + vb_mu
+        v_var = (vov_x * vov_x) @ vw_var_t + vb_var
+        raw_var_mean = raw_var_mean + v_mean[:, 0]
+        raw_var_variance = raw_var_variance + v_var[:, 0]
+
+        # Composite Jacobian J * D * J^T matching BayesianReturnModel._composite_input_variance.
+        w_out = self.params[f"bnn_{last_idx}_w_mu"]
+        g_trunk = mx.broadcast_to(w_out[None, :, :], (batch, 2, w_out.shape[1]))
+        for idx in range(last_idx - 1, -1, -1):
+            w_l = self.params[f"bnn_{idx}_w_mu"]
+            g_trunk = (g_trunk * act_derivs[idx][:, None, :]) @ w_l
+
+        win_dim = w_len * d_feat
+        g_win = g_trunk[:, :, :win_dim].reshape(batch, 2, w_len, d_feat) * win_deriv[:, None, :, :]
+        g_stat = g_trunk[:, :, win_dim:] * static_deriv[:, None, :] if s_arr is not None else None
+
+        g_raw = self.params["skip_w_mu"] @ self.summary_whiten.T
+        win_msq = mx.mean(win_skip * win_skip, axis=1, keepdims=True) + 1e-4
+        win_skip_deriv = mx.rsqrt(1.0 + mx.square(w_arr / _INPUT_SOFT_CLIP))
+        k_mean_w = win_skip_deriv * inv_w
+        k_lrms_w = (win_skip * (inv_w / win_msq)) * win_skip_deriv
+        g_win_skip = (
+            g_raw[:, :d_feat].reshape(1, 2, 1, d_feat) * k_mean_w[:, None, :, :]
+            + g_raw[:, d_feat : 2 * d_feat].reshape(1, 2, 1, d_feat) * k_lrms_w[:, None, :, :]
+        )
+        latest_w = g_raw[:, 2 * d_feat : 3 * d_feat].reshape(1, 2, 1, d_feat)
+        if w_len > 1:
+            latest_w = mx.pad(latest_w, [(0, 0), (0, 0), (w_len - 1, 0), (0, 0)])
+        g_win = g_win + g_win_skip + latest_w * win_skip_deriv[:, None, :, :]
+
+        skip_w_var = sw_var_t.T
+        sum_var = mx.zeros((batch, int(self.summary_whiten.shape[1])), dtype=mx.float32)
+        if w_var_arr is not None:
+            k_lat_parts = (
+                [mx.zeros((batch, w_len - 1, d_feat), dtype=mx.float32)] if w_len > 1 else []
+            )
+            k_lat_parts.append(win_skip_deriv[:, -1:, :])
+            k_lat_w = (
+                k_lat_parts[0] if len(k_lat_parts) == 1 else mx.concatenate(k_lat_parts, axis=1)
+            )
+            a00 = mx.sum(w_var_arr * k_mean_w * k_mean_w, axis=1)
+            a11 = mx.sum(w_var_arr * k_lrms_w * k_lrms_w, axis=1)
+            a22 = mx.sum(w_var_arr * k_lat_w * k_lat_w, axis=1)
+            a01 = mx.sum(w_var_arr * k_mean_w * k_lrms_w, axis=1)
+            a02 = mx.sum(w_var_arr * k_mean_w * k_lat_w, axis=1)
+            a12 = mx.sum(w_var_arr * k_lrms_w * k_lat_w, axis=1)
+            w0 = self.summary_whiten[:d_feat]
+            w1 = self.summary_whiten[d_feat : 2 * d_feat]
+            w2 = self.summary_whiten[2 * d_feat : 3 * d_feat]
+            sum_var = (
+                sum_var
+                + a00 @ (w0 * w0)
+                + a11 @ (w1 * w1)
+                + a22 @ (w2 * w2)
+                + 2.0 * (a01 @ (w0 * w1) + a02 @ (w0 * w2) + a12 @ (w1 * w2))
+            )
+
+        if s_arr is not None:
+            assert static_skip is not None and g_stat is not None
+            s_feat = cfg.num_static_features
+            off_s = 3 * d_feat
+            stat_msq = static_skip * static_skip + 1e-4
+            stat_skip_deriv = mx.rsqrt(1.0 + mx.square(s_arr / _INPUT_SOFT_CLIP))
+            k_s0 = stat_skip_deriv
+            k_s1 = (static_skip / stat_msq) * stat_skip_deriv
+            g_stat_skip = (
+                g_raw[None, :, off_s : off_s + s_feat] * k_s0[:, None, :]
+                + g_raw[None, :, off_s + s_feat : off_s + 2 * s_feat] * k_s1[:, None, :]
+            )
+            g_stat = g_stat + g_stat_skip
+            if s_var_arr is not None:
+                b00 = s_var_arr * k_s0 * k_s0
+                b11 = s_var_arr * k_s1 * k_s1
+                b01 = s_var_arr * k_s0 * k_s1
+                ws0 = self.summary_whiten[off_s : off_s + s_feat]
+                ws1 = self.summary_whiten[off_s + s_feat : off_s + 2 * s_feat]
+                sum_var = (
+                    sum_var + b00 @ (ws0 * ws0) + b11 @ (ws1 * ws1) + 2.0 * (b01 @ (ws0 * ws1))
+                )
+        skip_var_out = mx.maximum(sum_var, 0.0) @ skip_w_var.T
+
+        w_vov = self.params["vov_w_mu"][0]
+        vov_w_var = vw_var_t[:, 0]
+        abs_bx = mx.abs(bounded_win)
+        sign_bx = mx.sign(bounded_win)
+        dev = abs_bx - mx.mean(abs_bx, axis=1, keepdims=True)
+        var_abs = mx.mean(dev * dev, axis=1, keepdims=True) + 1e-4
+        rms = mx.sqrt(mx.mean(bounded_win * bounded_win, axis=1, keepdims=True) + 1e-4)
+        max_abs = mx.max(abs_bx, axis=1, keepdims=True)
+        is_max = (abs_bx == max_abs).astype(mx.float32)
+        amax_mask = is_max / mx.maximum(mx.sum(is_max, axis=1, keepdims=True), 1.0)
+        j_vov0 = (2.0 * dev * (inv_w / var_abs)) * sign_bx * win_deriv
+        j_vov1 = (amax_mask * sign_bx - bounded_win * (inv_w / rms)) * win_deriv
+        g_vov_win = (
+            w_vov[:d_feat].reshape(1, 1, d_feat) * j_vov0
+            + w_vov[d_feat : 2 * d_feat].reshape(1, 1, d_feat) * j_vov1
+        )
+        g_win = mx.stack([g_win[:, 0], g_win[:, 1] + g_vov_win], axis=1)
+        vov_var_acc = mx.zeros((batch,), dtype=mx.float32)
+        if w_var_arr is not None:
+            v0_var = mx.sum(j_vov0 * j_vov0 * w_var_arr, axis=1)
+            v1_var = mx.sum(j_vov1 * j_vov1 * w_var_arr, axis=1)
+            vov_var_acc = (
+                vov_var_acc + v0_var @ vov_w_var[:d_feat] + v1_var @ vov_w_var[d_feat : 2 * d_feat]
+            )
+
+        r_cnt = cfg.resolved_rv_static_features
+        if r_cnt > 0:
+            assert bounded_static is not None and static_deriv is not None and g_stat is not None
+            rv_static = bounded_static[:, :r_cnt]
+            inv_rv = 1.0 / float(r_cnt)
+            rv_dev = rv_static - mx.mean(rv_static, axis=-1, keepdims=True)
+            rv_std = mx.sqrt(mx.mean(rv_dev * rv_dev, axis=-1, keepdims=True) + 1e-4)
+            abs_rv_dev = mx.abs(rv_dev)
+            rv_max_val = mx.max(abs_rv_dev, axis=-1, keepdims=True)
+            is_rv_max = (abs_rv_dev == rv_max_val).astype(mx.float32)
+            rv_max_mask = is_rv_max / mx.maximum(mx.sum(is_rv_max, axis=-1, keepdims=True), 1.0)
+            u_rv = rv_max_mask * mx.sign(rv_dev)
+            d_rv_max = u_rv - mx.mean(u_rv, axis=-1, keepdims=True)
+
+            j_rv_std = (rv_dev * (inv_rv / rv_std)) * static_deriv[:, :r_cnt]
+            j_rv_max = d_rv_max * static_deriv[:, :r_cnt]
+            g_rv_raw = w_vov[2 * d_feat] * j_rv_std + w_vov[2 * d_feat + 2] * j_rv_max
+            j_rv_slope = None
+            if r_cnt > 1:
+                s_sgn = mx.sign(rv_static[:, 0] - rv_static[:, -1])[:, None]
+                if r_cnt == 2:
+                    slope_unit = mx.concatenate([s_sgn, -s_sgn], axis=-1)
+                else:
+                    slope_unit = mx.concatenate(
+                        [s_sgn, mx.zeros((batch, r_cnt - 2), dtype=mx.float32), -s_sgn],
+                        axis=-1,
+                    )
+                j_rv_slope = slope_unit * static_deriv[:, :r_cnt]
+                g_rv_raw = g_rv_raw + w_vov[2 * d_feat + 1] * j_rv_slope
+            g_vov_stat = (
+                mx.pad(g_rv_raw, [(0, 0), (0, cfg.num_static_features - r_cnt)])
+                if r_cnt < cfg.num_static_features
+                else g_rv_raw
+            )
+            g_stat = mx.stack([g_stat[:, 0], g_stat[:, 1] + g_vov_stat], axis=1)
+            if s_var_arr is not None:
+                sv_r = s_var_arr[:, :r_cnt]
+                vov_var_acc = (
+                    vov_var_acc
+                    + vov_w_var[2 * d_feat] * mx.sum(j_rv_std * j_rv_std * sv_r, axis=1)
+                    + vov_w_var[2 * d_feat + 2] * mx.sum(j_rv_max * j_rv_max * sv_r, axis=1)
+                )
+                if j_rv_slope is not None:
+                    vov_var_acc = vov_var_acc + vov_w_var[2 * d_feat + 1] * mx.sum(
+                        j_rv_slope * j_rv_slope * sv_r, axis=1
+                    )
+
+        in_var = mx.zeros((batch, 2), dtype=mx.float32)
+        if w_var_arr is not None:
+            in_var = in_var + mx.sum(g_win * g_win * w_var_arr[:, None, :, :], axis=(2, 3))
+        if s_arr is not None and s_var_arr is not None:
+            assert g_stat is not None
+            in_var = in_var + mx.sum(g_stat * g_stat * s_var_arr[:, None, :], axis=2)
+        in_var = in_var + skip_var_out
+
+        raw_epistemic = raw_epistemic + in_var[:, 0]
+        raw_var_variance = raw_var_variance + in_var[:, 1] + vov_var_acc
+        clamped_var_variance = mx.maximum(raw_var_variance, 0.0)
+        aleatoric = _lognormal_aleatoric_moments_mx(
+            mx,
+            raw_var_mean,
+            clamped_var_variance,
+            self._z11_nodes,
+            self._w11_nodes,
+            variance_floor=cfg.variance_floor,
+            use_metal=use_metal,
+        )
+        epistemic = mx.maximum(raw_epistemic, 0.0)
+        return mean_col, aleatoric, epistemic, aleatoric + epistemic
+
     def predict(
         self,
         window_inputs: np.ndarray | Any,
@@ -1153,7 +1472,17 @@ class MlxBNN:
                 )
 
         cache_tup = self._get_eval_cache_tuple()
-        if compiled:
+        if self.config.use_summary_skip and (w_var_arr is not None or s_var_arr is not None):
+            with mx.stream(stream):
+                mean, ale, epi, tot = self._predict_uncertain_composite_mx(
+                    cache_tup,
+                    w_arr,
+                    s_arr,
+                    w_var_arr,
+                    s_var_arr,
+                    use_metal=(device_key == "gpu"),
+                )
+        elif compiled:
             has_wv = w_var_arr is not None
             has_sv = s_var_arr is not None
             fn = self._get_compiled_raw_predict(

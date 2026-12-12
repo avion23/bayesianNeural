@@ -538,8 +538,12 @@ def _solve_spd_ridge(
 
     chol, info = torch.linalg.cholesky_ex(a)
     if int(info.item()) == 0:
-        cond_val = float(torch.linalg.cond(a).item())
-        if math.isfinite(cond_val) and cond_val <= cond_limit:
+        eye_a = torch.eye(a.shape[0], dtype=torch.float64, device=a.device)
+        inv_chol = torch.linalg.solve_triangular(chol, eye_a, upper=False)
+        cond_ub = float((chol.square().sum() * inv_chol.square().sum()).item())
+        if math.isfinite(cond_ub) and (
+            cond_ub <= cond_limit or float(torch.linalg.cond(a).item()) <= cond_limit
+        ):
             sol = torch.cholesky_solve(b_2d, chol)
             return sol.squeeze(-1) if is_vec else sol
 
@@ -1102,7 +1106,9 @@ def _build_sparse_pls_candidates(
 
 def _build_batched_sparse_pls_candidates(
     x_mat: torch.Tensor | _StreamingFlatSource,
-    bundles: Sequence[tuple[torch.Tensor | None, torch.Tensor, Sequence[tuple[torch.Tensor, int, int]]]],
+    bundles: Sequence[
+        tuple[torch.Tensor | None, torch.Tensor, Sequence[tuple[torch.Tensor, int, int]]]
+    ],
     *,
     shifts: tuple[float, ...] = (0.0, 1.25, -1.25),
     scale: float = 1.15,
@@ -1166,7 +1172,9 @@ def _build_batched_sparse_pls_candidates(
                 for b_idx, t_idx, _, _ in active_items
             ]
             wt_mat = torch.stack(wt_cols, dim=1)
-            xt_wt_mat = torch.zeros((n_cols, len(active_items)), dtype=torch.float64, device=x_mat.device)
+            xt_wt_mat = torch.zeros(
+                (n_cols, len(active_items)), dtype=torch.float64, device=x_mat.device
+            )
         else:
             wt_mat = None
             xt_wt_mat = None
@@ -1253,9 +1261,7 @@ def _build_batched_sparse_pls_candidates(
                         t_res_next = torch.where(mask_m, t_res_next, torch.zeros_like(t_res_next))
                     bundle_t_res[b_idx][t_idx] = t_res_next
 
-    resolved_moments = [
-        (global_mean, global_std) if mom is None else mom for mom in bundle_moments
-    ]
+    resolved_moments = [(global_mean, global_std) if mom is None else mom for mom in bundle_moments]
     flattened = [[cand for tc in per_t for cand in tc] for per_t in bundle_cands]
     return flattened, resolved_moments
 
@@ -1436,12 +1442,22 @@ def _omp_select_from_gram(
             g_sub = gram[idx_s][:, idx_s]
             reg = 1e-3 * diag_s
             chol: torch.Tensor | None = None
+            diag_ratio = float(diag_s.max().item()) / float(diag_s.min().clamp_min(1e-30).item())
             for jitter in (1.0, 10.0, 100.0, 1000.0):
                 g_ss = g_sub + torch.diag(reg * jitter + 1e-9)
                 chol_try, info = torch.linalg.cholesky_ex(g_ss)
-                if int(info.item()) == 0 and float(torch.linalg.cond(g_ss).item()) <= 1e12:
-                    chol = chol_try
-                    break
+                if int(info.item()) == 0:
+                    if diag_ratio <= 1e7 and len(selected) <= 1024:
+                        chol = chol_try
+                        break
+                    eye_s = torch.eye(g_ss.shape[0], dtype=torch.float64, device=gram.device)
+                    inv_l = torch.linalg.solve_triangular(chol_try, eye_s, upper=False)
+                    cond_ub = float((chol_try.square().sum() * inv_l.square().sum()).item())
+                    if math.isfinite(cond_ub) and (
+                        cond_ub <= 1e12 or float(torch.linalg.cond(g_ss).item()) <= 1e12
+                    ):
+                        chol = chol_try
+                        break
             g_js = gram[:, idx_s]
             rhs_all = torch.cat(
                 (g_js.T, g_r[idx_s].unsqueeze(1), g_z[idx_s].unsqueeze(1)),
@@ -1592,11 +1608,15 @@ def _batched_gram_omp_select_dual(
         n_forced = min(len(forced_list), out_dim)
         specific_list = forced_list + list(raw_cands_b)
         if not specific_list and not shared_list:
-            eye_w = torch.eye(min(out_dim, n_cols), n_cols, dtype=torch.float64, device=x_mat.device)
+            eye_w = torch.eye(
+                min(out_dim, n_cols), n_cols, dtype=torch.float64, device=x_mat.device
+            )
             specific_list = [(eye_w[i], 0.0, 1.15) for i in range(eye_w.shape[0])]
         raw_list = specific_list + shared_list
         w_spec = (
-            torch.stack([w for w, _, _ in specific_list]).to(dtype=torch.float64, device=x_mat.device)
+            torch.stack([w for w, _, _ in specific_list]).to(
+                dtype=torch.float64, device=x_mat.device
+            )
             if specific_list
             else torch.empty((0, n_cols), dtype=torch.float64, device=x_mat.device)
         )
@@ -1624,18 +1644,23 @@ def _batched_gram_omp_select_dual(
     )
     n_proj_base = int(w_proj_base.shape[0])
 
-    # Pass 1: float64 projection moments per bundle strictly on each bundle's valid mask.
-    sum_p_list = [
-        torch.zeros(bundle_w_mats[b].shape[0], dtype=torch.float64, device=x_mat.device)
+    # Pass 1: float64 projection moments (global X-only for shared_cands; mask_b for bundle-specific).
+    sum_p_sh = torch.zeros(n_shared, dtype=torch.float64, device=x_mat.device)
+    sum_sq_p_sh = torch.zeros(n_shared, dtype=torch.float64, device=x_mat.device)
+    sum_p_spec = [
+        torch.zeros(
+            bundle_slices[b][1] - bundle_slices[b][0], dtype=torch.float64, device=x_mat.device
+        )
         for b in range(n_bundles)
     ]
-    sum_sq_p_list = [
-        torch.zeros(bundle_w_mats[b].shape[0], dtype=torch.float64, device=x_mat.device)
+    sum_sq_p_spec = [
+        torch.zeros(
+            bundle_slices[b][1] - bundle_slices[b][0], dtype=torch.float64, device=x_mat.device
+        )
         for b in range(n_bundles)
     ]
     counts_b = [
-        n_rows if mask_b is None else int(mask_b.sum().item())
-        for mask_b, *_ in bundle_specs
+        n_rows if mask_b is None else int(mask_b.sum().item()) for mask_b, *_ in bundle_specs
     ]
     can_cache_proj = isinstance(x_mat, torch.Tensor) and n_rows <= chunk_size
     cached_p_base: torch.Tensor | None = None
@@ -1647,28 +1672,51 @@ def _batched_gram_omp_select_dual(
             p_chunk = xc @ w_proj_base_t
             if can_cache_proj:
                 cached_p_base = p_chunk
+            if n_shared > 0:
+                p_sh = p_chunk[:, :n_shared]
+                sum_p_sh.add_(p_sh.sum(dim=0))
+                sum_sq_p_sh.add_((p_sh * p_sh).sum(dim=0))
             for b in range(n_bundles):
-                s_start, s_end, sh_start, sh_end = bundle_slices[b]
-                parts: list[torch.Tensor] = []
-                if s_end > s_start:
-                    parts.append(p_chunk[:, s_start:s_end])
-                if sh_end > sh_start:
-                    parts.append(p_chunk[:, sh_start:sh_end])
-                p_b = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+                s_start, s_end, _, _ = bundle_slices[b]
+                if s_end <= s_start:
+                    continue
+                p_sp = p_chunk[:, s_start:s_end]
                 mask_b = bundle_specs[b][0]
                 if mask_b is not None:
                     act = mask_b[start:end]
                     if not bool(act.any().item()):
                         continue
-                    p_b = p_b[act]
-                sum_p_list[b].add_(p_b.sum(dim=0))
-                sum_sq_p_list[b].add_((p_b * p_b).sum(dim=0))
+                    p_sp = p_sp[act]
+                sum_p_spec[b].add_(p_sp.sum(dim=0))
+                sum_sq_p_spec[b].add_((p_sp * p_sp).sum(dim=0))
 
-    # Build w_eff, b_eff + SWIM + padding per bundle.
+    # Build shared gains/shifts (X-only) and per-bundle w_eff, b_eff + SWIM + padding.
+    if n_shared > 0:
+        inv_n_all = 1.0 / float(max(n_rows, 1))
+        p_mean_sh = sum_p_sh * inv_n_all
+        p_std_sh = torch.sqrt(
+            (sum_sq_p_sh * inv_n_all - p_mean_sh.square()).clamp_min(0.0)
+        ).clamp_min(1e-2)
+        scales_sh = torch.tensor(
+            [sc for _, _, sc in shared_list], dtype=torch.float64, device=x_mat.device
+        )
+        shifts_sh = torch.tensor(
+            [sh for _, sh, _ in shared_list], dtype=torch.float64, device=x_mat.device
+        )
+        w_norms_sh = shared_w_mat.norm(dim=1).clamp_min(1e-12)
+        gains_sh = torch.minimum(scales_sh / p_std_sh, max_row_norm / w_norms_sh)
+        b_eff_sh = -(gains_sh * p_mean_sh) + shifts_sh
+    else:
+        p_mean_sh = torch.empty(0, dtype=torch.float64, device=x_mat.device)
+        p_std_sh = torch.empty(0, dtype=torch.float64, device=x_mat.device)
+        gains_sh = torch.empty(0, dtype=torch.float64, device=x_mat.device)
+        b_eff_sh = torch.empty(0, dtype=torch.float64, device=x_mat.device)
+
     bundle_w_eff: list[torch.Tensor] = []
     bundle_b_eff: list[torch.Tensor] = []
-    bundle_gains: list[torch.Tensor] = []
-    bundle_n_base: list[int] = []
+    bundle_gains_spec: list[torch.Tensor] = []
+    bundle_b_spec: list[torch.Tensor] = []
+    bundle_n_spec: list[int] = []
     bundle_extra_w: list[torch.Tensor | None] = []
     bundle_extra_b: list[torch.Tensor | None] = []
     extra_blocks: list[torch.Tensor] = []
@@ -1677,14 +1725,25 @@ def _batched_gram_omp_select_dual(
 
     for b in range(n_bundles):
         mask_b, _, r_tgt_b, z_tgt_b, _, _, x_mom_b = bundle_specs[b]
-        inv_cnt = 1.0 / float(max(counts_b[b], 1))
-        p_mean = sum_p_list[b] * inv_cnt
-        p_var = (sum_sq_p_list[b] * inv_cnt - p_mean.square()).clamp_min(0.0)
-        p_std = torch.sqrt(p_var).clamp_min(1e-2)
-        gains = torch.minimum(bundle_scales[b] / p_std, max_row_norm / bundle_w_norms[b])
-        w_eff = bundle_w_mats[b] * gains.unsqueeze(1)
-        b_eff = -(gains * p_mean) + bundle_shifts[b]
-        n_base = int(bundle_w_mats[b].shape[0])
+        n_sp = bundle_slices[b][1] - bundle_slices[b][0]
+        if n_sp > 0:
+            inv_cnt = 1.0 / float(max(counts_b[b], 1))
+            p_mean_sp = sum_p_spec[b] * inv_cnt
+            p_std_sp = torch.sqrt(
+                (sum_sq_p_spec[b] * inv_cnt - p_mean_sp.square()).clamp_min(0.0)
+            ).clamp_min(1e-2)
+            gains_sp = torch.minimum(
+                bundle_scales[b][:n_sp] / p_std_sp, max_row_norm / bundle_w_norms[b][:n_sp]
+            )
+            b_eff_sp = -(gains_sp * p_mean_sp) + bundle_shifts[b][:n_sp]
+        else:
+            gains_sp = torch.empty(0, dtype=torch.float64, device=x_mat.device)
+            b_eff_sp = torch.empty(0, dtype=torch.float64, device=x_mat.device)
+
+        gains_b = torch.cat((gains_sp, gains_sh), dim=0) if n_shared > 0 else gains_sp
+        b_eff_base = torch.cat((b_eff_sp, b_eff_sh), dim=0) if n_shared > 0 else b_eff_sp
+        w_eff = bundle_w_mats[b] * gains_b.unsqueeze(1)
+        b_eff = b_eff_base
 
         w_extra: torch.Tensor | None = None
         b_extra: torch.Tensor | None = None
@@ -1717,8 +1776,9 @@ def _batched_gram_omp_select_dual(
 
         bundle_w_eff.append(w_eff)
         bundle_b_eff.append(b_eff)
-        bundle_gains.append(gains)
-        bundle_n_base.append(n_base)
+        bundle_gains_spec.append(gains_sp)
+        bundle_b_spec.append(b_eff_sp)
+        bundle_n_spec.append(n_sp)
         bundle_extra_w.append(w_extra)
         bundle_extra_b.append(b_extra)
         if w_extra is not None:
@@ -1767,51 +1827,70 @@ def _batched_gram_omp_select_dual(
         wr_list.append(wr)
         wz_list.append(wz)
         phi_w_sums.append(torch.zeros(n_cands_b, dtype=torch.float64, device=x_mat.device))
-        gram_raws.append(torch.zeros((n_cands_b, n_cands_b), dtype=torch.float64, device=x_mat.device))
+        gram_raws.append(
+            torch.zeros((n_cands_b, n_cands_b), dtype=torch.float64, device=x_mat.device)
+        )
         g_rs.append(torch.zeros(n_cands_b, dtype=torch.float64, device=x_mat.device))
         g_zs.append(torch.zeros(n_cands_b, dtype=torch.float64, device=x_mat.device))
 
-    # Pass 2: pure float64 NPN activation + Gram & correlation accumulation.
+    # Pass 2: pure float64 NPN activation + Gram & correlation accumulation (shared phi computed once/chunk).
     if can_cache_proj and cached_p_base is not None:
         assert isinstance(x_mat, torch.Tensor)
         p_extra_full = (
-            x_mat.to(dtype=torch.float64) @ w_proj_extra.T
-            if w_proj_extra.shape[0] > 0
+            x_mat.to(dtype=torch.float64) @ w_proj_extra.T if w_proj_extra.shape[0] > 0 else None
+        )
+        phi_shared_full = (
+            npn_moments(cached_p_base[:, :n_shared] * gains_sh + b_eff_sh, None, alpha=alpha)[0]
+            if n_shared > 0
             else None
         )
         for b in range(n_bundles):
-            s_start, s_end, sh_start, sh_end = bundle_slices[b]
+            s_start, s_end, _, _ = bundle_slices[b]
             e_start, e_end = extra_slices[b]
-            n_cands_b = int(bundle_w_eff[b].shape[0])
-            n_base = bundle_n_base[b]
-            gains = bundle_gains[b]
-            b_eff = bundle_b_eff[b]
+            n_sp = bundle_n_spec[b]
+            n_ex = e_end - e_start
             mask_b, weights_b, *_ = bundle_specs[b]
-
-            base_parts: list[torch.Tensor] = []
-            if s_end > s_start:
-                base_parts.append(cached_p_base[:, s_start:s_end])
-            if sh_end > sh_start:
-                base_parts.append(cached_p_base[:, sh_start:sh_end])
-            p_base_b = base_parts[0] if len(base_parts) == 1 else torch.cat(base_parts, dim=1)
-            z_full = torch.empty((n_rows, n_cands_b), dtype=torch.float64, device=x_mat.device)
-            z_full[:, :n_base] = p_base_b * gains + b_eff[:n_base]
-            if e_end > e_start and p_extra_full is not None:
+            z_local_parts: list[torch.Tensor] = []
+            if n_sp > 0:
+                p_sp = cached_p_base[:, s_start:s_end]
+                if mask_b is not None:
+                    p_sp = p_sp[mask_b]
+                z_local_parts.append(p_sp * bundle_gains_spec[b] + bundle_b_spec[b])
+            if n_ex > 0 and p_extra_full is not None:
+                p_ex = p_extra_full[:, e_start:e_end]
+                if mask_b is not None:
+                    p_ex = p_ex[mask_b]
                 b_ex = bundle_extra_b[b]
                 assert b_ex is not None
-                z_full[:, n_base:] = p_extra_full[:, e_start:e_end] + b_ex
+                z_local_parts.append(p_ex + b_ex)
+
+            if z_local_parts:
+                z_loc = (
+                    z_local_parts[0] if len(z_local_parts) == 1 else torch.cat(z_local_parts, dim=1)
+                )
+                phi_loc, _ = npn_moments(z_loc, None, alpha=alpha)
+                if phi_shared_full is not None:
+                    phi_sh_b = phi_shared_full[mask_b] if mask_b is not None else phi_shared_full
+                    if n_ex > 0 and n_sp > 0:
+                        phi_c = torch.cat((phi_loc[:, :n_sp], phi_sh_b, phi_loc[:, n_sp:]), dim=1)
+                    elif n_ex > 0:
+                        phi_c = torch.cat((phi_sh_b, phi_loc), dim=1)
+                    else:
+                        phi_c = torch.cat((phi_loc, phi_sh_b), dim=1)
+                else:
+                    phi_c = phi_loc
+            else:
+                assert phi_shared_full is not None
+                phi_c = phi_shared_full[mask_b] if mask_b is not None else phi_shared_full
 
             if mask_b is not None:
-                z_act = z_full[mask_b]
                 wc = weights_b[mask_b].to(dtype=torch.float64)
                 wr_c = wr_list[b][mask_b]
                 wz_c = wz_list[b][mask_b]
             else:
-                z_act = z_full
                 wc = weights_b.to(dtype=torch.float64)
                 wr_c = wr_list[b]
                 wz_c = wz_list[b]
-            phi_c, _ = npn_moments(z_act, None, alpha=alpha)
             phi_w = phi_c * wc.unsqueeze(1)
             phi_w_sums[b].add_(phi_w.sum(dim=0))
             gram_raws[b].addmm_(phi_w.T, phi_c)
@@ -1829,6 +1908,11 @@ def _batched_gram_omp_select_dual(
             p_all = xc @ w_all_proj_t
             p_base_c = p_all[:, :n_proj_base]
             p_extra_c = p_all[:, n_proj_base:]
+            phi_shared_c = (
+                npn_moments(p_base_c[:, :n_shared] * gains_sh + b_eff_sh, None, alpha=alpha)[0]
+                if n_shared > 0
+                else None
+            )
             for b in range(n_bundles):
                 mask_b, weights_b, *_ = bundle_specs[b]
                 if mask_b is not None:
@@ -1837,36 +1921,53 @@ def _batched_gram_omp_select_dual(
                         continue
                     pb_act = p_base_c[act]
                     pe_act = p_extra_c[act]
+                    phi_sh_act = None if phi_shared_c is None else phi_shared_c[act]
                     wc = weights_b[start:end][act].to(dtype=torch.float64)
                     wr_c = wr_list[b][start:end][act]
                     wz_c = wz_list[b][start:end][act]
                 else:
                     pb_act = p_base_c
                     pe_act = p_extra_c
+                    phi_sh_act = phi_shared_c
                     wc = weights_b[start:end].to(dtype=torch.float64)
                     wr_c = wr_list[b][start:end]
                     wz_c = wz_list[b][start:end]
 
-                s_start, s_end, sh_start, sh_end = bundle_slices[b]
+                s_start, s_end, _, _ = bundle_slices[b]
                 e_start, e_end = extra_slices[b]
-                n_cands_b = int(bundle_w_eff[b].shape[0])
-                n_base = bundle_n_base[b]
-                gains = bundle_gains[b]
-                b_eff = bundle_b_eff[b]
-                base_parts = []
-                if s_end > s_start:
-                    base_parts.append(pb_act[:, s_start:s_end])
-                if sh_end > sh_start:
-                    base_parts.append(pb_act[:, sh_start:sh_end])
-                p_b = base_parts[0] if len(base_parts) == 1 else torch.cat(base_parts, dim=1)
-                z_c = torch.empty((pb_act.shape[0], n_cands_b), dtype=torch.float64, device=x_mat.device)
-                z_c[:, :n_base] = p_b * gains + b_eff[:n_base]
-                if e_end > e_start:
+                n_sp = bundle_n_spec[b]
+                n_ex = e_end - e_start
+                z_local_parts = []
+                if n_sp > 0:
+                    z_local_parts.append(
+                        pb_act[:, s_start:s_end] * bundle_gains_spec[b] + bundle_b_spec[b]
+                    )
+                if n_ex > 0:
                     b_ex = bundle_extra_b[b]
                     assert b_ex is not None
-                    z_c[:, n_base:] = pe_act[:, e_start:e_end] + b_ex
+                    z_local_parts.append(pe_act[:, e_start:e_end] + b_ex)
+                if z_local_parts:
+                    z_loc = (
+                        z_local_parts[0]
+                        if len(z_local_parts) == 1
+                        else torch.cat(z_local_parts, dim=1)
+                    )
+                    phi_loc, _ = npn_moments(z_loc, None, alpha=alpha)
+                    if phi_sh_act is not None:
+                        if n_ex > 0 and n_sp > 0:
+                            phi_c = torch.cat(
+                                (phi_loc[:, :n_sp], phi_sh_act, phi_loc[:, n_sp:]), dim=1
+                            )
+                        elif n_ex > 0:
+                            phi_c = torch.cat((phi_sh_act, phi_loc), dim=1)
+                        else:
+                            phi_c = torch.cat((phi_loc, phi_sh_act), dim=1)
+                    else:
+                        phi_c = phi_loc
+                else:
+                    assert phi_sh_act is not None
+                    phi_c = phi_sh_act
 
-                phi_c, _ = npn_moments(z_c, None, alpha=alpha)
                 phi_w = phi_c * wc.unsqueeze(1)
                 phi_w_sums[b].add_(phi_w.sum(dim=0))
                 gram_raws[b].addmm_(phi_w.T, phi_c)
@@ -1923,9 +2024,13 @@ def _compute_wsp2_hidden_layer_params(
         max=min(inact_std * 0.85, 0.015),
     )
     std_block = torch.where(active_mask, active_std, torch.full_like(active_slice, inact_std))
-    std_full = torch.full((out_features, in_features), inact_std, dtype=torch.float64, device=device)
+    std_full = torch.full(
+        (out_features, in_features), inact_std, dtype=torch.float64, device=device
+    )
     std_full[:n_used, col_offset : col_offset + in_used] = std_block
-    eb_var = float((w_mu.detach().to(dtype=torch.float64).square() + std_full.square()).mean().item())
+    eb_var = float(
+        (w_mu.detach().to(dtype=torch.float64).square() + std_full.square()).mean().item()
+    )
     prior_scale = max(math.sqrt(eb_var), 0.012)
 
     w_rho = _std_to_rho(std_full, std_floor).to(dtype=param_dtype)
@@ -2366,21 +2471,41 @@ def _compile_wsp2_hidden_layers(
     lam_v: float,
     ov_s: float,
     overlap_factor: float = 1.0,
+    purge: int = 0,
     ret_idx: int,
     high_idx: int | None,
     low_idx: int | None,
     max_active_neurons: int | None,
     use_swim: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, int]:
-    """2-layer supervised nonlinear circuits: PLS + SWIM + Block-OMP + OOF residual cascade."""
+    fold_bundles: Sequence[
+        tuple[
+            tuple[int, int, int, int],
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            float,
+            float,
+        ]
+    ] = (),
+    allow_small_sample_fallback: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    int,
+    list[tuple[torch.Tensor, torch.Tensor | None]],
+]:
+    """Compile hidden layers for full model and cross-fitting folds without held-out leakage."""
     num_bnn = len(model.bnn_layers)
     win_size = model.window_size
     n_dyn = model.num_features
     n_stat = model.num_static_features
+    n_folds = len(fold_bundles)
 
     cur_act: torch.Tensor | _StreamingFlatSource = flat_bounded
     cur_var: torch.Tensor | None = None
     _, cur_in_used = _source_shape(flat_bounded)
+    fold_acts: list[tuple[torch.Tensor, torch.Tensor | None]] = []
 
     for l_idx in range(num_bnn - 1):
         layer_l = cast(BayesianLinear, model.bnn_layers[l_idx])
@@ -2391,70 +2516,95 @@ def _compile_wsp2_hidden_layers(
             x_in = flat_bounded
             n_rows, in_dim = _source_shape(x_in)
             k_pls = min(16, max(4, n_rows // 30))
-            raw_cands = _build_sparse_pls_candidates(
+            domain_cands = _build_layer0_domain_candidates(
+                win_size=win_size,
+                n_dyn=n_dyn,
+                n_stat=n_stat,
+                in_dim=in_dim,
+                ret_idx=ret_idx,
+                high_idx=high_idx,
+                low_idx=low_idx,
+            )
+
+            pls_bundles: list[
+                tuple[torch.Tensor | None, torch.Tensor, Sequence[tuple[torch.Tensor, int, int]]]
+            ] = []
+            fold_masks: list[torch.Tensor] = []
+            for (_, _, la_k, rb_k), wp_k, r_sk_k, z_v_k, _, _, _ in fold_bundles:
+                mask_k = _fold_train_mask(n_rows, la_k, rb_k, device=y64.device)
+                y_k = torch.where(mask_k, y64, torch.zeros_like(y64))
+                fold_masks.append(mask_k)
+                pls_bundles.append(
+                    (
+                        mask_k,
+                        wp_k,
+                        [
+                            (y_k, 4, k_pls),
+                            (r_sk_k, 8, k_pls),
+                            (z_v_k, 6, k_pls),
+                            (r_sk_k.abs(), 4, k_pls),
+                        ],
+                    )
+                )
+            pls_bundles.append(
+                (
+                    None,
+                    weights,
+                    [
+                        (y64, 4, k_pls),
+                        (r_skip, 8, k_pls),
+                        (z_var, 6, k_pls),
+                        (r_skip.abs(), 4, k_pls),
+                    ],
+                )
+            )
+            pls_cands_list, x_moments_list = _build_batched_sparse_pls_candidates(
                 x_in,
-                [(y64, 4, k_pls), (r_skip, 8, k_pls), (z_var, 6, k_pls), (r_skip.abs(), 4, k_pls)],
-                weights,
+                pls_bundles,
                 shifts=(0.0, 1.25, -1.25),
                 scale=1.25,
             )
-            w_short = max(2, win_size // 6)
-            short_w = torch.zeros(in_dim, dtype=torch.float64)
-            early_w = torch.zeros(in_dim, dtype=torch.float64)
-            for t in range(w_short):
-                early_w[t * n_dyn + ret_idx] = 1.0 / float(w_short)
-            for t in range(win_size - w_short, win_size):
-                short_w[t * n_dyn + ret_idx] = 1.0 / float(w_short)
-            raw_cands.append((short_w, 0.0, 1.25))
-            raw_cands.append((early_w, 0.0, 1.25))
-            raw_cands.append((short_w - early_w, 0.0, 1.25))
-            for lag in range(min(4, win_size)):
-                t_bar = win_size - 1 - lag
-                bw = torch.zeros(in_dim, dtype=torch.float64)
-                bw[t_bar * n_dyn + ret_idx] = 1.0
-                raw_cands.append((bw, 0.0, 1.25))
-                raw_cands.append((bw, 1.2, 1.25))
-                if high_idx is not None and low_idx is not None:
-                    rw = torch.zeros(in_dim, dtype=torch.float64)
-                    rw[t_bar * n_dyn + high_idx] = 1.0
-                    rw[t_bar * n_dyn + low_idx] = -1.0
-                    raw_cands.append((rw, 0.0, 1.25))
-                    raw_cands.append((rw, 1.2, 1.25))
-                    ww = torch.zeros(in_dim, dtype=torch.float64)
-                    ww[t_bar * n_dyn + high_idx] = 1.0
-                    ww[t_bar * n_dyn + low_idx] = 1.0
-                    ww[t_bar * n_dyn + ret_idx] = -2.0
-                    raw_cands.append((ww, 0.0, 1.2))
-            for t_early in range(min(4, max(0, win_size - 4))):
-                eb_w = torch.zeros(in_dim, dtype=torch.float64)
-                eb_w[t_early * n_dyn + ret_idx] = 1.0
-                raw_cands.append((eb_w, 0.0, 1.2))
-            if n_stat > 0:
-                s_off = win_size * n_dyn
-                # Individual static feature nonlinear bells across ALL static channels.
-                for i in range(n_stat):
-                    sw = torch.zeros(in_dim, dtype=torch.float64)
-                    sw[s_off + i] = 1.0
-                    for sh in (-1.0, 0.0, 1.0):
-                        raw_cands.append((sw, sh, 1.25))
-                # Static contrasts across ALL static channels (bounded cleanly for wide static vectors).
-                pair_span = 2 if n_stat > 24 else (4 if n_stat > 14 else 6)
-                for i in range(n_stat):
-                    for j in range(i + 1, min(n_stat, i + 1 + pair_span)):
-                        cw = torch.zeros(in_dim, dtype=torch.float64)
-                        cw[s_off + i] = 1.0
-                        cw[s_off + j] = -1.0
-                        raw_cands.append((cw, 0.0, 1.2))
-                        raw_cands.append((cw, 1.2, 1.2))
 
             l0_norm = 0.85 if (n_stat == 0 or not model.use_summary_skip) else 0.76
-            w_sel, b_sel = _gram_omp_select_dual(
+            omp_specs: list[
+                tuple[
+                    torch.Tensor | None,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    Sequence[tuple[torch.Tensor, float, float]],
+                    Sequence[tuple[torch.Tensor, float, float]] | None,
+                    tuple[torch.Tensor, torch.Tensor],
+                ]
+            ] = []
+            for k_idx, (_, wp_k, r_sk_k, z_v_k, _, _, _) in enumerate(fold_bundles):
+                omp_specs.append(
+                    (
+                        fold_masks[k_idx],
+                        wp_k,
+                        r_sk_k,
+                        z_v_k,
+                        pls_cands_list[k_idx],
+                        None,
+                        x_moments_list[k_idx],
+                    )
+                )
+            omp_specs.append(
+                (
+                    None,
+                    weights,
+                    r_skip,
+                    z_var,
+                    pls_cands_list[-1],
+                    None,
+                    x_moments_list[-1],
+                )
+            )
+            sel_pairs = _batched_gram_omp_select_dual(
                 x_in,
-                raw_cands,
-                r_skip,
-                z_var,
-                cap_l,
-                weights,
+                shared_cands=domain_cands,
+                bundle_specs=omp_specs,
+                out_dim=cap_l,
                 alpha=model.stein_alpha,
                 max_row_norm=l0_norm,
                 use_swim=use_swim,
@@ -2462,15 +2612,146 @@ def _compile_wsp2_hidden_layers(
                 taper_min=0.14 if cap_l > 8 else 1.0,
                 taper_decay=3.2 if cap_l > 8 else 0.0,
             )
-            cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel, b_sel)
-            z_mean, z_v = _forward_layer0_moments_chunked(layer_l, cur_act, flat_bounded_sq)
-            cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
+
+            w_sel_full, b_sel_full = sel_pairs[-1]
+            cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel_full, b_sel_full)
+            fold_param_tuples: list[
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+            ] = []
+            for k_idx in range(n_folds):
+                w_mu_k, b_mu_k, w_rho_k, b_rho_k, _, _ = _compute_wsp2_hidden_layer_params(
+                    sel_pairs[k_idx][0],
+                    sel_pairs[k_idx][1],
+                    in_features=layer_l.in_features,
+                    out_features=layer_l.out_features,
+                    std_floor=layer_l.std_floor,
+                    param_dtype=layer_l.weight_mu.dtype,
+                )
+                fold_param_tuples.append((w_mu_k, b_mu_k, w_rho_k, b_rho_k))
+
+            if fold_param_tuples:
+                (cur_act, cur_var), fold_l0_acts = _forward_layer0_batched_moments(
+                    model,
+                    cur_act,
+                    flat_bounded_sq,
+                    layer_l,
+                    fold_param_tuples,
+                )
+                fold_acts = [(act_k, var_k) for act_k, var_k in fold_l0_acts]
+            else:
+                z_mean, z_v = _forward_layer0_moments_chunked(layer_l, cur_act, flat_bounded_sq)
+                cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
             continue
 
         assert isinstance(cur_act, torch.Tensor)
-        h_prev = cur_act[:, :cur_in_used]
+        n_rows_cur = int(cur_act.shape[0])
+        h_prev_full = cur_act[:, :cur_in_used]
+
+        # Cross-fit Layer l on each fold's purged training set T_k and evaluate on T_k U I_k.
+        oof_m_post = (
+            torch.empty(n_rows_cur, dtype=torch.float64, device=y64.device) if n_folds > 0 else None
+        )
+        next_fold_acts: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+        for k_idx, ((a_k, b_k, la_k, rb_k), wp_k, r_sk_k, _, _, lam_s_k, lam_v_k) in enumerate(
+            fold_bundles
+        ):
+            act_k_prev, var_k_prev = fold_acts[k_idx]
+            mask_k = _fold_train_mask(n_rows_cur, la_k, rb_k, device=y64.device)
+            tr_idx_k = torch.nonzero(mask_k, as_tuple=False).squeeze(1)
+            h_tr_k = act_k_prev[tr_idx_k, :cur_in_used]
+            s_tr_k = None if s_x is None else s_x[tr_idx_k]
+            v_tr_k = None if v_x is None else v_x[tr_idx_k]
+            y_tr_k = y64[tr_idx_k]
+            w_tr_k = wp_k[tr_idx_k]
+            r_sk_tr_k = r_sk_k[tr_idx_k]
+
+            r_after_k, z_after_k, imp_m_k, imp_v_k = _compute_post_layer_oof_residuals(
+                h_tr_k,
+                s_tr_k,
+                v_tr_k,
+                y_tr_k,
+                w_tr_k,
+                lam_s=lam_s_k,
+                lam_v=lam_v_k,
+                ov_s=ov_s,
+                purge_bars=purge,
+                allow_small_sample_fallback=True,
+            )
+            if oof_m_post is not None:
+                # Fit fold-k post-layer ridge strictly on T_k to predict I_k without leakage.
+                ones_tr_k = torch.ones(
+                    (int(tr_idx_k.shape[0]), 1), dtype=h_tr_k.dtype, device=y64.device
+                )
+                ones_val_k = torch.ones((b_k - a_k, 1), dtype=h_tr_k.dtype, device=y64.device)
+                ds_k = int(s_tr_k.shape[1]) if s_tr_k is not None else 0
+                pen_parts_k: list[torch.Tensor] = []
+                m_tr_parts_k: list[torch.Tensor] = []
+                m_val_parts_k: list[torch.Tensor] = []
+                if s_tr_k is not None and s_x is not None:
+                    m_tr_parts_k.append(s_tr_k)
+                    m_val_parts_k.append(s_x[a_k:b_k])
+                    pen_parts_k.append(
+                        torch.full((ds_k,), lam_s_k, dtype=torch.float64, device=y64.device)
+                    )
+                m_tr_parts_k.append(h_tr_k)
+                m_val_parts_k.append(act_k_prev[a_k:b_k, :cur_in_used])
+                pen_parts_k.append(
+                    torch.full(
+                        (cur_in_used,),
+                        max(lam_s_k * 2.0, 0.005 * ov_s * int(tr_idx_k.shape[0])),
+                        dtype=torch.float64,
+                        device=y64.device,
+                    )
+                )
+                m_tr_parts_k.append(ones_tr_k)
+                m_val_parts_k.append(ones_val_k)
+                pen_parts_k.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
+                des_tr_k = torch.cat(m_tr_parts_k, dim=1)
+                des_val_k = torch.cat(m_val_parts_k, dim=1)
+                th_post_k = _solve_spd_ridge(
+                    _chunked_xt_w_x(des_tr_k, w_tr_k) + torch.diag(torch.cat(pen_parts_k)),
+                    _chunked_xt_y(des_tr_k, w_tr_k * y_tr_k),
+                )
+                oof_m_post[a_k:b_k] = _chunked_matvec(des_val_k, th_post_k)
+
+            forced_k, raw_cands_k = _build_deep_layer_candidates(
+                h_tr_k, r_after_k, z_after_k, r_sk_tr_k, w_tr_k, imp_m_k, imp_v_k, cap_l=cap_l
+            )
+            w_sel_k, b_sel_k = _gram_omp_select_dual(
+                h_tr_k,
+                raw_cands_k,
+                r_after_k,
+                z_after_k,
+                cap_l,
+                w_tr_k,
+                alpha=model.stein_alpha,
+                max_row_norm=0.85,
+                use_swim=use_swim,
+                k_sparse=12,
+                forced_cands=forced_k,
+            )
+            _enforce_outgoing_connectivity_heuristic(w_sel_k, n_forced=len(forced_k))
+            w_mu_k, b_mu_k, w_rho_k, b_rho_k, _, _ = _compute_wsp2_hidden_layer_params(
+                w_sel_k,
+                b_sel_k,
+                in_features=layer_l.in_features,
+                out_features=layer_l.out_features,
+                std_floor=layer_l.std_floor,
+                param_dtype=layer_l.weight_mu.dtype,
+            )
+            zm_k, zv_k = _forward_virtual_hidden_moments(
+                act_k_prev,
+                var_k_prev,
+                w_mu_k,
+                b_mu_k,
+                w_rho_k,
+                b_rho_k,
+                std_floor=layer_l.std_floor,
+            )
+            next_fold_acts.append(model.activation.forward_moments(zm_k, zv_k))
+
         r_after, z_after, imp_m, imp_v = _compute_post_layer_oof_residuals(
-            h_prev,
+            h_prev_full,
             s_x,
             v_x,
             y64,
@@ -2479,67 +2760,16 @@ def _compile_wsp2_hidden_layers(
             lam_v=lam_v,
             ov_s=ov_s,
             overlap_factor=overlap_factor,
+            purge_bars=purge,
+            allow_small_sample_fallback=allow_small_sample_fallback,
+            oof_m_override=oof_m_post,
         )
 
-        top_m = torch.topk(imp_m, min(10, cur_in_used)).indices.tolist()
-        top_v = torch.topk(imp_v, min(10, cur_in_used)).indices.tolist()
-
-        # Explicit residual pass-through basis (deduplicated).
-        forced_l: list[tuple[torch.Tensor, float, float]] = []
-        n_pass = min(8, max(1, cap_l // 4), cur_in_used)
-        seen_pass: set[int] = set()
-        for ki in top_m[: max(1, n_pass - 2)] + top_v[:2] + top_m:
-            if len(forced_l) >= n_pass:
-                break
-            if ki in seen_pass:
-                continue
-            seen_pass.add(ki)
-            ew = torch.zeros(cur_in_used, dtype=torch.float64)
-            ew[ki] = 1.0
-            forced_l.append((ew, 0.0, 1.15))
-
-        raw_cands_l: list[tuple[torch.Tensor, float, float]] = []
-        for ki in set(top_m + top_v):
-            ew = torch.zeros(cur_in_used, dtype=torch.float64)
-            ew[ki] = 1.0
-            for sh in (0.0, 1.1, -1.1):
-                raw_cands_l.append((ew, sh, 1.25))
-        # Explicit pairwise interaction basis across top mean and variance Layer 0 circuits.
-        for ia in top_m[:6]:
-            for ib in top_v[:6]:
-                if ia != ib:
-                    pw = torch.zeros(cur_in_used, dtype=torch.float64)
-                    pw[ia] = 1.0 / math.sqrt(2.0)
-                    pw[ib] = 1.0 / math.sqrt(2.0)
-                    mw = torch.zeros(cur_in_used, dtype=torch.float64)
-                    mw[ia] = 1.0 / math.sqrt(2.0)
-                    mw[ib] = -1.0 / math.sqrt(2.0)
-                    raw_cands_l.append((pw, 0.7, 1.25))
-                    raw_cands_l.append((mw, -0.7, 1.25))
-                    raw_cands_l.append((pw, 0.0, 1.25))
-        for i_idx in range(min(5, len(top_m))):
-            for j_idx in range(i_idx + 1, min(5, len(top_m))):
-                ia, ib = top_m[i_idx], top_m[j_idx]
-                pw = torch.zeros(cur_in_used, dtype=torch.float64)
-                pw[ia] = 1.0 / math.sqrt(2.0)
-                pw[ib] = 1.0 / math.sqrt(2.0)
-                mw = torch.zeros(cur_in_used, dtype=torch.float64)
-                mw[ia] = 1.0 / math.sqrt(2.0)
-                mw[ib] = -1.0 / math.sqrt(2.0)
-                raw_cands_l.append((pw, 0.0, 1.25))
-                raw_cands_l.append((mw, 0.0, 1.25))
-        raw_cands_l.extend(
-            _build_sparse_pls_candidates(
-                h_prev,
-                [(r_after, 8, 12), (z_after, 6, 12), (r_skip, 4, 12)],
-                weights,
-                shifts=(0.0, 1.1, -1.1),
-                scale=1.25,
-            )
+        forced_l, raw_cands_l = _build_deep_layer_candidates(
+            h_prev_full, r_after, z_after, r_skip, weights, imp_m, imp_v, cap_l=cap_l
         )
-
         w_sel_l, b_sel_l = _gram_omp_select_dual(
-            h_prev,
+            h_prev_full,
             raw_cands_l,
             r_after,
             z_after,
@@ -2551,22 +2781,16 @@ def _compile_wsp2_hidden_layers(
             k_sparse=12,
             forced_cands=forced_l,
         )
-        # Ensure every active incoming neuron connects into Layer l with non-dead outgoing norm.
-        col_l2 = w_sel_l.norm(dim=0)
-        missing_cols = torch.where(col_l2 < 0.03)[0].tolist()
-        if missing_cols and w_sel_l.shape[0] > 0:
-            n_rows_l = int(w_sel_l.shape[0])
-            for m_i, col_idx in enumerate(missing_cols):
-                row_idx = (len(forced_l) + m_i) % n_rows_l
-                w_sel_l[row_idx, col_idx] = 0.06 if (m_i % 2 == 0) else -0.06
+        _enforce_outgoing_connectivity_heuristic(w_sel_l, n_forced=len(forced_l))
 
         assert isinstance(cur_act, torch.Tensor)
         cur_in_used = _program_wsp2_hidden_layer(layer_l, w_sel_l, b_sel_l)
         z_mean, z_v = layer_l.forward_moments(cur_act, cur_var)
         cur_act, cur_var = model.activation.forward_moments(z_mean, z_v)
+        fold_acts = next_fold_acts
 
     assert isinstance(cur_act, torch.Tensor)
-    return cur_act, cur_var, cur_in_used
+    return cur_act, cur_var, cur_in_used, fold_acts
 
 
 def _align_head_eb_priors(model: BayesianReturnModel) -> None:
@@ -2590,6 +2814,15 @@ def _overlap_factor_from_config(config: RunConfig | ModelConfig | None) -> float
     return 1.0
 
 
+def _purge_gap_from_config(config: RunConfig | ModelConfig | None) -> int:
+    if isinstance(config, RunConfig):
+        return _resolve_purge_gap(
+            horizon=int(config.horizon),
+            stride=max(int(config.resolved_train_stride), 1),
+        )
+    return 0
+
+
 def _purged_block_cv_ridge_oof(
     design: torch.Tensor,
     target: torch.Tensor,
@@ -2599,70 +2832,110 @@ def _purged_block_cv_ridge_oof(
     horizon_purge: int = 1,
     n_folds: int = 4,
     bias_pen: float = 1e-4,
+    allow_small_sample_fallback: bool = False,
 ) -> tuple[float, torch.Tensor]:
-    """Select weighted ridge penalty by purged chronological blocked CV using chunked BLAS."""
+    """Select weighted ridge penalty by purged chronological blocked CV without label leakage."""
     n_rows, n_cols = design.shape
-    if n_rows < 32:
+    purge = max(int(horizon_purge), 0)
+    fold_specs, eff_folds = _build_purged_fold_specs(
+        n_rows,
+        n_folds=n_folds,
+        purge=purge,
+        min_train_rows=4,
+        allow_small_sample_fallback=allow_small_sample_fallback,
+    )
+    if eff_folds == 1:
         lam = float(candidates[len(candidates) // 2])
         pen = torch.full((n_cols,), lam, dtype=torch.float64, device=design.device)
         pen[-1] = bias_pen
         g_all = _chunked_xt_w_x(design, weights)
         r_all = _chunked_xt_y(design, weights * target)
-        chol = torch.linalg.cholesky(g_all + torch.diag(pen))
-        th = torch.cholesky_solve(r_all.unsqueeze(-1), chol).squeeze(-1)
+        th = _solve_spd_ridge(g_all + torch.diag(pen), r_all)
         return lam, _chunked_matvec(design, th)
 
-    wy = weights * target
-    bounds = [int(round(i * n_rows / n_folds)) for i in range(n_folds + 1)]
-    purge = min(max(int(horizon_purge), 0), max(n_rows // (n_folds * 3), 0))
-    g_folds = [
-        _chunked_xt_w_x(design[bounds[k] : bounds[k + 1]], weights[bounds[k] : bounds[k + 1]])
-        for k in range(n_folds)
-    ]
-    r_folds = [
-        _chunked_xt_y(design[bounds[k] : bounds[k + 1]], wy[bounds[k] : bounds[k + 1]])
-        for k in range(n_folds)
-    ]
-    g_tot = sum(g_folds[1:], g_folds[0].clone())
-    r_tot = sum(r_folds[1:], r_folds[0].clone())
+    fold_bounds, fold_stats, _, _ = _purged_fold_train_stats(
+        design,
+        target,
+        weights,
+        n_folds=eff_folds,
+        purge=purge,
+        allow_small_sample_fallback=allow_small_sample_fallback,
+    )
 
-    best_lam = float(candidates[0])
+    cand_list = [float(lam) for lam in candidates]
+    best_lam = cand_list[0]
     best_mse = float("inf")
-    best_oof: torch.Tensor | None = None
-    for lam in candidates:
-        pen = torch.full((n_cols,), float(lam), dtype=torch.float64, device=design.device)
+    oof_by_lam: list[torch.Tensor] = []
+    for lam in cand_list:
+        pen = torch.full((n_cols,), lam, dtype=torch.float64, device=design.device)
         pen[-1] = bias_pen
         diag_pen = torch.diag(pen)
-        oof = torch.empty(n_rows, dtype=torch.float64, device=design.device)
+        oof_lam = torch.empty(n_rows, dtype=torch.float64, device=design.device)
         tot_se = 0.0
         tot_w = 0.0
-        for k in range(n_folds):
-            a, b = bounds[k], bounds[k + 1]
-            g_tr = g_tot - g_folds[k]
-            r_tr = r_tot - r_folds[k]
-            if purge > 0:
-                la = max(0, a - purge)
-                if la < a:
-                    g_tr = g_tr - _chunked_xt_w_x(design[la:a], weights[la:a])
-                    r_tr = r_tr - _chunked_xt_y(design[la:a], wy[la:a])
-                rb = min(n_rows, b + purge)
-                if b < rb:
-                    g_tr = g_tr - _chunked_xt_w_x(design[b:rb], weights[b:rb])
-                    r_tr = r_tr - _chunked_xt_y(design[b:rb], wy[b:rb])
-            chol = torch.linalg.cholesky(g_tr + diag_pen)
-            th = torch.cholesky_solve(r_tr.unsqueeze(-1), chol).squeeze(-1)
+        for (a, b), (g_tr, r_tr) in zip(fold_bounds, fold_stats, strict=True):
+            th = _solve_spd_ridge(g_tr + diag_pen, r_tr)
             pred = _chunked_matvec(design[a:b], th)
-            oof[a:b] = pred
+            oof_lam[a:b] = pred
             err = target[a:b] - pred
             tot_se += float((weights[a:b] * err.square()).sum().item())
             tot_w += float(weights[a:b].sum().item())
+        oof_by_lam.append(oof_lam)
         mse = tot_se / max(tot_w, 1e-12)
         if mse < best_mse:
             best_mse = mse
-            best_lam = float(lam)
-            best_oof = oof
-    assert best_oof is not None
-    return best_lam, best_oof
+            best_lam = lam
+
+    if len(cand_list) == 1:
+        return best_lam, oof_by_lam[0]
+
+    # Select each fold's OOF lambda strictly inside its purged training set T_k so
+    # oof[a:b] has 0.0 sensitivity to target[a:b].
+    oof_pure = torch.empty(n_rows, dtype=torch.float64, device=design.device)
+    for a, b, la, rb in fold_specs:
+        tr_mask = _fold_train_mask(n_rows, la, rb, device=design.device)
+        tr_idx = torch.nonzero(tr_mask, as_tuple=False).squeeze(1)
+        n_tr_k = int(tr_idx.shape[0])
+        inner_specs, inner_folds = _build_purged_fold_specs(
+            n_tr_k,
+            n_folds=3,
+            purge=purge,
+            min_train_rows=4,
+            allow_small_sample_fallback=True,
+        )
+        if inner_folds == 1:
+            lam_idx_k = len(cand_list) // 2
+        else:
+            des_tr_k = design[tr_idx]
+            tgt_tr_k = target[tr_idx]
+            w_tr_k = weights[tr_idx]
+            in_bounds, in_stats, _, _ = _purged_fold_train_stats(
+                des_tr_k,
+                tgt_tr_k,
+                w_tr_k,
+                n_folds=inner_folds,
+                purge=purge,
+                allow_small_sample_fallback=True,
+            )
+            best_in_mse = float("inf")
+            lam_idx_k = 0
+            for c_idx, lam in enumerate(cand_list):
+                pen_in = torch.full((n_cols,), lam, dtype=torch.float64, device=design.device)
+                pen_in[-1] = bias_pen
+                dp_in = torch.diag(pen_in)
+                se_in = 0.0
+                tw_in = 0.0
+                for (ia, ib), (ig_tr, ir_tr) in zip(in_bounds, in_stats, strict=True):
+                    th_in = _solve_spd_ridge(ig_tr + dp_in, ir_tr)
+                    err_in = tgt_tr_k[ia:ib] - _chunked_matvec(des_tr_k[ia:ib], th_in)
+                    se_in += float((w_tr_k[ia:ib] * err_in.square()).sum().item())
+                    tw_in += float(w_tr_k[ia:ib].sum().item())
+                mse_in = se_in / max(tw_in, 1e-12)
+                if mse_in < best_in_mse:
+                    best_in_mse = mse_in
+                    lam_idx_k = c_idx
+        oof_pure[a:b] = oof_by_lam[lam_idx_k][a:b]
+    return best_lam, oof_pure
 
 
 def _select_var_ridge_oof_nll(
@@ -2675,11 +2948,11 @@ def _select_var_ridge_oof_nll(
     horizon_purge: int = 1,
     n_folds: int = 4,
     max_cv_rows: int = 16384,
+    allow_small_sample_fallback: bool = False,
 ) -> float:
     """Select variance head ridge via purged chronological CV on out-of-fold Gaussian NLL."""
     n_rows, n_cols = des_v.shape
-    if n_rows < 32:
-        return float(candidates[len(candidates) // 2])
+    raw_purge = max(int(horizon_purge), 0)
     if n_rows > max_cv_rows:
         step = max(1, n_rows // max_cv_rows)
         idx = torch.arange(0, n_rows, step, dtype=torch.long, device=des_v.device)[:max_cv_rows]
@@ -2687,22 +2960,26 @@ def _select_var_ridge_oof_nll(
         e2_sub = e2_oof[idx]
         eta_sub = eta_target[idx]
         scale_fac = float(n_rows) / float(dv_sub.shape[0])
-        purge = min(
-            max(int(math.ceil(horizon_purge / float(step))), 0),
-            max(dv_sub.shape[0] // (n_folds * 3), 0),
-        )
+        purge = (raw_purge + step - 1) // step
     else:
         dv_sub = des_v.to(dtype=torch.float64)
         e2_sub = e2_oof
         eta_sub = eta_target
         scale_fac = 1.0
-        purge = min(max(int(horizon_purge), 0), max(n_rows // (n_folds * 3), 0))
+        purge = raw_purge
 
     m_rows = dv_sub.shape[0]
-    bounds = [int(round(i * m_rows / n_folds)) for i in range(n_folds + 1)]
-    zeros_sub = torch.zeros(m_rows, dtype=torch.float64, device=des_v.device)
+    fold_specs, eff_folds = _build_purged_fold_specs(
+        m_rows,
+        n_folds=n_folds,
+        purge=purge,
+        min_train_rows=4,
+        allow_small_sample_fallback=allow_small_sample_fallback,
+    )
+    if eff_folds == 1:
+        return float(candidates[len(candidates) // 2])
 
-    # Precompute purged train slices per fold once outside the lambda loop.
+    zeros_sub = torch.zeros(m_rows, dtype=torch.float64, device=des_v.device)
     fold_slices: list[
         tuple[
             int,
@@ -2715,12 +2992,8 @@ def _select_var_ridge_oof_nll(
             torch.Tensor,
         ]
     ] = []
-    for k in range(n_folds):
-        a, b = bounds[k], bounds[k + 1]
-        la = max(0, a - purge)
-        rb = min(m_rows, b + purge)
-        mask = torch.ones(m_rows, dtype=torch.bool, device=des_v.device)
-        mask[la:rb] = False
+    for a, b, la, rb in fold_specs:
+        mask = _fold_train_mask(m_rows, la, rb, device=des_v.device)
         dv_tr = dv_sub[mask]
         e2_tr = e2_sub[mask]
         z_tr = zeros_sub[mask]
@@ -2737,8 +3010,7 @@ def _select_var_ridge_oof_nll(
         diag_pen = torch.diag(pen)
         tot_nll = 0.0
         for a, b, dv_tr, e2_tr, z_tr, g0_tr, r0_tr, dv_val in fold_slices:
-            chol0 = torch.linalg.cholesky(g0_tr + diag_pen)
-            th = torch.cholesky_solve(r0_tr.unsqueeze(-1), chol0).squeeze(-1)
+            th = _solve_spd_ridge(g0_tr + diag_pen, r0_tr)
             for _ in range(3):
                 eta = (dv_tr @ th).clamp(-15.0, 15.0)
                 ale, d_ale = _lognormal_aleatoric_and_deriv(
@@ -2748,8 +3020,7 @@ def _select_var_ridge_oof_nll(
                 grad = 0.5 * (dv_tr.T @ (ri * (1.0 - e2_tr / ale))) + pen * th
                 fw = (0.5 * ri.square()).clamp_min(1e-6)
                 h_mat = (dv_tr * fw.unsqueeze(1)).T @ dv_tr + diag_pen
-                chol = torch.linalg.cholesky(h_mat)
-                delta = torch.cholesky_solve(grad.unsqueeze(-1), chol).squeeze(-1)
+                delta = _solve_spd_ridge(h_mat, grad)
                 th = th - 0.75 * delta
             eta_val = (dv_val @ th).clamp(-15.0, 15.0)
             ale_val, _ = _lognormal_aleatoric_and_deriv(
@@ -2762,72 +3033,61 @@ def _select_var_ridge_oof_nll(
     return best_lam
 
 
-def _compile_wsp2_joint_heads_irls(
-    model: BayesianReturnModel,
-    pre: object,
+def _fit_skip_and_precision_on_subset(
+    des_s: torch.Tensor | None,
+    des_v0: torch.Tensor,
     y64: torch.Tensor,
     *,
-    config: RunConfig | ModelConfig | None,
-    ret_idx: int,
-    high_idx: int | None,
-    low_idx: int | None,
-    max_active_neurons: int | None,
+    lam_grid_s: Sequence[float],
+    lam_grid_v: Sequence[float],
     mean_ridge: float | None,
-    mlp_ridge: float | None,
     vov_ridge: float,
-    use_swim: bool,
-) -> None:
-    """Round 3+4+5: Chunked BLAS supervised hidden circuits + alternating IRLS joint heads."""
-    from .model import PrecomputedInputs
+    ov_s: float,
+    vfloor: float,
+    purge: int,
+    allow_small_sample_fallback: bool,
+    subset_indices: torch.Tensor | None = None,
+) -> tuple[
+    float,
+    float,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+]:
+    """Fit initial skip mean/variance and precision weights on either a fold subset or full data."""
+    if subset_indices is not None:
+        y_sub = y64[subset_indices]
+        des_s_sub = None if des_s is None else des_s[subset_indices]
+        des_v0_sub = des_v0[subset_indices]
+        fb_cv = True
+    else:
+        y_sub = y64
+        des_s_sub = des_s
+        des_v0_sub = des_v0
+        fb_cv = allow_small_sample_fallback
 
-    pre_in = cast("PrecomputedInputs | _StreamingPrecomputedInputs", pre)
-    n_rows = int(y64.shape[0])
-    overlap = _overlap_factor_from_config(config)
-    eff_h = max(1, int(math.ceil(overlap)))
-    purge = max(0, int(round(overlap)) - 1)
-    vfloor = float(model.variance_floor)
-
-    has_skip = model.summary_skip is not None and pre_in.summary_x is not None
-    has_vov = model.vov_head is not None and pre_in.vov_x is not None
-    s_x = pre_in.summary_x if has_skip and pre_in.summary_x is not None else None
-    v_x = pre_in.vov_x if has_vov and pre_in.vov_x is not None else None
-    ds = int(s_x.shape[1]) if s_x is not None else 0
-    dv = int(v_x.shape[1]) if v_x is not None else 0
-
-    base_dtype = pre_in.flat_bounded.dtype
-    ones_base = torch.ones((n_rows, 1), dtype=base_dtype, device=y64.device)
-    unit_w = torch.ones(n_rows, dtype=torch.float64, device=y64.device)
-
-    # 1. Initial skip mean + variance pass for precision weighting BEFORE hidden circuit compilation.
-    ov_s = min(overlap, 20.0)
-    ov_v = min(overlap, 50.0)
-    lam_grid_s = [max(1.0, c * ov_s * n_rows) for c in (0.001, 0.004, 0.015)]
-    lam_grid_v = [max(2.0, c * ov_v * n_rows) for c in (0.004, 0.015, 0.04, 0.12)]
-
-    if s_x is not None:
-        des_s = torch.cat((s_x, ones_base), dim=1)
+    n_sub = int(y_sub.shape[0])
+    unit_w = torch.ones(n_sub, dtype=torch.float64, device=y64.device)
+    if des_s_sub is not None:
+        ds_p1 = int(des_s_sub.shape[1])
         lam_s, oof_s0 = _purged_block_cv_ridge_oof(
-            des_s,
-            y64,
+            des_s_sub,
+            y_sub,
             unit_w,
             (float(mean_ridge),) if mean_ridge is not None else lam_grid_s,
-            horizon_purge=eff_h,
+            horizon_purge=purge,
+            allow_small_sample_fallback=fb_cv,
         )
-        r_oof0 = y64 - oof_s0
+        r_oof0 = y_sub - oof_s0
         z_var0 = torch.log(r_oof0.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
     else:
-        des_s = None
-        lam_s = max(2.0, 0.01 * ov_s * n_rows)
-        r_oof0 = y64
-        z_var0 = torch.log(y64.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
-
-    v0_blocks: list[torch.Tensor] = []
-    if s_x is not None:
-        v0_blocks.append(s_x)
-    if v_x is not None:
-        v0_blocks.append(v_x)
-    v0_blocks.append(ones_base)
-    des_v0 = torch.cat(v0_blocks, dim=1)
+        ds_p1 = 0
+        lam_s = float(mean_ridge) if mean_ridge is not None else max(2.0, 0.01 * ov_s * n_sub)
+        r_oof0 = y_sub
+        z_var0 = torch.log(y_sub.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
 
     p_t0 = ((z_var0 - LOG_VARIANCE_MIN) / LOG_VARIANCE_RANGE).clamp(1e-3, 1.0 - 1e-3)
     eta_t0 = torch.log(p_t0 / (1.0 - p_t0))
@@ -2835,180 +3095,119 @@ def _compile_wsp2_joint_heads_irls(
         float(vov_ridge)
         if vov_ridge != 5.0
         else _select_var_ridge_oof_nll(
-            des_v0,
+            des_v0_sub,
             r_oof0.square(),
             eta_t0,
             lam_grid_v,
             variance_floor=vfloor,
-            horizon_purge=eff_h,
+            horizon_purge=purge,
+            max_cv_rows=4096,
+            allow_small_sample_fallback=fb_cv,
         )
     )
-    pen_v0 = torch.full((des_v0.shape[1],), lam_v, dtype=torch.float64, device=y64.device)
+    pen_v0 = torch.full((des_v0_sub.shape[1],), lam_v, dtype=torch.float64, device=y64.device)
     pen_v0[-1] = 0.25
-    chol_v0 = torch.linalg.cholesky(_chunked_xt_w_x(des_v0) + torch.diag(pen_v0))
-    th_v0 = torch.cholesky_solve(_chunked_xt_y(des_v0, eta_t0).unsqueeze(-1), chol_v0).squeeze(-1)
+    th_v0 = _solve_spd_ridge(
+        _chunked_xt_w_x(des_v0_sub) + torch.diag(pen_v0),
+        _chunked_xt_y(des_v0_sub, eta_t0),
+    )
     s2_0 = (
         torch.exp(
             LOG_VARIANCE_MIN
-            + LOG_VARIANCE_RANGE * torch.sigmoid(_chunked_matvec(des_v0, th_v0).clamp(-15.0, 15.0))
+            + LOG_VARIANCE_RANGE
+            * torch.sigmoid(_chunked_matvec(des_v0_sub, th_v0).clamp(-15.0, 15.0))
         )
         + vfloor
     )
-    w_prec = (1.0 / s2_0).clamp(max=25.0)
-    w_prec = w_prec / w_prec.mean().clamp_min(1e-12)
+    w_prec_sub = (1.0 / s2_0).clamp(max=25.0)
+    w_prec_sub = w_prec_sub / w_prec_sub.mean().clamp_min(1e-12)
 
-    if des_s is not None:
+    if des_s_sub is not None:
         lam_s, oof_s1 = _purged_block_cv_ridge_oof(
-            des_s,
-            y64,
-            w_prec,
+            des_s_sub,
+            y_sub,
+            w_prec_sub,
             (float(mean_ridge),) if mean_ridge is not None else lam_grid_s,
-            horizon_purge=eff_h,
+            horizon_purge=purge,
+            allow_small_sample_fallback=fb_cv,
         )
-        pen_s = torch.full((ds + 1,), lam_s, dtype=torch.float64, device=y64.device)
+        pen_s = torch.full((ds_p1,), lam_s, dtype=torch.float64, device=y64.device)
         pen_s[-1] = 1e-4
-        chol_s = torch.linalg.cholesky(_chunked_xt_w_x(des_s, w_prec) + torch.diag(pen_s))
-        th_s = torch.cholesky_solve(
-            _chunked_xt_y(des_s, w_prec * y64).unsqueeze(-1), chol_s
-        ).squeeze(-1)
-        mu_skip = _chunked_matvec(des_s, th_s)
-        r_skip = y64 - mu_skip
-        r_oof = y64 - oof_s1
-        z_var = torch.log(r_oof.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
-    else:
-        mu_skip = torch.zeros_like(y64)
-        r_skip = y64
-        r_oof = y64
-        z_var = z_var0
-
-    # 2. Supervised PLS + domain + Deterministic-SWIM + Block-OMP hidden layers (returns h_pen, h_var).
-    h_pen_raw, h_var, cur_in_used = _compile_wsp2_hidden_layers(
-        model,
-        pre_in.flat_bounded,
-        pre_in.flat_bounded_sq,
-        y64,
-        r_skip,
-        z_var,
-        w_prec,
-        s_x=s_x,
-        v_x=v_x,
-        lam_s=lam_s,
-        lam_v=lam_v,
-        ov_s=ov_s,
-        overlap_factor=overlap,
-        ret_idx=ret_idx,
-        high_idx=high_idx,
-        low_idx=low_idx,
-        max_active_neurons=max_active_neurons,
-        use_swim=use_swim,
-    )
-    dh = int(h_pen_raw.shape[1])
-
-    # Center hidden representation during head solve and absorb offset into output bias.
-    h_mean, _ = _chunked_mean_std(h_pen_raw)
-    h_feat = (h_pen_raw.to(dtype=torch.float64) - h_mean).to(dtype=base_dtype)
-
-    n_folds = 4 if n_rows >= 32 else 1
-
-    # 3. Alternating Heteroscedastic IRLS / Damped Gauss-Newton Joint Head Compilation (4 rounds).
-    if mlp_ridge is not None:
-        lam_mlp_m = float(mlp_ridge)
-    else:
-        lam_mlp_grid = [max(5.0, c * ov_s * n_rows) for c in (0.005, 0.02, 0.08, 0.30)]
-        m_cv_blocks: list[torch.Tensor] = []
-        if s_x is not None:
-            m_cv_blocks.append(s_x)
-        m_cv_blocks.append(h_feat)
-        m_cv_blocks.append(ones_base)
-        des_cv = torch.cat(m_cv_blocks, dim=1)
-        if n_folds == 1:
-            lam_mlp_m = lam_mlp_grid[0]
-        else:
-            fold_bounds_cv, fold_stats_cv, _, _ = _purged_fold_train_stats(
-                des_cv, y64, w_prec, n_folds=n_folds, purge=purge
-            )
-            best_mse = float("inf")
-            lam_mlp_m = lam_mlp_grid[0]
-            for l_cand in lam_mlp_grid:
-                pen_parts_cv: list[torch.Tensor] = []
-                if s_x is not None:
-                    pen_parts_cv.append(
-                        torch.full((ds,), lam_s, dtype=torch.float64, device=y64.device)
-                    )
-                pen_parts_cv.append(
-                    torch.full((dh,), l_cand, dtype=torch.float64, device=y64.device)
-                )
-                pen_parts_cv.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
-                dp_cv = torch.diag(torch.cat(pen_parts_cv))
-                se_cv = 0.0
-                tw_cv = 0.0
-                for (a, b), (g_tr_cv, r_tr_cv) in zip(fold_bounds_cv, fold_stats_cv, strict=True):
-                    ch_cv = torch.linalg.cholesky(g_tr_cv + dp_cv)
-                    th_cv = torch.cholesky_solve(r_tr_cv.unsqueeze(-1), ch_cv).squeeze(-1)
-                    err_cv = y64[a:b] - _chunked_matvec(des_cv[a:b], th_cv)
-                    se_cv += float((w_prec[a:b] * err_cv.square()).sum().item())
-                    tw_cv += float(w_prec[a:b].sum().item())
-                mse_cv = se_cv / max(tw_cv, 1e-12)
-                if mse_cv < best_mse:
-                    best_mse = mse_cv
-                    lam_mlp_m = float(l_cand)
-
-    m_blocks: list[torch.Tensor] = []
-    pen_m_parts: list[torch.Tensor] = []
-    if s_x is not None:
-        m_blocks.append(s_x)
-        pen_m_parts.append(torch.full((ds,), lam_s, dtype=torch.float64, device=y64.device))
-    m_blocks.append(h_feat)
-    pen_m_parts.append(torch.full((dh,), lam_mlp_m, dtype=torch.float64, device=y64.device))
-    m_blocks.append(ones_base)
-    pen_m_parts.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
-    des_m = torch.cat(m_blocks, dim=1)
-    pen_jm = torch.cat(pen_m_parts)
-    diag_pjm = torch.diag(pen_jm)
-
-    v_blocks: list[torch.Tensor] = []
-    pen_v_parts: list[torch.Tensor] = []
-    if s_x is not None:
-        v_blocks.append(s_x)
-        pen_v_parts.append(torch.full((ds,), lam_v, dtype=torch.float64, device=y64.device))
-    if v_x is not None:
-        v_blocks.append(v_x)
-        pen_v_parts.append(torch.full((dv,), lam_v, dtype=torch.float64, device=y64.device))
-    v_blocks.append(h_feat)
-    pen_v_parts.append(
-        torch.full(
-            (dh,),
-            4.0 * lam_v if (has_skip or has_vov) else lam_v,
-            dtype=torch.float64,
-            device=y64.device,
+        th_s: torch.Tensor | None = _solve_spd_ridge(
+            _chunked_xt_w_x(des_s_sub, w_prec_sub) + torch.diag(pen_s),
+            _chunked_xt_y(des_s_sub, w_prec_sub * y_sub),
         )
-    )
-    v_blocks.append(ones_base)
-    pen_v_parts.append(torch.tensor([0.25], dtype=torch.float64, device=y64.device))
-    des_v = torch.cat(v_blocks, dim=1)
-    pen_jv = torch.cat(pen_v_parts)
+        assert th_s is not None
+        mu_skip = _chunked_matvec(des_s_sub, th_s)
+        r_skip_sub = y_sub - mu_skip
+        r_oof = y_sub - oof_s1
+        z_var_sub = torch.log(r_oof.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
+    else:
+        th_s = None
+        r_skip_sub = y_sub
+        z_var_sub = z_var0
+
+    if subset_indices is None:
+        return lam_s, lam_v, w_prec_sub, r_skip_sub, z_var_sub, th_v0, z_var0, th_s
+
+    n_total = int(y64.shape[0])
+    w_prec_full = torch.zeros(n_total, dtype=torch.float64, device=y64.device)
+    r_skip_full = torch.zeros(n_total, dtype=torch.float64, device=y64.device)
+    z_var_full = torch.zeros(n_total, dtype=torch.float64, device=y64.device)
+    w_prec_full[subset_indices] = w_prec_sub
+    r_skip_full[subset_indices] = r_skip_sub
+    z_var_full[subset_indices] = z_var_sub
+    return lam_s, lam_v, w_prec_full, r_skip_full, z_var_full, th_v0, z_var0, th_s
+
+
+def _run_joint_head_irls(
+    des_m: torch.Tensor,
+    des_v: torch.Tensor,
+    y64: torch.Tensor,
+    w_prec: torch.Tensor,
+    *,
+    pen_jm: torch.Tensor,
+    pen_jv: torch.Tensor,
+    th_v0: torch.Tensor,
+    h_var: torch.Tensor | None,
+    ds: int,
+    dv: int,
+    dh: int,
+    vfloor: float,
+    e2_oof_fixed: torch.Tensor | None,
+    purge: int,
+    n_folds_inner: int,
+    allow_small_sample_fallback: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run 4-round heteroscedastic IRLS with consistent Student-t/Gaussian line-search objective."""
+    n_rows = int(y64.shape[0])
+    diag_pjm = torch.diag(pen_jm)
     diag_pjv = torch.diag(pen_jv)
 
-    def _solve_joint_mean_oof(wp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        wy = wp * y64
-        if n_folds == 1:
-            g_all = _chunked_xt_w_x(des_m, wp)
-            chol = torch.linalg.cholesky(g_all + diag_pjm)
-            th_full = torch.cholesky_solve(_chunked_xt_y(des_m, wy).unsqueeze(-1), chol).squeeze(-1)
+    def _solve_mean(wp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        g_all = _chunked_xt_w_x(des_m, wp)
+        th_full = _solve_spd_ridge(g_all + diag_pjm, _chunked_xt_y(des_m, wp * y64))
+        if e2_oof_fixed is not None:
+            return th_full, e2_oof_fixed, torch.diagonal(g_all)
+        if n_folds_inner <= 1:
             return th_full, (y64 - _chunked_matvec(des_m, th_full)).square(), torch.diagonal(g_all)
         fold_bounds, fold_stats, g_t, r_t = _purged_fold_train_stats(
-            des_m, y64, wp, n_folds=n_folds, purge=purge
+            des_m,
+            y64,
+            wp,
+            n_folds=n_folds_inner,
+            purge=purge,
+            allow_small_sample_fallback=allow_small_sample_fallback,
         )
+        if len(fold_bounds) == 1:
+            return th_full, (y64 - _chunked_matvec(des_m, th_full)).square(), torch.diagonal(g_t)
         oof = torch.empty(n_rows, dtype=torch.float64, device=y64.device)
         for (a, b), (g_tr, r_tr) in zip(fold_bounds, fold_stats, strict=True):
-            ch_k = torch.linalg.cholesky(g_tr + diag_pjm)
-            th_k = torch.cholesky_solve(r_tr.unsqueeze(-1), ch_k).squeeze(-1)
+            th_k = _solve_spd_ridge(g_tr + diag_pjm, r_tr)
             oof[a:b] = _chunked_matvec(des_m[a:b], th_k)
-        ch_full = torch.linalg.cholesky(g_t + diag_pjm)
-        th_full = torch.cholesky_solve(r_t.unsqueeze(-1), ch_full).squeeze(-1)
         return th_full, (y64 - oof).square(), torch.diagonal(g_t)
 
-    th_m, e2_oof, gram_m_diag = _solve_joint_mean_oof(w_prec)
+    th_m, e2_cur, gram_m_diag = _solve_mean(w_prec)
     th_v = torch.zeros(des_v.shape[1], dtype=torch.float64, device=y64.device)
     th_v[: ds + dv] = th_v0[:-1]
     th_v[-1] = th_v0[-1]
@@ -3019,31 +3218,43 @@ def _compile_wsp2_joint_heads_irls(
         tv: torch.Tensor,
         rvv_cur: torch.Tensor,
         epi_cur: torch.Tensor,
-        e2_cur: torch.Tensor,
+        e2_val: torch.Tensor,
+        *,
+        robust: bool,
     ) -> tuple[float, torch.Tensor, torch.Tensor]:
         eta = _chunked_matvec(des_v, tv).clamp(-15.0, 15.0)
         ale, d_ale = _lognormal_aleatoric_and_deriv(eta, rvv_cur, variance_floor=vfloor)
         tot = (ale + epi_cur).clamp_min(1e-12)
-        loss = 0.5 * (torch.log(tot) + e2_cur / tot).sum() + 0.5 * (pen_jv * tv.square()).sum()
+        if robust:
+            # Exact Student-t (nu=20) NLL matching the robust IRLS gradient 1 - 21*u/(20+u).
+            nll_terms = torch.log(tot) + 21.0 * torch.log1p(e2_val / (20.0 * tot))
+        else:
+            nll_terms = torch.log(tot) + e2_val / tot
+        loss = 0.5 * nll_terms.sum() + 0.5 * (pen_jv * tv.square()).sum()
         return float(loss.item()), d_ale, tot
 
+    d_ale = torch.zeros(n_rows, dtype=torch.float64, device=y64.device)
+    tot = torch.ones(n_rows, dtype=torch.float64, device=y64.device)
     for irls_it in range(4):
-        cur_loss, d_ale, tot = _var_obj(th_v, rvv_est, epi_est, e2_oof)
+        # Initialization heuristic: use Student-t (nu=20) robust objective in early rounds.
+        use_robust = irls_it < 2
+        cur_loss, d_ale, tot = _var_obj(th_v, rvv_est, epi_est, e2_cur, robust=use_robust)
         for _ in range(3):
             r_i = d_ale / tot
-            ratio = e2_oof / tot
-            if irls_it < 2:
+            ratio = e2_cur / tot
+            if use_robust:
                 ratio = 21.0 * ratio / (20.0 + ratio)
             grad = 0.5 * _chunked_xt_y(des_v, r_i * (1.0 - ratio)) + pen_jv * th_v
             fw = (0.5 * r_i.square()).clamp_min(1e-6)
             h_gn = _chunked_xt_w_x(des_v, fw) + diag_pjv
-            chol = torch.linalg.cholesky(h_gn)
-            delta = torch.cholesky_solve(grad.unsqueeze(-1), chol).squeeze(-1)
+            delta = _solve_spd_ridge(h_gn, grad)
             step = 1.0
             accepted = False
             for _ in range(5):
                 cand = th_v - step * delta
-                cand_loss, cand_da, cand_tot = _var_obj(cand, rvv_est, epi_est, e2_oof)
+                cand_loss, cand_da, cand_tot = _var_obj(
+                    cand, rvv_est, epi_est, e2_cur, robust=use_robust
+                )
                 if cand_loss < cur_loss - 1e-9:
                     th_v, cur_loss, d_ale, tot = cand, cand_loss, cand_da, cand_tot
                     accepted = True
@@ -3053,7 +3264,7 @@ def _compile_wsp2_joint_heads_irls(
                 break
 
         prec_next = (1.0 / tot).clamp(max=50.0)
-        th_m, e2_oof, gram_m_diag = _solve_joint_mean_oof(prec_next)
+        th_m, e2_cur, gram_m_diag = _solve_mean(prec_next)
 
         if irls_it == 1 and h_var is not None:
             std_m_est = torch.rsqrt((gram_m_diag + pen_jm).clamp_min(1e-8))
@@ -3070,9 +3281,349 @@ def _compile_wsp2_joint_heads_irls(
             hv_w_v = _chunked_matvec(h_var, w_out_v.square() + std_out_v.square())
             rvv_est = (hv_w_v + _chunked_xsq_matvec(des_v, std_v_est.square())).clamp_min(0.0)
 
+    return th_m, th_v, gram_m_diag
+
+
+@torch.no_grad()
+def _compile_wsp2_joint_heads_irls(
+    model: BayesianReturnModel,
+    pre: object,
+    y64: torch.Tensor,
+    *,
+    config: RunConfig | ModelConfig | None,
+    ret_idx: int,
+    high_idx: int | None,
+    low_idx: int | None,
+    max_active_neurons: int | None,
+    mean_ridge: float | None,
+    mlp_ridge: float | None,
+    vov_ridge: float,
+    use_swim: bool,
+    allow_small_sample_fallback: bool = False,
+) -> torch.Tensor:
+    """Cross-fitted WSP-2 hidden circuit + alternating IRLS joint head initializer; returns OOF predictions."""
+    from .model import PrecomputedInputs
+
+    pre_in = cast("PrecomputedInputs | _StreamingPrecomputedInputs", pre)
+    n_rows = int(y64.shape[0])
+    overlap = _overlap_factor_from_config(config)
+    purge = _purge_gap_from_config(config)
+    vfloor = float(model.variance_floor)
+
+    fold_specs, eff_folds = _build_purged_fold_specs(
+        n_rows,
+        n_folds=4,
+        purge=purge,
+        min_train_rows=4,
+        allow_small_sample_fallback=allow_small_sample_fallback,
+    )
+
+    has_skip = model.summary_skip is not None and pre_in.summary_x is not None
+    has_vov = model.vov_head is not None and pre_in.vov_x is not None
+    s_x = pre_in.summary_x if has_skip and pre_in.summary_x is not None else None
+    v_x = pre_in.vov_x if has_vov and pre_in.vov_x is not None else None
+    ds = int(s_x.shape[1]) if s_x is not None else 0
+    dv = int(v_x.shape[1]) if v_x is not None else 0
+
+    base_dtype = pre_in.flat_bounded.dtype
+    ones_base = torch.ones((n_rows, 1), dtype=base_dtype, device=y64.device)
+    des_s = torch.cat((s_x, ones_base), dim=1) if s_x is not None else None
+    v0_blocks: list[torch.Tensor] = []
+    if s_x is not None:
+        v0_blocks.append(s_x)
+    if v_x is not None:
+        v0_blocks.append(v_x)
+    v0_blocks.append(ones_base)
+    des_v0 = torch.cat(v0_blocks, dim=1)
+
+    ov_s = min(overlap, 20.0)
+    ov_v = min(overlap, 50.0)
+    lam_grid_s = [max(1.0, c * ov_s * n_rows) for c in (0.001, 0.004, 0.015)]
+    lam_grid_v = [max(2.0, c * ov_v * n_rows) for c in (0.004, 0.015, 0.04, 0.12)]
+
+    # 1. Cross-fitted skip mean + precision weights per fold T_k (zero held-out label leakage).
+    fold_bundles: list[
+        tuple[
+            tuple[int, int, int, int],
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            float,
+            float,
+        ]
+    ] = []
+    fold_tr_indices: list[torch.Tensor] = []
+    oof_s1_from_folds = torch.empty(n_rows, dtype=torch.float64, device=y64.device)
+    if eff_folds >= 2:
+        for spec in fold_specs:
+            a_k, b_k, la_k, rb_k = spec
+            mask_k = _fold_train_mask(n_rows, la_k, rb_k, device=y64.device)
+            tr_idx_k = torch.nonzero(mask_k, as_tuple=False).squeeze(1)
+            fold_tr_indices.append(tr_idx_k)
+            n_tr_k = int(tr_idx_k.shape[0])
+            lam_grid_s_k = [max(1.0, c * ov_s * n_tr_k) for c in (0.001, 0.004, 0.015)]
+            lam_grid_v_k = [max(2.0, c * ov_v * n_tr_k) for c in (0.004, 0.015, 0.04, 0.12)]
+            lam_s_k, lam_v_k, wp_k, r_sk_k, z_v_k, th_v0_k, _, th_s_k = (
+                _fit_skip_and_precision_on_subset(
+                    des_s,
+                    des_v0,
+                    y64,
+                    lam_grid_s=lam_grid_s_k,
+                    lam_grid_v=lam_grid_v_k,
+                    mean_ridge=mean_ridge,
+                    vov_ridge=vov_ridge,
+                    ov_s=ov_s,
+                    vfloor=vfloor,
+                    purge=purge,
+                    allow_small_sample_fallback=True,
+                    subset_indices=tr_idx_k,
+                )
+            )
+            if des_s is not None and th_s_k is not None:
+                oof_s1_from_folds[a_k:b_k] = _chunked_matvec(des_s[a_k:b_k], th_s_k)
+            fold_bundles.append((spec, wp_k, r_sk_k, z_v_k, th_v0_k, lam_s_k, lam_v_k))
+
+    lam_s, lam_v, w_prec, r_skip, z_var_full, th_v0, z_var0_full, _ = (
+        _fit_skip_and_precision_on_subset(
+            des_s,
+            des_v0,
+            y64,
+            lam_grid_s=lam_grid_s,
+            lam_grid_v=lam_grid_v,
+            mean_ridge=mean_ridge,
+            vov_ridge=vov_ridge,
+            ov_s=ov_s,
+            vfloor=vfloor,
+            purge=purge,
+            allow_small_sample_fallback=allow_small_sample_fallback,
+            subset_indices=None,
+        )
+    )
+    if eff_folds >= 2 and des_s is not None:
+        r_oof = y64 - oof_s1_from_folds
+        z_var = torch.log(r_oof.square().clamp_min(1e-4)) + _LOG_CHI2_1_OFFSET
+    else:
+        z_var = z_var_full if des_s is not None else z_var0_full
+
+    # 2. Supervised PLS + domain + Deterministic-SWIM + Block-OMP hidden layers (full + folds).
+    h_pen_raw, h_var, cur_in_used, fold_acts = _compile_wsp2_hidden_layers(
+        model,
+        pre_in.flat_bounded,
+        pre_in.flat_bounded_sq,
+        y64,
+        r_skip,
+        z_var,
+        w_prec,
+        s_x=s_x,
+        v_x=v_x,
+        lam_s=lam_s,
+        lam_v=lam_v,
+        ov_s=ov_s,
+        overlap_factor=overlap,
+        purge=purge,
+        ret_idx=ret_idx,
+        high_idx=high_idx,
+        low_idx=low_idx,
+        max_active_neurons=max_active_neurons,
+        use_swim=use_swim,
+        fold_bundles=fold_bundles,
+        allow_small_sample_fallback=allow_small_sample_fallback,
+    )
+    dh = int(h_pen_raw.shape[1])
+
+    def _select_mlp_ridge(
+        des_cv: torch.Tensor,
+        y_cv: torch.Tensor,
+        wp_cv: torch.Tensor,
+        lam_s_val: float,
+        fb_flag: bool,
+    ) -> float:
+        if mlp_ridge is not None:
+            return float(mlp_ridge)
+        n_cv = int(y_cv.shape[0])
+        lam_mlp_grid = [max(5.0, c * ov_s * n_cv) for c in (0.005, 0.02, 0.08, 0.30)]
+        specs_cv, folds_cv = _build_purged_fold_specs(
+            n_cv,
+            n_folds=4,
+            purge=purge,
+            min_train_rows=4,
+            allow_small_sample_fallback=fb_flag,
+        )
+        if folds_cv == 1:
+            return lam_mlp_grid[0]
+        del specs_cv
+        fold_bounds_cv, fold_stats_cv, _, _ = _purged_fold_train_stats(
+            des_cv,
+            y_cv,
+            wp_cv,
+            n_folds=folds_cv,
+            purge=purge,
+            allow_small_sample_fallback=fb_flag,
+        )
+        best_mse = float("inf")
+        best_lam = lam_mlp_grid[0]
+        for l_cand in lam_mlp_grid:
+            pen_parts_cv: list[torch.Tensor] = []
+            if s_x is not None:
+                pen_parts_cv.append(
+                    torch.full((ds,), lam_s_val, dtype=torch.float64, device=y64.device)
+                )
+            pen_parts_cv.append(torch.full((dh,), l_cand, dtype=torch.float64, device=y64.device))
+            pen_parts_cv.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
+            dp_cv = torch.diag(torch.cat(pen_parts_cv))
+            se_cv = 0.0
+            tw_cv = 0.0
+            for (a, b), (g_tr_cv, r_tr_cv) in zip(fold_bounds_cv, fold_stats_cv, strict=True):
+                th_cv = _solve_spd_ridge(g_tr_cv + dp_cv, r_tr_cv)
+                err_cv = y_cv[a:b] - _chunked_matvec(des_cv[a:b], th_cv)
+                se_cv += float((wp_cv[a:b] * err_cv.square()).sum().item())
+                tw_cv += float(wp_cv[a:b].sum().item())
+            mse_cv = se_cv / max(tw_cv, 1e-12)
+            if mse_cv < best_mse:
+                best_mse = mse_cv
+                best_lam = float(l_cand)
+        return best_lam
+
+    def _build_head_designs(
+        s_sub: torch.Tensor | None,
+        v_sub: torch.Tensor | None,
+        h_feat_sub: torch.Tensor,
+        lam_s_val: float,
+        lam_v_val: float,
+        lam_mlp_val: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ones_sub = torch.ones((int(h_feat_sub.shape[0]), 1), dtype=base_dtype, device=y64.device)
+        m_blocks: list[torch.Tensor] = []
+        pen_m_parts: list[torch.Tensor] = []
+        if s_sub is not None:
+            m_blocks.append(s_sub)
+            pen_m_parts.append(torch.full((ds,), lam_s_val, dtype=torch.float64, device=y64.device))
+        m_blocks.append(h_feat_sub)
+        pen_m_parts.append(torch.full((dh,), lam_mlp_val, dtype=torch.float64, device=y64.device))
+        m_blocks.append(ones_sub)
+        pen_m_parts.append(torch.tensor([1e-4], dtype=torch.float64, device=y64.device))
+        des_m_out = torch.cat(m_blocks, dim=1)
+        pen_jm_out = torch.cat(pen_m_parts)
+
+        v_blocks: list[torch.Tensor] = []
+        pen_v_parts: list[torch.Tensor] = []
+        if s_sub is not None:
+            v_blocks.append(s_sub)
+            pen_v_parts.append(torch.full((ds,), lam_v_val, dtype=torch.float64, device=y64.device))
+        if v_sub is not None:
+            v_blocks.append(v_sub)
+            pen_v_parts.append(torch.full((dv,), lam_v_val, dtype=torch.float64, device=y64.device))
+        v_blocks.append(h_feat_sub)
+        pen_v_parts.append(
+            torch.full(
+                (dh,),
+                4.0 * lam_v_val if (has_skip or has_vov) else lam_v_val,
+                dtype=torch.float64,
+                device=y64.device,
+            )
+        )
+        v_blocks.append(ones_sub)
+        pen_v_parts.append(torch.tensor([0.25], dtype=torch.float64, device=y64.device))
+        des_v_out = torch.cat(v_blocks, dim=1)
+        pen_jv_out = torch.cat(pen_v_parts)
+        return des_m_out, des_v_out, pen_jm_out, pen_jv_out
+
+    # 3a. Cross-fit Joint Head IRLS strictly inside each fold T_k -> uncontaminated oof_pred[I_k].
+    oof_pred = torch.empty(n_rows, dtype=torch.float64, device=y64.device)
+    e2_oof_genuine: torch.Tensor | None = None
+    if eff_folds >= 2:
+        for k_idx, ((a_k, b_k, _, _), wp_k, _, _, th_v0_k, lam_s_k, lam_v_k) in enumerate(
+            fold_bundles
+        ):
+            tr_idx_k = fold_tr_indices[k_idx]
+            h_pen_k, h_var_k = fold_acts[k_idx]
+            h_tr_raw = h_pen_k[tr_idx_k]
+            h_mean_k, _ = _chunked_mean_std(h_tr_raw)
+            h_feat_tr_k = (h_tr_raw.to(dtype=torch.float64) - h_mean_k).to(dtype=base_dtype)
+            h_feat_val_k = (h_pen_k[a_k:b_k].to(dtype=torch.float64) - h_mean_k).to(
+                dtype=base_dtype
+            )
+
+            s_tr_k = None if s_x is None else s_x[tr_idx_k]
+            v_tr_k = None if v_x is None else v_x[tr_idx_k]
+            y_tr_k = y64[tr_idx_k]
+            wp_tr_k = wp_k[tr_idx_k]
+            h_var_tr_k = None if h_var_k is None else h_var_k[tr_idx_k]
+
+            ones_tr_k = torch.ones((int(tr_idx_k.shape[0]), 1), dtype=base_dtype, device=y64.device)
+            cv_blocks_k = ([s_tr_k] if s_tr_k is not None else []) + [h_feat_tr_k, ones_tr_k]
+            lam_mlp_k = _select_mlp_ridge(
+                torch.cat(cv_blocks_k, dim=1), y_tr_k, wp_tr_k, lam_s_k, True
+            )
+            des_m_tr_k, des_v_tr_k, pen_jm_k, pen_jv_k = _build_head_designs(
+                s_tr_k, v_tr_k, h_feat_tr_k, lam_s_k, lam_v_k, lam_mlp_k
+            )
+            th_m_k, _, _ = _run_joint_head_irls(
+                des_m_tr_k,
+                des_v_tr_k,
+                y_tr_k,
+                wp_tr_k,
+                pen_jm=pen_jm_k,
+                pen_jv=pen_jv_k,
+                th_v0=th_v0_k,
+                h_var=h_var_tr_k,
+                ds=ds,
+                dv=dv,
+                dh=dh,
+                vfloor=vfloor,
+                e2_oof_fixed=None,
+                purge=purge,
+                n_folds_inner=1,
+                allow_small_sample_fallback=True,
+            )
+
+            ones_val_k = torch.ones((b_k - a_k, 1), dtype=base_dtype, device=y64.device)
+            val_blocks_k = ([s_x[a_k:b_k]] if s_x is not None else []) + [h_feat_val_k, ones_val_k]
+            des_m_val_k = torch.cat(val_blocks_k, dim=1)
+            oof_pred[a_k:b_k] = _chunked_matvec(des_m_val_k, th_m_k)
+        e2_oof_genuine = (y64 - oof_pred).square()
+
+    # 3b. Final full-data Joint Head IRLS using genuine uncontaminated OOF variance targets e2_oof.
+    h_mean, _ = _chunked_mean_std(h_pen_raw)
+    h_feat = (h_pen_raw.to(dtype=torch.float64) - h_mean).to(dtype=base_dtype)
+    cv_blocks_full = ([s_x] if s_x is not None else []) + [h_feat, ones_base]
+    lam_mlp_m = _select_mlp_ridge(
+        torch.cat(cv_blocks_full, dim=1),
+        y64,
+        w_prec,
+        lam_s,
+        allow_small_sample_fallback,
+    )
+    des_m, des_v, pen_jm, pen_jv = _build_head_designs(s_x, v_x, h_feat, lam_s, lam_v, lam_mlp_m)
+    th_m, th_v, gram_m_diag = _run_joint_head_irls(
+        des_m,
+        des_v,
+        y64,
+        w_prec,
+        pen_jm=pen_jm,
+        pen_jv=pen_jv,
+        th_v0=th_v0,
+        h_var=h_var,
+        ds=ds,
+        dv=dv,
+        dh=dh,
+        vfloor=vfloor,
+        e2_oof_fixed=e2_oof_genuine,
+        purge=purge,
+        n_folds_inner=eff_folds,
+        allow_small_sample_fallback=allow_small_sample_fallback,
+    )
+    if e2_oof_genuine is None:
+        oof_pred = _chunked_matvec(des_m, th_m)
+
     # 4. Final Laplace / Fisher posterior stds and write-back into head modules.
     std_m = torch.rsqrt((gram_m_diag + pen_jm).clamp_min(1e-8))
-    ri_f = d_ale / tot
+    eta_f = _chunked_matvec(des_v, th_v).clamp(-15.0, 15.0)
+    ale_f, d_ale_f = _lognormal_aleatoric_and_deriv(
+        eta_f, torch.zeros(n_rows, dtype=torch.float64, device=y64.device), variance_floor=vfloor
+    )
+    ri_f = d_ale_f / ale_f.clamp_min(1e-12)
     fw_f = (0.5 * ri_f.square()).clamp_min(1e-6)
     h_v_diag_f = torch.diagonal(_chunked_xt_w_x(des_v, fw_f))
     std_v = torch.rsqrt((h_v_diag_f + pen_jv).clamp_min(1e-8))
@@ -3112,7 +3663,7 @@ def _compile_wsp2_joint_heads_irls(
         w_out_m_final[cur_in_used:].zero_()
         w_out_v_final[cur_in_used:].zero_()
 
-    # Ensure every active penultimate neuron has non-dead outgoing SNR >= 1.2 & L2 >= 0.012.
+    # Initialization heuristic: enforce minimum outgoing L2/SNR floor on active penultimate units.
     act_wm = w_out_m_final[:cur_in_used]
     act_wv = w_out_v_final[:cur_in_used]
     act_sm = std_out_m_final[:cur_in_used]
@@ -3155,6 +3706,7 @@ def _compile_wsp2_joint_heads_irls(
         out_layer.bias_rho[1] = _scalar_std_to_rho(float(std_v[-1].item()), out_layer.std_floor)
 
     _align_head_eb_priors(model)
+    return oof_pred
 
 
 @torch.no_grad()
@@ -3182,8 +3734,15 @@ def compile_analytical_weights(
     num_static_features: int | None = None,
     normalize_inputs: Callable[[np.ndarray], np.ndarray] | None = None,
     normalize_static: Callable[[np.ndarray], np.ndarray] | None = None,
+    allow_small_sample_fallback: bool = False,
 ) -> BayesianReturnModel:
-    """Compile weights analytically via WSP-2 (supervised PLS+OMP+SWIM + EB)."""
+    """Initialize BNN weights analytically via WSP-2 cross-fitted initialization (no backprop).
+
+    Uses purged chronological K-fold cross-fitting to estimate uncontaminated out-of-fold
+    variance targets alongside supervised PLS, Deterministic-SWIM, Block-OMP, and
+    Empirical-Bayes IRLS with initialization heuristics (robust residual ratio clipping
+    and outgoing connectivity/SNR floors).
+    """
     if method != "wsp2":
         raise ValueError(f"method must be 'wsp2', got {method!r}")
     if (
@@ -3289,6 +3848,7 @@ def compile_analytical_weights(
         mlp_ridge=mlp_ridge,
         vov_ridge=vov_ridge,
         use_swim=use_swim,
+        allow_small_sample_fallback=allow_small_sample_fallback,
     )
     _sync_model(model)
     model.validate()
@@ -3302,7 +3862,7 @@ def _lognormal_aleatoric_and_deriv(
     *,
     variance_floor: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Closed-form 11-node Gauss-Hermite E[sigma_ale^2] and d/d(raw_var_mean) E[sigma_ale^2]."""
+    """Gauss-Hermite E[sigma_ale^2] and d/d(raw_var_mean) E[sigma_ale^2], matching probability.py."""
     from .probability import _safe_sqrt
 
     rm = raw_var_mean.to(dtype=torch.float64)
@@ -3313,7 +3873,10 @@ def _lognormal_aleatoric_and_deriv(
         ale = ale_core + float(variance_floor)
         d_ale = LOG_VARIANCE_RANGE * sig * (1.0 - sig) * ale_core
         return ale, d_ale
-    z_nodes, w_nodes = _gh_standard_normal_rule(11, rm.device, torch.float64)
+    try:
+        z_nodes, w_nodes = _gh_standard_normal_rule(20, rm.device, torch.float64)
+    except ValueError:
+        z_nodes, w_nodes = _gh_standard_normal_rule(11, rm.device, torch.float64)
     exp_min = math.exp(LOG_VARIANCE_MIN)
     vfloor = float(variance_floor)
 
