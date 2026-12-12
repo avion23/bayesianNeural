@@ -71,27 +71,44 @@ def test_schema8_save_load_roundtrip_and_prediction_parity(tmp_path: Path) -> No
     assert payload["schema_version"] == SCHEMA_VERSION == 8
     assert payload["model_type"] == MODEL_TYPE
 
-    predictor = BayesianPredictor.load(ckpt_path, device="cpu")
-    assert predictor.config == cfg
-    assert predictor.expected_interval_ns == data.expected_interval_ns
+    predictor_torch = BayesianPredictor.load(ckpt_path, device="cpu", backend="torch")
+    assert predictor_torch.config == cfg
+    assert predictor_torch.expected_interval_ns == data.expected_interval_ns
 
-    # Normalized test-row prediction parity.
+    # Normalized test-row prediction parity (bitwise on torch, <= 1e-5 on auto/native).
     norm_win = data.normalizer.normalize_inputs(data.test.inputs[0])
     assert data.test.static_inputs is not None
     norm_static = data.normalizer.normalize_static(data.test.static_inputs[0])
-    out_loaded = predictor.predict_normalized(norm_win, norm_static)
+    out_torch = predictor_torch.predict_normalized(norm_win, norm_static)
     out_orig = result.model.predict(
         torch.from_numpy(norm_win).unsqueeze(0),
         torch.from_numpy(norm_static).unsqueeze(0),
     )
-    assert torch.equal(out_loaded.mean, out_orig.mean)
-    assert torch.equal(out_loaded.aleatoric_variance, out_orig.aleatoric_variance)
-    assert torch.equal(out_loaded.epistemic_variance, out_orig.epistemic_variance)
-    assert torch.equal(out_loaded.total_variance, out_orig.total_variance)
+    assert torch.equal(out_torch.mean, out_orig.mean)
+    assert torch.equal(out_torch.aleatoric_variance, out_orig.aleatoric_variance)
+    assert torch.equal(out_torch.epistemic_variance, out_orig.epistemic_variance)
+    assert torch.equal(out_torch.total_variance, out_orig.total_variance)
 
-    market_pred = predictor.predict_market(market)
-    assert math.isfinite(float(market_pred["mean"] or 0.0))
-    assert float(market_pred["total_variance"] or 0.0) > 0.0
+    predictor_auto = BayesianPredictor.load(ckpt_path, device="cpu", backend="auto")
+    try:
+        out_auto = predictor_auto.predict_normalized(norm_win, norm_static)
+        assert torch.allclose(out_auto.mean, out_orig.mean, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(
+            out_auto.aleatoric_variance, out_orig.aleatoric_variance, atol=1e-5, rtol=1e-5
+        )
+        assert torch.allclose(
+            out_auto.epistemic_variance, out_orig.epistemic_variance, atol=1e-5, rtol=1e-5
+        )
+        assert torch.allclose(
+            out_auto.total_variance, out_orig.total_variance, atol=1e-5, rtol=1e-5
+        )
+
+        market_pred = predictor_auto.predict_market(market)
+        assert math.isfinite(float(market_pred["mean"] or 0.0))
+        assert float(market_pred["total_variance"] or 0.0) > 0.0
+    finally:
+        predictor_auto.close()
+        predictor_torch.close()
 
 
 def test_checkpoint_rejects_corrupt_schema_model_type_and_non_finite_tensors(
