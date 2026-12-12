@@ -12,10 +12,9 @@ import numpy as np
 import polars as pl
 import pytest
 
-from bayesian_neural.cli.commands import build_parser, cmd_train
+from bayesian_neural.cli.commands import build_parser
 from bayesian_neural.cli.commands import main as cli_main
 from bayesian_neural.core import RunConfig
-from bayesian_neural.engine import ProgressError
 from bayesian_neural.market import MarketSeries, Normalizer
 from bayesian_neural.market import data as mdata
 from bayesian_neural.pricing import (
@@ -235,31 +234,19 @@ def test_assess_positions_batch_chunked_gh16_matches_scalar() -> None:
         )
 
 
-def test_cli_train_backend_flags_resume_guard_and_parquet_e2e(
+def test_cli_train_backend_flags_overwrite_guard_and_parquet_e2e(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     parser = build_parser()
     default_args = parser.parse_args(["train", "--data", "dummy.parquet"])
     assert default_args.backend == "auto"
-    for choice in ("auto", "torch", "mlx", "native"):
+    for choice in ("auto", "torch", "mlx"):
         parsed = parser.parse_args(["train", "--data", "dummy.parquet", "--backend", choice])
         assert parsed.backend == choice
-
-    with pytest.raises(ProgressError, match="--resume is only supported with --backend torch"):
-        cmd_train(
-            parser.parse_args(
-                [
-                    "train",
-                    "--data",
-                    "dummy.parquet",
-                    "--output",
-                    str(tmp_path / "resume_err"),
-                    "--resume",
-                    "--backend",
-                    "mlx",
-                ]
-            )
-        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(["train", "--data", "dummy.parquet", "--backend", "native"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["train", "--data", "dummy.parquet", "--resume"])
 
     market = _synthetic_market(320, seed=19)
     parquet_path = tmp_path / "market.parquet"
@@ -311,6 +298,19 @@ def test_cli_train_backend_flags_resume_guard_and_parquet_e2e(
     assert (out_dir / "history.json").is_file()
     assert not (out_dir / "progress.json").exists()
     assert json.loads((out_dir / "summary.json").read_text(encoding="utf-8")) == summary_stdout
+
+    with pytest.raises(FileExistsError, match="checkpoint.pt"):
+        cli_main(
+            [
+                "train",
+                "--data",
+                str(parquet_path),
+                "--config",
+                str(cfg_path),
+                "--output",
+                str(out_dir),
+            ]
+        )
 
 
 def test_pricing_and_core_config_import_without_torch() -> None:

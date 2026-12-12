@@ -72,30 +72,6 @@ def predictive_nll(predictions: PredictionArrays) -> float:
     )
 
 
-def predictive_student_t_nll(
-    predictions: PredictionArrays,
-    *,
-    df: float = 4.5,
-) -> float:
-    """Variance-matched Student-t predictive NLL using total predictive variance."""
-    if not np.isfinite(df) or df <= 2.0:
-        raise ValueError("Student-t df must be finite and strictly greater than 2")
-    variance = np.maximum(
-        np.asarray(predictions.total_variance, dtype=np.float64),
-        np.finfo(np.float64).tiny,
-    )
-    scale_sq = ((df - 2.0) / df) * variance
-    diff_sq = (
-        np.asarray(predictions.target, dtype=np.float64)
-        - np.asarray(predictions.location, dtype=np.float64)
-    ) ** 2
-    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
-    nll = (
-        -log_norm + 0.5 * np.log(scale_sq) + 0.5 * (df + 1.0) * np.log1p(diff_sq / (df * scale_sq))
-    )
-    return float(np.mean(nll))
-
-
 def predictive_crps(predictions: PredictionArrays, target_scale: float = 1.0) -> float:
     if not np.isfinite(target_scale) or target_scale <= 0.0:
         raise ValueError("target_scale must be positive and finite")
@@ -202,14 +178,12 @@ def evaluate_predictions(
         uncertainty_rank = float(np.nan_to_num(cast(float, spearman_result[0])))
 
     final_nll = predictive_nll(predictions)
-    final_student_t_nll = predictive_student_t_nll(predictions, df=config.student_t_df)
     final_crps = predictive_crps(predictions, target_scale)
     mse = float(np.mean(error * error))
     metrics: dict[str, Any] = {
         "target_mode": config.target_mode,
         "sample_count": int(len(target)),
         "predictive_nll_normalized": final_nll,
-        "predictive_student_t_nll_normalized": final_student_t_nll,
         "gaussian_nll_normalized": final_nll,
         "crps_raw_return": final_crps,
         "gaussian_crps_raw_return": final_crps,
@@ -284,5 +258,4 @@ __all__ = [
     "evaluate_predictions",
     "predictive_crps",
     "predictive_nll",
-    "predictive_student_t_nll",
 ]

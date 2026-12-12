@@ -9,12 +9,8 @@ from pathlib import Path
 from ..core import BackendName, RunConfig
 from ..engine import (
     BayesianPredictor,
-    ProgressError,
-    ProgressStore,
-    build_run_identity,
     load_checkpoint_payload,
     save_checkpoint,
-    sha256_file,
     train_model,
 )
 from ..engine.paired_training import forecast_from_predictors
@@ -46,28 +42,6 @@ def _write_json(path: Path, value: object) -> None:
         json.dump(value, stream, indent=2, sort_keys=True)
         stream.write("\n")
     temporary.replace(path)
-
-
-def _print_progress(event: dict) -> None:
-    print(
-        json.dumps(
-            {
-                key: event[key]
-                for key in (
-                    "status",
-                    "phase",
-                    "epoch",
-                    "elapsed_seconds",
-                    "last_step_seconds",
-                    "epoch_duration_seconds",
-                    "examples_per_second",
-                )
-                if key in event
-            },
-            sort_keys=True,
-        ),
-        flush=True,
-    )
 
 
 def _read_market_series(
@@ -127,59 +101,26 @@ def cmd_train(args: argparse.Namespace) -> int:
     config = _load_config(args.config)
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
+    if (output / "checkpoint.pt").exists():
+        raise FileExistsError(
+            "output already contains checkpoint.pt; choose a new output directory"
+        )
     backend: BackendName = args.backend
-    if args.resume:
-        if backend not in ("auto", "torch"):
-            raise ProgressError(
-                f"--resume is only supported with --backend torch (got --backend {backend})"
-            )
-        progress: ProgressStore | None = ProgressStore(output)
-        assert progress is not None
-        if not progress.manifest_path.exists():
-            raise ProgressError("--resume requires progress.json in the output directory")
-    else:
-        if (output / "checkpoint.pt").exists():
-            raise ProgressError(
-                "output already contains checkpoint.pt; choose a new output or --resume"
-            )
-        progress = ProgressStore(output) if backend == "torch" else None
 
     market = _read_market_series(args.data, exchange=args.exchange, symbol=args.symbol)
     prepared = prepare_data(market, config)
 
-    if progress is not None:
-        raw_sha256 = sha256_file(args.data)
-        identity = build_run_identity(
-            config,
-            prepared,
-            exchange=args.exchange,
-            symbol=args.symbol,
-            raw_data_sha256=raw_sha256,
-        )
-        result = train_model(
-            config,
-            prepared,
-            close=market.close,
-            progress=progress,
-            resume=args.resume,
-            run_identity=identity,
-            progress_callback=_print_progress,
-            backend="torch",
-        )
-    else:
-        result = train_model(
-            config,
-            prepared,
-            close=market.close,
-            backend=backend,
-        )
+    result = train_model(
+        config,
+        prepared,
+        close=market.close,
+        backend=backend,
+    )
 
     save_checkpoint(output / "checkpoint.pt", result)
     _write_json(output / "summary.json", result.summary())
     _write_json(output / "config.json", config.to_dict())
     _write_json(output / "history.json", list(result.history))
-    if progress is not None:
-        progress.mark_complete(summary=result.summary())
     print(json.dumps(result.summary(), indent=2, sort_keys=True))
     return 0
 
@@ -400,8 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--exchange")
     train.add_argument("--symbol")
     train.add_argument("--output", default="results/latest")
-    train.add_argument("--resume", action="store_true")
-    train.add_argument("--backend", default="auto", choices=("auto", "torch", "mlx", "native"))
+    train.add_argument("--backend", default="auto", choices=("auto", "mlx", "torch"))
     train.set_defaults(function=cmd_train)
 
     inspect = subparsers.add_parser("inspect")

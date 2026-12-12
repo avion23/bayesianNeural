@@ -7,9 +7,8 @@ import math
 import os
 import random
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -21,19 +20,14 @@ from ..core import (
     PrecomputedInputs,
     RunConfig,
     compile_analytical_weights,
-    elbo_gaussian_crps,
     elbo_gaussian_nll,
-    elbo_student_t_nll,
     gaussian_crps,
     gaussian_crps_numpy,
     gaussian_kl_divergence,
     gaussian_nll,
-    hybrid_gaussian_elbo_nll,
     is_backend_available,
     predictive_gaussian_nll,
     predictive_nll_crps_hybrid,
-    predictive_qlike_penalty,
-    predictive_student_t_nll_loss,
     resolve_backend,
 )
 from ..market import (
@@ -50,22 +44,21 @@ from .evaluation import (
     evaluate_predictions,
     predictive_crps,
     predictive_nll,
-    predictive_student_t_nll,
 )
-from .optimizers import SOAPBNN, MuonBNN, MuonNGVI, NaturalGradientVI
-from .progress import (
-    FinalizeRun,
-    ProgressStore,
-    RecordEpoch,
-    StartRun,
-    build_run_identity,
-    clone_state_dict,
-    cpu_tree,
-)
+from .optimizers import MuonNGVI
 
 _EB_BURNIN_EPOCHS = 3
 _SHUFFLE_EPOCH_STRIDE = 1_000_003
 _LOG_TWO_PI = math.log(2.0 * math.pi)
+
+
+def _clone_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    result: dict[str, torch.Tensor] = {}
+    for name, value in state.items():
+        if not isinstance(name, str) or not isinstance(value, torch.Tensor):
+            raise ValueError("model state dictionaries must contain tensors")
+        result[name] = value.detach().cpu().clone()
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,12 +164,8 @@ def _train_ranges(count: int, size: int) -> Iterable[tuple[int, int]]:
 
 def _selection_metric(predictions: PredictionArrays, config: RunConfig) -> float:
     """Validation selection score aligned with ``config.loss_mode``."""
-    if config.loss_mode in ("elbo_gaussian", "predictive_gaussian", "hybrid_gaussian_elbo"):
+    if config.loss_mode in ("elbo_gaussian", "predictive_gaussian"):
         return predictive_nll(predictions)
-    if config.loss_mode in ("elbo_student_t", "predictive_student_t"):
-        return predictive_student_t_nll(predictions, df=config.student_t_df)
-    if config.loss_mode == "elbo_crps":
-        return predictive_crps(predictions)
     if config.loss_mode == "hybrid_predictive_crps":
         w = config.hybrid_crps_weight
         return (1.0 - w) * predictive_nll(predictions) + w * predictive_crps(predictions)
@@ -265,10 +254,6 @@ def _score_selection_on_device(
     sel_sum = torch.zeros((), dtype=accum_dtype, device=device)
     was_training = model.training
     model.eval()
-    df = float(config.student_t_df)
-    t_log_norm = (
-        math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
-    )
     try:
         for start, end in _ranges(count, batch_size):
             if precomputed is not None:
@@ -294,19 +279,8 @@ def _score_selection_on_device(
             diff_sq = (batch_y - output.mean).square()
             batch_nll_vec = 0.5 * (_LOG_TWO_PI + torch.log(safe_var) + diff_sq / safe_var)
             nll_sum.add_(batch_nll_vec.sum(dtype=accum_dtype))
-            if config.loss_mode in ("elbo_gaussian", "predictive_gaussian", "hybrid_gaussian_elbo"):
+            if config.loss_mode in ("elbo_gaussian", "predictive_gaussian"):
                 sel_sum.add_(batch_nll_vec.sum(dtype=accum_dtype))
-            elif config.loss_mode in ("elbo_student_t", "predictive_student_t"):
-                scale_sq = ((df - 2.0) / df) * safe_var
-                batch_t_vec = (
-                    -t_log_norm
-                    + 0.5 * torch.log(scale_sq)
-                    + 0.5 * (df + 1.0) * torch.log1p(diff_sq / (df * scale_sq))
-                )
-                sel_sum.add_(batch_t_vec.sum(dtype=accum_dtype))
-            elif config.loss_mode == "elbo_crps":
-                batch_crps_vec = gaussian_crps(output.mean, torch.sqrt(safe_var), batch_y)
-                sel_sum.add_(batch_crps_vec.sum(dtype=accum_dtype))
             elif config.loss_mode == "hybrid_predictive_crps":
                 batch_crps_vec = gaussian_crps(output.mean, torch.sqrt(safe_var), batch_y)
                 w = float(config.hybrid_crps_weight)
@@ -329,26 +303,9 @@ def _score_selection_on_device(
 
 
 def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Optimizer:
-    """Create configured optimizer (AdamW, Muon, NGVI, Muon+NGVI, or SOAP)."""
+    """Create configured optimizer (AdamW or Muon+NGVI)."""
     is_wsp2 = config.init_method == "wsp2"
     matrix_lr_mult = 0.02 if is_wsp2 else 1.0
-    if config.optimizer == "muon":
-        return MuonBNN(
-            model,
-            lr=config.learning_rate,
-            muon_lr=config.learning_rate * config.muon_lr_scale * matrix_lr_mult,
-            weight_decay=0.0,
-            skip_mu_lr_scale=config.skip_mu_lr_scale,
-            rho_lr_scale=config.rho_lr_scale,
-        )
-    if config.optimizer == "ngvi":
-        return NaturalGradientVI(
-            model,
-            lr=config.learning_rate,
-            curvature_batch_scale=float(config.batch_size),
-            weight_decay=0.0,
-            skip_mu_lr_scale=config.skip_mu_lr_scale,
-        )
     if config.optimizer == "muon_ngvi":
         return MuonNGVI(
             model,
@@ -357,27 +314,6 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
             curvature_batch_scale=float(config.batch_size),
             weight_decay=0.0,
             skip_mu_lr_scale=config.skip_mu_lr_scale,
-        )
-    if config.optimizer == "soap":
-        return SOAPBNN(
-            model,
-            lr=config.learning_rate,
-            soap_lr=config.learning_rate * config.muon_lr_scale * matrix_lr_mult,
-            weight_decay=0.0,
-            skip_mu_lr_scale=config.skip_mu_lr_scale,
-            rho_lr_scale=config.rho_lr_scale,
-            rho_mode="adamw",
-        )
-    if config.optimizer == "soap_ngvi":
-        return SOAPBNN(
-            model,
-            lr=config.learning_rate,
-            soap_lr=config.learning_rate * config.muon_lr_scale * matrix_lr_mult,
-            curvature_batch_scale=float(config.batch_size),
-            weight_decay=0.0,
-            skip_mu_lr_scale=config.skip_mu_lr_scale,
-            rho_lr_scale=config.rho_lr_scale,
-            rho_mode="ngvi",
         )
     if config.optimizer != "adamw":
         raise ValueError(f"unsupported optimizer: {config.optimizer!r}")
@@ -446,52 +382,20 @@ def _compute_batch_data_loss(
     aleatoric = getattr(output, "aleatoric_variance", None)
     epistemic = getattr(output, "epistemic_variance", None)
     if aleatoric is None or epistemic is None:
-        base_loss = gaussian_nll(output.mean, output.total_variance, batch_target)
-    elif config.loss_mode == "elbo_gaussian":
-        base_loss = elbo_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
-    elif config.loss_mode == "predictive_gaussian":
-        base_loss = predictive_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
-    elif config.loss_mode == "elbo_student_t":
-        base_loss = elbo_student_t_nll(
-            output.mean,
-            aleatoric,
-            epistemic,
-            batch_target,
-            df=config.student_t_df,
-        )
-    elif config.loss_mode == "predictive_student_t":
-        base_loss = predictive_student_t_nll_loss(
-            output.mean,
-            aleatoric,
-            epistemic,
-            batch_target,
-            df=config.student_t_df,
-        )
-    elif config.loss_mode == "elbo_crps":
-        base_loss = elbo_gaussian_crps(output.mean, aleatoric, epistemic, batch_target)
-    elif config.loss_mode == "hybrid_gaussian_elbo":
-        base_loss = hybrid_gaussian_elbo_nll(
-            output.mean,
-            aleatoric,
-            epistemic,
-            batch_target,
-            elbo_weight=config.hybrid_elbo_weight,
-        )
-    elif config.loss_mode == "hybrid_predictive_crps":
-        base_loss = predictive_nll_crps_hybrid(
+        return gaussian_nll(output.mean, output.total_variance, batch_target)
+    if config.loss_mode == "elbo_gaussian":
+        return elbo_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
+    if config.loss_mode == "predictive_gaussian":
+        return predictive_gaussian_nll(output.mean, aleatoric, epistemic, batch_target)
+    if config.loss_mode == "hybrid_predictive_crps":
+        return predictive_nll_crps_hybrid(
             output.mean,
             aleatoric,
             epistemic,
             batch_target,
             crps_weight=config.hybrid_crps_weight,
         )
-    else:
-        raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
-
-    if config.qlike_weight > 0.0:
-        qlike = predictive_qlike_penalty(output.mean, output.total_variance, batch_target)
-        return base_loss + config.qlike_weight * qlike
-    return base_loss
+    raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
 
 
 def _model_kl_divergence(model: BayesianReturnModel, config: RunConfig) -> torch.Tensor:
@@ -642,12 +546,6 @@ def train_epoch(
     )
 
 
-def _progress_store(value: ProgressStore | str | Path | None) -> ProgressStore | None:
-    if value is None or isinstance(value, ProgressStore):
-        return value
-    return ProgressStore(value)
-
-
 def _score_selection_numpy(
     mean: np.ndarray,
     total_var: np.ndarray,
@@ -660,23 +558,8 @@ def _score_selection_numpy(
     tgt_64 = np.asarray(target, dtype=np.float64)
     diff_sq = np.square(tgt_64 - mean_64)
     val_nll = float(np.mean(0.5 * (_LOG_TWO_PI + np.log(safe_var) + diff_sq / safe_var)))
-    if config.loss_mode in ("elbo_gaussian", "predictive_gaussian", "hybrid_gaussian_elbo"):
+    if config.loss_mode in ("elbo_gaussian", "predictive_gaussian"):
         sel_score = val_nll
-    elif config.loss_mode in ("elbo_student_t", "predictive_student_t"):
-        df = float(config.student_t_df)
-        t_log_norm = (
-            math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
-        )
-        scale_sq = ((df - 2.0) / df) * safe_var
-        sel_score = float(
-            np.mean(
-                -t_log_norm
-                + 0.5 * np.log(scale_sq)
-                + 0.5 * (df + 1.0) * np.log1p(diff_sq / (df * scale_sq))
-            )
-        )
-    elif config.loss_mode == "elbo_crps":
-        sel_score = float(np.mean(gaussian_crps_numpy(mean_64, np.sqrt(safe_var), tgt_64)))
     elif config.loss_mode == "hybrid_predictive_crps":
         crps_score = float(np.mean(gaussian_crps_numpy(mean_64, np.sqrt(safe_var), tgt_64)))
         w = float(config.hybrid_crps_weight)
@@ -690,169 +573,22 @@ def _score_selection_numpy(
     return val_nll, sel_score
 
 
-def _native_training_supported(
-    config: RunConfig,
-    device: torch.device,
-    *,
-    progress: ProgressStore | str | Path | None,
-    resume: bool,
-    progress_callback: Callable[[dict[str, Any]], None] | None,
-    concept_priors: Mapping[int, torch.Tensor] | None,
-    concept_prior_stds: Mapping[int, torch.Tensor] | None,
-) -> bool:
-    return (
-        device.type == "cpu"
-        and progress is None
-        and not resume
-        and progress_callback is None
-        and concept_priors is None
-        and concept_prior_stds is None
-        and config.init_method == "random"
-        and config.optimizer == "adamw"
-        and config.loss_mode in ("elbo_gaussian", "elbo_crps", "elbo_student_t")
-        and config.eb_prior_floor == 0.0
-        and config.free_bits_per_neuron == 0.0
-        and config.qlike_weight == 0.0
-    )
-
-
-def _train_native_loop(
-    model: BayesianReturnModel,
-    config: RunConfig,
-    train_win: torch.Tensor,
-    train_static: torch.Tensor | None,
-    train_target: torch.Tensor,
-    sel_win: torch.Tensor,
-    sel_static: torch.Tensor | None,
-    sel_target: torch.Tensor,
-) -> tuple[list[dict[str, float | str]], int]:
-    from ..core.native_backend import NativePfpTrainer
-
-    win_tr = np.ascontiguousarray(train_win.numpy(), dtype=np.float32)
-    stat_tr = (
-        None
-        if train_static is None
-        else np.ascontiguousarray(train_static.numpy(), dtype=np.float32)
-    )
-    y_tr = np.ascontiguousarray(train_target.numpy(), dtype=np.float32)
-    win_sel = np.ascontiguousarray(sel_win.numpy(), dtype=np.float32)
-    stat_sel = (
-        None if sel_static is None else np.ascontiguousarray(sel_static.numpy(), dtype=np.float32)
-    )
-    y_sel = np.ascontiguousarray(sel_target.numpy(), dtype=np.float64)
-
-    trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=max(config.batch_size * 2, 1))
-    history: list[dict[str, float | str]] = []
-    best_snap = None
-    best_metric = float("inf")
-    best_epoch = 0
-    stale = 0
-    try:
-        tr_fb, tr_sx, tr_vx = trainer.engine.precompute_inputs(win_tr, stat_tr)
-        sel_fb, sel_sx, sel_vx = trainer.engine.precompute_inputs(win_sel, stat_sel)
-        n_train = len(y_tr)
-        stride_ratio = min(1.0, config.resolved_train_stride / float(config.horizon))
-        effective_examples = (
-            float(config.effective_sample_size)
-            if config.effective_sample_size > 0.0
-            else max(1.0, n_train * stride_ratio)
-        )
-        for epoch in range(1, config.epochs + 1):
-            epoch_lr = lr_for_epoch(config, epoch)
-            beta = kl_weight_for_epoch(config, epoch)
-            kl_scale = beta / effective_examples
-            if n_train > config.batch_size:
-                gen = torch.Generator()
-                gen.manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE * int(epoch))
-                perm: np.ndarray | None = (
-                    torch.randperm(n_train, generator=gen).numpy().astype(np.int32)
-                )
-            else:
-                perm = None
-
-            total_obj, train_nll, kl_value = trainer.train_epoch(
-                tr_fb,
-                tr_sx,
-                tr_vx,
-                y_tr,
-                batch_size=config.batch_size,
-                permutation=perm,
-                loss_mode=config.loss_mode,
-                student_t_df=config.student_t_df,
-                kl_scale=kl_scale,
-                lr=epoch_lr,
-                skip_mu_lr_scale=config.skip_mu_lr_scale,
-                rho_lr_scale=config.rho_lr_scale,
-                grad_clip=config.gradient_clip,
-            )
-            if config.eb_enabled and epoch >= config.eb_burnin_epochs:
-                trainer.eb_update(beta=max(beta, 0.05))
-            trainer.sync_to_engine()
-            sel_out = trainer.engine.predict_precomputed(sel_fb, sel_sx, sel_vx)
-            selection_nll, selection_score = _score_selection_numpy(
-                sel_out.mean, sel_out.total_variance, y_sel, config
-            )
-            row: dict[str, float | str] = {
-                "stage": "training",
-                "epoch": float(epoch),
-                "train_nll": float(train_nll),
-                "objective": float(total_obj),
-                "kl": float(kl_value),
-                "kl_weight": float(beta),
-                "validation_nll": selection_nll,
-                "selection_metric": selection_score,
-                "learning_rate": float(epoch_lr),
-                "log_variance_clamp_fraction": 0.0,
-                "variance_floor_clamp_fraction": 0.0,
-            }
-            history.append(row)
-            if epoch >= config.min_epochs:
-                if selection_score < best_metric:
-                    best_metric = selection_score
-                    best_epoch = epoch
-                    stale = 0
-                    best_snap = trainer.snapshot_weights()
-                else:
-                    stale += 1
-            if epoch >= config.min_epochs and stale >= config.patience:
-                break
-
-        if best_snap is not None:
-            trainer.restore_weights(best_snap, sync_engine=False)
-        elif best_epoch == 0:
-            best_epoch = len(history)
-        trainer.sync_to_pytorch_model(model)
-        return history, best_epoch
-    finally:
-        trainer.close()
-
-
 def _mlx_training_supported(
     config: RunConfig,
     device: torch.device,
     *,
-    progress: ProgressStore | str | Path | None,
-    resume: bool,
-    progress_callback: Callable[[dict[str, Any]], None] | None,
     concept_priors: Mapping[int, torch.Tensor] | None,
     concept_prior_stds: Mapping[int, torch.Tensor] | None,
 ) -> bool:
     return (
         device.type in ("cpu", "mps")
-        and progress is None
-        and not resume
-        and progress_callback is None
         and concept_priors is None
         and concept_prior_stds is None
-        and config.optimizer in ("adamw", "muon", "ngvi", "muon_ngvi")
+        and config.optimizer in ("adamw", "muon_ngvi")
         and config.loss_mode
         in (
             "elbo_gaussian",
-            "elbo_crps",
-            "elbo_student_t",
             "predictive_gaussian",
-            "predictive_student_t",
-            "hybrid_gaussian_elbo",
             "hybrid_predictive_crps",
         )
     )
@@ -921,10 +657,7 @@ def _train_mlx_loop(
         kl_warmup_epochs=config.kl_warmup_epochs,
         eb_enabled=config.eb_enabled,
         loss_mode=config.loss_mode,
-        student_t_df=config.student_t_df,
-        hybrid_elbo_weight=config.hybrid_elbo_weight,
         hybrid_crps_weight=config.hybrid_crps_weight,
-        qlike_weight=config.qlike_weight,
         skip_mu_lr_scale=config.skip_mu_lr_scale,
         rho_lr_scale=config.rho_lr_scale,
         eb_burnin_epochs=config.eb_burnin_epochs,
@@ -987,19 +720,20 @@ def train_model(
     data: PreparedData,
     *,
     close: np.ndarray | None = None,
-    progress: ProgressStore | str | Path | None = None,
-    resume: bool = False,
-    progress_callback: Callable[[dict[str, Any]], None] | None = None,
-    run_identity: Mapping[str, Any] | None = None,
     concept_priors: Mapping[int, torch.Tensor] | None = None,
     concept_prior_stds: Mapping[int, torch.Tensor] | None = None,
     backend: BackendName = "torch",
 ) -> TrainingResult:
     """Train one model, select by validation loss-matched score, then test once."""
+    if backend == "native":
+        raise ValueError(
+            "backend='native' is inference-only (NativePfpEngine); use 'auto', 'mlx', or 'torch' for training"
+        )
     resolved_backend = resolve_backend(backend)
-    store = _progress_store(progress)
-    if resume and store is None:
-        raise ValueError("resume requires a progress store")
+    if resolved_backend == "native" and backend != "auto":
+        raise ValueError(
+            "backend='native' is inference-only (NativePfpEngine); use 'auto', 'mlx', or 'torch' for training"
+        )
     if config.target_mode == "log_realized_volatility" and close is None:
         raise ValueError(
             "log_realized_volatility requires the raw close series for the HAR-RV baseline"
@@ -1022,9 +756,7 @@ def train_model(
     try:
         train_win, train_static, train_target = _normalized_tensors(data.train, data)
         val_win, val_static, val_target = _normalized_tensors(data.validation, data)
-        n_train = len(train_target)
         n_val = len(val_target)
-        n_test = len(data.test)
 
         tail_count = n_val
         if config.selection_val_tail_fraction < 1.0:
@@ -1034,57 +766,23 @@ def train_model(
         sel_static = None if val_static is None else val_static[sel_offset:]
         sel_target = val_target[sel_offset:]
 
-        identity: dict[str, Any] | None = None
-        resume_snapshot = None
-        elapsed_offset = 0.0
-        if store is not None:
-            identity = (
-                dict(run_identity) if run_identity is not None else build_run_identity(config, data)
-            )
-            resume_snapshot = store.prepare(identity, resume=resume)
-            if resume_snapshot is not None:
-                elapsed_offset = float(resume_snapshot.elapsed_seconds)
-
         init_method = config.init_method
         if init_method not in ("random", "wsp2"):
             raise ValueError(f"unsupported init_method: {init_method!r}")
 
-        will_run_native = False
-        if resolved_backend == "native":
-            if _native_training_supported(
-                config,
-                device,
-                progress=progress,
-                resume=resume,
-                progress_callback=progress_callback,
-                concept_priors=concept_priors,
-                concept_prior_stds=concept_prior_stds,
-            ):
-                will_run_native = True
-            elif backend != "auto":
-                raise ValueError(
-                    "backend='native' requires device='cpu' without resume/progress/concept_priors"
-                )
         will_run_mlx = False
-        if not will_run_native and (
-            resolved_backend == "mlx" or (backend == "auto" and is_backend_available("mlx"))
-        ):
+        if resolved_backend == "mlx" or (backend == "auto" and is_backend_available("mlx")):
             if _mlx_training_supported(
                 config,
                 device,
-                progress=progress,
-                resume=resume,
-                progress_callback=progress_callback,
                 concept_priors=concept_priors,
                 concept_prior_stds=concept_prior_stds,
             ):
                 will_run_mlx = True
             elif resolved_backend == "mlx" and backend != "auto":
-                raise ValueError(
-                    "backend='mlx' requires cpu/mps device without resume/progress/concept_priors"
-                )
+                raise ValueError("backend='mlx' requires cpu/mps device without concept_priors")
 
-        if resume_snapshot is None and init_method == "wsp2":
+        if init_method == "wsp2":
             if concept_priors is not None or concept_prior_stds is not None:
                 raise ValueError("init_method='wsp2' cannot be combined with concept_priors")
             model = compile_analytical_weights(
@@ -1103,7 +801,7 @@ def train_model(
                 concept_priors=concept_priors,
                 concept_prior_stds=concept_prior_stds,
             )
-            if resume_snapshot is None and not will_run_mlx:
+            if not will_run_mlx:
                 model.fit_summary_whitening(train_win, train_static)
 
         baseline = fit_unconditional_gaussian(train_target.numpy())
@@ -1122,28 +820,12 @@ def train_model(
         best_metric = float("inf")
         best_epoch = 0
         stale = 0
-        phase = "training"
-        start_epoch = 1
         last_epoch = 0
-        optimizer: torch.optim.Optimizer | None = None
         precomputed_sel: PrecomputedInputs | None = None
         mlx_val_preds: PredictionArrays | None = None
         mlx_test_preds: PredictionArrays | None = None
 
-        ran_accelerated = False
-        if will_run_native:
-            history, best_epoch = _train_native_loop(
-                model,
-                config,
-                train_win,
-                train_static,
-                train_target,
-                sel_win,
-                sel_static,
-                sel_target,
-            )
-            ran_accelerated = True
-        elif will_run_mlx:
+        if will_run_mlx:
             test_win, test_static, test_target = _normalized_tensors(data.test, data)
             mlx_result = _train_mlx_loop(
                 model,
@@ -1163,13 +845,7 @@ def train_model(
             else:
                 history, best_epoch = mlx_result[0], mlx_result[1]
             del test_win, test_static, test_target
-            ran_accelerated = True
-
-        if ran_accelerated:
-            best_state = clone_state_dict(model.state_dict())
-            phase = "final"
-            start_epoch = config.epochs + 1
-            last_epoch = best_epoch
+            best_state = _clone_state_dict(model.state_dict())
         else:
             model = model.to(device)
             dev_train_win = train_win.to(device)
@@ -1187,55 +863,10 @@ def train_model(
                         max(0.015, 0.34 / math.sqrt(max(layer.in_features, 1))),
                         float(layer.prior_std.item()),
                     )
-                    if resume_snapshot is None
-                    else min(
-                        float(config.eb_prior_floor),
-                        max(0.015, 0.34 / math.sqrt(max(layer.in_features, 1))),
-                    )
                     for layer in model.bnn_layers[:-1]
                 )
 
             optimizer = _optimizer(model, config)
-            if resume_snapshot is not None:
-                phase = resume_snapshot.phase
-                if resume_snapshot.model_state_dict:
-                    model.load_state_dict(resume_snapshot.model_state_dict, strict=True)
-                if resume_snapshot.optimizer_state_dict is not None:
-                    optimizer.load_state_dict(resume_snapshot.optimizer_state_dict)
-                if resume_snapshot.best_state is not None:
-                    best_state = clone_state_dict(resume_snapshot.best_state)
-                if resume_snapshot.best_metric is not None:
-                    best_metric = float(resume_snapshot.best_metric)
-                best_epoch = int(resume_snapshot.best_epoch)
-                stale = int(resume_snapshot.stale_count)
-                history = [dict(row) for row in resume_snapshot.history]
-                start_epoch = int(resume_snapshot.epoch) + 1
-
-            if store is not None and resume_snapshot is None:
-                assert identity is not None
-                model.validate()
-                event_payload = store.apply(
-                    StartRun(),
-                    identity=identity,
-                    model_state_dict=clone_state_dict(model.state_dict()),
-                    optimizer_state_dict=cpu_tree(optimizer.state_dict()),
-                    best_state=None,
-                )
-                if progress_callback is not None:
-                    progress_callback(dict(event_payload))
-            elif progress_callback is not None and resume_snapshot is None:
-                progress_callback(
-                    {
-                        "status": "running",
-                        "phase": "training",
-                        "epoch": 0,
-                        "elapsed_seconds": 0.0,
-                        "last_step_seconds": 0.0,
-                        "epoch_duration_seconds": 0.0,
-                        "examples_per_second": 0.0,
-                    }
-                )
-
             precomputed_train = model.precompute_inputs(
                 dev_train_win, dev_train_static, include_squares=False
             )
@@ -1243,114 +874,70 @@ def train_model(
                 dev_sel_win, dev_sel_static, include_squares=False
             )
 
-            last_epoch = start_epoch - 1
-            if phase != "final" and (stale < config.patience or last_epoch < config.min_epochs):
-                for epoch in range(start_epoch, config.epochs + 1):
-                    step_started = time.perf_counter()
-                    epoch_lr = lr_for_epoch(config, epoch)
-                    for group in optimizer.param_groups:
-                        group["lr"] = epoch_lr * float(group.get("lr_scale", 1.0))
+            for epoch in range(1, config.epochs + 1):
+                epoch_lr = lr_for_epoch(config, epoch)
+                for group in optimizer.param_groups:
+                    group["lr"] = epoch_lr * float(group.get("lr_scale", 1.0))
 
-                    train_nll, kl_value, objective = train_epoch(
+                train_nll, kl_value, objective = train_epoch(
+                    model,
+                    dev_train_win,
+                    dev_train_target,
+                    optimizer,
+                    config,
+                    epoch,
+                    device,
+                    static_inputs=dev_train_static,
+                    shuffle=True,
+                    precomputed=precomputed_train,
+                )
+                beta = kl_weight_for_epoch(config, epoch)
+                if config.eb_enabled and epoch >= config.eb_burnin_epochs:
+                    _apply_eb_update(
                         model,
-                        dev_train_win,
-                        dev_train_target,
-                        optimizer,
                         config,
-                        epoch,
-                        device,
-                        static_inputs=dev_train_static,
-                        shuffle=True,
-                        precomputed=precomputed_train,
+                        beta,
+                        hidden_prior_floors=hidden_prior_floors,
                     )
-                    beta = kl_weight_for_epoch(config, epoch)
-                    if config.eb_enabled and epoch >= config.eb_burnin_epochs:
-                        _apply_eb_update(
-                            model,
-                            config,
-                            beta,
-                            hidden_prior_floors=hidden_prior_floors,
-                        )
 
-                    model.reset_clamp_stats()
-                    selection_nll, selection_score = _score_selection_on_device(
-                        model,
-                        dev_sel_win,
-                        dev_sel_static,
-                        dev_sel_target,
-                        config.batch_size,
-                        device,
-                        config,
-                        precomputed=precomputed_sel,
-                    )
-                    clamp = model.clamp_stats
-                    row: dict[str, float | str] = {
-                        "stage": "training",
-                        "epoch": float(epoch),
-                        "train_nll": train_nll,
-                        "objective": objective,
-                        "kl": kl_value,
-                        "kl_weight": beta,
-                        "validation_nll": selection_nll,
-                        "selection_metric": selection_score,
-                        "learning_rate": float(epoch_lr),
-                        "log_variance_clamp_fraction": (clamp.log_variance_max_clamp_fraction),
-                        "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
-                    }
-                    history.append(row)
-                    last_epoch = epoch
-                    if epoch >= config.min_epochs:
-                        if selection_score < best_metric:
-                            best_metric = selection_score
-                            best_epoch = epoch
-                            stale = 0
-                            best_state = clone_state_dict(model.state_dict())
-                        else:
-                            stale += 1
+                model.reset_clamp_stats()
+                selection_nll, selection_score = _score_selection_on_device(
+                    model,
+                    dev_sel_win,
+                    dev_sel_static,
+                    dev_sel_target,
+                    config.batch_size,
+                    device,
+                    config,
+                    precomputed=precomputed_sel,
+                )
+                clamp = model.clamp_stats
+                row: dict[str, float | str] = {
+                    "stage": "training",
+                    "epoch": float(epoch),
+                    "train_nll": train_nll,
+                    "objective": objective,
+                    "kl": kl_value,
+                    "kl_weight": beta,
+                    "validation_nll": selection_nll,
+                    "selection_metric": selection_score,
+                    "learning_rate": float(epoch_lr),
+                    "log_variance_clamp_fraction": clamp.log_variance_max_clamp_fraction,
+                    "variance_floor_clamp_fraction": clamp.variance_floor_fraction,
+                }
+                history.append(row)
+                last_epoch = epoch
+                if epoch >= config.min_epochs:
+                    if selection_score < best_metric:
+                        best_metric = selection_score
+                        best_epoch = epoch
+                        stale = 0
+                        best_state = _clone_state_dict(model.state_dict())
+                    else:
+                        stale += 1
 
-                    # Pure compute time excluding disk/fsync serialization overhead.
-                    step_seconds = max(0.0, time.perf_counter() - step_started)
-                    if store is not None:
-                        assert identity is not None
-                        model.validate()
-                        event_payload = store.apply(
-                            RecordEpoch(
-                                epoch=epoch,
-                                best_epoch=best_epoch,
-                                best_metric=(
-                                    None if not math.isfinite(best_metric) else best_metric
-                                ),
-                                stale_count=stale,
-                                step_seconds=step_seconds,
-                                examples=n_train,
-                                history_row=row,
-                            ),
-                            identity=identity,
-                            model_state_dict=clone_state_dict(model.state_dict()),
-                            optimizer_state_dict=cpu_tree(optimizer.state_dict()),
-                            best_state=(
-                                None if best_state is None else clone_state_dict(best_state)
-                            ),
-                        )
-                        if progress_callback is not None:
-                            progress_callback(dict(event_payload))
-                    elif progress_callback is not None:
-                        elapsed_now = elapsed_offset + max(0.0, time.perf_counter() - started)
-                        rate = float(n_train) / step_seconds if step_seconds > 0.0 else 0.0
-                        progress_callback(
-                            {
-                                "status": "running",
-                                "phase": "training",
-                                "epoch": int(epoch),
-                                "elapsed_seconds": elapsed_now,
-                                "last_step_seconds": step_seconds,
-                                "epoch_duration_seconds": step_seconds,
-                                "examples_per_second": rate,
-                            }
-                        )
-
-                    if epoch >= config.min_epochs and stale >= config.patience:
-                        break
+                if epoch >= config.min_epochs and stale >= config.patience:
+                    break
 
             del (
                 dev_train_win,
@@ -1364,14 +951,13 @@ def train_model(
 
         del train_win, train_static, train_target, sel_win, sel_static, sel_target
 
-        if not ran_accelerated:
+        if not will_run_mlx:
             if best_state is None:
-                best_state = clone_state_dict(model.state_dict())
+                best_state = _clone_state_dict(model.state_dict())
                 if best_epoch == 0:
                     best_epoch = max(0, last_epoch)
             model.load_state_dict(best_state, strict=True)
 
-        eval_started = time.perf_counter()
         if mlx_val_preds is not None and mlx_test_preds is not None:
             validation_predictions = mlx_val_preds
             test_predictions = mlx_test_preds
@@ -1424,29 +1010,6 @@ def train_model(
             )
             har_result = evaluate_predictions(har_predictions, data.normalizer, config)
 
-        final_step_seconds = max(0.0, time.perf_counter() - eval_started)
-        total_eval_examples = n_train + n_val + n_test
-        if store is not None and phase != "final":
-            assert identity is not None
-            assert optimizer is not None
-            assert best_state is not None
-            model.validate()
-            event_payload = store.apply(
-                FinalizeRun(
-                    best_epoch=best_epoch,
-                    best_metric=(None if not math.isfinite(best_metric) else best_metric),
-                    stale_count=stale,
-                    step_seconds=final_step_seconds,
-                    examples=total_eval_examples,
-                ),
-                identity=identity,
-                model_state_dict=clone_state_dict(model.state_dict()),
-                optimizer_state_dict=cpu_tree(optimizer.state_dict()),
-                best_state=clone_state_dict(best_state),
-            )
-            if progress_callback is not None:
-                progress_callback(dict(event_payload))
-
         model.cpu()
         model.eval()
         model.reset_clamp_stats()
@@ -1459,7 +1022,7 @@ def train_model(
             test=test_result,
             history=tuple(copy.deepcopy(history)),
             best_epoch=best_epoch,
-            duration_seconds=elapsed_offset + max(0.0, time.perf_counter() - started),
+            duration_seconds=max(0.0, time.perf_counter() - started),
             har_baseline=har_result,
         )
     finally:

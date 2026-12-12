@@ -423,52 +423,6 @@ def predictive_gaussian_nll(
     return gaussian_nll(mean, total_variance, target)
 
 
-def predictive_student_t_nll_loss(
-    mean: torch.Tensor,
-    aleatoric_variance: torch.Tensor,
-    epistemic_variance: torch.Tensor,
-    target: torch.Tensor,
-    *,
-    df: float = 4.5,
-) -> torch.Tensor:
-    """Variance-matched predictive Student-t NLL on total variance ``aleatoric + epistemic``."""
-    if not math.isfinite(df) or df <= 2.0:
-        raise ValueError("Student-t df must be finite and strictly greater than 2")
-    mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
-        mean, aleatoric_variance, epistemic_variance, target
-    )
-    tiny = torch.finfo(aleatoric_variance.dtype).tiny
-    total_variance = aleatoric_variance.clamp_min(tiny) + epistemic_variance.clamp_min(0.0)
-    scale_sq = ((df - 2.0) / df) * total_variance
-    diff_sq = (target - mean).square()
-    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
-    return (
-        -log_norm
-        + 0.5 * torch.log(scale_sq)
-        + 0.5 * (df + 1.0) * torch.log1p(diff_sq / (df * scale_sq))
-    ).mean()
-
-
-def hybrid_gaussian_elbo_nll(
-    mean: torch.Tensor,
-    aleatoric_variance: torch.Tensor,
-    epistemic_variance: torch.Tensor,
-    target: torch.Tensor,
-    *,
-    elbo_weight: float = 0.5,
-) -> torch.Tensor:
-    """Convex combination of predictive Gaussian NLL and moment-matched ELBO Gaussian NLL."""
-    if not math.isfinite(elbo_weight) or not 0.0 <= elbo_weight <= 1.0:
-        raise ValueError("elbo_weight must be finite and in [0, 1]")
-    if elbo_weight == 0.0:
-        return predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
-    if elbo_weight == 1.0:
-        return elbo_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
-    pred = predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
-    elbo = elbo_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
-    return (1.0 - elbo_weight) * pred + elbo_weight * elbo
-
-
 def predictive_nll_crps_hybrid(
     mean: torch.Tensor,
     aleatoric_variance: torch.Tensor,
@@ -483,27 +437,10 @@ def predictive_nll_crps_hybrid(
     if crps_weight == 0.0:
         return predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
     if crps_weight == 1.0:
-        return elbo_gaussian_crps(mean, aleatoric_variance, epistemic_variance, target)
+        return _elbo_gaussian_crps(mean, aleatoric_variance, epistemic_variance, target)
     pred = predictive_gaussian_nll(mean, aleatoric_variance, epistemic_variance, target)
-    crps = elbo_gaussian_crps(mean, aleatoric_variance, epistemic_variance, target)
+    crps = _elbo_gaussian_crps(mean, aleatoric_variance, epistemic_variance, target)
     return (1.0 - crps_weight) * pred + crps_weight * crps
-
-
-def predictive_qlike_penalty(
-    mean: torch.Tensor,
-    variance: torch.Tensor,
-    target: torch.Tensor,
-    *,
-    residual_sq_floor: float = 1.0e-8,
-) -> torch.Tensor:
-    """Mean heteroscedastic QLIKE ``E[e^2 / v - log(e^2 / v) - 1]`` with detached residual."""
-    if not math.isfinite(residual_sq_floor) or residual_sq_floor <= 0.0:
-        raise ValueError("residual_sq_floor must be positive and finite")
-    mean, variance, target = torch.broadcast_tensors(mean, variance, target)
-    safe_var = variance.clamp_min(torch.finfo(variance.dtype).tiny)
-    err_sq = (target - mean).detach().square().clamp_min(residual_sq_floor)
-    ratio = err_sq / safe_var
-    return (ratio - torch.log(ratio) - 1.0).mean()
 
 
 def gaussian_kl_divergence(
@@ -541,7 +478,7 @@ def gaussian_kl_divergence(
     return kl_neuron.clamp_min(free_bits_per_neuron).sum()
 
 
-def elbo_gaussian_crps(
+def _elbo_gaussian_crps(
     mean: torch.Tensor,
     aleatoric_variance: torch.Tensor,
     epistemic_variance: torch.Tensor,
@@ -563,31 +500,6 @@ def elbo_gaussian_crps(
         - _INV_SQRT_PI
     )
     return (crps_tot + _INV_SQRT_PI * (tot_std - ale_std)).mean()
-
-
-def elbo_student_t_nll(
-    mean: torch.Tensor,
-    aleatoric_variance: torch.Tensor,
-    epistemic_variance: torch.Tensor,
-    target: torch.Tensor,
-    *,
-    df: float = 4.5,
-) -> torch.Tensor:
-    """Variance-matched 7-node Gauss-Hermite variational expected Student-t NLL."""
-    if not math.isfinite(df) or df <= 2.0:
-        raise ValueError("Student-t df must be finite and strictly greater than 2")
-    mean, aleatoric_variance, epistemic_variance, target = torch.broadcast_tensors(
-        mean, aleatoric_variance, epistemic_variance, target
-    )
-    tiny = torch.finfo(aleatoric_variance.dtype).tiny
-    scale_sq = ((df - 2.0) / df) * aleatoric_variance.clamp_min(tiny)
-    z_nodes, w_nodes = _gh_standard_normal_rule(7, mean.device, mean.dtype)
-    epi_std = _safe_sqrt(epistemic_variance).unsqueeze(-1)
-    mu_nodes = mean.unsqueeze(-1) + epi_std * z_nodes
-    diff_sq = (target.unsqueeze(-1) - mu_nodes).square()
-    log_norm = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
-    gh_term = torch.matmul(torch.log1p(diff_sq / (df * scale_sq).unsqueeze(-1)), w_nodes)
-    return (-log_norm + 0.5 * torch.log(scale_sq) + 0.5 * (df + 1.0) * gh_term).mean()
 
 
 def gaussian_crps(
@@ -631,15 +543,12 @@ def normal_quantile(probability: float) -> float:
 
 
 __all__ = [
-    "elbo_gaussian_crps",
     "elbo_gaussian_nll",
-    "elbo_student_t_nll",
     "gaussian_crps",
     "gaussian_crps_numpy",
     "gaussian_kl_divergence",
     "gaussian_log_prob",
     "gaussian_nll",
-    "hybrid_gaussian_elbo_nll",
     "inverse_softplus",
     "lognormal_aleatoric_moments",
     "normal_quantile",
@@ -649,8 +558,6 @@ __all__ = [
     "npn_offdiag_covariance",
     "predictive_gaussian_nll",
     "predictive_nll_crps_hybrid",
-    "predictive_qlike_penalty",
-    "predictive_student_t_nll_loss",
     "spiegelhalter_sigmoid_moment",
     "spiegelhalter_sigmoid_moments",
 ]

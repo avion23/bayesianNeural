@@ -19,29 +19,21 @@ DYNAMIC_FEATURES: int = len(FEATURE_NAMES)
 TargetMode = Literal["log_realized_volatility", "horizon_return"]
 LossMode = Literal[
     "elbo_gaussian",
-    "elbo_student_t",
-    "elbo_crps",
     "predictive_gaussian",
-    "predictive_student_t",
-    "hybrid_gaussian_elbo",
     "hybrid_predictive_crps",
 ]
 DeviceName = Literal["auto", "cpu", "cuda", "mps"]
-OptimizerName = Literal["adamw", "muon", "ngvi", "muon_ngvi", "soap", "soap_ngvi"]
+OptimizerName = Literal["adamw", "muon_ngvi"]
 InitMethod = Literal["random", "wsp2"]
 
 _TARGET_MODES: tuple[str, ...] = ("log_realized_volatility", "horizon_return")
 _LOSS_MODES: tuple[str, ...] = (
     "elbo_gaussian",
-    "elbo_student_t",
-    "elbo_crps",
     "predictive_gaussian",
-    "predictive_student_t",
-    "hybrid_gaussian_elbo",
     "hybrid_predictive_crps",
 )
 _DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda", "mps")
-_OPTIMIZERS: tuple[str, ...] = ("adamw", "muon", "ngvi", "muon_ngvi", "soap", "soap_ngvi")
+_OPTIMIZERS: tuple[str, ...] = ("adamw", "muon_ngvi")
 _INIT_METHODS: tuple[str, ...] = ("random", "wsp2")
 
 
@@ -122,7 +114,6 @@ class TrainConfig:
     """Narrow frozen view of optimization, ELBO objective, and selection settings."""
 
     loss_mode: LossMode
-    student_t_df: float
     eb_enabled: bool
     effective_sample_size: float
     batch_size: int
@@ -139,8 +130,6 @@ class TrainConfig:
     eb_burnin_epochs: int = 3
     eb_prior_floor: float = 0.0
     free_bits_per_neuron: float = 0.0
-    qlike_weight: float = 0.0
-    hybrid_elbo_weight: float = 0.5
     hybrid_crps_weight: float = 0.5
     optimizer: OptimizerName = "adamw"
     muon_lr_scale: float = 1.0
@@ -186,7 +175,6 @@ class RunConfig:
     variance_floor: float = 1e-6
     eb_enabled: bool = True
     loss_mode: LossMode = "elbo_gaussian"
-    student_t_df: float = 4.5
     effective_sample_size: float = 0.0
 
     train_fraction: float = 0.70
@@ -218,8 +206,6 @@ class RunConfig:
     eb_burnin_epochs: int = 3
     eb_prior_floor: float = 0.0
     free_bits_per_neuron: float = 0.0
-    qlike_weight: float = 0.0
-    hybrid_elbo_weight: float = 0.5
     hybrid_crps_weight: float = 0.5
     optimizer: OptimizerName = "adamw"
     muon_lr_scale: float = 1.0
@@ -298,7 +284,6 @@ class RunConfig:
             "rho_init",
             "std_floor",
             "variance_floor",
-            "student_t_df",
             "effective_sample_size",
             "train_fraction",
             "validation_fraction",
@@ -311,8 +296,6 @@ class RunConfig:
             "rho_lr_scale",
             "eb_prior_floor",
             "free_bits_per_neuron",
-            "qlike_weight",
-            "hybrid_elbo_weight",
             "hybrid_crps_weight",
             "muon_lr_scale",
         ):
@@ -320,8 +303,6 @@ class RunConfig:
                 self, float_field, _require_float(getattr(self, float_field), float_field)
             )
 
-        if not math.isfinite(self.student_t_df) or self.student_t_df <= 2.0:
-            raise ValueError("student_t_df must be strictly greater than 2")
         if not math.isfinite(self.stein_alpha) or self.stein_alpha < 0.0:
             raise ValueError("stein_alpha must be non-negative")
         if not math.isfinite(self.input_leak) or not 0.0 <= self.input_leak < 1.0:
@@ -385,16 +366,11 @@ class RunConfig:
         for name, value in (
             ("eb_prior_floor", self.eb_prior_floor),
             ("free_bits_per_neuron", self.free_bits_per_neuron),
-            ("qlike_weight", self.qlike_weight),
         ):
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be non-negative")
-        for name, value in (
-            ("hybrid_elbo_weight", self.hybrid_elbo_weight),
-            ("hybrid_crps_weight", self.hybrid_crps_weight),
-        ):
-            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name} must be in [0, 1]")
+        if not math.isfinite(self.hybrid_crps_weight) or not 0.0 <= self.hybrid_crps_weight <= 1.0:
+            raise ValueError("hybrid_crps_weight must be in [0, 1]")
         if self.seed < 0:
             raise ValueError("seed must be non-negative")
         if (
@@ -469,7 +445,6 @@ class RunConfig:
     def train_config(self) -> TrainConfig:
         return TrainConfig(
             loss_mode=self.loss_mode,
-            student_t_df=self.student_t_df,
             eb_enabled=self.eb_enabled,
             effective_sample_size=self.effective_sample_size,
             batch_size=self.batch_size,
@@ -486,8 +461,6 @@ class RunConfig:
             eb_burnin_epochs=self.eb_burnin_epochs,
             eb_prior_floor=self.eb_prior_floor,
             free_bits_per_neuron=self.free_bits_per_neuron,
-            qlike_weight=self.qlike_weight,
-            hybrid_elbo_weight=self.hybrid_elbo_weight,
             hybrid_crps_weight=self.hybrid_crps_weight,
             optimizer=self.optimizer,
             muon_lr_scale=self.muon_lr_scale,

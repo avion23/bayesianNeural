@@ -25,7 +25,6 @@ from bayesian_neural.engine import (
     BayesianPredictor,
     PredictionArrays,
     evaluate_predictions,
-    predictive_student_t_nll,
     save_checkpoint,
 )
 from bayesian_neural.engine.calibration import asymmetric_conformal_multipliers
@@ -316,13 +315,12 @@ def test_asymmetric_conformal_multipliers_skewed_coverage_and_validation() -> No
         asymmetric_conformal_multipliers(cal_z, lower_tail_share=1.0)
 
 
-def test_evaluation_target_mode_guard_and_student_t_nll() -> None:
+def test_evaluation_target_mode_guard() -> None:
     market = _synthetic_market(300, seed=12)
     vol_cfg = RunConfig(
         window_size=5,
         horizon=4,
         target_mode="log_realized_volatility",
-        student_t_df=5.0,
     )
     vol_data = prepare_data(market, vol_cfg)
     # Deliberately mix target signs in normalized space so raw targets could cross zero.
@@ -349,9 +347,7 @@ def test_evaluation_target_mode_guard_and_student_t_nll() -> None:
     )
     assert math.isfinite(vol_eval.metrics["volatility_rmse_raw"])
     assert math.isfinite(vol_eval.metrics["log_sigma_std_mean"])
-    assert vol_eval.metrics["predictive_student_t_nll_normalized"] == pytest.approx(
-        predictive_student_t_nll(mixed_preds, df=5.0)
-    )
+    assert "predictive_student_t_nll_normalized" not in vol_eval.metrics
 
     ret_cfg = RunConfig(window_size=5, horizon=4, target_mode="horizon_return")
     ret_data = prepare_data(market, ret_cfg)
@@ -361,9 +357,6 @@ def test_evaluation_target_mode_guard_and_student_t_nll() -> None:
     assert ret_eval.metrics["directional_accuracy"] is not None
     assert ret_eval.metrics["mean_probability_up"] is not None
     assert "qlike_variance" not in ret_eval.metrics
-
-    with pytest.raises(ValueError, match="Student-t df"):
-        predictive_student_t_nll(mixed_preds, df=2.0)
 
 
 def test_cli_help_and_position_and_fair_value_execution(

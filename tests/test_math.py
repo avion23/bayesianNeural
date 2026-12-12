@@ -13,23 +13,18 @@ from bayesian_neural.core import (
     BayesianLinear,
     BayesianReturnModel,
     RunConfig,
-    elbo_gaussian_crps,
     elbo_gaussian_nll,
-    elbo_student_t_nll,
     gaussian_crps,
     gaussian_kl_divergence,
     gaussian_nll,
-    hybrid_gaussian_elbo_nll,
     lognormal_aleatoric_moments,
     npn_moments,
     npn_moments_and_offdiag_utri,
     npn_offdiag_covariance,
     predictive_gaussian_nll,
     predictive_nll_crps_hybrid,
-    predictive_qlike_penalty,
-    predictive_student_t_nll_loss,
 )
-from bayesian_neural.core.probability import _GH7_CACHE, _GH11_CACHE
+from bayesian_neural.core.probability import _GH11_CACHE
 from bayesian_neural.engine import train_model
 from bayesian_neural.market import MarketSeries, prepare_data
 from bayesian_neural.pricing import prob_up
@@ -181,19 +176,17 @@ def test_elbo_losses_match_mc_and_exact_formulas():
     expected_gnll = gaussian_nll(mean, ale, target) + (0.5 * epi / ale).mean()
     torch.testing.assert_close(elbo_gaussian_nll(mean, ale, epi, target), expected_gnll)
 
-    # CRPS ELBO matches MC expectation over q(mu_W).
+    # CRPS ELBO (crps_weight=1.0 endpoint of hybrid) matches MC expectation over q(mu_W).
     mu_draws = mean.unsqueeze(0) + epi.sqrt().unsqueeze(0) * torch.randn((80_000, 3), generator=gen)
     mc_crps = gaussian_crps(
         mu_draws, ale.sqrt().unsqueeze(0).expand_as(mu_draws), target.unsqueeze(0)
     ).mean()
     torch.testing.assert_close(
-        elbo_gaussian_crps(mean, ale, epi, target), mc_crps, rtol=0.01, atol=0.005
+        predictive_nll_crps_hybrid(mean, ale, epi, target, crps_weight=1.0),
+        mc_crps,
+        rtol=0.01,
+        atol=0.005,
     )
-
-    # Student-t ELBO finite & rejects df <= 2.
-    assert torch.isfinite(elbo_student_t_nll(mean, ale, epi, target, df=4.5))
-    with pytest.raises(ValueError, match="greater than 2"):
-        elbo_student_t_nll(mean, ale, epi, target, df=2.0)
 
 
 def test_fair_value_prob_up_limits_and_uncertainty_pull():
@@ -218,9 +211,8 @@ def test_single_layer_input_variance_propagates_offdiag_covariance():
 
 
 def test_predict_before_train_does_not_poison_gh_cache_with_inference_tensors():
-    # Clear module caches so this test always exercises cold cache population inside inference_mode.
+    # Clear module cache so this test always exercises cold cache population inside inference_mode.
     _GH11_CACHE.clear()
-    _GH7_CACHE.clear()
 
     rng = np.random.default_rng(17)
     count = 300
@@ -244,7 +236,7 @@ def test_predict_before_train_does_not_poison_gh_cache_with_inference_tensors():
         epochs=2,
         min_epochs=1,
         patience=2,
-        loss_mode="elbo_student_t",
+        loss_mode="elbo_gaussian",
     )
     data = prepare_data(market, cfg)
     n_feat = data.train.inputs.shape[-1]
@@ -256,17 +248,13 @@ def test_predict_before_train_does_not_poison_gh_cache_with_inference_tensors():
         num_static_features=n_stat,
         hidden_sizes=cfg.hidden_sizes,
     )
-    # Populate GH11 via model.predict() (@torch.inference_mode()) and GH7 inside inference_mode.
-    out = probe_model.predict(
+    # Populate GH11 via model.predict() (@torch.inference_mode()).
+    _ = probe_model.predict(
         torch.zeros(2, cfg.window_size, n_feat),
         torch.zeros(2, n_stat) if n_stat > 0 else None,
     )
-    with torch.inference_mode():
-        _ = elbo_student_t_nll(
-            out.mean, out.aleatoric_variance, out.epistemic_variance, torch.zeros_like(out.mean)
-        )
 
-    for pair in (*_GH11_CACHE.values(), *_GH7_CACHE.values()):
+    for pair in _GH11_CACHE.values():
         assert not pair[0].is_inference()
         assert not pair[1].is_inference()
 
@@ -274,7 +262,7 @@ def test_predict_before_train_does_not_poison_gh_cache_with_inference_tensors():
     assert math.isfinite(result.test.metrics["predictive_nll_normalized"])
 
 
-def test_round1_predictive_hybrid_qlike_and_free_bits_kl_laws():
+def test_round1_predictive_hybrid_and_free_bits_kl_laws():
     mean = torch.tensor([0.2, -0.5, 1.0], requires_grad=True)
     ale = torch.tensor([0.25, 0.36, 0.49])
     epi = torch.tensor([0.09, 0.16, 0.25], requires_grad=True)
@@ -288,43 +276,18 @@ def test_round1_predictive_hybrid_qlike_and_free_bits_kl_laws():
     (epi_grad_elbo,) = torch.autograd.grad(elbo_gaussian_nll(mean, ale, epi, target), epi)
     assert torch.all(epi_grad_elbo > 0.0)
 
-    # Predictive Student-t NLL matches finite evaluation formula and validates df.
-    t_loss = predictive_student_t_nll_loss(mean.detach(), ale, epi.detach(), target, df=4.5)
-    assert torch.isfinite(t_loss)
-    with pytest.raises(ValueError, match="greater than 2"):
-        predictive_student_t_nll_loss(mean.detach(), ale, epi.detach(), target, df=2.0)
-
-    # Convex hybrids interpolate their endpoints cleanly and reject invalid weights.
-    torch.testing.assert_close(
-        hybrid_gaussian_elbo_nll(mean.detach(), ale, epi.detach(), target, elbo_weight=0.0),
-        pred_loss.detach(),
-    )
-    torch.testing.assert_close(
-        hybrid_gaussian_elbo_nll(mean.detach(), ale, epi.detach(), target, elbo_weight=1.0),
-        elbo_gaussian_nll(mean.detach(), ale, epi.detach(), target),
-    )
+    # Predictive-CRPS hybrid interpolates endpoints cleanly and rejects invalid weights.
+    crps_end = predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=1.0)
     torch.testing.assert_close(
         predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=0.0),
         pred_loss.detach(),
     )
     torch.testing.assert_close(
-        predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=1.0),
-        elbo_gaussian_crps(mean.detach(), ale, epi.detach(), target),
+        predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=0.5),
+        0.5 * pred_loss.detach() + 0.5 * crps_end,
     )
-    with pytest.raises(ValueError, match="elbo_weight"):
-        hybrid_gaussian_elbo_nll(mean.detach(), ale, epi.detach(), target, elbo_weight=1.5)
     with pytest.raises(ValueError, match="crps_weight"):
         predictive_nll_crps_hybrid(mean.detach(), ale, epi.detach(), target, crps_weight=-0.1)
-
-    # QLIKE penalty >= 0, equals 0 at variance == (target - mean)^2, and detaches mean.
-    m_det = torch.tensor([0.5, -1.0], requires_grad=True)
-    y_det = torch.tensor([1.5, -3.0])
-    v_exact = (y_det - m_det.detach()).square().requires_grad_(True)
-    ql_zero = predictive_qlike_penalty(m_det, v_exact, y_det)
-    assert float(ql_zero.detach()) == pytest.approx(0.0, abs=1e-7)
-    (m_grad, v_grad) = torch.autograd.grad(ql_zero, (m_det, v_exact), allow_unused=True)
-    assert m_grad is None
-    assert v_grad is not None and torch.allclose(v_grad, torch.zeros_like(v_exact), atol=1e-7)
 
     # Free-Bits KL matches BayesianLinear.kl_divergence at 0 and zeroes sub-threshold KL gradients.
     layer = BayesianLinear(4, 3, prior_std=0.1, rho_init=-4.0, std_floor=1e-4)

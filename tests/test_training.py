@@ -1,4 +1,4 @@
-"""Training loop invariants: warmup gating, loss-matched selection, FSM resume, hardened v8 checkpoints."""
+"""Training loop invariants: warmup gating, loss-matched selection, hardened v8 checkpoints."""
 
 from __future__ import annotations
 
@@ -13,27 +13,14 @@ import torch
 import bayesian_neural.engine.training as training_mod
 from bayesian_neural.cli import main as cli_main
 from bayesian_neural.core import RunConfig, audit_model_weights
-from bayesian_neural.core.native_backend import is_native_available
 from bayesian_neural.engine import (
     SCHEMA_VERSION,
-    Completed,
-    CompleteRun,
-    Finalized,
-    FinalizeRun,
-    Idle,
-    ProgressError,
-    ProgressStore,
-    RecordEpoch,
-    Running,
-    StartRun,
     evaluate_predictions,
     kl_weight_for_epoch,
     load_checkpoint_payload,
     predictive_crps,
     predictive_nll,
-    predictive_student_t_nll,
     save_checkpoint,
-    step,
     train_model,
 )
 from bayesian_neural.engine.checkpoint import BayesianPredictor
@@ -77,21 +64,9 @@ def test_kl_schedule_train_ranges_and_selection_metric():
     assert _selection_metric(preds, RunConfig(loss_mode="elbo_gaussian")) == pytest.approx(
         predictive_nll(preds)
     )
-    assert _selection_metric(
-        preds, RunConfig(loss_mode="elbo_student_t", student_t_df=4.5)
-    ) == pytest.approx(predictive_student_t_nll(preds, df=4.5))
-    assert _selection_metric(preds, RunConfig(loss_mode="elbo_crps")) == pytest.approx(
-        predictive_crps(preds)
-    )
     assert _selection_metric(preds, RunConfig(loss_mode="predictive_gaussian")) == pytest.approx(
         predictive_nll(preds)
     )
-    assert _selection_metric(preds, RunConfig(loss_mode="hybrid_gaussian_elbo")) == pytest.approx(
-        predictive_nll(preds)
-    )
-    assert _selection_metric(
-        preds, RunConfig(loss_mode="predictive_student_t", student_t_df=4.5)
-    ) == pytest.approx(predictive_student_t_nll(preds, df=4.5))
     assert _selection_metric(
         preds, RunConfig(loss_mode="hybrid_predictive_crps", hybrid_crps_weight=0.4)
     ) == pytest.approx(0.6 * predictive_nll(preds) + 0.4 * predictive_crps(preds))
@@ -99,7 +74,7 @@ def test_kl_schedule_train_ranges_and_selection_metric():
 
 def test_warmup_gating_loss_modes_and_hardened_checkpoint_roundtrip(tmp_path):
     market = _market(600, seed=11)
-    for loss_mode in ("elbo_gaussian", "elbo_student_t", "elbo_crps"):
+    for loss_mode in ("elbo_gaussian", "predictive_gaussian", "hybrid_predictive_crps"):
         cfg = RunConfig(
             window_size=6,
             horizon=4,
@@ -160,72 +135,6 @@ def test_warmup_gating_loss_modes_and_hardened_checkpoint_roundtrip(tmp_path):
     )
 
 
-def test_progress_fsm_and_fail_closed_resume(tmp_path):
-    s0 = Idle()
-    s1, _ = step(s0, StartRun())
-    assert isinstance(s1, Running)
-    s2, _ = step(
-        s1,
-        RecordEpoch(
-            epoch=1,
-            best_epoch=1,
-            best_metric=0.5,
-            stale_count=0,
-            step_seconds=0.25,
-            examples=100,
-        ),
-    )
-    assert isinstance(s2, Running) and s2.slot == 1 and s2.elapsed_seconds == pytest.approx(0.25)
-    s3, _ = step(
-        s2,
-        FinalizeRun(
-            best_epoch=1,
-            best_metric=0.5,
-            stale_count=0,
-            step_seconds=0.1,
-            examples=50,
-        ),
-    )
-    assert isinstance(s3, Finalized)
-    s4, _ = step(s3, CompleteRun(summary={"ok": True}))
-    assert isinstance(s4, Completed)
-    with pytest.raises(ProgressError):
-        step(s4, StartRun())
-
-    market = _market(400, seed=9)
-    cfg = RunConfig(
-        window_size=5,
-        horizon=3,
-        target_mode="horizon_return",
-        hidden_sizes=(8, 4),
-        epochs=4,
-        min_epochs=1,
-        patience=4,
-        seed=7,
-    )
-    data = prepare_data(market, cfg)
-    full = train_model(cfg, data)
-
-    # resume=True on missing manifest must fail closed.
-    missing_store = ProgressStore(tmp_path / "missing")
-    with pytest.raises(ProgressError):
-        train_model(cfg, data, progress=missing_store, resume=True)
-
-    store = ProgressStore(tmp_path / "run")
-
-    def _stop_at_epoch_2(event: dict[str, object]) -> None:
-        if event.get("epoch") == 2:
-            raise RuntimeError("simulated interruption")
-
-    with pytest.raises(RuntimeError, match="simulated interruption"):
-        train_model(cfg, data, progress=store, progress_callback=_stop_at_epoch_2)
-    resumed = train_model(cfg, data, progress=store, resume=True)
-    assert resumed.best_epoch == full.best_epoch
-    assert resumed.duration_seconds > 0.0
-    for k, v in full.model.state_dict().items():
-        assert torch.equal(v, resumed.model.state_dict()[k])
-
-
 def test_evaluation_guards_single_sign_targets_and_cli_fair_value(capsys):
     cfg = RunConfig(window_size=5, horizon=3, target_mode="horizon_return")
     data = prepare_data(_market(300, seed=4), cfg)
@@ -257,15 +166,13 @@ def test_evaluation_guards_single_sign_targets_and_cli_fair_value(capsys):
     assert "Probability up:" in capsys.readouterr().out
 
 
-def test_round1_new_loss_modes_free_bits_eb_floor_and_native_max_batch():
+def test_round1_new_loss_modes_free_bits_eb_floor_and_native_rejected():
     for bad_kw in (
         {"skip_mu_lr_scale": 0.0},
         {"rho_lr_scale": -1.0},
         {"eb_burnin_epochs": -1},
         {"eb_prior_floor": -0.01},
         {"free_bits_per_neuron": -0.5},
-        {"qlike_weight": -0.1},
-        {"hybrid_elbo_weight": 1.2},
         {"hybrid_crps_weight": -0.2},
     ):
         with pytest.raises(ValueError):
@@ -274,8 +181,6 @@ def test_round1_new_loss_modes_free_bits_eb_floor_and_native_max_batch():
     market = _market(420, seed=13)
     for loss_mode in (
         "predictive_gaussian",
-        "predictive_student_t",
-        "hybrid_gaussian_elbo",
         "hybrid_predictive_crps",
     ):
         cfg = RunConfig(
@@ -293,7 +198,6 @@ def test_round1_new_loss_modes_free_bits_eb_floor_and_native_max_batch():
             eb_burnin_epochs=3,
             eb_prior_floor=0.05,
             free_bits_per_neuron=2.0,
-            qlike_weight=0.25,
         )
         data = prepare_data(market, cfg)
         res = train_model(cfg, data, backend="auto")
@@ -304,30 +208,23 @@ def test_round1_new_loss_modes_free_bits_eb_floor_and_native_max_batch():
         for layer in res.model._all_bayesian_layers():
             assert float(layer.prior_std.item()) >= 0.05 - 1e-7
 
-    if is_native_available():
-        # Construct a split whose trailing remainder (< batch_size // 2) merges into a >batch_size batch.
-        market_nat = _market(350, seed=21)
-        cfg_nat = RunConfig(
-            window_size=5,
-            horizon=3,
-            target_mode="log_realized_volatility",
-            rv_horizons=(3, 9),
-            hidden_sizes=(8, 4),
-            epochs=4,
-            min_epochs=2,
-            patience=4,
-            batch_size=32,
-            skip_mu_lr_scale=1.0,
-            eb_burnin_epochs=2,
-        )
-        data_nat = prepare_data(market_nat, cfg_nat)
-        assert len(data_nat.train) % 32 in range(1, 16)
-        res_nat = train_model(cfg_nat, data_nat, close=market_nat.close, backend="native")
-        res_pt = train_model(cfg_nat, data_nat, close=market_nat.close, backend="torch")
-        assert res_nat.best_epoch == res_pt.best_epoch
-        assert res_nat.test.metrics["predictive_nll_normalized"] == pytest.approx(
-            res_pt.test.metrics["predictive_nll_normalized"], abs=2e-3
-        )
+    market_nat = _market(350, seed=21)
+    cfg_nat = RunConfig(
+        window_size=5,
+        horizon=3,
+        target_mode="log_realized_volatility",
+        rv_horizons=(3, 9),
+        hidden_sizes=(8, 4),
+        epochs=4,
+        min_epochs=2,
+        patience=4,
+        batch_size=32,
+        skip_mu_lr_scale=1.0,
+        eb_burnin_epochs=2,
+    )
+    data_nat = prepare_data(market_nat, cfg_nat)
+    with pytest.raises(ValueError, match="inference-only"):
+        train_model(cfg_nat, data_nat, close=market_nat.close, backend="native")
 
 
 def test_train_model_dispatches_muon_ngvi_and_validates_optimizer() -> None:

@@ -18,10 +18,7 @@ from bayesian_neural.core import (
     elbo_gaussian_nll,
 )
 from bayesian_neural.engine import (
-    SOAPBNN,
-    MuonBNN,
     MuonNGVI,
-    NaturalGradientVI,
     newton_schulz_5,
     train_epoch,
 )
@@ -110,35 +107,22 @@ def test_optimizer_parameter_partitioning_and_validation() -> None:
     hidden_1_id = id(model.bnn_layers[1].weight_mu)
     out_id = id(model.bnn_layers[2].weight_mu)
 
-    muon = MuonBNN(model, lr=1e-3, muon_lr=2e-3)
-    muon_groups = {g["group_kind"]: g for g in muon.param_groups}
-    assert {id(p) for p in muon_groups["muon"]["params"]} == {hidden_0_id, hidden_1_id}
-    assert muon_groups["muon"]["lr_scale"] == pytest.approx(2.0)
-    assert out_id not in {id(p) for p in muon_groups["muon"]["params"]}
-
-    soap = SOAPBNN(model, lr=1e-3, soap_lr=1.5e-3)
-    soap_groups = {g["group_kind"]: g for g in soap.param_groups}
-    assert {id(p) for p in soap_groups["soap"]["params"]} == {hidden_0_id, hidden_1_id}
-    assert soap_groups["soap"]["lr_scale"] == pytest.approx(1.5)
-
-    ngvi = NaturalGradientVI(model, lr=1e-3, kl_scale=1e-3)
-    assert len(ngvi._pairs_by_mu_id) == 2 * len(model._all_bayesian_layers())
-
-    muon_ngvi = MuonNGVI(model, lr=1e-3, kl_scale=1e-3)
+    muon_ngvi = MuonNGVI(model, lr=1e-3, muon_lr=2e-3, kl_scale=1e-3)
     mn_groups = {g["group_kind"]: g for g in muon_ngvi.param_groups}
     assert {id(p) for p in mn_groups["muon"]["params"]} == {hidden_0_id, hidden_1_id}
+    assert mn_groups["muon"]["lr_scale"] == pytest.approx(2.0)
+    assert out_id not in {id(p) for p in mn_groups["muon"]["params"]}
+    assert len(muon_ngvi._pairs_by_mu_id) == 2 * len(model._all_bayesian_layers())
 
     # Generic nn.Parameter iterable fallback must also work cleanly.
     lin = nn.Linear(8, 4)
-    opt_generic = MuonBNN(lin.parameters(), lr=1e-3)
+    opt_generic = MuonNGVI(lin.parameters(), lr=1e-3)
     assert any(g["group_kind"] == "muon" for g in opt_generic.param_groups)
 
     with pytest.raises(ValueError, match="lr must be positive"):
-        MuonBNN(model, lr=0.0)
+        MuonNGVI(model, lr=0.0)
     with pytest.raises(ValueError, match="kl_scale"):
-        NaturalGradientVI(model, kl_scale=-1.0)
-    with pytest.raises(ValueError, match="rho_mode"):
-        SOAPBNN(model, rho_mode="invalid")  # type: ignore[arg-type]
+        MuonNGVI(model, kl_scale=-1.0)
 
 
 def test_ngvi_closed_form_precision_and_no_rho_collapse_on_bayesian_linear() -> None:
@@ -151,6 +135,7 @@ def test_ngvi_closed_form_precision_and_no_rho_collapse_on_bayesian_linear() -> 
         rho_init=-3.0,
         std_floor=1e-4,
         bias_prior_std=0.5,
+        is_output=True,
     )
     n_obs = 256
     t = torch.linspace(-1.5, 1.5, n_obs, dtype=torch.float32)
@@ -161,7 +146,7 @@ def test_ngvi_closed_form_precision_and_no_rho_collapse_on_bayesian_linear() -> 
     w_true = torch.tensor([[0.8], [-0.5], [0.0], [0.0]], dtype=torch.float32)
     y = (x @ w_true).squeeze(-1)
 
-    opt = NaturalGradientVI(
+    opt = MuonNGVI(
         layer,
         lr=0.25,
         kl_scale=1.0 / n_obs,
@@ -194,26 +179,7 @@ def test_ngvi_closed_form_precision_and_no_rho_collapse_on_bayesian_linear() -> 
     assert float(w_std[3].item()) == pytest.approx(0.25, abs=0.03)
 
 
-@pytest.mark.parametrize(
-    "optimizer_factory",
-    [
-        lambda m: MuonBNN(m, lr=2e-3, muon_lr=3e-3),
-        lambda m: NaturalGradientVI(m, lr=2e-3, kl_scale=1.0 / 128.0, curvature_batch_scale=64.0),
-        lambda m: MuonNGVI(
-            m, lr=2e-3, muon_lr=3e-3, kl_scale=1.0 / 128.0, curvature_batch_scale=64.0
-        ),
-        lambda m: SOAPBNN(m, lr=2e-3, precondition_frequency=5, rho_mode="adamw"),
-        lambda m: SOAPBNN(
-            m,
-            lr=2e-3,
-            precondition_frequency=5,
-            rho_mode="ngvi",
-            kl_scale=1.0 / 128.0,
-            curvature_batch_scale=64.0,
-        ),
-    ],
-)
-def test_all_optimizers_converge_and_preserve_finite_bnn_weights(optimizer_factory) -> None:
+def test_muon_ngvi_converges_and_preserves_finite_bnn_weights() -> None:
     cfg = RunConfig(
         window_size=6,
         horizon=4,
@@ -232,7 +198,9 @@ def test_all_optimizers_converge_and_preserve_finite_bnn_weights(optimizer_facto
     model.fit_summary_whitening(win, static)
     pre = model.precompute_inputs(win, static)
 
-    optimizer = optimizer_factory(model)
+    optimizer = MuonNGVI(
+        model, lr=2e-3, muon_lr=3e-3, kl_scale=1.0 / 128.0, curvature_batch_scale=64.0
+    )
     with torch.no_grad():
         init_out = model.forward_precomputed(pre)
         init_nll = float(
@@ -264,29 +232,6 @@ def test_all_optimizers_converge_and_preserve_finite_bnn_weights(optimizer_facto
     assert last_nll < init_nll
     assert math.isfinite(audit.total_kl_divergence)
     assert audit.layers[0].effective_svd_rank > 1.0
-
-
-def test_soap_eigenbasis_orthonormality_and_nonfinite_guard() -> None:
-    model = _make_model(hidden_sizes=(12, 6), seed=5)
-    win, static, target = _synthetic_bnn_batch(64, window_size=6, num_features=4, num_static=2)
-    soap = SOAPBNN(model, lr=1e-3, precondition_frequency=2)
-    for _ in range(3):
-        soap.zero_grad(set_to_none=True)
-        out = model(win, static)
-        loss = elbo_gaussian_nll(out.mean, out.aleatoric_variance, out.epistemic_variance, target)
-        loss.backward()
-        soap.step()
-
-    w0 = model.bnn_layers[0].weight_mu
-    ql = soap.state[w0]["q_left"]
-    qr = soap.state[w0]["q_right"]
-    assert torch.allclose(ql @ ql.mT, torch.eye(ql.shape[0]), atol=1e-4)
-    assert torch.allclose(qr @ qr.mT, torch.eye(qr.shape[0]), atol=1e-4)
-
-    # Non-finite gradient must fail closed.
-    w0.grad.fill_(float("nan"))
-    with pytest.raises(FloatingPointError, match="non-finite"):
-        soap.step()
 
 
 def test_bitwise_determinism_and_state_dict_roundtrip() -> None:
@@ -350,15 +295,9 @@ def test_bitwise_determinism_and_state_dict_roundtrip() -> None:
         finally:
             torch.use_deterministic_algorithms(prev)
 
-    for tol, factory in (
-        (1e-6, lambda m: MuonBNN(m, lr=1e-3)),
-        (1e-6, lambda m: NaturalGradientVI(m, lr=1e-3, kl_scale=0.01)),
-        (1e-6, lambda m: MuonNGVI(m, lr=1e-3, kl_scale=0.01)),
-        (1e-4, lambda m: SOAPBNN(m, lr=1e-3, precondition_frequency=2)),
-    ):
-        full_sd, res_sd = _run(factory)
-        for key in full_sd:
-            assert torch.allclose(full_sd[key], res_sd[key], atol=tol, rtol=tol)
+    full_sd, res_sd = _run(lambda m: MuonNGVI(m, lr=1e-3, kl_scale=0.01))
+    for key in full_sd:
+        assert torch.allclose(full_sd[key], res_sd[key], atol=1e-6, rtol=1e-6)
 
 
 def test_optimizers_module_has_zero_dropout_or_mc_sampling() -> None:
@@ -386,19 +325,9 @@ def test_optimizers_module_has_zero_dropout_or_mc_sampling() -> None:
             assert node.attr not in forbidden
 
 
-@pytest.mark.parametrize(
-    "factory",
-    [
-        lambda m, r, c: NaturalGradientVI(
-            m,
-            lr=1e-3,
-            kl_scale=1e-6,
-            curvature_batch_scale=1e5,
-            precision_ema=0.5,
-            min_prior_std_ratio=r,
-            max_precision_ratio=c,
-        ),
-        lambda m, r, c: MuonNGVI(
+def test_ngvi_min_prior_std_ratio_and_precision_cap_prevent_variance_collapse() -> None:
+    def _factory(m: nn.Module, r: float, c: float | None) -> MuonNGVI:
+        return MuonNGVI(
             m,
             lr=1e-3,
             muon_lr=1e-3,
@@ -407,26 +336,13 @@ def test_optimizers_module_has_zero_dropout_or_mc_sampling() -> None:
             precision_ema=0.5,
             min_prior_std_ratio=r,
             max_precision_ratio=c,
-        ),
-        lambda m, r, c: SOAPBNN(
-            m,
-            lr=1e-3,
-            precondition_frequency=2,
-            rho_mode="ngvi",
-            kl_scale=1e-6,
-            curvature_batch_scale=1e5,
-            precision_ema=0.5,
-            min_prior_std_ratio=r,
-            max_precision_ratio=c,
-        ),
-    ],
-)
-def test_ngvi_min_prior_std_ratio_and_precision_cap_prevent_variance_collapse(factory) -> None:
+        )
+
     win, static, target = _synthetic_bnn_batch(64, window_size=6, num_features=4, num_static=2)
 
     # Default min_prior_std_ratio=0.05 prevents sigma -> std_floor under extreme curvature.
     model_guarded = _make_model(hidden_sizes=(12, 6), seed=21)
-    opt_guarded = factory(model_guarded, 0.05, None)
+    opt_guarded = _factory(model_guarded, 0.05, None)
     for _ in range(15):
         opt_guarded.zero_grad(set_to_none=True)
         out = model_guarded(win, static)
@@ -443,7 +359,7 @@ def test_ngvi_min_prior_std_ratio_and_precision_cap_prevent_variance_collapse(fa
 
     # Explicit max_precision_ratio=25.0 enforces sigma >= 0.2 * prior_std.
     model_capped = _make_model(hidden_sizes=(12, 6), seed=21)
-    opt_capped = factory(model_capped, 0.05, 25.0)
+    opt_capped = _factory(model_capped, 0.05, 25.0)
     for _ in range(15):
         opt_capped.zero_grad(set_to_none=True)
         out = model_capped(win, static)
@@ -458,7 +374,7 @@ def test_ngvi_min_prior_std_ratio_and_precision_cap_prevent_variance_collapse(fa
 
     # min_prior_std_ratio=0.0 disables the prior ratio guard (still bounded by std_floor).
     model_unbounded = _make_model(hidden_sizes=(12, 6), seed=21)
-    opt_unbounded = factory(model_unbounded, 0.0, None)
+    opt_unbounded = _factory(model_unbounded, 0.0, None)
     for _ in range(20):
         opt_unbounded.zero_grad(set_to_none=True)
         out = model_unbounded(win, static)
@@ -473,12 +389,11 @@ def test_ngvi_min_prior_std_ratio_and_precision_cap_prevent_variance_collapse(fa
     assert min(min_ratios) < 0.05
 
 
-@pytest.mark.parametrize("cls", [NaturalGradientVI, MuonNGVI, SOAPBNN])
-def test_ngvi_precision_guard_validation_fails_closed(cls) -> None:
+def test_ngvi_precision_guard_validation_fails_closed() -> None:
     model = _make_model(hidden_sizes=(8, 4), seed=1)
     for bad_ratio in (-0.01, 1.01, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="min_prior_std_ratio"):
-            cls(model, min_prior_std_ratio=bad_ratio)
+            MuonNGVI(model, min_prior_std_ratio=bad_ratio)
     for bad_cap in (0.99, 0.0, -5.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="max_precision_ratio"):
-            cls(model, max_precision_ratio=bad_cap)
+            MuonNGVI(model, max_precision_ratio=bad_cap)

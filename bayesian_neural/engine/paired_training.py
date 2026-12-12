@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -29,7 +28,6 @@ from ..pricing.position import (
     assess_position,
 )
 from .checkpoint import BayesianPredictor
-from .progress import ProgressStore
 from .training import TrainingResult, _normalized_tensors, predict_split, train_model
 
 
@@ -233,9 +231,6 @@ def train_paired_model(
     *,
     return_data: PreparedData | None = None,
     vol_data: PreparedData | None = None,
-    return_progress: ProgressStore | str | Path | None = None,
-    vol_progress: ProgressStore | str | Path | None = None,
-    resume: bool = False,
 ) -> PairedTrainingResult:
     """Train paired horizon-return and log-realized-volatility BNNs with raw unscaling."""
     if return_config.target_mode != "horizon_return":
@@ -265,15 +260,11 @@ def train_paired_model(
         return_config,
         ret_prepared,
         close=market.close,
-        progress=return_progress,
-        resume=resume,
     )
     vol_result = train_model(
         resolved_vol_config,
         vol_prepared,
         close=market.close,
-        progress=vol_progress,
-        resume=resume,
     )
 
     paired_model = PairedReturnVolatilityModel(
