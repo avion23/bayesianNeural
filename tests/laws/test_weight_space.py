@@ -1,4 +1,4 @@
-"""Eternal laws for Weight-Space Programming (WSP-Audit, WSP-0, WSP-1, WSP-Patch)."""
+"""Eternal laws for Weight-Space Programming (WSP-Audit and WSP-2)."""
 
 from __future__ import annotations
 
@@ -12,17 +12,13 @@ import pytest
 import torch
 
 from bayesian_neural.core import (
-    FEATURE_NAMES,
     RunConfig,
     gaussian_nll,
 )
 from bayesian_neural.core.weight_space import (
     WeightAuditReport,
-    WeightPatchReport,
     audit_model_weights,
     compile_analytical_weights,
-    compile_domain_prior_weights,
-    patch_model_weights,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -169,7 +165,7 @@ def test_zero_backprop_dropout_optim_or_randomness_in_weight_space() -> None:
 def test_runtime_zero_backward_guard_and_deterministic_repeatability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """WSP-0, WSP-1, and WSP-Patch never invoke Tensor.backward and are bit-identical across seeds."""
+    """WSP-2 and WSP-Audit never invoke Tensor.backward and are bit-identical across seeds."""
 
     def _forbid_backward(*args, **kwargs):
         raise AssertionError("WSP must never call Tensor.backward()")
@@ -180,126 +176,78 @@ def test_runtime_zero_backward_guard_and_deterministic_repeatability(
     static_names = ["log_rv_5", "log_gk_5", "log_semivar_15", "log_rv_30"]
 
     torch.manual_seed(101)
-    m0_a = compile_domain_prior_weights(
-        ds["train_win"],
-        ds["train_static"],
-        hidden_sizes=(24, 12),
-        static_names=static_names,
-    )
-    m1_a = compile_analytical_weights(
-        ds["train_win"],
-        ds["train_y"],
-        ds["train_static"],
-        hidden_sizes=(24, 12),
-        static_names=static_names,
-        method="wsp1",
-    )
-    m2_a = compile_analytical_weights(
+    m_swim_a = compile_analytical_weights(
         ds["train_win"],
         ds["train_y"],
         ds["train_static"],
         hidden_sizes=(24, 12),
         static_names=static_names,
         method="wsp2",
+        use_swim=True,
     )
-    mp_a, _ = patch_model_weights(m0_a, ds["val_win"], ds["val_y"], ds["val_static"])
+    m_noswim_a = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        hidden_sizes=(24, 12),
+        static_names=static_names,
+        method="wsp2",
+        use_swim=False,
+    )
+    m_noskip_a = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        hidden_sizes=(24, 12),
+        static_names=static_names,
+        method="wsp2",
+        use_summary_skip=False,
+    )
+    aud_a = audit_model_weights(m_swim_a, static_names=static_names)
 
     torch.manual_seed(9999)
-    m0_b = compile_domain_prior_weights(
-        ds["train_win"],
-        ds["train_static"],
-        hidden_sizes=(24, 12),
-        static_names=static_names,
-    )
-    m1_b = compile_analytical_weights(
-        ds["train_win"],
-        ds["train_y"],
-        ds["train_static"],
-        hidden_sizes=(24, 12),
-        static_names=static_names,
-        method="wsp1",
-    )
-    m2_b = compile_analytical_weights(
+    m_swim_b = compile_analytical_weights(
         ds["train_win"],
         ds["train_y"],
         ds["train_static"],
         hidden_sizes=(24, 12),
         static_names=static_names,
         method="wsp2",
+        use_swim=True,
     )
-    mp_b, _ = patch_model_weights(m0_b, ds["val_win"], ds["val_y"], ds["val_static"])
-
-    for p_a, p_b in zip(m0_a.parameters(), m0_b.parameters(), strict=True):
-        torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
-    for p_a, p_b in zip(m1_a.parameters(), m1_b.parameters(), strict=True):
-        torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
-    for p_a, p_b in zip(m2_a.parameters(), m2_b.parameters(), strict=True):
-        torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
-    for p_a, p_b in zip(mp_a.parameters(), mp_b.parameters(), strict=True):
-        torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
-
-
-@pytest.mark.parametrize("num_static", [0, 4])
-def test_wsp0_domain_prior_valid_ood_monotonic_and_target_free(num_static: int) -> None:
-    """WSP-0 compiles without target y, passes validate(), and preserves OOD epistemic monotonicity."""
-    ds = _make_nonlinear_heteroscedastic_dataset(
-        n_train=140, n_val=40, n_test=40, num_static=num_static, seed=11
-    )
-    static_names = (
-        ["log_rv_5", "log_gk_5", "log_semivar_15", "dt_bars"] if num_static == 4 else None
-    )
-    model = compile_domain_prior_weights(
+    m_noswim_b = compile_analytical_weights(
         ds["train_win"],
+        ds["train_y"],
         ds["train_static"],
-        hidden_sizes=(32, 16),
-        feature_names=FEATURE_NAMES,
+        hidden_sizes=(24, 12),
         static_names=static_names,
-        horizon_bars=15,
+        method="wsp2",
+        use_swim=False,
     )
-    model.validate()
-    out = model.predict(ds["test_win"], ds["test_static"])
-    assert torch.isfinite(out.mean).all()
-    assert torch.all(out.aleatoric_variance > 0.0)
-    assert torch.all(out.epistemic_variance > 0.0)
-    assert torch.all(out.total_variance > out.aleatoric_variance)
+    m_noskip_b = compile_analytical_weights(
+        ds["train_win"],
+        ds["train_y"],
+        ds["train_static"],
+        hidden_sizes=(24, 12),
+        static_names=static_names,
+        method="wsp2",
+        use_summary_skip=False,
+    )
+    aud_b = audit_model_weights(m_swim_b, static_names=static_names)
 
-    # Strict OOD epistemic monotonicity.
-    anchor_w = ds["train_win"][0:1]
-    dir_w = torch.ones_like(anchor_w)
-    dir_w = dir_w / dir_w.norm()
-    if num_static > 0:
-        assert ds["train_static"] is not None
-        anchor_s = ds["train_static"][0:1]
-        dir_s = torch.ones_like(anchor_s)
-        dir_s = dir_s / dir_s.norm()
-    else:
-        anchor_s = None
-        dir_s = None
-
-    epis = []
-    for scale in (0.0, 2.0, 6.0, 15.0, 40.0):
-        pred = model.predict(
-            anchor_w + scale * dir_w,
-            None if anchor_s is None else anchor_s + scale * dir_s,
-        )
-        epis.append(float(pred.epistemic_variance.item()))
-    assert all(b > a for a, b in itertools.pairwise(epis)), f"non-monotonic OOD epistemic: {epis}"
-
-    # VoV slopes must be strictly positive on return vov/jump channels.
-    audit = audit_model_weights(model, feature_names=FEATURE_NAMES, static_names=static_names)
-    assert audit.vov_head_weights is not None
-    assert audit.vov_head_weights["vov:close_log_return"] > 0.0
-    assert audit.vov_head_weights["max_jump:close_log_return"] > 0.0
-    assert audit.summary_skip_mean_head_norm > 0.0
+    for m_a, m_b in ((m_swim_a, m_swim_b), (m_noswim_a, m_noswim_b), (m_noskip_a, m_noskip_b)):
+        for p_a, p_b in zip(m_a.parameters(), m_b.parameters(), strict=True):
+            torch.testing.assert_close(p_a, p_b, rtol=0.0, atol=0.0)
+    assert aud_a == aud_b
 
 
 @pytest.mark.parametrize("num_static", [0, 4])
 @pytest.mark.parametrize("hidden_sizes", [(32,), (48, 24), (24, 16, 8)])
-def test_wsp1_recovers_nonlinear_heteroscedastic_truth(
+def test_wsp2_recovers_nonlinear_heteroscedastic_truth_and_ood_monotonic(
     num_static: int,
     hidden_sizes: tuple[int, ...],
 ) -> None:
-    """WSP-1 outperforms WSP-0 and constant Gaussian baseline sharply in NLL and Pearson r."""
+    """WSP-2 recovers nonlinear heteroscedastic truth, keeps 0 dead neurons, and is OOD monotonic."""
     ds = _make_nonlinear_heteroscedastic_dataset(
         n_train=360,
         n_val=80,
@@ -322,23 +270,22 @@ def test_wsp1_recovers_nonlinear_heteroscedastic_truth(
         hidden_sizes=hidden_sizes,
     )
 
-    m_wsp0 = compile_domain_prior_weights(
-        ds["train_win"],
-        ds["train_static"],
-        config=cfg,
-        static_names=static_names,
-    )
-    m_wsp1 = compile_analytical_weights(
+    model = compile_analytical_weights(
         ds["train_win"],
         ds["train_y"],
         ds["train_static"],
         config=cfg,
         static_names=static_names,
+        method="wsp2",
+        use_swim=True,
     )
-    m_wsp1.validate()
+    model.validate()
 
-    out_0 = m_wsp0.predict(ds["test_win"], ds["test_static"])
-    out_1 = m_wsp1.predict(ds["test_win"], ds["test_static"])
+    out = model.predict(ds["test_win"], ds["test_static"])
+    assert torch.isfinite(out.mean).all()
+    assert torch.all(out.aleatoric_variance > 0.0)
+    assert torch.all(out.epistemic_variance > 0.0)
+    assert torch.all(out.total_variance > out.aleatoric_variance)
 
     test_y = ds["test_y"]
     train_y = ds["train_y"]
@@ -346,29 +293,51 @@ def test_wsp1_recovers_nonlinear_heteroscedastic_truth(
     const_var = torch.full_like(test_y, float(train_y.var(unbiased=False).clamp_min(1e-6).item()))
 
     nll_const = float(gaussian_nll(const_mean, const_var, test_y).item())
-    nll_0 = float(gaussian_nll(out_0.mean, out_0.total_variance, test_y).item())
-    nll_1 = float(gaussian_nll(out_1.mean, out_1.total_variance, test_y).item())
+    nll_wsp2 = float(gaussian_nll(out.mean, out.total_variance, test_y).item())
+    r_wsp2 = float(np.corrcoef(out.mean.numpy(), test_y.numpy())[0, 1])
 
-    r_1 = float(np.corrcoef(out_1.mean.numpy(), test_y.numpy())[0, 1])
-    r_0 = float(np.corrcoef(out_0.mean.numpy(), test_y.numpy())[0, 1])
-
-    assert nll_1 < nll_const - 0.15, f"expected WSP-1 ({nll_1}) << const ({nll_const})"
-    assert nll_1 < nll_0 - 0.15, f"expected WSP-1 ({nll_1}) << WSP-0 ({nll_0})"
-    assert r_1 > 0.70, f"expected strong Pearson r from WSP-1, got {r_1}"
-    assert r_1 > r_0
+    assert nll_wsp2 < nll_const - 0.15, f"expected WSP-2 ({nll_wsp2}) << const ({nll_const})"
+    assert r_wsp2 > 0.70, f"expected strong Pearson r from WSP-2, got {r_wsp2}"
 
     # Heteroscedastic aleatoric variance tracks true noise variance positively.
     var_corr = float(
         np.corrcoef(
-            np.log(out_1.aleatoric_variance.numpy()),
+            np.log(out.aleatoric_variance.numpy()),
             np.log(ds["test_true_var"].numpy()),
         )[0, 1]
     )
     assert var_corr > 0.25, f"expected positive log-variance correlation, got {var_corr}"
 
+    # Strict OOD epistemic monotonicity along a fixed ray.
+    anchor_w = ds["train_win"][0:1]
+    dir_w = torch.ones_like(anchor_w)
+    dir_w = dir_w / dir_w.norm()
+    if num_static > 0:
+        assert ds["train_static"] is not None
+        anchor_s = ds["train_static"][0:1]
+        dir_s = torch.ones_like(anchor_s)
+        dir_s = dir_s / dir_s.norm()
+    else:
+        anchor_s = None
+        dir_s = None
 
-def test_wsp1_max_active_neurons_and_no_summary_skip() -> None:
-    """WSP-1 respects max_active_neurons pruning and supports use_summary_skip=False."""
+    epis = []
+    for scale in (0.0, 2.0, 6.0, 15.0, 40.0):
+        pred = model.predict(
+            anchor_w + scale * dir_w,
+            None if anchor_s is None else anchor_s + scale * dir_s,
+        )
+        epis.append(float(pred.epistemic_variance.item()))
+    assert all(b > a for a, b in itertools.pairwise(epis)), f"non-monotonic OOD epistemic: {epis}"
+
+    audit = audit_model_weights(model, static_names=static_names)
+    assert audit.hidden_dead_neuron_count == 0
+    assert audit.vov_head_weights is not None
+    assert audit.summary_skip_mean_head_norm > 0.0
+
+
+def test_wsp2_max_active_neurons_and_no_summary_skip() -> None:
+    """WSP-2 respects max_active_neurons pruning and supports use_summary_skip=False."""
     ds = _make_nonlinear_heteroscedastic_dataset(
         n_train=200, n_val=60, n_test=80, window_size=10, num_static=0, seed=99
     )
@@ -379,15 +348,27 @@ def test_wsp1_max_active_neurons_and_no_summary_skip() -> None:
         hidden_sizes=(32, 16),
         max_active_neurons=8,
         use_summary_skip=False,
+        method="wsp2",
     )
     model.validate()
     out = model.predict(ds["test_win"], None)
     assert torch.isfinite(out.mean).all()
-    assert torch.all(out.total_variance > 0.0)
+    assert torch.all(out.aleatoric_variance > 0.0)
+    assert torch.all(out.epistemic_variance > 0.0)
+    assert torch.all(out.total_variance > out.aleatoric_variance)
 
-    # Excess neurons [8:] in bnn_layers[0] and [8:] in bnn_layers[1] must be zeroed.
+    # Excess neurons [8:] in bnn_layers[0] and [8:] in bnn_layers[1] must be zeroed,
+    # while active [0:8] neurons remain populated.
     assert float(model.bnn_layers[0].weight_mu[8:].abs().max().item()) == 0.0
     assert float(model.bnn_layers[1].weight_mu[8:].abs().max().item()) == 0.0
+    assert float(model.bnn_layers[0].weight_mu[:8].abs().max().item()) > 0.0
+    assert float(model.bnn_layers[1].weight_mu[:8, :8].abs().max().item()) > 0.0
+
+    # OOD epistemic monotonicity still holds without summary_skip.
+    out_ood = model.predict(ds["test_win"] * 10.0, None)
+    assert float(out_ood.epistemic_variance.mean().item()) > float(
+        out.epistemic_variance.mean().item()
+    )
 
     audit = audit_model_weights(model)
     assert isinstance(audit, WeightAuditReport)
@@ -434,103 +415,9 @@ def test_audit_model_weights_invariants_and_dead_neuron_detection() -> None:
     assert report.vov_head_intercept is not None
 
 
-@pytest.mark.parametrize("num_static", [0, 4])
-@pytest.mark.parametrize("use_summary_skip", [True, False])
-def test_wsp_patch_fixes_bias_miscalibration_and_prunes_dead_neurons(
-    num_static: int,
-    use_summary_skip: bool,
-) -> None:
-    """WSP-Patch surgically prunes dead neurons, zeros bias, and improves val + test NLL."""
-    ds = _make_nonlinear_heteroscedastic_dataset(
-        n_train=260,
-        n_val=120,
-        n_test=140,
-        window_size=10,
-        num_features=6,
-        num_static=num_static,
-        seed=77 + num_static,
-    )
-    compile_analytical_weights(
-        ds["train_win"],
-        ds["train_y"],
-        ds["train_static"],
-        hidden_sizes=(24, 12),
-        use_summary_skip=use_summary_skip,
-    )
-
-    # Deliberately corrupt the model: add mean bias, shrink variance severely, inject low-SNR neurons.
-    corrupted = compile_analytical_weights(
-        ds["train_win"],
-        ds["train_y"],
-        ds["train_static"],
-        hidden_sizes=(24, 12),
-        use_summary_skip=use_summary_skip,
-    )
-    with torch.no_grad():
-        if corrupted.summary_skip is not None:
-            corrupted.summary_skip.bias_mu[0] += 1.75
-        else:
-            corrupted.bnn_layers[-1].bias_mu[0] += 1.75
-        if corrupted.vov_head is not None:
-            corrupted.vov_head.bias_mu[0] -= 4.5
-            corrupted.vov_head.weight_mu.zero_()
-        else:
-            corrupted.bnn_layers[-1].bias_mu[1] -= 4.5
-
-        # Inject 6 noisy low-SNR dead neurons in bnn_layers[0].
-        l0 = corrupted.bnn_layers[0]
-        l0.weight_mu[-6:, :] = 1e-3
-        l0.weight_rho[-6:, :] = -1.5  # std ~ 0.20 >> mu ~ 1e-3 -> SNR << 0.5
-        corrupted.bnn_layers[1].weight_mu[:, -6:] = 1e-3
-
-    corrupted_snapshot = [p.detach().clone() for p in corrupted.parameters()]
-
-    out_val_before = corrupted.predict(ds["val_win"], ds["val_static"])
-    out_test_before = corrupted.predict(ds["test_win"], ds["test_static"])
-    val_nll_before = float(
-        gaussian_nll(out_val_before.mean, out_val_before.total_variance, ds["val_y"]).item()
-    )
-    test_nll_before = float(
-        gaussian_nll(out_test_before.mean, out_test_before.total_variance, ds["test_y"]).item()
-    )
-
-    patched, patch_report = patch_model_weights(
-        corrupted,
-        ds["val_win"],
-        ds["val_y"],
-        ds["val_static"],
-        prune_snr_threshold=0.5,
-        calibrate_mean_bias=True,
-        calibrate_variance=True,
-    )
-    patched.validate()
-    assert isinstance(patch_report, WeightPatchReport)
-
-    # Original model must remain untouched (deep-copied).
-    for p_now, p_snap in zip(corrupted.parameters(), corrupted_snapshot, strict=True):
-        torch.testing.assert_close(p_now, p_snap, rtol=0.0, atol=0.0)
-
-    assert patch_report.pruned_neurons >= 6
-    assert 0 < patch_report.modified_parameter_count < patch_report.total_parameter_count
-    assert 0.0 < patch_report.modified_parameter_fraction < 1.0
-    assert patch_report.val_nll_before == pytest.approx(val_nll_before, rel=1e-6)
-    assert patch_report.val_nll_after < patch_report.val_nll_before - 0.5
-    assert patch_report.val_nll_improvement > 0.5
-
-    out_val_after = patched.predict(ds["val_win"], ds["val_static"])
-    val_resid_mean = float((ds["val_y"] - out_val_after.mean).mean().item())
-    assert abs(val_resid_mean) < 1e-4
-
-    out_test_after = patched.predict(ds["test_win"], ds["test_static"])
-    test_nll_after = float(
-        gaussian_nll(out_test_after.mean, out_test_after.total_variance, ds["test_y"]).item()
-    )
-    assert test_nll_after < test_nll_before - 0.5
-
-
 @pytest.mark.parametrize("use_swim", [True, False])
 def test_wsp2_zero_dead_neurons_high_active_snr_compact_kl_and_ood(use_swim: bool) -> None:
-    """WSP-2 eliminates dead hidden neurons, keeps active SNR >= 1.5, cuts KL, and keeps OOD monotonic."""
+    """WSP-2 eliminates dead hidden neurons, keeps active SNR >= 1.5, compact KL, and OOD monotonicity."""
     ds = _make_nonlinear_heteroscedastic_dataset(
         n_train=320,
         n_val=120,
@@ -542,24 +429,17 @@ def test_wsp2_zero_dead_neurons_high_active_snr_compact_kl_and_ood(use_swim: boo
     )
     static_names = ["log_rv_5", "log_gk_5", "log_semivar_15", "log_rv_30"]
 
-    with pytest.raises(ValueError, match="method"):
-        compile_analytical_weights(
-            ds["train_win"],
-            ds["train_y"],
-            ds["train_static"],
-            hidden_sizes=(24, 12),
-            static_names=static_names,
-            method="invalid_method",
-        )
+    for bad_method in ("invalid_method", "wsp1"):
+        with pytest.raises(ValueError, match="method"):
+            compile_analytical_weights(
+                ds["train_win"],
+                ds["train_y"],
+                ds["train_static"],
+                hidden_sizes=(24, 12),
+                static_names=static_names,
+                method=bad_method,  # type: ignore[arg-type]
+            )
 
-    m_wsp1 = compile_analytical_weights(
-        ds["train_win"],
-        ds["train_y"],
-        ds["train_static"],
-        hidden_sizes=(24, 12),
-        static_names=static_names,
-        method="wsp1",
-    )
     m_wsp2 = compile_analytical_weights(
         ds["train_win"],
         ds["train_y"],
@@ -571,10 +451,11 @@ def test_wsp2_zero_dead_neurons_high_active_snr_compact_kl_and_ood(use_swim: boo
     )
     m_wsp2.validate()
 
-    aud1 = audit_model_weights(m_wsp1)
     aud2 = audit_model_weights(m_wsp2)
     assert aud2.hidden_dead_neuron_count == 0
-    assert aud2.total_kl_divergence < 0.25 * aud1.total_kl_divergence
+    total_weights = sum(la.in_features * la.out_features for la in aud2.layers)
+    kl_per_weight = aud2.total_kl_divergence / float(total_weights)
+    assert 0.02 <= kl_per_weight <= 1.25, f"unexpected kl_per_weight={kl_per_weight}"
 
     # Active weights in compiled hidden layers must have well-separated SNR >= 1.5.
     for layer in m_wsp2.bnn_layers[:-1]:
