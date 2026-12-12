@@ -12,14 +12,12 @@ from bayesian_neural.core import (
     BayesianReturnModel,
     RunConfig,
     predictive_nll_crps_hybrid,
-    predictive_qlike_penalty,
 )
+from bayesian_neural.core.mlx.train import _SHUFFLE_EPOCH_STRIDE, _score_selection_mx
 from bayesian_neural.core.mlx_backend import (
-    _SHUFFLE_EPOCH_STRIDE,
     MlxBNN,
     MlxModelConfig,
     MlxPrecomputedInputs,
-    _score_selection_mx,
     train_mlx,
 )
 from bayesian_neural.engine.training import (
@@ -97,144 +95,123 @@ def _make_paired_models(
 
 @pytest.mark.parametrize("use_summary_skip", [True, False])
 @pytest.mark.parametrize("s_dim", [0, 14])
-def test_precompute_no_squares_forward_and_10step_muon_ngvi_parity(
+def test_precompute_onthefly_squares_forward_and_10step_muon_ngvi_parity(
     use_summary_skip: bool, s_dim: int
 ) -> None:
-    pt, mlx_sq, rng = _make_paired_models(
+    pt, mlx_m, rng = _make_paired_models(
         s_dim,
         window_size=16,
         hidden_sizes=(32, 16),
         use_summary_skip=use_summary_skip,
         seed=10 + s_dim,
     )
-    mlx_nosq = MlxBNN(mlx_sq.config, seed=0)
-    mlx_nosq.load_state_dict(pt.state_dict())
 
     w_np = rng.normal(0.0, 1.0, size=(64, 16, 6)).astype(np.float32)
     s_np = rng.normal(0.0, 1.0, size=(64, s_dim)).astype(np.float32) if s_dim > 0 else None
     y_np = (0.3 * w_np[:, -1, 0] + rng.normal(0.0, 0.25, size=(64,))).astype(np.float32)
 
-    pre_sq = mlx_sq.precompute_inputs(w_np, s_np, device="gpu", include_squares=True)
-    pre_nosq = mlx_nosq.precompute_inputs(w_np, s_np, device="gpu", include_squares=False)
-
-    assert pre_sq.flat_bounded_sq is not None
-    assert pre_nosq.flat_bounded_sq is None
-    assert pre_nosq.summary_x_sq is None
-    assert pre_nosq.vov_x_sq is None
+    pre = mlx_m.precompute_inputs(w_np, s_np, device="gpu")
     if use_summary_skip:
-        assert pre_sq.summary_x_sq is not None and pre_sq.vov_x_sq is not None
-        assert pre_nosq.summary_x is not None and pre_nosq.vov_x is not None
-        assert _max_rel(np.array(pre_nosq.summary_x), np.array(pre_sq.summary_x)) <= 1e-6
-        assert _max_rel(np.array(pre_nosq.vov_x), np.array(pre_sq.vov_x)) <= 1e-6
-    assert _max_rel(np.array(pre_nosq.flat_bounded), np.array(pre_sq.flat_bounded)) <= 1e-6
+        assert pre.summary_x is not None and pre.vov_x is not None
+    else:
+        assert pre.summary_x is None and pre.vov_x is None
 
     # Guard None safely in slice_batch and gather
-    sliced = pre_nosq.slice_batch(8, 24)
-    gathered = pre_nosq.gather(mx.array([3, 1, 4, 1], dtype=mx.int32))
-    assert isinstance(sliced, MlxPrecomputedInputs) and sliced.flat_bounded_sq is None
-    assert isinstance(gathered, MlxPrecomputedInputs) and gathered.flat_bounded_sq is None
+    sliced = pre.slice_batch(8, 24)
+    gathered = pre.gather(mx.array([3, 1, 4, 1], dtype=mx.int32))
+    assert isinstance(sliced, MlxPrecomputedInputs)
+    assert isinstance(gathered, MlxPrecomputedInputs)
+    assert sliced.flat_bounded.shape[0] == 16
+    assert gathered.flat_bounded.shape[0] == 4
 
-    # Forward / split / selection / grads parity
-    out_sq = mlx_sq.predict_precomputed(pre_sq, device="gpu")
-    out_nosq = mlx_nosq.predict_precomputed(pre_nosq, device="gpu")
-    assert _max_rel(np.array(out_nosq.mean), np.array(out_sq.mean)) <= 1e-5
-    assert (
-        _max_rel(np.array(out_nosq.aleatoric_variance), np.array(out_sq.aleatoric_variance)) <= 1e-5
-    )
-    assert (
-        _max_rel(np.array(out_nosq.epistemic_variance), np.array(out_sq.epistemic_variance)) <= 1e-5
-    )
+    # Forward / split / selection parity against PyTorch
+    with torch.no_grad():
+        pt_out = pt(
+            torch.from_numpy(w_np),
+            torch.from_numpy(s_np) if s_np is not None else None,
+        )
+    out_pre = mlx_m.predict_precomputed(pre, device="gpu")
+    assert _max_rel(np.array(out_pre.mean), pt_out.mean.numpy()) <= 1e-5
+    assert _max_rel(np.array(out_pre.aleatoric_variance), pt_out.aleatoric_variance.numpy()) <= 1e-5
+    assert _max_rel(np.array(out_pre.epistemic_variance), pt_out.epistemic_variance.numpy()) <= 1e-5
 
-    sp_sq = mlx_sq.predict_split(pre_sq, batch_size=16, device="gpu")
-    sp_nosq = mlx_nosq.predict_split(pre_nosq, batch_size=16, device="gpu")
-    for a, b in zip(sp_nosq, sp_sq, strict=True):
-        assert _max_rel(a, b) <= 1e-5
+    sp = mlx_m.predict_split(pre, batch_size=16, device="gpu")
+    assert _max_rel(sp[0], pt_out.mean.numpy()) <= 1e-5
+    assert _max_rel(sp[1], pt_out.aleatoric_variance.numpy()) <= 1e-5
+    assert _max_rel(sp[2], pt_out.epistemic_variance.numpy()) <= 1e-5
+    assert _max_rel(sp[3], pt_out.total_variance.numpy()) <= 1e-5
 
     dev_tgt = mx.array(y_np, dtype=mx.float32)
     mx.eval(dev_tgt)
-    sel_sq = _score_selection_mx(
-        mlx_sq,
-        pre_sq,
+    sel_nll, sel_score = _score_selection_mx(
+        mlx_m,
+        pre,
         dev_tgt,
         16,
         loss_mode="hybrid_predictive_crps",
-        student_t_df=4.5,
         device="gpu",
     )
-    sel_nosq = _score_selection_mx(
-        mlx_nosq,
-        pre_nosq,
-        dev_tgt,
-        16,
-        loss_mode="hybrid_predictive_crps",
-        student_t_df=4.5,
-        device="gpu",
-    )
-    assert abs(sel_nosq[0] - sel_sq[0]) / max(1.0, abs(sel_sq[0])) <= 1e-5
-    assert abs(sel_nosq[1] - sel_sq[1]) / max(1.0, abs(sel_sq[1])) <= 1e-5
+    assert np.isfinite(sel_nll) and np.isfinite(sel_score)
 
-    # 10-step MuonNGVI parity between include_squares=False and include_squares=True
-    param_keys = mlx_sq._param_key_order()
-
-    def _init_ngvi_state(m: MlxBNN) -> tuple[Any, ...]:
-        p = tuple(m.params[k] for k in param_keys)
-        zero = mx.array(0.0, dtype=mx.float32)
-        ml, vl, cl, pl = [], [], [], []
-        for idx, k in enumerate(param_keys):
-            is_rho = k.endswith("_rho")
-            is_muon = (
-                k.startswith("bnn_")
-                and not k.startswith(f"bnn_{m.num_bnn_layers - 1}_")
-                and k.endswith("_w_mu")
-            )
-            if is_rho:
-                ml.append(zero)
-                vl.append(zero)
-                cl.append(zero)
-                pl.append(zero)
-            else:
-                ml.append(mx.zeros_like(p[idx]))
-                vl.append(zero if is_muon else mx.zeros_like(p[idx]))
-                cl.append(mx.zeros_like(p[idx]))
-                init_std = m.config.std_floor + mx.logaddexp(p[idx + 1], 0.0)
-                pl.append(1.0 / (init_std * init_std))
-        return (
-            p,
-            tuple(ml),
-            tuple(vl),
-            tuple(cl),
-            tuple(pl),
-            mx.array(1.0, dtype=mx.float32),
-            mx.array(1.0, dtype=mx.float32),
-            mx.array(1.0, dtype=mx.float32),
-        )
-
-    p_sq, m_sq, v_sq, c_sq, pr_sq, b1_sq, b2_sq, nb2_sq = _init_ngvi_state(mlx_sq)
-    p_no, m_no, v_no, c_no, pr_no, b1_no, b2_no, nb2_no = _init_ngvi_state(mlx_nosq)
-    step_sq = mlx_sq._get_compiled_tuple_ngvi_train_step(
-        loss_mode="hybrid_predictive_crps",
-        student_t_df=4.5,
+    # 10-step MuonNGVI parity against PyTorch reference
+    run_cfg = RunConfig(
+        window_size=16,
+        horizon=4,
+        input_features=6,
+        rv_horizons=tuple(range(1, s_dim + 1)),
+        hidden_sizes=(32, 16),
+        use_summary_skip=use_summary_skip,
+        rho_init=-2.5,
+        learning_rate=1e-3,
         gradient_clip=10.0,
-        compute_kl=True,
-        has_prior_means=False,
-        device_key="gpu",
+        kl_weight=0.5,
+        batch_size=64,
+        loss_mode="hybrid_predictive_crps",
         hybrid_crps_weight=0.35,
-        qlike_weight=0.1,
         free_bits_per_neuron=20.0,
         optimizer="muon_ngvi",
         muon_lr_scale=1.5,
         skip_mu_lr_scale=2.5,
-        curvature_batch_scale=64.0,
     )
-    step_no = mlx_nosq._get_compiled_tuple_ngvi_train_step(
+    opt = _optimizer(pt, run_cfg)
+    kl_scale = 0.5 / 100.0
+    if hasattr(opt, "set_kl_scale"):
+        opt.set_kl_scale(kl_scale)
+
+    param_keys = mlx_m._param_key_order()
+    p_no = tuple(mlx_m.params[k] for k in param_keys)
+    zero = mx.array(0.0, dtype=mx.float32)
+    ml, vl, cl, pl = [], [], [], []
+    for idx, k in enumerate(param_keys):
+        is_rho = k.endswith("_rho")
+        is_muon = (
+            k.startswith("bnn_")
+            and not k.startswith(f"bnn_{mlx_m.num_bnn_layers - 1}_")
+            and k.endswith("_w_mu")
+        )
+        if is_rho:
+            ml.append(zero)
+            vl.append(zero)
+            cl.append(zero)
+            pl.append(zero)
+        else:
+            ml.append(mx.zeros_like(p_no[idx]))
+            vl.append(zero if is_muon else mx.zeros_like(p_no[idx]))
+            cl.append(mx.zeros_like(p_no[idx]))
+            init_std = mlx_m.config.std_floor + mx.logaddexp(p_no[idx + 1], 0.0)
+            pl.append(1.0 / (init_std * init_std))
+    m_no, v_no, c_no, pr_no = tuple(ml), tuple(vl), tuple(cl), tuple(pl)
+    b1_no = mx.array(1.0, dtype=mx.float32)
+    b2_no = mx.array(1.0, dtype=mx.float32)
+    nb2_no = mx.array(1.0, dtype=mx.float32)
+
+    step_no = mlx_m._get_compiled_tuple_ngvi_train_step(
         loss_mode="hybrid_predictive_crps",
-        student_t_df=4.5,
         gradient_clip=10.0,
         compute_kl=True,
         has_prior_means=False,
         device_key="gpu",
         hybrid_crps_weight=0.35,
-        qlike_weight=0.1,
         free_bits_per_neuron=20.0,
         optimizer="muon_ngvi",
         muon_lr_scale=1.5,
@@ -242,32 +219,25 @@ def test_precompute_no_squares_forward_and_10step_muon_ngvi_parity(
         curvature_batch_scale=64.0,
     )
     lr_mx = mx.array(1e-3, dtype=mx.float32)
-    beta_eff = mx.array(0.5 / 100.0, dtype=mx.float32)
+    beta_eff = mx.array(kl_scale, dtype=mx.float32)
+    w_t = torch.from_numpy(w_np)
+    s_t = torch.from_numpy(s_np) if s_np is not None else None
+    y_t = torch.from_numpy(y_np)
 
-    for _ in range(10):
-        priors_sq, _ = mlx_sq._prior_tuple_and_means()
-        priors_no, _ = mlx_nosq._prior_tuple_and_means()
+    for step in range(1, 11):
+        opt.zero_grad(set_to_none=True)
+        po = pt(w_t, s_t)
+        nll_t = predictive_nll_crps_hybrid(
+            po.mean, po.aleatoric_variance, po.epistemic_variance, y_t, crps_weight=0.35
+        )
+        kl_t = _model_kl_divergence(pt, run_cfg)
+        obj_t = nll_t + kl_scale * kl_t
+        obj_t.backward()
+        torch.nn.utils.clip_grad_norm_(pt.parameters(), 10.0, error_if_nonfinite=True)
+        opt.step()
+
+        priors_no, _ = mlx_m._prior_tuple_and_means()
         with mx.stream(mx.gpu):
-            p_sq, m_sq, v_sq, c_sq, pr_sq, b1_sq, b2_sq, nb2_sq, _, _, obj_sq = step_sq(
-                p_sq,
-                priors_sq,
-                m_sq,
-                v_sq,
-                c_sq,
-                pr_sq,
-                b1_sq,
-                b2_sq,
-                nb2_sq,
-                lr_mx,
-                beta_eff,
-                pre_sq.flat_bounded,
-                pre_sq.flat_bounded_sq,
-                pre_sq.summary_x,
-                pre_sq.summary_x_sq,
-                pre_sq.vov_x,
-                pre_sq.vov_x_sq,
-                dev_tgt,
-            )
             p_no, m_no, v_no, c_no, pr_no, b1_no, b2_no, nb2_no, _, _, obj_no = step_no(
                 p_no,
                 priors_no,
@@ -280,22 +250,24 @@ def test_precompute_no_squares_forward_and_10step_muon_ngvi_parity(
                 nb2_no,
                 lr_mx,
                 beta_eff,
-                pre_nosq.flat_bounded,
-                pre_nosq.flat_bounded_sq,
-                pre_nosq.summary_x,
-                pre_nosq.summary_x_sq,
-                pre_nosq.vov_x,
-                pre_nosq.vov_x_sq,
+                pre.flat_bounded,
+                pre.summary_x,
+                pre.vov_x,
                 dev_tgt,
             )
-        mx.eval(*p_sq, *p_no, obj_sq, obj_no)
+        mx.eval(*p_no, *m_no, *v_no, *c_no, *pr_no, b1_no, b2_no, nb2_no, obj_no)
+        mlx_m.params = dict(zip(param_keys, p_no, strict=True))
         assert (
-            abs(float(obj_no.item()) - float(obj_sq.item())) / max(1.0, abs(float(obj_sq.item())))
-            <= 1e-5
-        )
+            abs(float(obj_no.item()) - float(obj_t.item())) / max(1.0, abs(float(obj_t.item())))
+            <= 2e-5
+        ), f"step {step} obj mismatch"
 
-    for a, b in zip(p_no, p_sq, strict=True):
-        assert _max_rel(np.array(a), np.array(b)) <= 1e-5
+        mx_sd = mlx_m.state_dict()
+        for k, v in pt.state_dict().items():
+            if k in mx_sd:
+                assert _max_rel(mx_sd[k], v.detach().cpu().numpy()) <= 2e-5, (
+                    f"step {step} param {k}"
+                )
 
 
 @pytest.mark.parametrize("n_rows", [400, 1200])
@@ -338,11 +310,8 @@ def test_chunked_fit_summary_whitening_parity(n_rows: int, s_dim: int) -> None:
 
 
 @pytest.mark.parametrize("use_summary_skip", [True, False])
-@pytest.mark.parametrize("include_squares", [False, True])
 @pytest.mark.parametrize("device", ["gpu", "cpu"])
-def test_chunked_precompute_inputs_parity(
-    use_summary_skip: bool, include_squares: bool, device: str
-) -> None:
+def test_chunked_precompute_inputs_parity(use_summary_skip: bool, device: str) -> None:
     rng = np.random.default_rng(456)
     cfg = MlxModelConfig(
         window_size=12,
@@ -356,41 +325,22 @@ def test_chunked_precompute_inputs_parity(
     s_np = rng.normal(0.0, 2.0, size=(600, 6)).astype(np.float32)
     model.fit_summary_whitening(w_np, s_np, chunk_size=128)
 
-    pre_chunk = model.precompute_inputs(
-        w_np, s_np, device=device, include_squares=include_squares, chunk_size=128
-    )
-    pre_full = model.precompute_inputs(
-        w_np, s_np, device=device, include_squares=include_squares, chunk_size=100000
-    )
+    pre_chunk = model.precompute_inputs(w_np, s_np, device=device, chunk_size=128)
+    pre_full = model.precompute_inputs(w_np, s_np, device=device, chunk_size=100000)
 
     assert _max_rel(np.array(pre_chunk.flat_bounded), np.array(pre_full.flat_bounded)) <= 1e-5
-    if include_squares:
-        assert pre_chunk.flat_bounded_sq is not None and pre_full.flat_bounded_sq is not None
-        assert (
-            _max_rel(np.array(pre_chunk.flat_bounded_sq), np.array(pre_full.flat_bounded_sq))
-            <= 1e-5
-        )
-    else:
-        assert pre_chunk.flat_bounded_sq is None
-        assert pre_chunk.summary_x_sq is None
-        assert pre_chunk.vov_x_sq is None
 
     if use_summary_skip:
         assert pre_chunk.summary_x is not None and pre_full.summary_x is not None
         assert pre_chunk.vov_x is not None and pre_full.vov_x is not None
         assert _max_rel(np.array(pre_chunk.summary_x), np.array(pre_full.summary_x)) <= 1e-5
         assert _max_rel(np.array(pre_chunk.vov_x), np.array(pre_full.vov_x)) <= 1e-5
-        if include_squares:
-            assert pre_chunk.summary_x_sq is not None and pre_full.summary_x_sq is not None
-            assert pre_chunk.vov_x_sq is not None and pre_full.vov_x_sq is not None
-            assert (
-                _max_rel(np.array(pre_chunk.summary_x_sq), np.array(pre_full.summary_x_sq)) <= 1e-5
-            )
-            assert _max_rel(np.array(pre_chunk.vov_x_sq), np.array(pre_full.vov_x_sq)) <= 1e-5
+    else:
+        assert pre_chunk.summary_x is None and pre_full.summary_x is None
+        assert pre_chunk.vov_x is None and pre_full.vov_x is None
 
 
-@pytest.mark.parametrize("optimizer_name", ["ngvi", "muon_ngvi"])
-def test_train_mlx_parity_vs_pytorch_ngvi_and_reproducibility(optimizer_name: str) -> None:
+def test_train_mlx_parity_vs_pytorch_muon_ngvi_and_reproducibility() -> None:
     rng = np.random.default_rng(808)
     cfg = RunConfig(
         window_size=12,
@@ -413,10 +363,9 @@ def test_train_mlx_parity_vs_pytorch_ngvi_and_reproducibility(optimizer_name: st
         free_bits_per_neuron=20.0,
         loss_mode="hybrid_predictive_crps",
         hybrid_crps_weight=0.35,
-        qlike_weight=0.1,
         skip_mu_lr_scale=2.5,
         rho_lr_scale=1.75,
-        optimizer=optimizer_name,  # type: ignore[arg-type]
+        optimizer="muon_ngvi",
         muon_lr_scale=1.5,
         selection_val_tail_fraction=0.5,
         seed=17,
@@ -490,8 +439,6 @@ def test_train_mlx_parity_vs_pytorch_ngvi_and_reproducibility(optimizer_name: st
                 out.epistemic_variance,
                 shuf_y[start:end],
                 crps_weight=cfg.hybrid_crps_weight,
-            ) + cfg.qlike_weight * predictive_qlike_penalty(
-                out.mean, out.total_variance, shuf_y[start:end]
             )
             kl = _model_kl_divergence(pt, cfg)
             obj = nll + (beta / eff_examples) * kl
@@ -523,7 +470,7 @@ def test_train_mlx_parity_vs_pytorch_ngvi_and_reproducibility(optimizer_name: st
         pt_test_out = pt(torch.from_numpy(te_w), torch.from_numpy(te_s))
 
     mlx_cfg = MlxModelConfig.from_run_config(cfg)
-    common = dict(
+    common: dict[str, Any] = dict(
         train_win=tr_w,
         train_static=tr_s,
         train_target=tr_y,
@@ -549,18 +496,17 @@ def test_train_mlx_parity_vs_pytorch_ngvi_and_reproducibility(optimizer_name: st
         free_bits_per_neuron=cfg.free_bits_per_neuron,
         loss_mode=cfg.loss_mode,
         hybrid_crps_weight=cfg.hybrid_crps_weight,
-        qlike_weight=cfg.qlike_weight,
         skip_mu_lr_scale=cfg.skip_mu_lr_scale,
         rho_lr_scale=cfg.rho_lr_scale,
-        optimizer=optimizer_name,
+        optimizer="muon_ngvi",
         muon_lr_scale=cfg.muon_lr_scale,
         initial_state_dict=init_sd,
         selection_val_tail_fraction=cfg.selection_val_tail_fraction,
         seed=cfg.seed,
         device="gpu",
     )
-    res_1 = train_mlx(**common, multi_batch_k=2, async_eval=True)
-    res_2 = train_mlx(**common, multi_batch_k=2, async_eval=True)
+    res_1 = train_mlx(**common, async_eval=True)
+    res_2 = train_mlx(**common, async_eval=True)
 
     assert res_1.best_epoch == best_pt_epoch
     assert abs(res_1.best_val_score - best_pt_metric) / max(1.0, abs(best_pt_metric)) <= 2e-5
@@ -581,7 +527,7 @@ def test_train_mlx_parity_vs_pytorch_ngvi_and_reproducibility(optimizer_name: st
 
 
 def test_train_mlx_multi_chunk_epoch_gather_reproducibility() -> None:
-    """Exercise >16384-row chunked epoch gather with k_chunk=4 and remainder batches."""
+    """Exercise >16384-row chunked epoch gather determinism across sync/async runs."""
     rng = np.random.default_rng(909)
     n_train = 17500
     cfg = MlxModelConfig(
@@ -598,7 +544,7 @@ def test_train_mlx_multi_chunk_epoch_gather_reproducibility() -> None:
     va_s = rng.normal(0.0, 1.0, size=(256, 2)).astype(np.float32)
     va_y = (0.2 * va_w[:, -1, 0] + rng.normal(0.0, 0.3, size=(256,))).astype(np.float32)
 
-    common = dict(
+    common: dict[str, Any] = dict(
         train_win=tr_w,
         train_static=tr_s,
         train_target=tr_y,
@@ -620,9 +566,9 @@ def test_train_mlx_multi_chunk_epoch_gather_reproducibility() -> None:
         seed=23,
         device="gpu",
     )
-    res_k1 = train_mlx(**common, multi_batch_k=1, async_eval=False)
-    res_k4 = train_mlx(**common, multi_batch_k=4, async_eval=True)
-    assert res_k1.best_epoch == res_k4.best_epoch
-    assert abs(res_k1.best_val_score - res_k4.best_val_score) <= 2e-5
-    for arr_a, arr_b in zip(res_k1.test_predictions, res_k4.test_predictions, strict=True):
-        assert _max_rel(arr_a, arr_b) <= 2e-5
+    res_sync = train_mlx(**common, eval_every_batches=16, async_eval=False)
+    res_async = train_mlx(**common, eval_every_batches=32, async_eval=True)
+    assert res_sync.best_epoch == res_async.best_epoch
+    assert abs(res_sync.best_val_score - res_async.best_val_score) <= 2e-5
+    for arr_a, arr_b in zip(res_sync.test_predictions, res_async.test_predictions, strict=True):
+        assert np.array_equal(arr_a, arr_b)

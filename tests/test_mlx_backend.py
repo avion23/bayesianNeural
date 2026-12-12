@@ -10,48 +10,29 @@ from bayesian_neural.core import (
     BayesianReturnModel,
     RunConfig,
     compile_analytical_weights,
-    elbo_gaussian_crps,
     elbo_gaussian_nll,
-    elbo_student_t_nll,
-    hybrid_gaussian_elbo_nll,
     predictive_gaussian_nll,
     predictive_nll_crps_hybrid,
-    predictive_qlike_penalty,
-    predictive_student_t_nll_loss,
+)
+from bayesian_neural.core.mlx.train import (
+    _predictive_crps_np,
+    _predictive_nll_np,
+    _score_selection_mx,
 )
 from bayesian_neural.core.mlx_backend import (
     MlxBNN,
     MlxModelConfig,
-    _predictive_crps_np,
-    _predictive_nll_np,
-    _predictive_student_t_nll_np,
-    _score_selection_mx,
     is_mlx_available,
     train_mlx,
 )
 from bayesian_neural.core.mlx_backend import (
-    elbo_gaussian_crps as mlx_elbo_crps,
-)
-from bayesian_neural.core.mlx_backend import (
     elbo_gaussian_nll as mlx_elbo_nll,
-)
-from bayesian_neural.core.mlx_backend import (
-    elbo_student_t_nll as mlx_elbo_student_t,
-)
-from bayesian_neural.core.mlx_backend import (
-    hybrid_gaussian_elbo_nll as mlx_hybrid_gaussian_elbo_nll,
 )
 from bayesian_neural.core.mlx_backend import (
     predictive_gaussian_nll as mlx_predictive_gaussian_nll,
 )
 from bayesian_neural.core.mlx_backend import (
     predictive_nll_crps_hybrid as mlx_predictive_nll_crps_hybrid,
-)
-from bayesian_neural.core.mlx_backend import (
-    predictive_qlike_penalty as mlx_predictive_qlike_penalty,
-)
-from bayesian_neural.core.mlx_backend import (
-    predictive_student_t_nll as mlx_predictive_student_t_nll,
 )
 from bayesian_neural.engine.training import _apply_eb_update, _model_kl_divergence, _optimizer
 
@@ -236,8 +217,7 @@ def test_uncertain_inputs_parity(s_dim: int) -> None:
 
 
 @pytest.mark.parametrize("s_dim", [0, 14, 21])
-@pytest.mark.parametrize("loss_mode", ["elbo_gaussian", "elbo_crps", "elbo_student_t"])
-def test_kl_loss_grads_and_selection_score_parity(s_dim: int, loss_mode: str) -> None:
+def test_kl_loss_grads_and_selection_score_parity(s_dim: int) -> None:
     pt, mlx_m, rng = _make_paired_models(s_dim, seed=300 + s_dim)
     pt.train()
 
@@ -249,27 +229,14 @@ def test_kl_loss_grads_and_selection_score_parity(s_dim: int, loss_mode: str) ->
     pt.zero_grad()
     po = pt(torch.from_numpy(w_np), torch.from_numpy(s_np) if s_np is not None else None)
     yt = torch.from_numpy(y_np)
-    if loss_mode == "elbo_gaussian":
-        nll_t = elbo_gaussian_nll(po.mean, po.aleatoric_variance, po.epistemic_variance, yt)
-        mx_fn = mlx_elbo_nll
-    elif loss_mode == "elbo_crps":
-        nll_t = elbo_gaussian_crps(po.mean, po.aleatoric_variance, po.epistemic_variance, yt)
-        mx_fn = mlx_elbo_crps
-    else:
-        nll_t = elbo_student_t_nll(
-            po.mean, po.aleatoric_variance, po.epistemic_variance, yt, df=4.5
-        )
-
-        def mx_fn(m, a, e, t):
-            return mlx_elbo_student_t(m, a, e, t, df=4.5)
-
+    nll_t = elbo_gaussian_nll(po.mean, po.aleatoric_variance, po.epistemic_variance, yt)
     kl_t = pt.kl_divergence()
     obj_t = nll_t + (0.5 / 1000.0) * kl_t
     obj_t.backward()
 
     mx_out = mlx_m.predict_precomputed(pre_mlx, device="gpu")
     standalone_nll = float(
-        mx_fn(
+        mlx_elbo_nll(
             mx_out.mean,
             mx_out.aleatoric_variance,
             mx_out.epistemic_variance,
@@ -284,8 +251,7 @@ def test_kl_loss_grads_and_selection_score_parity(s_dim: int, loss_mode: str) ->
     m_obj, m_nll, m_kl, m_grads = mlx_m.loss_and_grads(
         pre_mlx,
         y_np,
-        loss_mode=loss_mode,
-        student_t_df=4.5,
+        loss_mode="elbo_gaussian",
         beta=0.5,
         effective_examples=1000.0,
     )
@@ -299,7 +265,7 @@ def test_kl_loss_grads_and_selection_score_parity(s_dim: int, loss_mode: str) ->
         gm = m_grads[name]
         diff = float(np.max(np.abs(gp - gm)))
         rel = diff / max(1.0, float(np.max(np.abs(gp))))
-        assert min(diff, rel) <= 1e-5, f"{loss_mode} grad {name}: abs={diff} rel={rel}"
+        assert min(diff, rel) <= 1e-5, f"elbo_gaussian grad {name}: abs={diff} rel={rel}"
 
     # Compiled selection scoring parity vs NumPy reference
     dev_tgt = mx.array(y_np, dtype=mx.float32)
@@ -309,20 +275,13 @@ def test_kl_loss_grads_and_selection_score_parity(s_dim: int, loss_mode: str) ->
         pre_mlx,
         dev_tgt,
         eval_batch_size=32,
-        loss_mode=loss_mode,
-        student_t_df=4.5,
+        loss_mode="elbo_gaussian",
         device="gpu",
     )
     mean_np, _, _, tot_np = mlx_m.predict_split(pre_mlx, batch_size=32, device="gpu")
     ref_nll = _predictive_nll_np(mean_np, tot_np, y_np)
-    if loss_mode == "elbo_gaussian":
-        ref_score = ref_nll
-    elif loss_mode == "elbo_student_t":
-        ref_score = _predictive_student_t_nll_np(mean_np, tot_np, y_np, df=4.5)
-    else:
-        ref_score = _predictive_crps_np(mean_np, tot_np, y_np)
     assert abs(sel_nll - ref_nll) / max(1.0, abs(ref_nll)) <= 1e-5
-    assert abs(sel_score - ref_score) / max(1.0, abs(ref_score)) <= 1e-5
+    assert abs(sel_score - ref_nll) / max(1.0, abs(ref_nll)) <= 1e-5
 
 
 @pytest.mark.parametrize("s_dim", [0, 14, 21])
@@ -385,7 +344,6 @@ def test_10step_adamw_and_eb_parity_vs_pytorch() -> None:
 
     step_fn = mlx_m._get_compiled_tuple_train_step(
         loss_mode="elbo_gaussian",
-        student_t_df=4.5,
         gradient_clip=cfg.gradient_clip,
         compute_kl=True,
         has_prior_means=False,
@@ -423,11 +381,8 @@ def test_10step_adamw_and_eb_parity_vs_pytorch() -> None:
                 lr_mx,
                 beta_eff_mx,
                 pre_mx.flat_bounded,
-                pre_mx.flat_bounded_sq,
                 pre_mx.summary_x,
-                pre_mx.summary_x_sq,
                 pre_mx.vov_x,
-                pre_mx.vov_x_sq,
                 tgt_mx,
             )
         mx.eval(*p_tup, *m_tup, *v_tup, b1p, b2p, b_nll, b_kl, b_obj)
@@ -457,11 +412,10 @@ def test_10step_adamw_and_eb_parity_vs_pytorch() -> None:
     ("loss_mode", "optimizer_name"),
     [
         ("elbo_gaussian", "adamw"),
-        ("elbo_crps", "adamw"),
-        ("elbo_student_t", "adamw"),
-        ("predictive_gaussian", "muon"),
-        ("predictive_student_t", "ngvi"),
-        ("hybrid_gaussian_elbo", "muon_ngvi"),
+        ("predictive_gaussian", "adamw"),
+        ("hybrid_predictive_crps", "adamw"),
+        ("elbo_gaussian", "muon_ngvi"),
+        ("predictive_gaussian", "muon_ngvi"),
         ("hybrid_predictive_crps", "muon_ngvi"),
     ],
 )
@@ -515,8 +469,9 @@ def test_train_mlx_smoke_and_selection(loss_mode: str, optimizer_name: str) -> N
     assert res.test_predictions[0].shape == (32,)
 
 
-def test_multi_batch_k_step_and_async_eval_parity() -> None:
-    """Fused K-step compiled training and async_eval match sequential K=1 step-by-step."""
+@pytest.mark.parametrize("optimizer_name", ["adamw", "muon_ngvi"])
+def test_async_eval_parity(optimizer_name: str) -> None:
+    """Pipelined async_eval matches synchronous eval_every_batches=1."""
     rng = np.random.default_rng(99)
     cfg = MlxModelConfig(
         window_size=12,
@@ -525,105 +480,6 @@ def test_multi_batch_k_step_and_async_eval_parity() -> None:
         hidden_sizes=(16, 8),
         use_summary_skip=True,
     )
-    model_seq = MlxBNN(cfg, seed=7)
-    model_k = MlxBNN(cfg, seed=7)
-
-    w_np = rng.normal(0.0, 1.0, size=(64, 12, 6)).astype(np.float32)
-    s_np = rng.normal(0.0, 1.0, size=(64, 8)).astype(np.float32)
-    y_np = rng.normal(0.0, 1.0, size=(64,)).astype(np.float32)
-    model_seq.fit_summary_whitening(w_np, s_np)
-    model_k.load_state_dict(model_seq.state_dict())
-
-    pre = model_seq.precompute_inputs(w_np, s_np, device="gpu")
-    tgt = mx.array(y_np, dtype=mx.float32)
-    lr = mx.array(1e-3, dtype=mx.float32)
-    beta_eff = mx.array(0.5 / 100.0, dtype=mx.float32)
-    mx.eval(tgt, lr, beta_eff)
-
-    param_keys = model_seq._param_key_order()
-    p1 = tuple(model_seq.params[k] for k in param_keys)
-    m1 = tuple(mx.zeros_like(v) for v in p1)
-    v1 = tuple(mx.zeros_like(v) for v in p1)
-    b1_1, b2_1 = mx.array(1.0, dtype=mx.float32), mx.array(1.0, dtype=mx.float32)
-
-    pk = tuple(model_k.params[k] for k in param_keys)
-    mk = tuple(mx.zeros_like(v) for v in pk)
-    vk = tuple(mx.zeros_like(v) for v in pk)
-    b1_k, b2_k = mx.array(1.0, dtype=mx.float32), mx.array(1.0, dtype=mx.float32)
-
-    pr1, _ = model_seq._prior_tuple_and_means()
-    prk, _ = model_k._prior_tuple_and_means()
-
-    step1 = model_seq._get_compiled_tuple_train_step(
-        loss_mode="elbo_gaussian",
-        student_t_df=4.5,
-        gradient_clip=10.0,
-        compute_kl=True,
-        has_prior_means=False,
-        device_key="gpu",
-    )
-    step4 = model_k._get_compiled_tuple_k_train_step(
-        loss_mode="elbo_gaussian",
-        student_t_df=4.5,
-        gradient_clip=10.0,
-        compute_kl=True,
-        has_prior_means=False,
-        k_steps=4,
-        batch_size=16,
-        device_key="gpu",
-    )
-
-    nll_seq = mx.array(0.0, dtype=mx.float32)
-    kl_seq = mx.array(0.0, dtype=mx.float32)
-    with mx.stream(mx.gpu):
-        for i in range(4):
-            s, e = i * 16, (i + 1) * 16
-            bp = pre.slice_batch(s, e)
-            p1, m1, v1, b1_1, b2_1, bn, bk, _ = step1(
-                p1,
-                pr1,
-                m1,
-                v1,
-                b1_1,
-                b2_1,
-                lr,
-                beta_eff,
-                bp.flat_bounded,
-                bp.flat_bounded_sq,
-                bp.summary_x,
-                bp.summary_x_sq,
-                bp.vov_x,
-                bp.vov_x_sq,
-                tgt[s:e],
-            )
-            nll_seq = nll_seq + bn
-            kl_seq = kl_seq + bk
-        pk, mk, vk, b1_k, b2_k, nll_k, kl_k = step4(
-            pk,
-            prk,
-            mk,
-            vk,
-            b1_k,
-            b2_k,
-            lr,
-            beta_eff,
-            pre.flat_bounded,
-            pre.flat_bounded_sq,
-            pre.summary_x,
-            pre.summary_x_sq,
-            pre.vov_x,
-            pre.vov_x_sq,
-            tgt,
-        )
-    mx.eval(*p1, *pk, nll_seq, kl_seq, nll_k, kl_k)
-    assert abs(float(nll_seq.item()) - float(nll_k.item())) <= 1e-5
-    kl_seq_v = float(kl_seq.item())
-    kl_k_v = float(kl_k.item())
-    assert abs(kl_seq_v - kl_k_v) / max(1.0, abs(kl_seq_v)) <= 1e-5
-    for a, b in zip(p1, pk, strict=True):
-        assert _max_rel(np.array(a), np.array(b)) <= 1e-5
-
-    # End-to-end train_mlx parity between K=1 sync vs K=4 async_eval
     tr_w = rng.normal(0.0, 1.0, size=(160, 12, 6)).astype(np.float32)
     tr_s = rng.normal(0.0, 1.0, size=(160, 8)).astype(np.float32)
     tr_y = (0.25 * tr_w[:, -1, 0] + rng.normal(0.0, 0.2, size=(160,))).astype(np.float32)
@@ -647,14 +503,15 @@ def test_multi_batch_k_step_and_async_eval_parity() -> None:
         epochs=4,
         min_epochs=2,
         patience=4,
+        optimizer=optimizer_name,
         seed=11,
         device="auto",
     )
-    res_seq = train_mlx(**common, eval_every_batches=2, multi_batch_k=1, async_eval=False)
-    res_fused = train_mlx(**common, eval_every_batches=4, multi_batch_k=4, async_eval=True)
-    assert res_seq.best_epoch == res_fused.best_epoch
-    assert abs(res_seq.best_val_score - res_fused.best_val_score) <= 1e-5
-    for arr_a, arr_b in zip(res_seq.test_predictions, res_fused.test_predictions, strict=True):
+    res_sync = train_mlx(**common, eval_every_batches=1, async_eval=False)
+    res_async = train_mlx(**common, eval_every_batches=4, async_eval=True)
+    assert res_sync.best_epoch == res_async.best_epoch
+    assert abs(res_sync.best_val_score - res_async.best_val_score) <= 1e-5
+    for arr_a, arr_b in zip(res_sync.test_predictions, res_async.test_predictions, strict=True):
         assert _max_rel(arr_a, arr_b) <= 1e-5
 
 
@@ -683,20 +540,9 @@ def test_metal_kernels_vs_cpu_fallback_and_pytorch_parity(use_summary_skip: bool
         assert _max_rel(np.array(out.epistemic_variance), pt_out.epistemic_variance.numpy()) <= 1e-5
 
 
-@pytest.mark.parametrize(
-    "loss_mode",
-    [
-        "predictive_gaussian",
-        "predictive_student_t",
-        "hybrid_gaussian_elbo",
-        "hybrid_predictive_crps",
-    ],
-)
-@pytest.mark.parametrize("qlike_weight", [0.0, 0.2])
+@pytest.mark.parametrize("loss_mode", ["predictive_gaussian", "hybrid_predictive_crps"])
 @pytest.mark.parametrize("free_bits", [0.0, 20.0])
-def test_round1_objectives_qlike_and_free_bits_parity(
-    loss_mode: str, qlike_weight: float, free_bits: float
-) -> None:
+def test_objectives_and_free_bits_parity(loss_mode: str, free_bits: float) -> None:
     pt, mlx_m, rng = _make_paired_models(21, seed=600)
     pt.train()
 
@@ -709,10 +555,7 @@ def test_round1_objectives_qlike_and_free_bits_parity(
         horizon=549,
         rv_horizons=tuple(range(1, 22)),
         loss_mode=loss_mode,  # type: ignore[arg-type]
-        student_t_df=4.5,
-        hybrid_elbo_weight=0.3,
         hybrid_crps_weight=0.4,
-        qlike_weight=qlike_weight,
         free_bits_per_neuron=free_bits,
     )
 
@@ -722,22 +565,6 @@ def test_round1_objectives_qlike_and_free_bits_parity(
     if loss_mode == "predictive_gaussian":
         nll_t = predictive_gaussian_nll(po.mean, po.aleatoric_variance, po.epistemic_variance, yt)
         mx_fn = mlx_predictive_gaussian_nll
-    elif loss_mode == "predictive_student_t":
-        nll_t = predictive_student_t_nll_loss(
-            po.mean, po.aleatoric_variance, po.epistemic_variance, yt, df=4.5
-        )
-
-        def mx_fn(m, a, e, t):
-            return mlx_predictive_student_t_nll(m, a, e, t, df=4.5)
-
-    elif loss_mode == "hybrid_gaussian_elbo":
-        nll_t = hybrid_gaussian_elbo_nll(
-            po.mean, po.aleatoric_variance, po.epistemic_variance, yt, elbo_weight=0.3
-        )
-
-        def mx_fn(m, a, e, t):
-            return mlx_hybrid_gaussian_elbo_nll(m, a, e, t, elbo_weight=0.3)
-
     else:
         nll_t = predictive_nll_crps_hybrid(
             po.mean, po.aleatoric_variance, po.epistemic_variance, yt, crps_weight=0.4
@@ -758,16 +585,6 @@ def test_round1_objectives_qlike_and_free_bits_parity(
         <= 2e-5
     )
 
-    if qlike_weight > 0.0:
-        ql_t = predictive_qlike_penalty(po.mean, po.total_variance, yt)
-        ql_m = mlx_predictive_qlike_penalty(
-            mx_out.mean, mx_out.total_variance, mx.array(y_np, dtype=mx.float32)
-        )
-        assert (
-            abs(float(ql_m.item()) - float(ql_t.item())) / max(1.0, abs(float(ql_t.item()))) <= 2e-5
-        )
-        nll_t = nll_t + qlike_weight * ql_t
-
     kl_t = _model_kl_divergence(pt, cfg)
     obj_t = nll_t + (0.5 / 1000.0) * kl_t
     obj_t.backward()
@@ -779,12 +596,9 @@ def test_round1_objectives_qlike_and_free_bits_parity(
         pre_mlx,
         y_np,
         loss_mode=loss_mode,
-        student_t_df=4.5,
         beta=0.5,
         effective_examples=1000.0,
-        hybrid_elbo_weight=0.3,
         hybrid_crps_weight=0.4,
-        qlike_weight=qlike_weight,
         free_bits_per_neuron=free_bits,
     )
     assert abs(m_nll - float(nll_t.item())) / max(1.0, abs(float(nll_t.item()))) <= 2e-5
@@ -799,7 +613,7 @@ def test_round1_objectives_qlike_and_free_bits_parity(
         rel = diff / max(1.0, float(np.max(np.abs(gp))))
         assert min(diff, rel) <= 2e-5, f"{loss_mode} grad {name}: abs={diff} rel={rel}"
 
-    # Verify compiled selection scoring parity for new Round 1 modes
+    # Verify compiled selection scoring parity
     dev_tgt = mx.array(y_np, dtype=mx.float32)
     mx.eval(dev_tgt)
     sel_nll, sel_score = _score_selection_mx(
@@ -808,24 +622,20 @@ def test_round1_objectives_qlike_and_free_bits_parity(
         dev_tgt,
         eval_batch_size=32,
         loss_mode=loss_mode,
-        student_t_df=4.5,
         hybrid_crps_weight=0.4,
         device="gpu",
     )
     mean_np, _, _, tot_np = mlx_m.predict_split(pre_mlx, batch_size=32, device="gpu")
     ref_nll = _predictive_nll_np(mean_np, tot_np, y_np)
-    if loss_mode in ("predictive_gaussian", "hybrid_gaussian_elbo"):
+    if loss_mode == "predictive_gaussian":
         ref_score = ref_nll
-    elif loss_mode == "predictive_student_t":
-        ref_score = _predictive_student_t_nll_np(mean_np, tot_np, y_np, df=4.5)
     else:
         ref_score = 0.6 * ref_nll + 0.4 * _predictive_crps_np(mean_np, tot_np, y_np)
     assert abs(sel_nll - ref_nll) / max(1.0, abs(ref_nll)) <= 1e-5
     assert abs(sel_score - ref_score) / max(1.0, abs(ref_score)) <= 1e-5
 
 
-@pytest.mark.parametrize("optimizer_name", ["muon", "ngvi", "muon_ngvi"])
-def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
+def test_10step_muon_ngvi_and_eb_parity_vs_pytorch() -> None:
     rng = np.random.default_rng(177)
     cfg = RunConfig(
         window_size=61,
@@ -840,12 +650,11 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
         batch_size=128,
         loss_mode="hybrid_predictive_crps",
         hybrid_crps_weight=0.35,
-        qlike_weight=0.1,
         free_bits_per_neuron=20.0,
         eb_prior_floor=0.05,
         skip_mu_lr_scale=2.5,
         rho_lr_scale=1.75,
-        optimizer=optimizer_name,  # type: ignore[arg-type]
+        optimizer="muon_ngvi",
         muon_lr_scale=1.5,
     )
     torch.manual_seed(0)
@@ -873,19 +682,16 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
 
     param_keys = mlx_m._param_key_order()
     p_tup = tuple(mlx_m.params[k] for k in param_keys)
-    use_ngvi = optimizer_name in ("ngvi", "muon_ngvi")
-    use_muon = optimizer_name in ("muon", "muon_ngvi")
     scalar_zero = mx.array(0.0, dtype=mx.float32)
     m_list, v_list, curv_list, prec_list = [], [], [], []
     for idx, k in enumerate(param_keys):
         is_rho = k.endswith("_rho")
         is_hidden_muon = (
-            use_muon
-            and k.startswith("bnn_")
+            k.startswith("bnn_")
             and not k.startswith(f"bnn_{mlx_m.num_bnn_layers - 1}_")
             and k.endswith("_w_mu")
         )
-        if is_rho and use_ngvi:
+        if is_rho:
             m_list.append(scalar_zero)
             v_list.append(scalar_zero)
             curv_list.append(scalar_zero)
@@ -893,13 +699,9 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
         else:
             m_list.append(mx.zeros_like(p_tup[idx]))
             v_list.append(scalar_zero if is_hidden_muon else mx.zeros_like(p_tup[idx]))
-            if use_ngvi:
-                curv_list.append(mx.zeros_like(p_tup[idx]))
-                init_std = cfg.std_floor + mx.logaddexp(p_tup[idx + 1], 0.0)
-                prec_list.append(1.0 / (init_std * init_std))
-            else:
-                curv_list.append(scalar_zero)
-                prec_list.append(scalar_zero)
+            curv_list.append(mx.zeros_like(p_tup[idx]))
+            init_std = cfg.std_floor + mx.logaddexp(p_tup[idx + 1], 0.0)
+            prec_list.append(1.0 / (init_std * init_std))
     m_tup = tuple(m_list)
     v_tup = tuple(v_list)
     curv_tup = tuple(curv_list)
@@ -908,38 +710,19 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
     b2p = mx.array(1.0, dtype=mx.float32)
     ngvi_b2p = mx.array(1.0, dtype=mx.float32)
 
-    if use_ngvi:
-        step_fn = mlx_m._get_compiled_tuple_ngvi_train_step(
-            loss_mode=cfg.loss_mode,
-            student_t_df=cfg.student_t_df,
-            gradient_clip=cfg.gradient_clip,
-            compute_kl=True,
-            has_prior_means=False,
-            device_key="gpu",
-            hybrid_crps_weight=cfg.hybrid_crps_weight,
-            qlike_weight=cfg.qlike_weight,
-            free_bits_per_neuron=cfg.free_bits_per_neuron,
-            optimizer=optimizer_name,
-            muon_lr_scale=cfg.muon_lr_scale,
-            skip_mu_lr_scale=cfg.skip_mu_lr_scale,
-            curvature_batch_scale=float(cfg.batch_size),
-        )
-    else:
-        step_fn = mlx_m._get_compiled_tuple_train_step(
-            loss_mode=cfg.loss_mode,
-            student_t_df=cfg.student_t_df,
-            gradient_clip=cfg.gradient_clip,
-            compute_kl=True,
-            has_prior_means=False,
-            device_key="gpu",
-            hybrid_crps_weight=cfg.hybrid_crps_weight,
-            qlike_weight=cfg.qlike_weight,
-            free_bits_per_neuron=cfg.free_bits_per_neuron,
-            optimizer=optimizer_name,
-            muon_lr_scale=cfg.muon_lr_scale,
-            skip_mu_lr_scale=cfg.skip_mu_lr_scale,
-            rho_lr_scale=cfg.rho_lr_scale,
-        )
+    step_fn = mlx_m._get_compiled_tuple_ngvi_train_step(
+        loss_mode=cfg.loss_mode,
+        gradient_clip=cfg.gradient_clip,
+        compute_kl=True,
+        has_prior_means=False,
+        device_key="gpu",
+        hybrid_crps_weight=cfg.hybrid_crps_weight,
+        free_bits_per_neuron=cfg.free_bits_per_neuron,
+        optimizer="muon_ngvi",
+        muon_lr_scale=cfg.muon_lr_scale,
+        skip_mu_lr_scale=cfg.skip_mu_lr_scale,
+        curvature_batch_scale=float(cfg.batch_size),
+    )
 
     pre_mx = mlx_m.precompute_inputs(w_np, s_np, device="gpu")
     tgt_mx = mx.array(y_np, dtype=mx.float32)
@@ -956,7 +739,7 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
         yt = torch.from_numpy(y_np)
         nll_t = predictive_nll_crps_hybrid(
             po.mean, po.aleatoric_variance, po.epistemic_variance, yt, crps_weight=0.35
-        ) + 0.1 * predictive_qlike_penalty(po.mean, po.total_variance, yt)
+        )
         kl_t = _model_kl_divergence(pt, cfg)
         obj_t = nll_t + kl_scale * kl_t
         obj_t.backward()
@@ -964,71 +747,48 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
         opt.step()
 
         with mx.stream(mx.gpu):
-            if use_ngvi:
-                (
-                    p_tup,
-                    m_tup,
-                    v_tup,
-                    curv_tup,
-                    prec_tup,
-                    b1p,
-                    b2p,
-                    ngvi_b2p,
-                    b_nll,
-                    b_kl,
-                    b_obj,
-                ) = step_fn(
-                    p_tup,
-                    pr_tup,
-                    m_tup,
-                    v_tup,
-                    curv_tup,
-                    prec_tup,
-                    b1p,
-                    b2p,
-                    ngvi_b2p,
-                    lr_mx,
-                    beta_eff_mx,
-                    pre_mx.flat_bounded,
-                    pre_mx.flat_bounded_sq,
-                    pre_mx.summary_x,
-                    pre_mx.summary_x_sq,
-                    pre_mx.vov_x,
-                    pre_mx.vov_x_sq,
-                    tgt_mx,
-                )
-                mx.eval(
-                    *p_tup,
-                    *m_tup,
-                    *v_tup,
-                    *curv_tup,
-                    *prec_tup,
-                    b1p,
-                    b2p,
-                    ngvi_b2p,
-                    b_nll,
-                    b_kl,
-                    b_obj,
-                )
-            else:
-                p_tup, m_tup, v_tup, b1p, b2p, b_nll, b_kl, b_obj = step_fn(
-                    p_tup,
-                    pr_tup,
-                    m_tup,
-                    v_tup,
-                    b1p,
-                    b2p,
-                    lr_mx,
-                    beta_eff_mx,
-                    pre_mx.flat_bounded,
-                    pre_mx.flat_bounded_sq,
-                    pre_mx.summary_x,
-                    pre_mx.summary_x_sq,
-                    pre_mx.vov_x,
-                    pre_mx.vov_x_sq,
-                    tgt_mx,
-                )
-                mx.eval(*p_tup, *m_tup, *v_tup, b1p, b2p, b_nll, b_kl, b_obj)
+            (
+                p_tup,
+                m_tup,
+                v_tup,
+                curv_tup,
+                prec_tup,
+                b1p,
+                b2p,
+                ngvi_b2p,
+                b_nll,
+                b_kl,
+                b_obj,
+            ) = step_fn(
+                p_tup,
+                pr_tup,
+                m_tup,
+                v_tup,
+                curv_tup,
+                prec_tup,
+                b1p,
+                b2p,
+                ngvi_b2p,
+                lr_mx,
+                beta_eff_mx,
+                pre_mx.flat_bounded,
+                pre_mx.summary_x,
+                pre_mx.vov_x,
+                tgt_mx,
+            )
+            mx.eval(
+                *p_tup,
+                *m_tup,
+                *v_tup,
+                *curv_tup,
+                *prec_tup,
+                b1p,
+                b2p,
+                ngvi_b2p,
+                b_nll,
+                b_kl,
+                b_obj,
+            )
         mlx_m.params = dict(zip(param_keys, p_tup, strict=True))
 
         if step >= 3:
@@ -1038,7 +798,7 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
         loss_rel = abs(float(b_obj.item()) - float(obj_t.item())) / max(
             1.0, abs(float(obj_t.item()))
         )
-        assert loss_rel <= 2e-5, f"{optimizer_name} step {step} loss_rel={loss_rel}"
+        assert loss_rel <= 2e-5, f"muon_ngvi step {step} loss_rel={loss_rel}"
 
         mx_sd = mlx_m.state_dict()
         for k, v in pt.state_dict().items():
@@ -1046,10 +806,10 @@ def test_10step_muon_ngvi_and_eb_parity_vs_pytorch(optimizer_name: str) -> None:
                 arr_p = v.detach().cpu().numpy()
                 arr_m = mx_sd[k]
                 rel = _max_rel(arr_m, arr_p)
-                assert rel <= 2e-5, f"{optimizer_name} step {step} param {k} rel={rel}"
+                assert rel <= 2e-5, f"muon_ngvi step {step} param {k} rel={rel}"
 
 
-def test_train_mlx_round1_optimizers_wsp2_and_k_step_parity() -> None:
+def test_train_mlx_muon_ngvi_wsp2_and_async_eval_parity() -> None:
     rng = np.random.default_rng(707)
     cfg = MlxModelConfig(
         window_size=12,
@@ -1065,7 +825,7 @@ def test_train_mlx_round1_optimizers_wsp2_and_k_step_parity() -> None:
     va_s = rng.normal(0.0, 1.0, size=(32, 8)).astype(np.float32)
     va_y = (0.3 * va_w[:, -1, 0] + rng.normal(0.0, 0.25, size=(32,))).astype(np.float32)
 
-    # K=1 vs K=4 parity for muon_ngvi + hybrid_predictive_crps + free_bits + eb_prior_floor
+    # Sync vs async_eval parity for muon_ngvi + hybrid_predictive_crps + free_bits + eb_prior_floor
     common = dict(
         train_win=tr_w,
         train_static=tr_s,
@@ -1084,7 +844,6 @@ def test_train_mlx_round1_optimizers_wsp2_and_k_step_parity() -> None:
         patience=4,
         loss_mode="hybrid_predictive_crps",
         hybrid_crps_weight=0.5,
-        qlike_weight=0.05,
         free_bits_per_neuron=20.0,
         eb_prior_floor=0.05,
         eb_burnin_epochs=2,
@@ -1093,11 +852,11 @@ def test_train_mlx_round1_optimizers_wsp2_and_k_step_parity() -> None:
         seed=13,
         device="auto",
     )
-    res_seq = train_mlx(**common, eval_every_batches=2, multi_batch_k=1, async_eval=False)
-    res_fused = train_mlx(**common, eval_every_batches=4, multi_batch_k=4, async_eval=True)
-    assert res_seq.best_epoch == res_fused.best_epoch
-    assert abs(res_seq.best_val_score - res_fused.best_val_score) <= 2e-5
-    for arr_a, arr_b in zip(res_seq.test_predictions, res_fused.test_predictions, strict=True):
+    res_sync = train_mlx(**common, eval_every_batches=2, async_eval=False)
+    res_async = train_mlx(**common, eval_every_batches=4, async_eval=True)
+    assert res_sync.best_epoch == res_async.best_epoch
+    assert abs(res_sync.best_val_score - res_async.best_val_score) <= 2e-5
+    for arr_a, arr_b in zip(res_sync.test_predictions, res_async.test_predictions, strict=True):
         assert _max_rel(arr_a, arr_b) <= 2e-5
 
     # WSP-2 warm-start via initial_state_dict without random overwrite

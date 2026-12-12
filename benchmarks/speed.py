@@ -33,14 +33,10 @@ from bayesian_neural.core.backend import (  # noqa: E402
 )
 from bayesian_neural.engine import (  # noqa: E402
     build_model,
-    kl_weight_for_epoch,
-    lr_for_epoch,
     train_epoch,
     train_model,
 )
 from bayesian_neural.engine.training import (  # noqa: E402
-    _EB_BURNIN_EPOCHS,
-    _SHUFFLE_EPOCH_STRIDE,
     _normalized_tensors,
     _optimizer,
 )
@@ -153,6 +149,20 @@ def _resolve_exec_backend(requested: str) -> str:
     return resolved
 
 
+def _resolve_train_backend(requested: str) -> str:
+    if requested == "native":
+        raise BackendUnavailableError(
+            "Native C11 backend is inference-only; use 'mlx' or 'torch' for training"
+        )
+    resolved = _resolve_exec_backend(requested)
+    if resolved == "native":
+        try:
+            return _resolve_exec_backend("mlx")
+        except BackendUnavailableError:
+            return "torch"
+    return resolved
+
+
 @torch.no_grad()
 def _mc_sample_forward(
     model: BayesianReturnModel,
@@ -205,7 +215,7 @@ def run_epoch(
     profile: str = "default",
     backend: str = "auto",
 ) -> dict[str, Any]:
-    resolved = _resolve_exec_backend(backend)
+    resolved = _resolve_train_backend(backend)
     bars = _env_int("SPEED_BENCH_BARS", _DEFAULT_EPOCH_BARS)
     config = bench_config(profile, epochs=1, min_epochs=1)
     prepared = prepare_data(synthetic_market(bars), config)
@@ -213,44 +223,7 @@ def run_epoch(
     model = build_model(config)
     model.fit_summary_whitening(inputs, static_inputs)
 
-    if resolved == "native":
-        from bayesian_neural.core.native_backend import NativePfpTrainer
-
-        trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=config.batch_size * 2)
-        try:
-            win_np = np.ascontiguousarray(inputs.numpy(), dtype=np.float32)
-            stat_np = (
-                None
-                if static_inputs is None
-                else np.ascontiguousarray(static_inputs.numpy(), dtype=np.float32)
-            )
-            tgt_np = np.ascontiguousarray(target.numpy(), dtype=np.float32)
-            fb, sx, vx = trainer.engine.precompute_inputs(win_np, stat_np)
-            n_rows = len(tgt_np)
-            gen = torch.Generator().manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE)
-            perm = torch.randperm(n_rows, generator=gen).numpy().astype(np.int32)
-            beta = kl_weight_for_epoch(config, 1)
-            kl_scale = beta / float(max(1, n_rows))
-            start = time.perf_counter()
-            trainer.train_epoch(
-                fb,
-                sx,
-                vx,
-                tgt_np,
-                batch_size=config.batch_size,
-                permutation=perm,
-                loss_mode=config.loss_mode,
-                student_t_df=config.student_t_df,
-                kl_scale=kl_scale,
-                lr=lr_for_epoch(config, 1),
-                skip_mu_lr_scale=3.0,
-                rho_lr_scale=2.0,
-                grad_clip=config.gradient_clip,
-            )
-            elapsed = time.perf_counter() - start
-        finally:
-            trainer.close()
-    elif resolved == "mlx":
+    if resolved == "mlx":
         from bayesian_neural.core.mlx_backend import MlxModelConfig, train_mlx
 
         win_tr = np.ascontiguousarray(inputs.numpy(), dtype=np.float32)
@@ -316,106 +289,11 @@ def run_full(
     profile: str = "default",
     backend: str = "auto",
 ) -> dict[str, Any]:
-    resolved = _resolve_exec_backend(backend)
+    resolved = _resolve_train_backend(backend)
     bars = _env_int("SPEED_BENCH_BARS", _DEFAULT_FULL_BARS)
     config = bench_config(profile)
     market = synthetic_market(bars)
     prepared = prepare_data(market, config)
-
-    if resolved == "native":
-        from bayesian_neural.core.native_backend import NativePfpTrainer
-
-        start = time.perf_counter()
-        win_tr = np.ascontiguousarray(
-            prepared.normalizer.normalize_inputs(prepared.train.inputs), dtype=np.float32
-        )
-        stat_tr = (
-            np.ascontiguousarray(
-                prepared.normalizer.normalize_static(prepared.train.static_inputs), dtype=np.float32
-            )
-            if prepared.train.static_inputs is not None
-            and prepared.train.static_inputs.shape[1] > 0
-            else None
-        )
-        y_tr = np.ascontiguousarray(
-            prepared.normalizer.normalize_targets(prepared.train.targets), dtype=np.float32
-        )
-        win_val = np.ascontiguousarray(
-            prepared.normalizer.normalize_inputs(prepared.validation.inputs), dtype=np.float32
-        )
-        stat_val = (
-            np.ascontiguousarray(
-                prepared.normalizer.normalize_static(prepared.validation.static_inputs),
-                dtype=np.float32,
-            )
-            if prepared.validation.static_inputs is not None
-            and prepared.validation.static_inputs.shape[1] > 0
-            else None
-        )
-        y_val = np.ascontiguousarray(
-            prepared.normalizer.normalize_targets(prepared.validation.targets), dtype=np.float32
-        )
-
-        torch.manual_seed(config.seed)
-        model = build_model(config)
-        model.fit_summary_whitening(
-            torch.from_numpy(win_tr),
-            None if stat_tr is None else torch.from_numpy(stat_tr),
-        )
-        trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=config.batch_size * 2)
-        try:
-            fb, sx, vx = trainer.engine.precompute_inputs(win_tr, stat_tr)
-            val_fb, val_sx, val_vx = trainer.engine.precompute_inputs(win_val, stat_val)
-            n_rows = len(y_tr)
-            best_val = float("inf")
-            best_epoch = 0
-            best_snap = None
-            log2pi = math.log(2.0 * math.pi)
-            for ep in range(1, config.epochs + 1):
-                gen = torch.Generator().manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE * ep)
-                perm = torch.randperm(n_rows, generator=gen).numpy().astype(np.int32)
-                beta = kl_weight_for_epoch(config, ep)
-                trainer.train_epoch(
-                    fb,
-                    sx,
-                    vx,
-                    y_tr,
-                    batch_size=config.batch_size,
-                    permutation=perm,
-                    loss_mode=config.loss_mode,
-                    student_t_df=config.student_t_df,
-                    kl_scale=beta / float(max(1, n_rows)),
-                    lr=lr_for_epoch(config, ep),
-                    skip_mu_lr_scale=3.0,
-                    rho_lr_scale=2.0,
-                    grad_clip=config.gradient_clip,
-                )
-                if config.eb_enabled and ep >= _EB_BURNIN_EPOCHS:
-                    trainer.eb_update(beta=max(beta, 0.05))
-                trainer.sync_to_engine()
-                vp = trainer.engine.predict_precomputed(val_fb, val_sx, val_vx)
-                var = np.maximum(vp.total_variance.astype(np.float64), 1e-12)
-                vnll = float(np.mean(0.5 * (log2pi + np.log(var) + (y_val - vp.mean) ** 2 / var)))
-                if ep >= config.min_epochs and vnll < best_val:
-                    best_val = vnll
-                    best_epoch = ep
-                    best_snap = trainer.snapshot_weights()
-            if best_snap is not None:
-                trainer.restore_weights(best_snap, sync_engine=True)
-        finally:
-            trainer.close()
-        total_s = time.perf_counter() - start
-        return {
-            "mode": "full",
-            "profile": profile,
-            "backend": resolved,
-            "total_s": round(total_s, 4),
-            "duration_seconds": round(total_s, 4),
-            "best_epoch": best_epoch,
-            "train_examples": len(prepared.train),
-            "validation_examples": len(prepared.validation),
-            "rss_peak_gb": round(peak_rss_gb(), 3),
-        }
 
     start = time.perf_counter()
     result = train_model(
@@ -647,119 +525,77 @@ def run_breakdown(
     )
 
     train_breakdown: dict[str, Any] = {}
-    if resolved == "native":
-        from bayesian_neural.core.native_backend import NativePfpTrainer
+    if backend == "native":
+        train_breakdown = {"skipped": "native backend is inference-only"}
+    else:
+        train_backend = _resolve_train_backend(backend)
+        if train_backend == "mlx":
+            from bayesian_neural.core.mlx_backend import MlxBNN, MlxModelConfig, train_mlx
 
-        trainer = NativePfpTrainer.from_pytorch_model(model, max_batch=config.batch_size * 2)
-        try:
+            mlx_cfg = MlxModelConfig.from_run_config(config)
+            mlx_model = MlxBNN(mlx_cfg, seed=config.seed)
+            mlx_model.load_state_dict(model.state_dict())
             t_pre0 = time.perf_counter()
-            fb, sx, vx = trainer.engine.precompute_inputs(win_tr, stat_tr)
+            mlx_model.precompute_inputs(win_tr, stat_tr, device="auto")
             precompute_s = time.perf_counter() - t_pre0
 
-            n_rows = len(y_tr)
-            t_perm0 = time.perf_counter()
-            gen = torch.Generator().manual_seed(int(config.seed) + _SHUFFLE_EPOCH_STRIDE)
-            perm = torch.randperm(n_rows, generator=gen).numpy().astype(np.int32)
-            perm_s = time.perf_counter() - t_perm0
-
-            t_ep0 = time.perf_counter()
-            trainer.train_epoch(
-                fb,
-                sx,
-                vx,
-                y_tr,
+            res_mlx = train_mlx(
+                train_win=win_tr,
+                train_static=stat_tr,
+                train_target=y_tr,
+                val_win=win_tr[:512],
+                val_static=None if stat_tr is None else stat_tr[:512],
+                val_target=y_tr[:512],
+                test_win=win_tr[:64],
+                test_static=None if stat_tr is None else stat_tr[:64],
+                test_target=y_tr[:64],
+                config=mlx_cfg,
+                horizon=config.horizon,
                 batch_size=config.batch_size,
-                permutation=perm,
-                loss_mode=config.loss_mode,
-                student_t_df=config.student_t_df,
-                kl_scale=0.1 / float(max(1, n_rows)),
-                lr=config.learning_rate,
-                skip_mu_lr_scale=3.0,
-                rho_lr_scale=2.0,
-                grad_clip=config.gradient_clip,
+                epochs=1,
+                min_epochs=1,
+                patience=1,
+                learning_rate=config.learning_rate,
+                seed=config.seed,
+                device="auto",
             )
-            epoch_s = time.perf_counter() - t_ep0
-
-            t_eb0 = time.perf_counter()
-            trainer.eb_update(0.1)
-            trainer.sync_to_engine()
-            eb_sync_s = time.perf_counter() - t_eb0
-
             train_breakdown = {
-                "train_rows": n_rows,
+                "backend": "mlx",
+                "train_rows": len(y_tr),
                 "prep_s": round(prep_s, 4),
                 "precompute_s": round(precompute_s, 4),
-                "perm_gen_s": round(perm_s, 4),
-                "train_epoch_s": round(epoch_s, 4),
-                "eb_plus_sync_s": round(eb_sync_s, 4),
+                "train_epoch_s": round(float(res_mlx.train_seconds), 4),
+                "eval_s": round(float(res_mlx.eval_seconds), 4),
             }
-        finally:
-            trainer.close()
-    elif resolved == "mlx":
-        from bayesian_neural.core.mlx_backend import MlxBNN, MlxModelConfig, train_mlx
-
-        mlx_cfg = MlxModelConfig.from_run_config(config)
-        mlx_model = MlxBNN(mlx_cfg, seed=config.seed)
-        mlx_model.load_state_dict(model.state_dict())
-        t_pre0 = time.perf_counter()
-        mlx_model.precompute_inputs(win_tr, stat_tr, device="auto")
-        precompute_s = time.perf_counter() - t_pre0
-
-        res_mlx = train_mlx(
-            train_win=win_tr,
-            train_static=stat_tr,
-            train_target=y_tr,
-            val_win=win_tr[:512],
-            val_static=None if stat_tr is None else stat_tr[:512],
-            val_target=y_tr[:512],
-            test_win=win_tr[:64],
-            test_static=None if stat_tr is None else stat_tr[:64],
-            test_target=y_tr[:64],
-            config=mlx_cfg,
-            horizon=config.horizon,
-            batch_size=config.batch_size,
-            epochs=1,
-            min_epochs=1,
-            patience=1,
-            learning_rate=config.learning_rate,
-            seed=config.seed,
-            device="auto",
-        )
-        train_breakdown = {
-            "train_rows": len(y_tr),
-            "prep_s": round(prep_s, 4),
-            "precompute_s": round(precompute_s, 4),
-            "train_epoch_s": round(float(res_mlx.train_seconds), 4),
-            "eval_s": round(float(res_mlx.eval_seconds), 4),
-        }
-    else:
-        win_t = torch.from_numpy(win_tr)
-        stat_t = None if stat_tr is None else torch.from_numpy(stat_tr)
-        y_t = torch.from_numpy(y_tr)
-        t_pre0 = time.perf_counter()
-        pre = model.precompute_inputs(win_t, stat_t)
-        precompute_s = time.perf_counter() - t_pre0
-        opt = _optimizer(model, config)
-        t_ep0 = time.perf_counter()
-        train_epoch(
-            model,
-            win_t,
-            y_t,
-            opt,
-            config,
-            1,
-            torch.device("cpu"),
-            static_inputs=stat_t,
-            shuffle=True,
-            precomputed=pre,
-        )
-        epoch_s = time.perf_counter() - t_ep0
-        train_breakdown = {
-            "train_rows": len(y_tr),
-            "prep_s": round(prep_s, 4),
-            "precompute_s": round(precompute_s, 4),
-            "train_epoch_s": round(epoch_s, 4),
-        }
+        else:
+            win_t = torch.from_numpy(win_tr)
+            stat_t = None if stat_tr is None else torch.from_numpy(stat_tr)
+            y_t = torch.from_numpy(y_tr)
+            t_pre0 = time.perf_counter()
+            pre = model.precompute_inputs(win_t, stat_t)
+            precompute_s = time.perf_counter() - t_pre0
+            opt = _optimizer(model, config)
+            t_ep0 = time.perf_counter()
+            train_epoch(
+                model,
+                win_t,
+                y_t,
+                opt,
+                config,
+                1,
+                torch.device("cpu"),
+                static_inputs=stat_t,
+                shuffle=True,
+                precomputed=pre,
+            )
+            epoch_s = time.perf_counter() - t_ep0
+            train_breakdown = {
+                "backend": "torch",
+                "train_rows": len(y_tr),
+                "prep_s": round(prep_s, 4),
+                "precompute_s": round(precompute_s, 4),
+                "train_epoch_s": round(epoch_s, 4),
+            }
 
     infer_breakdown: dict[str, Any] = {}
     rng = np.random.default_rng(7)
