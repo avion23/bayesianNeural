@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import minimize
+from scipy.special import logsumexp, softmax
 
 __all__ = [
     "CalibratedIntervals",
@@ -154,7 +156,15 @@ def calibrate_intervals(
     tail_fraction: float = 1.0,
     levels: Iterable[float] = _DEFAULT_LEVELS,
 ) -> CalibratedIntervals:
-    """Fit dispersion scale and split-conformal multipliers on ``z`` and apply to ``(mu, sigma)``."""
+    """Fit dispersion scale and split-conformal multipliers on ``z`` and apply to ``(mu, sigma)``.
+
+    Note:
+        The returned ``sigma = sqrt(c) * sigma_raw`` and ``multipliers[level] = Q(|z| / sqrt(c))``
+        both incorporate ``c = scale``. In the interval half-width ``multipliers[level] * sigma``,
+        the factor ``sqrt(c)`` cancels identically (``sqrt(c) * sigma_raw * Q(|z|) / sqrt(c) =
+        sigma_raw * Q(|z|)``), so conformal widths match unscaled split-conformal intervals on
+        ``|z|`` while ``sigma`` reflects the dispersion-scaled standard deviation.
+    """
     center = _validated_vector(mu, "mu")
     spread = _validated_vector(sigma, "sigma")
     z_vector = _validated_vector(z, "z")
@@ -209,32 +219,47 @@ def fit_log_variance_calibrator(
     if np.any(var < 0.0):
         raise ValueError("pred_var must be non-negative")
 
-    err_sq = (y - mu) ** 2
-    log_v = np.log(np.maximum(var, 1e-12))
+    abs_err = np.abs(y - mu)
+    nz = abs_err > 0.0
+    if not np.any(nz):
+        raise ValueError("cannot fit log-variance calibrator when all residuals are zero")
 
-    def _nll_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
-        a = float(params[0])
-        b = float(params[1])
-        eta = np.clip(a + b * log_v, -60.0, 60.0)
-        v_cal = np.exp(eta)
-        ratio = err_sq / v_cal
-        loss = 0.5 * float(np.mean(eta + ratio))
-        grad_eta = 0.5 * (1.0 - ratio) / mu.size
-        grad_a = float(np.sum(grad_eta))
-        grad_b = float(np.dot(grad_eta, log_v))
-        return loss, np.array([grad_a, grad_b], dtype=np.float64)
+    log_v = np.log(np.maximum(var, 1e-12))
+    mean_log_v = float(np.mean(log_v))
+    log_err_nz = 2.0 * np.log(abs_err[nz])
+    centered_log_v_nz = log_v[nz] - mean_log_v
+    log_n = math.log(mu.size)
+
+    def _profile_terms(b: float) -> tuple[float, np.ndarray]:
+        logits = log_err_nz - b * centered_log_v_nz
+        profile_sum = float(logsumexp(logits)) - log_n
+        weights = softmax(logits)
+        return profile_sum, weights
+
+    def _profile_nll_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+        b = float(params[0])
+        profile_sum, weights = _profile_terms(b)
+        loss = 0.5 * (profile_sum + 1.0)
+        grad_b = -0.5 * float(np.dot(weights, centered_log_v_nz))
+        return loss, np.array([grad_b], dtype=np.float64)
 
     result = minimize(
-        _nll_and_grad,
-        x0=np.array([0.0, 1.0], dtype=np.float64),
+        _profile_nll_and_grad,
+        x0=np.array([1.0], dtype=np.float64),
         method="L-BFGS-B",
         jac=True,
-        bounds=[(-50.0, 50.0), (1e-4, 100.0)],
+        bounds=[(1e-4, 100.0)],
         options={"ftol": 1e-12, "gtol": 1e-9},
     )
+    if not result.success:
+        raise RuntimeError(f"log-variance calibration failed to converge: {result.message}")
+
+    b_star = float(np.clip(result.x[0], 1e-4, 100.0))
+    profile_sum_star, _ = _profile_terms(b_star)
+    a_star = profile_sum_star - b_star * mean_log_v
     return LogVarianceCalibrator(
-        intercept=float(result.x[0]),
-        slope=max(float(result.x[1]), 1e-4),
+        intercept=a_star,
+        slope=b_star,
         scale=1.0,
     )
 
