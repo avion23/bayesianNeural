@@ -32,10 +32,43 @@ _LOSS_MODES: tuple[str, ...] = (
 )
 _OPTIMIZERS: tuple[str, ...] = ("adamw", "muon_ngvi")
 
-# Exact 11-node Gauss-Hermite rule transformed to Z ~ N(0, 1).
-_GH11_X, _GH11_W = np.polynomial.hermite.hermgauss(11)
-_GH11_Z_NP = (_GH11_X * math.sqrt(2.0)).astype(np.float32)
-_GH11_PROB_NP = (_GH11_W / math.sqrt(math.pi)).astype(np.float32)
+# Exact 20-node Gauss-Hermite rule transformed to Z ~ N(0, 1).
+_GH20_X, _GH20_W = np.polynomial.hermite.hermgauss(20)
+_GH20_Z_NP = (_GH20_X * math.sqrt(2.0)).astype(np.float32)
+_GH20_PROB_NP = (_GH20_W / math.sqrt(math.pi)).astype(np.float32)
+
+# Backward-compatible aliases for callers importing GH11 node names.
+_GH11_X, _GH11_W = _GH20_X, _GH20_W
+_GH11_Z_NP = _GH20_Z_NP
+_GH11_PROB_NP = _GH20_PROB_NP
+
+
+_METAL_MATH_HEADER = """
+inline float bnn_log1p(float x) {
+    if (metal::abs(x) < 1.0e-4f) {
+        return x * (1.0f - x * (0.5f - x * (1.0f / 3.0f - 0.25f * x)));
+    }
+    float u = 1.0f + x;
+    return (u == 1.0f) ? x : metal::log(u) * (x / (u - 1.0f));
+}
+
+inline float bnn_expm1(float x) {
+    if (metal::abs(x) < 1.0e-2f) {
+        return x * (
+            1.0f + x * (
+                0.5f + x * (
+                    1.0f / 6.0f + x * (1.0f / 24.0f + x * (1.0f / 120.0f + x / 720.0f))
+                )
+            )
+        );
+    }
+    return metal::exp(x) - 1.0f;
+}
+
+inline float bnn_neg_expm1_neg(float x) {
+    return -bnn_expm1(-x);
+}
+"""
 
 
 def _require_mlx() -> Any:
@@ -94,6 +127,7 @@ def _get_npn1d_metal_fn(r: float, q: float, tau: float, alpha: float) -> Any:
         name="bnn_npn1d_fwd",
         input_names=["mean", "var"],
         output_names=["out_mean", "out_var"],
+        header=_METAL_MATH_HEADER,
         source=f"""
         uint i = thread_position_in_grid.x;
         float m = mean[i];
@@ -110,10 +144,10 @@ def _get_npn1d_metal_fn(r: float, q: float, tau: float, alpha: float) -> Any:
         float e_1d = metal::sqrt(inv_d) * metal::exp(-0.5f * tau_m_sq * inv_d);
         float expected_exp = {q_s} * e_1d;
         float om = {r_s} - expected_exp;
-        float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+        float log_ratio = 0.5f * bnn_log1p(tau_v * tau_v * inv_two)
                         + tau_m_sq * inv_d * tau_v * inv_two;
         float ov = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two)
-                 * (1.0f - metal::exp(-log_ratio));
+                 * bnn_neg_expm1_neg(log_ratio);
         if (ov < 0.0f) ov = 0.0f;
         if ({alpha_s} != 0.0f) {{
             float e_vp = {tau_s} * sm * inv_d * expected_exp;
@@ -129,6 +163,7 @@ def _get_npn1d_metal_fn(r: float, q: float, tau: float, alpha: float) -> Any:
         name="bnn_npn1d_bwd",
         input_names=["mean", "var", "cot_m", "cot_v"],
         output_names=["d_mean", "d_var"],
+        header=_METAL_MATH_HEADER,
         source=f"""
         uint i = thread_position_in_grid.x;
         float m = mean[i];
@@ -148,9 +183,10 @@ def _get_npn1d_metal_fn(r: float, q: float, tau: float, alpha: float) -> Any:
         float inv_two = 1.0f / denom_two;
         float e1 = {q_s} * metal::sqrt(inv_d) * metal::exp(-0.5f * tau_m_sq * inv_d);
         float e2 = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two);
-        float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+        float log_ratio = 0.5f * bnn_log1p(tau_v * tau_v * inv_two)
                         + tau_m_sq * inv_d * tau_v * inv_two;
-        float ov_base = e2 * (1.0f - metal::exp(-log_ratio));
+        float p_ratio = bnn_neg_expm1_neg(log_ratio);
+        float ov_base = e2 * p_ratio;
 
         float de1_dm = -{tau_s} * sm * inv_d * e1;
         float de1_dv = 0.5f * {tau_s} * inv_d * (tau_m_sq * inv_d - 1.0f) * e1;
@@ -164,8 +200,15 @@ def _get_npn1d_metal_fn(r: float, q: float, tau: float, alpha: float) -> Any:
         float ov_gate = (ov_raw > 0.0f) ? 1.0f : 0.0f;
         float base_gate = (ov_base > 0.0f) ? 1.0f : 0.0f;
 
-        float dov_base_dm = base_gate * (de2_dm - 2.0f * e1 * de1_dm);
-        float dov_base_dv = base_gate * (de2_dv - 2.0f * e1 * de1_dv);
+        float inv_d_two = inv_d * inv_two;
+        float dlog_dm = 2.0f * ({tau_s} * {tau_s}) * sm * v * inv_d_two;
+        float dlog_dv = ({tau_s} * {tau_s}) * (
+            v * inv_d_two
+            + m_sq * inv_d_two * (inv_d_two - 2.0f * (tau_v * inv_d) * (tau_v * inv_two))
+        );
+        float e1_sq = e1 * e1;
+        float dov_base_dm = base_gate * (de2_dm * p_ratio + e1_sq * dlog_dm);
+        float dov_base_dv = base_gate * (de2_dv * p_ratio + e1_sq * dlog_dv);
         float devp_dm = {tau_s} * inv_d * (e1 + sm * de1_dm);
         float devp_dv = {tau_s} * sm * inv_d * (de1_dv - {tau_s} * inv_d * e1);
         float dov_dm = ov_gate * (dov_base_dm + {a2_s} * v * devp_dm);
@@ -296,12 +339,12 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
         name=f"bnn_npn_offdiag_fwd_{d_dim}",
         input_names=["mean", "var", "cov_z", "ui", "uj"],
         output_names=["out_mean", "out_var", "cov_out"],
+        header=_METAL_MATH_HEADER,
         source=f"""
         uint b = threadgroup_position_in_grid.x;
         uint tid = thread_position_in_threadgroup.x;
         threadgroup float sh_sm[{d_dim}];
         threadgroup float sh_v[{d_dim}];
-        threadgroup float sh_d[{d_dim}];
         threadgroup float sh_msqd[{d_dim}];
         threadgroup float sh_e1d[{d_dim}];
         threadgroup float sh_evp[{d_dim}];
@@ -323,10 +366,10 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
             float e_1d = metal::sqrt(inv_d) * metal::exp(-0.5f * {tau_s} * msq_d);
             float expected_exp = {q_s} * e_1d;
             float om = {r_s} - expected_exp;
-            float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+            float log_ratio = 0.5f * bnn_log1p(tau_v * tau_v * inv_two)
                             + tau_m_sq * inv_d * tau_v * inv_two;
             float ov = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two)
-                     * (1.0f - metal::exp(-log_ratio));
+                     * bnn_neg_expm1_neg(log_ratio);
             if (ov < 0.0f) ov = 0.0f;
             float e_vp = 0.0f;
             if ({alpha_s} != 0.0f) {{
@@ -339,7 +382,6 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
             out_var[row_off + i] = ov;
             sh_sm[i] = sm;
             sh_v[i] = v;
-            sh_d[i] = d;
             sh_msqd[i] = msq_d;
             sh_e1d[i] = e_1d;
             sh_evp[i] = e_vp;
@@ -350,15 +392,20 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
         for (uint p = tid; p < {p_dim}u; p += {tg_fwd}u) {{
             uint i = (uint)ui[p];
             uint j = (uint)uj[p];
-            float d_prod = sh_d[i] * sh_d[j];
-            float max_c_sq = sh_v[i] * sh_v[j];
+            float v_i = sh_v[i];
+            float v_j = sh_v[j];
+            float max_c_sq = v_i * v_j;
             float cz = cov_z[p_off + p];
+            float c_sq = metal::min(cz * cz, max_c_sq);
             float tau_c = {tau_s} * cz;
-            float tau_c_sq = metal::min(tau_c * tau_c, ({tau_s} * {tau_s}) * max_c_sq);
-            float ratio_c = metal::min(tau_c_sq / d_prod, 1.0f - 1.0e-7f);
-            float det = metal::max(d_prod - tau_c_sq, 1.0f);
+            float tau_c_sq = ({tau_s} * {tau_s}) * c_sq;
+            float v_prod_minus_csq = (max_c_sq == c_sq) ? 0.0f : metal::max(max_c_sq - c_sq, 0.0f);
+            float det = metal::max(
+                1.0f + {tau_s} * (v_i + v_j) + ({tau_s} * {tau_s}) * v_prod_minus_csq,
+                1.0f
+            );
             float delta = metal::min(
-                -0.5f * metal::log(1.0f - ratio_c)
+                0.5f * bnn_log1p(tau_c_sq / det)
                 + (0.5f * {tau_s} / det)
                 * (
                     2.0f * tau_c * (sh_sm[i] * sh_sm[j])
@@ -366,7 +413,7 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
                 ),
                 40.0f
             );
-            float cov = {qq_s} * (sh_e1d[i] * sh_e1d[j]) * (metal::exp(delta) - 1.0f);
+            float cov = {qq_s} * (sh_e1d[i] * sh_e1d[j]) * bnn_expm1(delta);
             if ({alpha_s} != 0.0f) {{
                 cov += {aa_s} * cz + {alpha_s} * cz * (sh_evp[i] + sh_evp[j]);
             }}
@@ -378,12 +425,12 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
         name=f"bnn_npn_offdiag_bwd_{d_dim}",
         input_names=["mean", "var", "cov_z", "cot_m", "cot_v", "cot_cov"],
         output_names=["d_mean", "d_var", "d_cov_z"],
+        header=_METAL_MATH_HEADER,
         source=f"""
         uint b = threadgroup_position_in_grid.x;
         uint tid = thread_position_in_threadgroup.x;
         threadgroup float sh_sm[{d_dim}];
         threadgroup float sh_v[{d_dim}];
-        threadgroup float sh_d[{d_dim}];
         threadgroup float sh_inv_d[{d_dim}];
         threadgroup float sh_msqd[{d_dim}];
         threadgroup float sh_e1d[{d_dim}];
@@ -415,9 +462,10 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
             float e_1d = metal::sqrt(inv_d) * metal::exp(-0.5f * {tau_s} * msq_d);
             float e1 = {q_s} * e_1d;
             float e2 = {qq_s} * metal::rsqrt(denom_two) * metal::exp(-tau_m_sq * inv_two);
-            float log_ratio = 0.5f * metal::log(1.0f + tau_v * tau_v * inv_two)
+            float log_ratio = 0.5f * bnn_log1p(tau_v * tau_v * inv_two)
                             + tau_m_sq * inv_d * tau_v * inv_two;
-            float ov_base = e2 * (1.0f - metal::exp(-log_ratio));
+            float p_ratio = bnn_neg_expm1_neg(log_ratio);
+            float ov_base = e2 * p_ratio;
 
             float de1_dm = -{tau_s} * sm * inv_d * e1;
             float de1_dv = 0.5f * {tau_s} * inv_d * (tau_m_sq * inv_d - 1.0f) * e1;
@@ -431,8 +479,15 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
             float ov_gate = (ov_raw > 0.0f) ? 1.0f : 0.0f;
             float base_gate = (ov_base > 0.0f) ? 1.0f : 0.0f;
 
-            float dov_base_dm = base_gate * (de2_dm - 2.0f * e1 * de1_dm);
-            float dov_base_dv = base_gate * (de2_dv - 2.0f * e1 * de1_dv);
+            float inv_d_two = inv_d * inv_two;
+            float dlog_dm = 2.0f * ({tau_s} * {tau_s}) * sm * v * inv_d_two;
+            float dlog_dv = ({tau_s} * {tau_s}) * (
+                v * inv_d_two
+                + m_sq * inv_d_two * (inv_d_two - 2.0f * (tau_v * inv_d) * (tau_v * inv_two))
+            );
+            float e1_sq = e1 * e1;
+            float dov_base_dm = base_gate * (de2_dm * p_ratio + e1_sq * dlog_dm);
+            float dov_base_dv = base_gate * (de2_dv * p_ratio + e1_sq * dlog_dv);
             float devp_dm = {tau_s} * inv_d * (e1 + sm * de1_dm);
             float devp_dv = {tau_s} * sm * inv_d * (de1_dv - {tau_s} * inv_d * e1);
             float dov_dm = ov_gate * (dov_base_dm + {a2_s} * v * devp_dm);
@@ -443,7 +498,6 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
 
             sh_sm[tid] = sm;
             sh_v[tid] = v;
-            sh_d[tid] = d;
             sh_inv_d[tid] = inv_d;
             sh_msqd[tid] = msq_d;
             sh_e1d[tid] = e_1d;
@@ -455,7 +509,6 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
             uint i = tid;
             float sm_i = sh_sm[i];
             float v_i = sh_v[i];
-            float d_i = sh_d[i];
             float inv_d_i = sh_inv_d[i];
             float msqd_i = sh_msqd[i];
             float e1d_i = sh_e1d[i];
@@ -478,54 +531,56 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
                 float cz = cov_z[p_off + p];
                 float sm_j = sh_sm[j];
                 float v_j = sh_v[j];
-                float d_j = sh_d[j];
                 float msqd_j = sh_msqd[j];
                 float e1d_j = sh_e1d[j];
                 float evp_j = sh_evp[j];
 
-                float d_prod = d_i * d_j;
                 float max_c_sq = v_i * v_j;
+                float c_raw_sq = cz * cz;
+                bool in_cap = (c_raw_sq <= max_c_sq);
+                float c_sq = in_cap ? c_raw_sq : max_c_sq;
                 float tau_c = {tau_s} * cz;
-                float tau_c_raw_sq = tau_c * tau_c;
-                float cap = ({tau_s} * {tau_s}) * max_c_sq;
-                bool in_cap = (tau_c_raw_sq <= cap);
-                float tau_c_sq = in_cap ? tau_c_raw_sq : cap;
+                float tau_c_sq = ({tau_s} * {tau_s}) * c_sq;
 
-                float ratio_raw = tau_c_sq / d_prod;
-                bool ratio_ok = (ratio_raw <= (1.0f - 1.0e-7f));
-                float ratio_c = ratio_ok ? ratio_raw : (1.0f - 1.0e-7f);
-
-                float det_raw = d_prod - tau_c_sq;
+                float v_prod_minus_csq =
+                    (max_c_sq == c_sq) ? 0.0f : metal::max(max_c_sq - c_sq, 0.0f);
+                float det_raw =
+                    1.0f + {tau_s} * (v_i + v_j) + ({tau_s} * {tau_s}) * v_prod_minus_csq;
                 bool det_ok = (det_raw >= 1.0f);
                 float det = det_ok ? det_raw : 1.0f;
 
                 float num = 2.0f * tau_c * (sm_i * sm_j) - tau_c_sq * (msqd_i + msqd_j);
                 float half_tau_over_det = (0.5f * {tau_s}) / det;
-                float delta_raw = -0.5f * metal::log(1.0f - ratio_c) + half_tau_over_det * num;
+                float ratio_det = tau_c_sq / det;
+                float delta_raw = 0.5f * bnn_log1p(ratio_det) + half_tau_over_det * num;
                 bool delta_ok = (delta_raw <= 40.0f);
                 float delta = delta_ok ? delta_raw : 40.0f;
 
-                float exp_delta = metal::exp(delta);
-                float expm1_delta = exp_delta - 1.0f;
+                float expm1_delta = bnn_expm1(delta);
+                float exp_delta = 1.0f + expm1_delta;
                 float prod_e = {qq_s} * e1d_i * e1d_j;
 
                 float s_delta = delta_ok ? (gc * prod_e * exp_delta) : 0.0f;
                 float s_expm1 = gc * {qq_s} * e1d_j * expm1_delta;
 
-                float s_ratio = ratio_ok ? (s_delta * 0.5f / (1.0f - ratio_c)) : 0.0f;
-                float s_det = det_ok ? (-s_delta * half_tau_over_det * num / det) : 0.0f;
+                float det_plus_tcsq = det + tau_c_sq;
+                float s_det = det_ok
+                    ? (-s_delta * (0.5f * (ratio_det / det_plus_tcsq)
+                                   + (half_tau_over_det / det) * num))
+                    : 0.0f;
                 float s_num = s_delta * half_tau_over_det;
-
-                float s_dprod = s_det - s_ratio * (tau_c_sq / (d_prod * d_prod));
-                float s_tau_c_sq = -s_det + s_ratio / d_prod - s_num * (msqd_i + msqd_j);
+                float s_tau_c_sq_delta = s_delta * (0.5f / det_plus_tcsq)
+                                       - s_num * (msqd_i + msqd_j);
 
                 float dm_i = s_expm1 * de1d_i_dm
                            + s_num * (2.0f * tau_c * sm_j - tau_c_sq * dmsqd_i_dm);
                 float dv_i = s_expm1 * de1d_i_dv
-                           + s_dprod * (d_j * {tau_s})
+                           + s_det * {tau_s}
                            + s_num * (-tau_c_sq * dmsqd_i_dv);
-                if (!in_cap) {{
-                    dv_i += s_tau_c_sq * (({tau_s} * {tau_s}) * v_j);
+                if (in_cap) {{
+                    dv_i += s_det * (({tau_s} * {tau_s}) * v_j);
+                }} else {{
+                    dv_i += s_tau_c_sq_delta * (({tau_s} * {tau_s}) * v_j);
                 }}
                 if ({alpha_s} != 0.0f) {{
                     dm_i += gc * {alpha_s} * cz * devp_i_dm;
@@ -535,9 +590,9 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
                 acc_dv += dv_i;
 
                 if (i < j) {{
-                    float d_tau_c = s_num * (2.0f * sm_i * sm_j)
-                                  + (in_cap ? (s_tau_c_sq * 2.0f * tau_c) : 0.0f);
-                    float dcz = d_tau_c * {tau_s};
+                    float dcz = s_num * (2.0f * {tau_s} * sm_i * sm_j)
+                              + (in_cap ? ((s_tau_c_sq_delta - s_det) * 2.0f * {tau_s} * tau_c)
+                                        : 0.0f);
                     if ({alpha_s} != 0.0f) {{
                         dcz += gc * ({aa_s} + {alpha_s} * (evp_i + evp_j));
                     }}
@@ -582,20 +637,20 @@ def _get_npn_offdiag_metal_fn(d_dim: int, r: float, q: float, tau: float, alpha:
 
 
 @lru_cache(maxsize=32)
-def _get_gh11_metal_fn(variance_floor: float) -> Any:
+def _get_gh20_metal_fn(variance_floor: float) -> Any:
     mx = _require_mlx()
-    z_consts = ", ".join(_f32_lit(float(x)) for x in _GH11_Z_NP)
-    w_consts = ", ".join(_f32_lit(float(x)) for x in _GH11_PROB_NP)
+    z_consts = ", ".join(_f32_lit(float(x)) for x in _GH20_Z_NP)
+    w_consts = ", ".join(_f32_lit(float(x)) for x in _GH20_PROB_NP)
     log_min_exp = _f32_lit(math.exp(LOG_VARIANCE_MIN))
     log_range = _f32_lit(LOG_VARIANCE_RANGE)
     v_floor_s = _f32_lit(variance_floor)
     header = f"""
-    constant float GH11_Z[11] = {{{z_consts}}};
-    constant float GH11_W[11] = {{{w_consts}}};
+    constant float GH20_Z[20] = {{{z_consts}}};
+    constant float GH20_W[20] = {{{w_consts}}};
     """
 
     fwd_k = mx.fast.metal_kernel(
-        name="bnn_gh11_aleatoric_fwd",
+        name="bnn_gh20_aleatoric_fwd",
         input_names=["raw_mean", "raw_var"],
         output_names=["out"],
         header=header,
@@ -603,19 +658,32 @@ def _get_gh11_metal_fn(variance_floor: float) -> Any:
         uint i = thread_position_in_grid.x;
         float rm = raw_mean[i];
         float rv = raw_var[i];
-        float clamped = rv > 0.0f ? rv : 0.0f;
-        float s = clamped > 0.0f ? metal::sqrt(clamped > 1.0e-24f ? clamped : 1.0e-24f) : 0.0f;
-        float acc = 0.0f;
-        for (int k = 0; k < 11; ++k) {{
-            float x = rm + s * GH11_Z[k];
-            float sig = 1.0f / (1.0f + metal::exp(-x));
-            acc += GH11_W[k] * metal::exp({log_range} * sig);
+        float v = rv > 0.0f ? rv : 0.0f;
+        if (v <= 1.0e-8f) {{
+            float sig = (rm >= 0.0f)
+                ? (1.0f / (1.0f + metal::exp(-rm)))
+                : (metal::exp(rm) / (1.0f + metal::exp(rm)));
+            float u = sig * (1.0f - sig);
+            float g_val = {log_min_exp} * metal::exp({log_range} * sig);
+            float a = {log_range} * u;
+            float g_pp = a * (1.0f - 2.0f * sig + a) * g_val;
+            out[i] = {v_floor_s} + g_val + 0.5f * v * g_pp;
+        }} else {{
+            float s = metal::sqrt(v);
+            float acc = 0.0f;
+            for (int k = 0; k < 20; ++k) {{
+                float x = rm + s * GH20_Z[k];
+                float sig = (x >= 0.0f)
+                    ? (1.0f / (1.0f + metal::exp(-x)))
+                    : (metal::exp(x) / (1.0f + metal::exp(x)));
+                acc += GH20_W[k] * metal::exp({log_range} * sig);
+            }}
+            out[i] = {v_floor_s} + {log_min_exp} * acc;
         }}
-        out[i] = {v_floor_s} + {log_min_exp} * acc;
         """,
     )
     bwd_k = mx.fast.metal_kernel(
-        name="bnn_gh11_aleatoric_bwd",
+        name="bnn_gh20_aleatoric_bwd",
         input_names=["raw_mean", "raw_var", "cotan"],
         output_names=["d_mean", "d_var"],
         header=header,
@@ -624,54 +692,73 @@ def _get_gh11_metal_fn(variance_floor: float) -> Any:
         float rm = raw_mean[i];
         float rv = raw_var[i];
         float g = cotan[i];
-        float clamped = rv > 0.0f ? rv : 0.0f;
-        float s_safe = clamped > 1.0e-24f ? clamped : 1.0e-24f;
-        float s = clamped > 0.0f ? metal::sqrt(s_safe) : 0.0f;
-        float ds_drv = (clamped > 1.0e-24f) ? (0.5f / s) : 0.0f;
-        float dm = 0.0f;
-        float dv = 0.0f;
-        for (int k = 0; k < 11; ++k) {{
-            float zk = GH11_Z[k];
-            float x = rm + s * zk;
-            float sig = 1.0f / (1.0f + metal::exp(-x));
-            float e = metal::exp({log_range} * sig);
-            float coeff = GH11_W[k] * {log_min_exp} * {log_range} * e * sig * (1.0f - sig);
-            dm += coeff;
-            dv += coeff * zk;
+        float v = rv > 0.0f ? rv : 0.0f;
+        if (v <= 1.0e-8f) {{
+            float sig = (rm >= 0.0f)
+                ? (1.0f / (1.0f + metal::exp(-rm)))
+                : (metal::exp(rm) / (1.0f + metal::exp(rm)));
+            float u = sig * (1.0f - sig);
+            float g_val = {log_min_exp} * metal::exp({log_range} * sig);
+            float a = {log_range} * u;
+            float b = 1.0f - 2.0f * sig + a;
+            float g_p = a * g_val;
+            float g_pp = a * b * g_val;
+            float g_ppp = a * (b * b + (1.0f - 2.0f * sig) * a - 2.0f * u) * g_val;
+            d_mean[i] = g * (g_p + 0.5f * v * g_ppp);
+            d_var[i] = (rv >= 0.0f) ? (g * 0.5f * g_pp) : 0.0f;
+        }} else {{
+            float s = metal::sqrt(v);
+            float ds_drv = 0.5f / s;
+            float dm = 0.0f;
+            float dv = 0.0f;
+            for (int k = 0; k < 20; ++k) {{
+                float zk = GH20_Z[k];
+                float x = rm + s * zk;
+                float sig = (x >= 0.0f)
+                    ? (1.0f / (1.0f + metal::exp(-x)))
+                    : (metal::exp(x) / (1.0f + metal::exp(x)));
+                float e = metal::exp({log_range} * sig);
+                float coeff = GH20_W[k] * {log_min_exp} * {log_range} * e * sig * (1.0f - sig);
+                dm += coeff;
+                dv += coeff * zk;
+            }}
+            d_mean[i] = g * dm;
+            d_var[i] = g * dv * ds_drv;
         }}
-        d_mean[i] = g * dm;
-        d_var[i] = g * dv * ds_drv;
         """,
     )
 
     @mx.custom_function
-    def _gh11(rm: Any, rv: Any) -> Any:
-        n = int(rm.shape[0])
+    def _gh20(rm: Any, rv: Any) -> Any:
+        n = int(rm.size)
         return fwd_k(
             inputs=[rm, rv],
             template=[],
             grid=(n, 1, 1),
             threadgroup=(min(256, n), 1, 1),
-            output_shapes=[(n,)],
+            output_shapes=[rm.shape],
             output_dtypes=[mx.float32],
         )[0]
 
-    @_gh11.vjp
-    def _gh11_vjp(primals: Any, cotangents: Any, outputs: Any) -> tuple[Any, Any]:
+    @_gh20.vjp
+    def _gh20_vjp(primals: Any, cotangents: Any, outputs: Any) -> tuple[Any, Any]:
         rm, rv = primals
         cot = cotangents[0] if isinstance(cotangents, (list, tuple)) else cotangents
-        n = int(rm.shape[0])
+        n = int(rm.size)
         dm, dv = bwd_k(
             inputs=[rm, rv, cot],
             template=[],
             grid=(n, 1, 1),
             threadgroup=(min(256, n), 1, 1),
-            output_shapes=[(n,), (n,)],
+            output_shapes=[rm.shape, rm.shape],
             output_dtypes=[mx.float32, mx.float32],
         )
         return dm, dv
 
-    return _gh11
+    return _gh20
+
+
+_get_gh11_metal_fn = _get_gh20_metal_fn
 
 
 @lru_cache(maxsize=32)
@@ -1118,14 +1205,16 @@ def _npn_moments_and_offdiag_utri_mx(
             0.0,
         )
 
-    d_prod = d[:, idx_i] * d[:, idx_j]
-    max_c_sq = v[:, idx_i] * v[:, idx_j]
+    v_i = v[:, idx_i]
+    v_j = v[:, idx_j]
+    max_c_sq = v_i * v_j
+    c_sq = mx.minimum(cov_z_utri * cov_z_utri, max_c_sq)
     tau_c = tau * cov_z_utri if tau != 1.0 else cov_z_utri
-    tau_c_sq = mx.minimum(tau_c * tau_c, (tau * tau) * max_c_sq)
-    ratio_c = mx.minimum(tau_c_sq / d_prod, 1.0 - 1e-7)
-    det = mx.maximum(d_prod - tau_c_sq, 1.0)
+    tau_c_sq = (tau * tau) * c_sq if tau != 1.0 else c_sq
+    v_prod_minus_csq = mx.where(mx.isfinite(max_c_sq), mx.maximum(max_c_sq - c_sq, 0.0), 0.0)
+    det = mx.maximum(1.0 + tau * (v_i + v_j) + (tau * tau) * v_prod_minus_csq, 1.0)
     delta = mx.minimum(
-        -0.5 * mx.log1p(-ratio_c)
+        0.5 * mx.log1p(tau_c_sq / det)
         + (0.5 * tau / det)
         * (
             2.0 * tau_c * (stable_mean[:, idx_i] * stable_mean[:, idx_j])
@@ -1148,19 +1237,34 @@ def _lognormal_aleatoric_moments_mx(
     mx: Any,
     raw_mean: Any,
     raw_variance: Any,
-    z11_nodes: Any,
-    w11_nodes: Any,
+    z11_nodes: Any = None,
+    w11_nodes: Any = None,
     *,
     variance_floor: float,
     use_metal: bool = False,
+    z20_nodes: Any = None,
+    w20_nodes: Any = None,
 ) -> Any:
-    if _can_use_metal(mx, use_metal) and int(raw_mean.shape[0]) > 0:
-        return _get_gh11_metal_fn(float(variance_floor))(raw_mean, raw_variance)
-    std = _safe_sqrt(mx, raw_variance)[:, None]
-    sig = mx.sigmoid(raw_mean[:, None] + std * z11_nodes[None, :])
-    return variance_floor + math.exp(LOG_VARIANCE_MIN) * (
-        mx.exp(LOG_VARIANCE_RANGE * sig) @ w11_nodes
+    if _can_use_metal(mx, use_metal) and int(raw_mean.size) > 0:
+        return _get_gh20_metal_fn(float(variance_floor))(raw_mean, raw_variance)
+    z_nodes = z20_nodes if z20_nodes is not None else z11_nodes
+    w_nodes = w20_nodes if w20_nodes is not None else w11_nodes
+    if z_nodes is None or w_nodes is None:
+        z_nodes = mx.array(_GH20_Z_NP, dtype=mx.float32)
+        w_nodes = mx.array(_GH20_PROB_NP, dtype=mx.float32)
+    v = mx.where(raw_variance >= 0.0, raw_variance, 0.0)
+    std = mx.sqrt(mx.maximum(v, 1.0e-8))[:, None]
+    sig = mx.sigmoid(raw_mean[:, None] + std * z_nodes[None, :])
+    gh_out = variance_floor + math.exp(LOG_VARIANCE_MIN) * (
+        mx.exp(LOG_VARIANCE_RANGE * sig) @ w_nodes
     )
+    sig0 = mx.sigmoid(raw_mean)
+    u0 = sig0 * (1.0 - sig0)
+    g0 = math.exp(LOG_VARIANCE_MIN) * mx.exp(LOG_VARIANCE_RANGE * sig0)
+    a0 = LOG_VARIANCE_RANGE * u0
+    g_pp = a0 * (1.0 - 2.0 * sig0 + a0) * g0
+    taylor_out = variance_floor + g0 + 0.5 * v * g_pp
+    return mx.where(v <= 1.0e-8, taylor_out, gh_out)
 
 
 # ---------------------------------------------------------------------------
@@ -1206,16 +1310,12 @@ def _predictive_nll_crps_hybrid_mx(
         return _predictive_gaussian_nll_mx(mx, mean, aleatoric_variance, epistemic_variance, target)
     safe_ale = mx.maximum(aleatoric_variance, _F32_TINY)
     safe_tot = safe_ale + mx.maximum(epistemic_variance, 0.0)
-    ale_std = mx.sqrt(safe_ale)
     tot_std = mx.sqrt(safe_tot)
     diff = target - mean
     z = diff / tot_std
     normal_pdf = mx.exp(-0.5 * z * z) * _INV_SQRT_2PI
     erf_term = mx.erf(z * _INV_SQRT_2)
-    crps = mx.mean(
-        tot_std * (z * erf_term + 2.0 * normal_pdf - _INV_SQRT_PI)
-        + _INV_SQRT_PI * (tot_std - ale_std)
-    )
+    crps = mx.mean(tot_std * (z * erf_term + 2.0 * normal_pdf - _INV_SQRT_PI))
     if crps_weight == 1.0:
         return crps
     pred = mx.mean(0.5 * (_LOG_TWO_PI + mx.log(safe_tot) + (diff * diff) / safe_tot))
@@ -1366,11 +1466,13 @@ def _forward_precomputed_train_seq(
     stein_alpha: float,
     utri_idx_i: Any | None,
     utri_idx_j: Any | None,
-    z11_nodes: Any,
-    w11_nodes: Any,
+    z11_nodes: Any = None,
+    w11_nodes: Any = None,
     compute_kl: bool,
     use_metal: bool = False,
     free_bits_per_neuron: float = 0.0,
+    z20_nodes: Any = None,
+    w20_nodes: Any = None,
 ) -> tuple[Any, Any, Any, Any]:
     """Tuple-indexed analytical forward + KL avoiding dict traversal in compiled steps."""
     value = flat_bounded
@@ -1523,6 +1625,8 @@ def _forward_precomputed_train_seq(
         w11_nodes,
         variance_floor=variance_floor,
         use_metal=metal_active,
+        z20_nodes=z20_nodes,
+        w20_nodes=w20_nodes,
     )
     epistemic = mx.maximum(raw_epistemic, 0.0)
     return mean_col, aleatoric, epistemic, total_kl
@@ -1543,9 +1647,11 @@ def _forward_eval_cached_tuple(
     stein_alpha: float,
     utri_idx_i: Any | None,
     utri_idx_j: Any | None,
-    z11_nodes: Any,
-    w11_nodes: Any,
+    z11_nodes: Any = None,
+    w11_nodes: Any = None,
     use_metal: bool = False,
+    z20_nodes: Any = None,
+    w20_nodes: Any = None,
 ) -> tuple[Any, Any, Any, Any]:
     value = flat_bounded
     value_sq = flat_bounded * flat_bounded
@@ -1655,6 +1761,8 @@ def _forward_eval_cached_tuple(
         w11_nodes,
         variance_floor=variance_floor,
         use_metal=metal_active,
+        z20_nodes=z20_nodes,
+        w20_nodes=w20_nodes,
     )
     epistemic = mx.maximum(raw_epistemic, 0.0)
     return mean_col, aleatoric, epistemic, aleatoric + epistemic
