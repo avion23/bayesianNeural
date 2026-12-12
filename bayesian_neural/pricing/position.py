@@ -752,78 +752,24 @@ def _mixture_return_quantiles(
     return q_all
 
 
-def assess_positions_batch(
-    mean: Any,
-    aleatoric_variance: Any,
-    epistemic_variance: Any,
-    *,
-    log_sigma_std: Any = 0.0,
-    side: PositionSide | int | Any = None,
-    size: Any = None,
-    entry_price: Any = None,
-    current_price: Any = None,
-    fee_bps: Any = None,
-    entry_fee_paid: Any = None,
-    horizon: Any = None,
-    forecast_horizon: Any = None,
-    position: PositionSpec | None = None,
-    policy: DecisionPolicy = DecisionPolicy(),
+_GH16_CHUNK = 4096
+
+
+def _assess_positions_chunk(
+    mu: np.ndarray,
+    ale: np.ndarray,
+    epi: np.ndarray,
+    lss: np.ndarray,
+    side_arr: np.ndarray,
+    size_arr: np.ndarray,
+    entry_arr: np.ndarray,
+    curr_arr: np.ndarray,
+    fee_bps_arr: np.ndarray,
+    entry_fee_arr: np.ndarray,
+    policy: DecisionPolicy,
 ) -> PositionBatchAssessment:
-    """Vectorized SoA batch assessment matching ``assess_position`` analytically."""
-    if not isinstance(policy, DecisionPolicy):
-        raise ValueError(f"policy must be DecisionPolicy, got {policy!r}")
-
-    if position is not None:
-        if not isinstance(position, PositionSpec):
-            raise ValueError(f"position must be PositionSpec, got {position!r}")
-        if any(
-            x is not None
-            for x in (side, size, entry_price, current_price, fee_bps, entry_fee_paid, horizon)
-        ):
-            raise ValueError("Cannot specify both position and individual position fields")
-        side_val: Any = position.side
-        size_val: Any = position.size
-        entry_val: Any = position.entry_price
-        curr_val: Any = position.current_price
-        fee_val: Any = position.fee_bps
-        entry_fee_val: Any = position.entry_fee_paid
-        horizon_val: Any = position.horizon
-    else:
-        side_val = PositionSide.FLAT if side is None else side
-        size_val = 1.0 if size is None else size
-        entry_val = 1.0 if entry_price is None else entry_price
-        curr_val = 1.0 if current_price is None else current_price
-        fee_val = 0.0 if fee_bps is None else fee_bps
-        entry_fee_val = 0.0 if entry_fee_paid is None else entry_fee_paid
-        horizon_val = 15 if horizon is None else horizon
-
-    mu = _as_finite_float_array(mean, "mean")
+    """Compute Steps 1-7 vectorized position assessment on one validated chunk."""
     n = mu.size
-    ale = _as_finite_float_array(aleatoric_variance, "aleatoric_variance", n, non_negative=True)
-    epi = _as_finite_float_array(epistemic_variance, "epistemic_variance", n, non_negative=True)
-    lss = _as_finite_float_array(log_sigma_std, "log_sigma_std", n, non_negative=True)
-
-    side_arr = _as_side_array(side_val, n)
-    size_arr = _as_finite_float_array(size_val, "size", n, non_negative=True)
-    entry_arr = _as_finite_float_array(entry_val, "entry_price", n, positive=True)
-    curr_arr = _as_finite_float_array(curr_val, "current_price", n, positive=True)
-    fee_bps_arr = _as_finite_float_array(
-        fee_val, "fee_bps", n, non_negative=True, max_exclusive=10_000.0
-    )
-    entry_fee_arr = _as_finite_float_array(entry_fee_val, "entry_fee_paid", n, non_negative=True)
-    pos_horizon = _as_horizon_array(horizon_val, "horizon", n)
-    if forecast_horizon is not None:
-        fc_horizon = _as_horizon_array(forecast_horizon, "forecast_horizon", n)
-        mismatch = pos_horizon != fc_horizon
-        if np.any(mismatch):
-            idx = int(np.flatnonzero(mismatch)[0])
-            raise ValueError(
-                f"horizon mismatch: position={int(pos_horizon[idx])} "
-                f"vs forecast={int(fc_horizon[idx])}"
-            )
-    if np.any((side_arr == 0) & (entry_fee_arr > 0.0)):
-        raise ValueError("FLAT position cannot have entry_fee_paid > 0")
-
     # 1. Exact moments & LTV decomposition of Y = exp(R).
     has_lss = bool(np.any(lss > 0.0))
     if has_lss:
@@ -1057,6 +1003,154 @@ def assess_positions_batch(
         pnl_interval_95=pnl_95,
         kelly_fraction=kelly,
         signal_codes=np.ascontiguousarray(signal_codes, dtype=np.int8),
+    )
+
+
+def assess_positions_batch(
+    mean: Any,
+    aleatoric_variance: Any,
+    epistemic_variance: Any,
+    *,
+    log_sigma_std: Any = 0.0,
+    side: PositionSide | int | Any = None,
+    size: Any = None,
+    entry_price: Any = None,
+    current_price: Any = None,
+    fee_bps: Any = None,
+    entry_fee_paid: Any = None,
+    horizon: Any = None,
+    forecast_horizon: Any = None,
+    position: PositionSpec | None = None,
+    policy: DecisionPolicy = DecisionPolicy(),
+) -> PositionBatchAssessment:
+    """Vectorized SoA batch assessment matching ``assess_position`` analytically."""
+    if not isinstance(policy, DecisionPolicy):
+        raise ValueError(f"policy must be DecisionPolicy, got {policy!r}")
+
+    if position is not None:
+        if not isinstance(position, PositionSpec):
+            raise ValueError(f"position must be PositionSpec, got {position!r}")
+        if any(
+            x is not None
+            for x in (side, size, entry_price, current_price, fee_bps, entry_fee_paid, horizon)
+        ):
+            raise ValueError("Cannot specify both position and individual position fields")
+        side_val: Any = position.side
+        size_val: Any = position.size
+        entry_val: Any = position.entry_price
+        curr_val: Any = position.current_price
+        fee_val: Any = position.fee_bps
+        entry_fee_val: Any = position.entry_fee_paid
+        horizon_val: Any = position.horizon
+    else:
+        side_val = PositionSide.FLAT if side is None else side
+        size_val = 1.0 if size is None else size
+        entry_val = 1.0 if entry_price is None else entry_price
+        curr_val = 1.0 if current_price is None else current_price
+        fee_val = 0.0 if fee_bps is None else fee_bps
+        entry_fee_val = 0.0 if entry_fee_paid is None else entry_fee_paid
+        horizon_val = 15 if horizon is None else horizon
+
+    mu = _as_finite_float_array(mean, "mean")
+    n = mu.size
+    ale = _as_finite_float_array(aleatoric_variance, "aleatoric_variance", n, non_negative=True)
+    epi = _as_finite_float_array(epistemic_variance, "epistemic_variance", n, non_negative=True)
+    lss = _as_finite_float_array(log_sigma_std, "log_sigma_std", n, non_negative=True)
+
+    side_arr = _as_side_array(side_val, n)
+    size_arr = _as_finite_float_array(size_val, "size", n, non_negative=True)
+    entry_arr = _as_finite_float_array(entry_val, "entry_price", n, positive=True)
+    curr_arr = _as_finite_float_array(curr_val, "current_price", n, positive=True)
+    fee_bps_arr = _as_finite_float_array(
+        fee_val, "fee_bps", n, non_negative=True, max_exclusive=10_000.0
+    )
+    entry_fee_arr = _as_finite_float_array(entry_fee_val, "entry_fee_paid", n, non_negative=True)
+    pos_horizon = _as_horizon_array(horizon_val, "horizon", n)
+    if forecast_horizon is not None:
+        fc_horizon = _as_horizon_array(forecast_horizon, "forecast_horizon", n)
+        mismatch = pos_horizon != fc_horizon
+        if np.any(mismatch):
+            idx = int(np.flatnonzero(mismatch)[0])
+            raise ValueError(
+                f"horizon mismatch: position={int(pos_horizon[idx])} "
+                f"vs forecast={int(fc_horizon[idx])}"
+            )
+    if np.any((side_arr == 0) & (entry_fee_arr > 0.0)):
+        raise ValueError("FLAT position cannot have entry_fee_paid > 0")
+
+    has_lss = bool(np.any(lss > 0.0))
+    if not has_lss or n <= _GH16_CHUNK:
+        return _assess_positions_chunk(
+            mu,
+            ale,
+            epi,
+            lss,
+            side_arr,
+            size_arr,
+            entry_arr,
+            curr_arr,
+            fee_bps_arr,
+            entry_fee_arr,
+            policy,
+        )
+
+    expected_net_pnl = np.empty(n, dtype=np.float64)
+    expected_incremental_pnl = np.empty(n, dtype=np.float64)
+    ale_pnl_var = np.empty(n, dtype=np.float64)
+    epi_pnl_var = np.empty(n, dtype=np.float64)
+    tot_pnl_var = np.empty(n, dtype=np.float64)
+    epistemic_share = np.empty(n, dtype=np.float64)
+    prob_profitable = np.empty(n, dtype=np.float64)
+    prob_hold_beats_exit = np.empty(n, dtype=np.float64)
+    pnl_50 = np.empty((n, 2), dtype=np.float64)
+    pnl_80 = np.empty((n, 2), dtype=np.float64)
+    pnl_95 = np.empty((n, 2), dtype=np.float64)
+    kelly = np.empty(n, dtype=np.float64)
+    signal_codes = np.empty(n, dtype=np.int8)
+
+    for start in range(0, n, _GH16_CHUNK):
+        end = min(start + _GH16_CHUNK, n)
+        chunk = _assess_positions_chunk(
+            mu[start:end],
+            ale[start:end],
+            epi[start:end],
+            lss[start:end],
+            side_arr[start:end],
+            size_arr[start:end],
+            entry_arr[start:end],
+            curr_arr[start:end],
+            fee_bps_arr[start:end],
+            entry_fee_arr[start:end],
+            policy,
+        )
+        expected_net_pnl[start:end] = chunk.expected_net_pnl
+        expected_incremental_pnl[start:end] = chunk.expected_incremental_pnl
+        ale_pnl_var[start:end] = chunk.aleatoric_pnl_variance
+        epi_pnl_var[start:end] = chunk.epistemic_pnl_variance
+        tot_pnl_var[start:end] = chunk.total_pnl_variance
+        epistemic_share[start:end] = chunk.epistemic_variance_share
+        prob_profitable[start:end] = chunk.probability_profitable
+        prob_hold_beats_exit[start:end] = chunk.probability_hold_beats_exit
+        pnl_50[start:end] = chunk.pnl_interval_50
+        pnl_80[start:end] = chunk.pnl_interval_80
+        pnl_95[start:end] = chunk.pnl_interval_95
+        kelly[start:end] = chunk.kelly_fraction
+        signal_codes[start:end] = chunk.signal_codes
+
+    return PositionBatchAssessment(
+        expected_net_pnl=expected_net_pnl,
+        expected_incremental_pnl=expected_incremental_pnl,
+        aleatoric_pnl_variance=ale_pnl_var,
+        epistemic_pnl_variance=epi_pnl_var,
+        total_pnl_variance=tot_pnl_var,
+        epistemic_variance_share=epistemic_share,
+        probability_profitable=prob_profitable,
+        probability_hold_beats_exit=prob_hold_beats_exit,
+        pnl_interval_50=pnl_50,
+        pnl_interval_80=pnl_80,
+        pnl_interval_95=pnl_95,
+        kelly_fraction=kelly,
+        signal_codes=signal_codes,
     )
 
 

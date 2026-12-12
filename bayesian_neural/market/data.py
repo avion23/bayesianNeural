@@ -359,14 +359,24 @@ class Normalizer:
             static_scale=s_scales,
         )
 
-    def normalize_inputs(self, inputs: np.ndarray) -> np.ndarray:
+    def normalize_inputs(self, inputs: np.ndarray, *, out: np.ndarray | None = None) -> np.ndarray:
         arr = np.asarray(inputs, dtype=np.float32)
-        out = np.empty_like(arr, dtype=np.float32)
+        if out is None:
+            dst = np.empty_like(arr, dtype=np.float32)
+        else:
+            if out.shape != arr.shape or out.dtype != np.float32:
+                raise ValueError(
+                    f"out must have shape {arr.shape} and dtype float32, "
+                    f"got shape {out.shape} and dtype {out.dtype}"
+                )
+            dst = out
         scale_inv = (1.0 / self.feature_scale.astype(np.float64)).astype(np.float32)
-        _apply_affine_norm(arr, self.feature_center, scale_inv, out)
-        return out
+        _apply_affine_norm(arr, self.feature_center, scale_inv, dst)
+        return dst
 
-    def normalize_static(self, static_inputs: np.ndarray) -> np.ndarray:
+    def normalize_static(
+        self, static_inputs: np.ndarray, *, out: np.ndarray | None = None
+    ) -> np.ndarray:
         arr = np.asarray(static_inputs, dtype=np.float32)
         assert self.static_center is not None and self.static_scale is not None
         if arr.ndim == 1:
@@ -381,12 +391,21 @@ class Normalizer:
                 )
         else:
             raise ValueError("static_inputs must be 1D or 2D")
+        if out is not None and (out.shape != arr.shape or out.dtype != np.float32):
+            raise ValueError(
+                f"out must have shape {arr.shape} and dtype float32, "
+                f"got shape {out.shape} and dtype {out.dtype}"
+            )
         if len(self.static_center) == 0:
+            if out is not None:
+                if out is not arr:
+                    np.copyto(out, arr)
+                return out
             return np.ascontiguousarray(arr, dtype=np.float32)
-        out = np.empty_like(arr, dtype=np.float32)
+        dst = np.empty_like(arr, dtype=np.float32) if out is None else out
         scale_inv = (1.0 / self.static_scale.astype(np.float64)).astype(np.float32)
-        _apply_affine_norm(arr, self.static_center, scale_inv, out)
-        return out
+        _apply_affine_norm(arr, self.static_center, scale_inv, dst)
+        return dst
 
     def normalize_targets(self, targets: np.ndarray) -> np.ndarray:
         return (
