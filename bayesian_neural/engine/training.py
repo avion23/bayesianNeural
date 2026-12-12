@@ -25,7 +25,6 @@ from ..core import (
     elbo_gaussian_nll,
     gaussian_crps,
     gaussian_crps_numpy,
-    gaussian_kl_divergence,
     gaussian_nll,
     is_backend_available,
     predictive_gaussian_nll,
@@ -116,8 +115,10 @@ def build_model(
         config.resolved_static_features if num_static_features is None else int(num_static_features)
     )
     rv_static = config.model_config.num_rv_static_features
-    if rv_static is not None and rv_static > resolved_static:
-        rv_static = None
+    if rv_static is None:
+        rv_static = len(config.rv_horizons)
+    if rv_static > resolved_static:
+        rv_static = resolved_static
     return BayesianReturnModel(
         window_size=config.window_size,
         num_features=config.resolved_dynamic_features,
@@ -317,6 +318,7 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
     is_wsp2 = config.init_method == "wsp2"
     matrix_lr_mult = 0.02 if is_wsp2 else 1.0
     if config.optimizer == "muon_ngvi":
+        rho_update_mode = getattr(config, "rho_update_mode", "ngvi_corrected")
         return MuonNGVI(
             model,
             lr=config.learning_rate,
@@ -324,6 +326,7 @@ def _optimizer(model: BayesianReturnModel, config: RunConfig) -> torch.optim.Opt
             curvature_batch_scale=float(config.batch_size),
             weight_decay=0.0,
             skip_mu_lr_scale=config.skip_mu_lr_scale,
+            rho_update_mode=rho_update_mode,
         )
     if config.optimizer != "adamw":
         raise ValueError(f"unsupported optimizer: {config.optimizer!r}")
@@ -408,30 +411,66 @@ def _compute_batch_data_loss(
     raise ValueError(f"unsupported loss_mode: {config.loss_mode!r}")
 
 
-def _model_kl_divergence(model: BayesianReturnModel, config: RunConfig) -> torch.Tensor:
-    if config.free_bits_per_neuron <= 0.0:
-        return model.kl_divergence()
+def _compute_kl_and_active_masks(
+    model: BayesianReturnModel,
+    free_bits_per_neuron: float,
+    *,
+    include_masks: bool = True,
+) -> tuple[torch.Tensor, dict[int, torch.Tensor] | None]:
+    """Compute analytical KL divergence and optional per-neuron Free-Bits active masks."""
+    if not math.isfinite(free_bits_per_neuron) or free_bits_per_neuron < 0.0:
+        raise ValueError("free_bits_per_neuron must be non-negative and finite")
+    if free_bits_per_neuron <= 0.0:
+        return model.kl_divergence(), None
+
     layers = model._all_bayesian_layers()
     total = torch.zeros(
         (),
         device=layers[0].weight_mu.device,
         dtype=layers[0].weight_mu.dtype,
     )
+    masks: dict[int, torch.Tensor] | None = {} if include_masks else None
     for layer in layers:
         weight_std, bias_std = layer.posterior_std()
-        total = total + gaussian_kl_divergence(
-            layer.weight_mu,
-            weight_std,
-            layer.bias_mu,
-            bias_std,
-            layer._log_prior_var,
-            layer._inv_prior_var,
-            layer._log_bias_prior_var,
-            layer._inv_bias_prior_var,
-            weight_prior_mean=layer.weight_prior_mean,
-            free_bits_per_neuron=config.free_bits_per_neuron,
+        weight_diff = (
+            layer.weight_mu - layer.weight_prior_mean
+            if layer.weight_prior_mean is not None
+            else layer.weight_mu
         )
-    return total
+        kl_weight = 0.5 * (
+            layer._log_prior_var
+            - 2.0 * torch.log(weight_std)
+            + (weight_std.square() + weight_diff.square()) * layer._inv_prior_var
+            - 1.0
+        )
+        kl_bias = 0.5 * (
+            layer._log_bias_prior_var
+            - 2.0 * torch.log(bias_std)
+            + (bias_std.square() + layer.bias_mu.square()) * layer._inv_bias_prior_var
+            - 1.0
+        )
+        kl_neuron = kl_weight.sum(dim=-1) + kl_bias
+        total = total + kl_neuron.clamp_min(free_bits_per_neuron).sum()
+        if masks is not None:
+            active = kl_neuron.detach() >= free_bits_per_neuron
+            masks[id(layer.weight_mu)] = active.unsqueeze(-1).expand_as(layer.weight_mu)
+            masks[id(layer.bias_mu)] = active
+    return total, masks
+
+
+def _model_kl_divergence(model: BayesianReturnModel, config: RunConfig) -> torch.Tensor:
+    kl, _ = _compute_kl_and_active_masks(
+        model,
+        config.free_bits_per_neuron,
+        include_masks=False,
+    )
+    return kl
+
+
+def _clear_layer_step_moments(model: BayesianReturnModel) -> None:
+    """Clear forward-cached rho moments before running a separate KL backward pass."""
+    for layer in model._all_bayesian_layers():
+        layer._step_moments = None
 
 
 def _apply_eb_update(
@@ -494,9 +533,47 @@ def train_epoch(
         if config.effective_sample_size > 0.0
         else max(1.0, total_examples * stride_ratio)
     )
+    kl_scale = float(beta) / effective_examples
     set_kl_scale = getattr(optimizer, "set_kl_scale", None)
     if callable(set_kl_scale):
-        set_kl_scale(float(beta) / effective_examples)
+        set_kl_scale(kl_scale)
+
+    muon_opt = optimizer if isinstance(optimizer, MuonNGVI) else None
+    rho_mode = (
+        str(
+            getattr(
+                muon_opt,
+                "rho_update_mode",
+                getattr(config, "rho_update_mode", "ngvi_corrected"),
+            )
+        )
+        if muon_opt is not None
+        else "adamw"
+    )
+    if muon_opt is not None and rho_mode not in ("ngvi_corrected", "fisher_exact", "direct_adam"):
+        raise ValueError(f"unsupported rho_update_mode: {rho_mode!r}")
+
+    mu_params: list[torch.nn.Parameter] = []
+    if muon_opt is not None and rho_mode == "ngvi_corrected":
+        pairs_by_mu_id = getattr(muon_opt, "_pairs_by_mu_id", None)
+        if isinstance(pairs_by_mu_id, Mapping) and pairs_by_mu_id:
+            mu_params = [pair.mu for pair in pairs_by_mu_id.values() if pair.mu.requires_grad]
+        else:
+            mu_params = [
+                param
+                for name, param in model.named_parameters()
+                if param.requires_grad and name.endswith("_mu")
+            ]
+
+    fisher_fn: Callable[..., dict[int, torch.Tensor]] | None = None
+    fisher_accepts_precomputed = False
+    if muon_opt is not None and rho_mode == "fisher_exact":
+        from .optimizers import compute_exact_gaussian_fisher_diag
+
+        fisher_fn = compute_exact_gaussian_fisher_diag
+        fisher_accepts_precomputed = (
+            "precomputed" in inspect.signature(compute_exact_gaussian_fisher_diag).parameters
+        )
 
     dev_inputs = inputs if precomputed is not None or inputs.device == device else inputs.to(device)
     dev_static = (
@@ -523,28 +600,93 @@ def train_epoch(
             slice(start, end) if permutation is None else permutation[start:end]
         )
         batch_target = dev_target[batch_idx]
-        if precomputed is not None:
-            output = model.forward_precomputed(precomputed.slice_batch(batch_idx))
+        actual_bs = int(batch_target.shape[0])
+        likelihood_weight = (end - start) / total_examples
+
+        batch_precomputed = precomputed.slice_batch(batch_idx) if precomputed is not None else None
+        batch_window = None if precomputed is not None else dev_inputs[batch_idx]
+        batch_static = (
+            None if (precomputed is not None or dev_static is None) else dev_static[batch_idx]
+        )
+
+        fisher_diag: dict[int, torch.Tensor] | None = None
+        if fisher_fn is not None:
+            if batch_window is not None:
+                fisher_diag = fisher_fn(model, batch_window, batch_static)
+            elif len(dev_inputs) > 0:
+                raw_win = dev_inputs[batch_idx]
+                raw_static = None if dev_static is None else dev_static[batch_idx]
+                fisher_diag = fisher_fn(model, raw_win, raw_static)
+            elif fisher_accepts_precomputed and batch_precomputed is not None:
+                fisher_diag = fisher_fn(model, precomputed=batch_precomputed)
+            else:
+                raise ValueError(
+                    "rho_update_mode='fisher_exact' requires window inputs when precomputed is unsupported"
+                )
+            optimizer.zero_grad(set_to_none=True)
+            model.train()
+
+        if batch_precomputed is not None:
+            output = model.forward_precomputed(batch_precomputed)
         else:
-            batch_static = None if dev_static is None else dev_static[batch_idx]
-            output = model(dev_inputs[batch_idx], batch_static)
+            assert batch_window is not None
+            output = model(batch_window, batch_static)
         batch_nll = _compute_batch_data_loss(output, batch_target, config)
 
-        likelihood_weight = (end - start) / total_examples
-        if beta > 0.0:
-            kl = _model_kl_divergence(model, config)
-            loss = batch_nll + beta * kl / effective_examples
-            kl_detached = kl.detach().to(accum_dtype)
+        if muon_opt is not None and rho_mode == "ngvi_corrected":
+            batch_nll.backward()
+            data_grads = {id(p): p.grad.detach().clone() for p in mu_params if p.grad is not None}
+            if kl_scale > 0.0:
+                _clear_layer_step_moments(model)
+                kl, kl_active_masks = _compute_kl_and_active_masks(
+                    model,
+                    config.free_bits_per_neuron,
+                    include_masks=True,
+                )
+                (kl_scale * kl).backward()
+                kl_detached = kl.detach().to(accum_dtype)
+                obj_detached = (batch_nll.detach() + kl_scale * kl.detach()).to(accum_dtype)
+            else:
+                kl_active_masks = None
+                kl_detached = torch.zeros((), dtype=accum_dtype, device=device)
+                obj_detached = batch_nll.detach().to(accum_dtype)
+            _clip_gradients(model, config.gradient_clip)
+            muon_opt.step(
+                actual_batch_size=actual_bs,
+                data_grads=data_grads,
+                kl_active_masks=kl_active_masks,
+            )
         else:
-            loss = batch_nll
-            kl_detached = torch.zeros((), dtype=accum_dtype, device=device)
-        loss.backward()
-        _clip_gradients(model, config.gradient_clip)
-        optimizer.step()
+            need_masks = muon_opt is not None and rho_mode == "fisher_exact"
+            if kl_scale > 0.0:
+                kl, kl_active_masks = _compute_kl_and_active_masks(
+                    model,
+                    config.free_bits_per_neuron,
+                    include_masks=need_masks,
+                )
+                loss = batch_nll + kl_scale * kl
+                kl_detached = kl.detach().to(accum_dtype)
+            else:
+                kl_active_masks = None
+                loss = batch_nll
+                kl_detached = torch.zeros((), dtype=accum_dtype, device=device)
+            loss.backward()
+            _clip_gradients(model, config.gradient_clip)
+            if muon_opt is not None and rho_mode == "fisher_exact":
+                muon_opt.step(
+                    actual_batch_size=actual_bs,
+                    fisher_diag=fisher_diag,
+                    kl_active_masks=kl_active_masks,
+                )
+            elif muon_opt is not None:
+                muon_opt.step(actual_batch_size=actual_bs)
+            else:
+                optimizer.step()
+            obj_detached = loss.detach().to(accum_dtype)
 
         nll_accum.add_(batch_nll.detach().to(accum_dtype), alpha=likelihood_weight)
         kl_accum.add_(kl_detached, alpha=likelihood_weight)
-        obj_accum.add_(loss.detach().to(accum_dtype), alpha=likelihood_weight)
+        obj_accum.add_(obj_detached, alpha=likelihood_weight)
 
     metrics_cpu = torch.stack((nll_accum, kl_accum, obj_accum)).cpu()
     if not torch.isfinite(metrics_cpu).all():
@@ -667,6 +809,9 @@ def _train_mlx_loop(
         )
     val_target_np = _to_np_f32(val_target).reshape(-1)
     test_target_np = _to_np_f32(test_target).reshape(-1)
+    extra_mlx_kwargs: dict[str, Any] = {}
+    if "rho_update_mode" in inspect.signature(train_mlx).parameters:
+        extra_mlx_kwargs["rho_update_mode"] = getattr(config, "rho_update_mode", "ngvi_corrected")
     mlx_res = train_mlx(
         train_win=_to_np_f32(train_win),
         train_static=_optional_static_np_f32(train_static),
@@ -710,6 +855,7 @@ def _train_mlx_loop(
         device=mlx_device,
         normalize_inputs=normalize_inputs,
         normalize_static=normalize_static,
+        **extra_mlx_kwargs,
     )
     state = {k: torch.from_numpy(v) for k, v in mlx_res.model.state_dict().items()}
     model.load_state_dict(state, strict=False)
@@ -993,10 +1139,25 @@ def train_model(
                 )
 
             optimizer = _optimizer(model, config)
-            precomputed_train = model.precompute_inputs(
-                dev_train_win, dev_train_static, include_squares=False
+            rho_mode = str(
+                getattr(
+                    optimizer,
+                    "rho_update_mode",
+                    getattr(config, "rho_update_mode", "ngvi_corrected"),
+                )
             )
-            del train_win, train_static, train_target, dev_train_win, dev_train_static
+            use_precomputed_train = not (
+                isinstance(optimizer, MuonNGVI) and rho_mode == "fisher_exact"
+            )
+            precomputed_train = (
+                model.precompute_inputs(dev_train_win, dev_train_static, include_squares=False)
+                if use_precomputed_train
+                else None
+            )
+            if use_precomputed_train:
+                del train_win, train_static, train_target, dev_train_win, dev_train_static
+            else:
+                del train_win, train_static, train_target
 
             val_win, val_static, val_target = _normalized_tensors(data.validation, data)
             n_val = len(val_target)
@@ -1022,13 +1183,13 @@ def train_model(
 
                 train_nll, kl_value, objective = train_epoch(
                     model,
-                    dummy_inputs,
+                    dummy_inputs if use_precomputed_train else dev_train_win,
                     dev_train_target,
                     optimizer,
                     config,
                     epoch,
                     device,
-                    static_inputs=None,
+                    static_inputs=None if use_precomputed_train else dev_train_static,
                     shuffle=True,
                     precomputed=precomputed_train,
                 )
@@ -1080,6 +1241,8 @@ def train_model(
                 if epoch >= config.min_epochs and stale >= config.patience:
                     break
 
+            if not use_precomputed_train:
+                del dev_train_win, dev_train_static
             del dev_train_target, precomputed_train, dev_sel_target, dummy_inputs
 
         if not will_run_mlx:
