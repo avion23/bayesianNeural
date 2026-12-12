@@ -69,7 +69,7 @@ class TrainingResult:
     baseline: UnconditionalGaussian
     validation: EvaluationResult
     test: EvaluationResult
-    history: tuple[dict[str, float | str], ...]
+    history: tuple[dict[str, float | str | None], ...]
     best_epoch: int
     duration_seconds: float
     har_baseline: EvaluationResult | None = None
@@ -107,12 +107,16 @@ def build_model(
     *,
     concept_priors: Mapping[int, torch.Tensor] | None = None,
     concept_prior_stds: Mapping[int, torch.Tensor] | None = None,
+    num_static_features: int | None = None,
 ) -> BayesianReturnModel:
     """Build the configured analytical diagonal-PFP Bayesian model."""
+    resolved_static = (
+        config.resolved_static_features if num_static_features is None else int(num_static_features)
+    )
     return BayesianReturnModel(
         window_size=config.window_size,
         num_features=config.resolved_dynamic_features,
-        num_static_features=config.resolved_static_features,
+        num_static_features=resolved_static,
         prior_std=config.prior_std,
         rho_init=config.rho_init,
         std_floor=config.std_floor,
@@ -606,10 +610,13 @@ def _train_mlx_loop(
     test_win: torch.Tensor,
     test_static: torch.Tensor | None,
     test_target: torch.Tensor,
-) -> tuple[list[dict[str, float | str]], int, PredictionArrays, PredictionArrays]:
+) -> tuple[list[dict[str, float | str | None]], int, PredictionArrays, PredictionArrays]:
     from ..core.mlx_backend import MlxModelConfig, train_mlx
 
-    mlx_cfg = MlxModelConfig.from_run_config(config)
+    actual_static = (
+        int(train_static.shape[1]) if train_static is not None else int(model.num_static_features)
+    )
+    mlx_cfg = MlxModelConfig.from_run_config(config, num_static_features=actual_static)
     mlx_device = "cpu" if config.device == "cpu" else "auto"
     is_wsp2 = config.init_method == "wsp2"
     hidden_prior_floors: tuple[float, ...] | None = None
@@ -680,7 +687,7 @@ def _train_mlx_loop(
     model.load_state_dict(state, strict=False)
     for layer in model._all_bayesian_layers():
         layer._sync_prior_buffers()
-    history: list[dict[str, float | str]] = [
+    history: list[dict[str, float | str | None]] = [
         {
             "stage": "training",
             "epoch": float(row["epoch"]),
@@ -691,8 +698,8 @@ def _train_mlx_loop(
             "validation_nll": float(row["validation_nll"]),
             "selection_metric": float(row["selection_metric"]),
             "learning_rate": float(row["learning_rate"]),
-            "log_variance_clamp_fraction": 0.0,
-            "variance_floor_clamp_fraction": 0.0,
+            "log_variance_clamp_fraction": None,
+            "variance_floor_clamp_fraction": None,
         }
         for row in mlx_res.history
     ]
@@ -782,6 +789,11 @@ def train_model(
             elif resolved_backend == "mlx" and backend != "auto":
                 raise ValueError("backend='mlx' requires cpu/mps device without concept_priors")
 
+        actual_static = (
+            int(data.train.static_inputs.shape[1])
+            if data.train.static_inputs is not None
+            else config.resolved_static_features
+        )
         if init_method == "wsp2":
             if concept_priors is not None or concept_prior_stds is not None:
                 raise ValueError("init_method='wsp2' cannot be combined with concept_priors")
@@ -800,6 +812,7 @@ def train_model(
                 config,
                 concept_priors=concept_priors,
                 concept_prior_stds=concept_prior_stds,
+                num_static_features=actual_static,
             )
             if not will_run_mlx:
                 model.fit_summary_whitening(train_win, train_static)
@@ -815,7 +828,7 @@ def train_model(
                 targets=train_target.numpy(),
             )
 
-        history: list[dict[str, float | str]] = []
+        history: list[dict[str, float | str | None]] = []
         best_state: dict[str, torch.Tensor] | None = None
         best_metric = float("inf")
         best_epoch = 0
@@ -912,7 +925,7 @@ def train_model(
                     precomputed=precomputed_sel,
                 )
                 clamp = model.clamp_stats
-                row: dict[str, float | str] = {
+                row: dict[str, float | str | None] = {
                     "stage": "training",
                     "epoch": float(epoch),
                     "train_nll": train_nll,

@@ -285,6 +285,49 @@ def _f32_ptr(arr: np.ndarray | None) -> int:
     return int(arr.ctypes.data)
 
 
+def _require_f32_c_shape_finite(arr: Any, expected_shape: tuple[int, ...], name: str) -> np.ndarray:
+    out = _as_f32_c(arr)
+    if out.shape != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}, got {out.shape}")
+    if not np.isfinite(out).all():
+        raise ValueError(f"{name} must be finite")
+    return out
+
+
+def _validate_out_buffer(arr: np.ndarray, batch: int, name: str) -> None:
+    if not isinstance(arr, np.ndarray):
+        raise ValueError(f"{name} must be a numpy.ndarray")
+    if arr.dtype != _F32_DTYPE:
+        raise ValueError(f"{name} must have dtype float32, got {arr.dtype}")
+    if arr.shape != (batch,):
+        raise ValueError(f"{name} must have shape ({batch},), got {arr.shape}")
+    if not arr.flags.c_contiguous:
+        raise ValueError(f"{name} must be C-contiguous")
+    if not arr.flags.writeable:
+        raise ValueError(f"{name} must be writeable")
+
+
+def _validate_no_output_aliasing(
+    batch: int,
+    out_mean: np.ndarray,
+    out_aleatoric: np.ndarray,
+    out_epistemic: np.ndarray,
+    out_total: np.ndarray,
+) -> None:
+    if batch <= 0:
+        return
+    ptrs = sorted(
+        (
+            out_mean.ctypes.data,
+            out_aleatoric.ctypes.data,
+            out_epistemic.ctypes.data,
+            out_total.ctypes.data,
+        )
+    )
+    if len(set(ptrs)) != 4 or any(ptrs[i] + batch * 4 > ptrs[i + 1] for i in range(3)):
+        raise ValueError("output buffers must not alias or overlap")
+
+
 class NativePfpEngine:
     """Zero-allocation C11 + Apple Accelerate analytical PFP inference engine."""
 
@@ -372,13 +415,22 @@ class NativePfpEngine:
         b_mu: np.ndarray,
         b_rho: np.ndarray,
     ) -> None:
+        layer_i = int(layer_idx)
+        if not 0 <= layer_i < len(self.layer_widths) - 1:
+            raise ValueError(f"layer_idx {layer_i} out of range [0, {len(self.layer_widths) - 1})")
+        in_f = self.layer_widths[layer_i]
+        out_f = self.layer_widths[layer_i + 1]
+        w_mu_c = _require_f32_c_shape_finite(w_mu, (out_f, in_f), "w_mu")
+        w_rho_c = _require_f32_c_shape_finite(w_rho, (out_f, in_f), "w_rho")
+        b_mu_c = _require_f32_c_shape_finite(b_mu, (out_f,), "b_mu")
+        b_rho_c = _require_f32_c_shape_finite(b_rho, (out_f,), "b_rho")
         self._lib.npfp_engine_set_layer_weights(
             self.handle,
-            int(layer_idx),
-            _f32_ptr(_as_f32_c(w_mu)),
-            _f32_ptr(_as_f32_c(w_rho)),
-            _f32_ptr(_as_f32_c(b_mu)),
-            _f32_ptr(_as_f32_c(b_rho)),
+            layer_i,
+            _f32_ptr(w_mu_c),
+            _f32_ptr(w_rho_c),
+            _f32_ptr(b_mu_c),
+            _f32_ptr(b_rho_c),
         )
 
     def set_summary_weights(
@@ -396,18 +448,30 @@ class NativePfpEngine:
     ) -> None:
         if not self.use_summary_skip:
             return
+        sd = self.summary_dim
+        vd = self.vov_dim
+        summary_mean_c = _require_f32_c_shape_finite(summary_mean, (sd,), "summary_mean")
+        summary_whiten_c = _require_f32_c_shape_finite(summary_whiten, (sd, sd), "summary_whiten")
+        skip_w_mu_c = _require_f32_c_shape_finite(skip_w_mu, (2, sd), "skip_w_mu")
+        skip_w_rho_c = _require_f32_c_shape_finite(skip_w_rho, (2, sd), "skip_w_rho")
+        skip_b_mu_c = _require_f32_c_shape_finite(skip_b_mu, (2,), "skip_b_mu")
+        skip_b_rho_c = _require_f32_c_shape_finite(skip_b_rho, (2,), "skip_b_rho")
+        vov_w_mu_c = _require_f32_c_shape_finite(vov_w_mu, (1, vd), "vov_w_mu")
+        vov_w_rho_c = _require_f32_c_shape_finite(vov_w_rho, (1, vd), "vov_w_rho")
+        vov_b_mu_c = _require_f32_c_shape_finite(vov_b_mu, (1,), "vov_b_mu")
+        vov_b_rho_c = _require_f32_c_shape_finite(vov_b_rho, (1,), "vov_b_rho")
         self._lib.npfp_engine_set_summary_weights(
             self.handle,
-            _f32_ptr(_as_f32_c(summary_mean)),
-            _f32_ptr(_as_f32_c(summary_whiten)),
-            _f32_ptr(_as_f32_c(skip_w_mu)),
-            _f32_ptr(_as_f32_c(skip_w_rho)),
-            _f32_ptr(_as_f32_c(skip_b_mu)),
-            _f32_ptr(_as_f32_c(skip_b_rho)),
-            _f32_ptr(_as_f32_c(vov_w_mu)),
-            _f32_ptr(_as_f32_c(vov_w_rho)),
-            _f32_ptr(_as_f32_c(vov_b_mu)),
-            _f32_ptr(_as_f32_c(vov_b_rho)),
+            _f32_ptr(summary_mean_c),
+            _f32_ptr(summary_whiten_c),
+            _f32_ptr(skip_w_mu_c),
+            _f32_ptr(skip_w_rho_c),
+            _f32_ptr(skip_b_mu_c),
+            _f32_ptr(skip_b_rho_c),
+            _f32_ptr(vov_w_mu_c),
+            _f32_ptr(vov_w_rho_c),
+            _f32_ptr(vov_b_mu_c),
+            _f32_ptr(vov_b_rho_c),
         )
 
     def finalize_weights(self) -> None:
@@ -459,6 +523,67 @@ class NativePfpEngine:
             )
         self.finalize_weights()
 
+    def _validate_raw_inputs(
+        self,
+        window_inputs: Any,
+        static_inputs: Any,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        win = _as_f32_c(window_inputs)
+        if win.ndim != 3 or win.shape[1:] != (self.window_size, self.num_features):
+            raise ValueError(
+                f"expected window_inputs [B, {self.window_size}, {self.num_features}], got {win.shape}"
+            )
+        batch = int(win.shape[0])
+        stat: np.ndarray | None = None
+        if self.num_static > 0:
+            if static_inputs is None:
+                raise ValueError(f"static_inputs required (num_static={self.num_static})")
+            stat = _as_f32_c(static_inputs)
+            if stat.ndim != 2 or stat.shape != (batch, self.num_static):
+                raise ValueError(
+                    f"expected static_inputs [{batch}, {self.num_static}], got {stat.shape}"
+                )
+        elif static_inputs is not None:
+            stat_chk = _as_f32_c(static_inputs)
+            if stat_chk.ndim != 2 or stat_chk.shape != (batch, 0):
+                raise ValueError(
+                    f"expected empty static_inputs ({batch}, 0) when num_static=0, got {stat_chk.shape}"
+                )
+        return win, stat
+
+    def _validate_input_variances(
+        self,
+        win_shape: tuple[int, ...],
+        batch: int,
+        window_variance: Any,
+        static_variance: Any,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        wvar: np.ndarray | None = None
+        if window_variance is not None:
+            wvar = _as_f32_c(window_variance)
+            if wvar.shape != win_shape:
+                raise ValueError(f"expected window_variance {win_shape}, got {wvar.shape}")
+            if not (np.isfinite(wvar).all() and np.all(wvar >= 0.0)):
+                raise ValueError("window_variance must be finite and non-negative")
+
+        svar: np.ndarray | None = None
+        if static_variance is not None:
+            svar_chk = _as_f32_c(static_variance)
+            if self.num_static == 0:
+                if svar_chk.ndim != 2 or svar_chk.shape != (batch, 0):
+                    raise ValueError(
+                        f"expected empty static_variance ({batch}, 0) when num_static=0, got {svar_chk.shape}"
+                    )
+            else:
+                if svar_chk.ndim != 2 or svar_chk.shape != (batch, self.num_static):
+                    raise ValueError(
+                        f"expected static_variance [{batch}, {self.num_static}], got {svar_chk.shape}"
+                    )
+                if not (np.isfinite(svar_chk).all() and np.all(svar_chk >= 0.0)):
+                    raise ValueError("static_variance must be finite and non-negative")
+                svar = svar_chk
+        return wvar, svar
+
     def predict_into(
         self,
         window_inputs: np.ndarray,
@@ -474,35 +599,28 @@ class NativePfpEngine:
         """Zero-allocation forward pass writing directly into caller-owned arrays."""
         if not self._ptr:
             raise RuntimeError("NativePfpEngine has been closed")
-        win = _as_f32_c(window_inputs)
-        if win.ndim != 3 or win.shape[1:] != (self.window_size, self.num_features):
-            raise ValueError(
-                f"expected window_inputs [B, {self.window_size}, {self.num_features}], got {win.shape}"
-            )
+        win, stat = self._validate_raw_inputs(window_inputs, static_inputs)
         batch = int(win.shape[0])
-        stat = None
-        if self.num_static > 0:
-            if static_inputs is None:
-                raise ValueError(f"static_inputs required (num_static={self.num_static})")
-            stat = _as_f32_c(static_inputs)
-            if stat.shape != (batch, self.num_static):
-                raise ValueError(
-                    f"expected static_inputs [{batch}, {self.num_static}], got {stat.shape}"
-                )
-        wvar = None if window_variance is None else _as_f32_c(window_variance)
-        svar = None if static_variance is None else _as_f32_c(static_variance)
+        wvar, svar = self._validate_input_variances(
+            win.shape, batch, window_variance, static_variance
+        )
+        _validate_out_buffer(out_mean, batch, "out_mean")
+        _validate_out_buffer(out_aleatoric, batch, "out_aleatoric")
+        _validate_out_buffer(out_epistemic, batch, "out_epistemic")
+        _validate_out_buffer(out_total, batch, "out_total")
+        _validate_no_output_aliasing(batch, out_mean, out_aleatoric, out_epistemic, out_total)
 
         rc = self._fn_forward(
             self._handle,
             batch,
-            win.ctypes.data,
-            0 if stat is None else stat.ctypes.data,
-            0 if wvar is None else wvar.ctypes.data,
-            0 if svar is None else svar.ctypes.data,
-            out_mean.ctypes.data,
-            out_aleatoric.ctypes.data,
-            out_epistemic.ctypes.data,
-            out_total.ctypes.data,
+            _f32_ptr(win),
+            _f32_ptr(stat),
+            _f32_ptr(wvar),
+            _f32_ptr(svar),
+            _f32_ptr(out_mean),
+            _f32_ptr(out_aleatoric),
+            _f32_ptr(out_epistemic),
+            _f32_ptr(out_total),
         )
         if rc != 0:
             raise RuntimeError(f"npfp_forward failed with code {rc}")
@@ -516,21 +634,24 @@ class NativePfpEngine:
         static_variance: np.ndarray | None = None,
     ) -> NativeOutput:
         """Run analytical PFP forward inference and return contiguous float32 arrays."""
-        win = _as_f32_c(window_inputs)
+        win, stat = self._validate_raw_inputs(window_inputs, static_inputs)
         batch = int(win.shape[0])
+        wvar, svar = self._validate_input_variances(
+            win.shape, batch, window_variance, static_variance
+        )
         out_mean = np.empty(batch, dtype=np.float32)
         out_ale = np.empty(batch, dtype=np.float32)
         out_epi = np.empty(batch, dtype=np.float32)
         out_tot = np.empty(batch, dtype=np.float32)
         self.predict_into(
             win,
-            static_inputs,
+            stat,
             out_mean=out_mean,
             out_aleatoric=out_ale,
             out_epistemic=out_epi,
             out_total=out_tot,
-            window_variance=window_variance,
-            static_variance=static_variance,
+            window_variance=wvar,
+            static_variance=svar,
         )
         return NativeOutput(out_mean, out_ale, out_epi, out_tot)
 
@@ -552,18 +673,50 @@ class NativePfpEngine:
         if fb.ndim != 2 or fb.shape[1] != self.in_width:
             raise ValueError(f"expected flat_bounded [B, {self.in_width}], got {fb.shape}")
         batch = int(fb.shape[0])
-        sx = None if summary_x is None else _as_f32_c(summary_x)
-        vx = None if vov_x is None else _as_f32_c(vov_x)
+        sx: np.ndarray | None = None
+        if summary_x is not None:
+            sx_chk = _as_f32_c(summary_x)
+            if not self.use_summary_skip:
+                if sx_chk.ndim != 2 or sx_chk.shape != (batch, 0):
+                    raise ValueError(
+                        f"expected empty summary_x ({batch}, 0) when use_summary_skip=False, got {sx_chk.shape}"
+                    )
+            else:
+                if sx_chk.ndim != 2 or sx_chk.shape != (batch, self.summary_dim):
+                    raise ValueError(
+                        f"expected summary_x [{batch}, {self.summary_dim}], got {sx_chk.shape}"
+                    )
+                sx = sx_chk
+        vx: np.ndarray | None = None
+        if vov_x is not None:
+            vx_chk = _as_f32_c(vov_x)
+            if not self.use_summary_skip:
+                if vx_chk.ndim != 2 or vx_chk.shape != (batch, 0):
+                    raise ValueError(
+                        f"expected empty vov_x ({batch}, 0) when use_summary_skip=False, got {vx_chk.shape}"
+                    )
+            else:
+                if vx_chk.ndim != 2 or vx_chk.shape != (batch, self.vov_dim):
+                    raise ValueError(
+                        f"expected vov_x [{batch}, {self.vov_dim}], got {vx_chk.shape}"
+                    )
+                vx = vx_chk
+        _validate_out_buffer(out_mean, batch, "out_mean")
+        _validate_out_buffer(out_aleatoric, batch, "out_aleatoric")
+        _validate_out_buffer(out_epistemic, batch, "out_epistemic")
+        _validate_out_buffer(out_total, batch, "out_total")
+        _validate_no_output_aliasing(batch, out_mean, out_aleatoric, out_epistemic, out_total)
+
         rc = self._fn_forward_precomputed(
             self._handle,
             batch,
-            fb.ctypes.data,
-            0 if sx is None else sx.ctypes.data,
-            0 if vx is None else vx.ctypes.data,
-            out_mean.ctypes.data,
-            out_aleatoric.ctypes.data,
-            out_epistemic.ctypes.data,
-            out_total.ctypes.data,
+            _f32_ptr(fb),
+            _f32_ptr(sx),
+            _f32_ptr(vx),
+            _f32_ptr(out_mean),
+            _f32_ptr(out_aleatoric),
+            _f32_ptr(out_epistemic),
+            _f32_ptr(out_total),
         )
         if rc != 0:
             raise RuntimeError(f"npfp_forward_precomputed failed with code {rc}")
@@ -576,6 +729,8 @@ class NativePfpEngine:
     ) -> NativeOutput:
         """Run analytical PFP forward inference from precomputed input features."""
         fb = _as_f32_c(flat_bounded)
+        if fb.ndim != 2 or fb.shape[1] != self.in_width:
+            raise ValueError(f"expected flat_bounded [B, {self.in_width}], got {fb.shape}")
         batch = int(fb.shape[0])
         out_mean = np.empty(batch, dtype=np.float32)
         out_ale = np.empty(batch, dtype=np.float32)
@@ -622,28 +777,17 @@ class NativePfpEngine:
         static_inputs: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
         """Precompute contiguous flat_bounded, whitened summary_x, and vov_x arrays."""
-        win = _as_f32_c(window_inputs)
-        if win.ndim != 3 or win.shape[1:] != (self.window_size, self.num_features):
-            raise ValueError(
-                f"expected window_inputs [B, {self.window_size}, {self.num_features}], got {win.shape}"
-            )
+        if not self._ptr:
+            raise RuntimeError("NativePfpEngine has been closed")
+        win, stat = self._validate_raw_inputs(window_inputs, static_inputs)
         batch = int(win.shape[0])
-        stat = None
-        if self.num_static > 0:
-            if static_inputs is None:
-                raise ValueError(f"static_inputs required (num_static={self.num_static})")
-            stat = _as_f32_c(static_inputs)
-            if stat.shape != (batch, self.num_static):
-                raise ValueError(
-                    f"expected static_inputs [{batch}, {self.num_static}], got {stat.shape}"
-                )
         flat_b = np.empty((batch, self.in_width), dtype=np.float32)
         sum_x = (
             np.empty((batch, self.summary_dim), dtype=np.float32) if self.use_summary_skip else None
         )
         vov_x = np.empty((batch, self.vov_dim), dtype=np.float32) if self.use_summary_skip else None
-        rc = self._lib.npfp_precompute_inputs(
-            self.handle,
+        rc = self._fn_precompute(
+            self._handle,
             batch,
             _f32_ptr(win),
             _f32_ptr(stat),

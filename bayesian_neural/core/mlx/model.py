@@ -94,16 +94,29 @@ class MlxModelConfig:
         return 2 * self.num_features + (3 if self.num_static_features > 0 else 0)
 
     @classmethod
-    def from_run_config(cls, config: Any) -> MlxModelConfig:
+    def from_run_config(
+        cls,
+        config: Any,
+        *,
+        num_static_features: int | None = None,
+    ) -> MlxModelConfig:
         """Build from a v2 or v3 RunConfig without importing config.py."""
         if hasattr(config, "resolved_dynamic_features") and hasattr(
             config, "resolved_static_features"
         ):
             dyn = int(config.resolved_dynamic_features)
-            static = int(config.resolved_static_features)
+            static = (
+                int(config.resolved_static_features)
+                if num_static_features is None
+                else int(num_static_features)
+            )
         elif hasattr(config, "dynamic_features") and hasattr(config, "static_features"):
             dyn = int(config.dynamic_features)
-            static = int(config.static_features)
+            static = (
+                int(config.static_features)
+                if num_static_features is None
+                else int(num_static_features)
+            )
         else:
             static = (
                 len(getattr(config, "rv_horizons", ()))
@@ -115,6 +128,8 @@ class MlxModelConfig:
             if static == 0 and total > 6:
                 static = total - 6
                 dyn = 6
+            if num_static_features is not None:
+                static = int(num_static_features)
         return cls(
             window_size=int(config.window_size),
             num_features=dyn,
@@ -463,13 +478,19 @@ class MlxBNN:
         self, window_inputs: Any, static_inputs: Any | None
     ) -> tuple[Any, Any | None]:
         mx = self.mx
-        w_arr = (
-            window_inputs
-            if isinstance(window_inputs, mx.array)
-            else mx.array(np.asarray(window_inputs, dtype=np.float32), dtype=mx.float32)
-        )
-        if w_arr.dtype != mx.float32:
-            w_arr = w_arr.astype(mx.float32)
+        if isinstance(window_inputs, mx.array):
+            w_arr = (
+                window_inputs
+                if window_inputs.dtype == mx.float32
+                else window_inputs.astype(mx.float32)
+            )
+        else:
+            w_raw = (
+                window_inputs.detach().cpu().numpy()
+                if hasattr(window_inputs, "detach")
+                else window_inputs
+            )
+            w_arr = mx.array(np.asarray(w_raw, dtype=np.float32), dtype=mx.float32)
         if w_arr.ndim != 3 or tuple(w_arr.shape[1:]) != (
             self.config.window_size,
             self.config.num_features,
@@ -478,30 +499,79 @@ class MlxBNN:
                 f"expected window_inputs [B, {self.config.window_size}, {self.config.num_features}], "
                 f"got {tuple(w_arr.shape)}"
             )
+        batch = int(w_arr.shape[0])
         if self.config.num_static_features == 0:
-            if static_inputs is not None and static_inputs.shape[-1] != 0:
-                raise ValueError(f"expected 0 static features, got {tuple(static_inputs.shape)}")
+            if static_inputs is not None:
+                if isinstance(static_inputs, mx.array):
+                    s_shape = tuple(static_inputs.shape)
+                else:
+                    s_raw = (
+                        static_inputs.detach().cpu().numpy()
+                        if hasattr(static_inputs, "detach")
+                        else static_inputs
+                    )
+                    s_shape = tuple(np.asarray(s_raw).shape)
+                if len(s_shape) != 2 or s_shape != (batch, 0):
+                    raise ValueError(
+                        f"expected empty static_inputs ({batch}, 0) when num_static_features=0, "
+                        f"got {s_shape}"
+                    )
             return w_arr, None
         if static_inputs is None:
             raise ValueError(
                 f"expected static_inputs [B, {self.config.num_static_features}], got None"
             )
-        s_arr = (
-            static_inputs
-            if isinstance(static_inputs, mx.array)
-            else mx.array(np.asarray(static_inputs, dtype=np.float32), dtype=mx.float32)
-        )
-        if s_arr.dtype != mx.float32:
-            s_arr = s_arr.astype(mx.float32)
+        if isinstance(static_inputs, mx.array):
+            s_arr = (
+                static_inputs
+                if static_inputs.dtype == mx.float32
+                else static_inputs.astype(mx.float32)
+            )
+        else:
+            s_raw = (
+                static_inputs.detach().cpu().numpy()
+                if hasattr(static_inputs, "detach")
+                else static_inputs
+            )
+            s_arr = mx.array(np.asarray(s_raw, dtype=np.float32), dtype=mx.float32)
         if s_arr.ndim != 2 or tuple(s_arr.shape) != (
-            w_arr.shape[0],
+            batch,
             self.config.num_static_features,
         ):
             raise ValueError(
-                f"expected static_inputs [{w_arr.shape[0]}, {self.config.num_static_features}], "
+                f"expected static_inputs [{batch}, {self.config.num_static_features}], "
                 f"got {tuple(s_arr.shape)}"
             )
         return w_arr, s_arr
+
+    def _validate_variance_array(
+        self,
+        arr: Any,
+        expected_shape: tuple[int, ...],
+        name: str,
+    ) -> Any:
+        mx = self.mx
+        if isinstance(arr, mx.array):
+            v_arr = arr if arr.dtype == mx.float32 else arr.astype(mx.float32)
+            if tuple(v_arr.shape) != expected_shape:
+                raise ValueError(
+                    f"{name} shape {tuple(v_arr.shape)} must match expected {expected_shape}"
+                )
+            if v_arr.size > 0:
+                is_valid = mx.all(mx.isfinite(v_arr) & (v_arr >= 0.0))
+                mx.eval(is_valid)
+                if not bool(is_valid.item()):
+                    raise ValueError(f"{name} must be finite and non-negative")
+            return v_arr
+        np_raw = arr.detach().cpu().numpy() if hasattr(arr, "detach") else arr
+        np_arr = np.asarray(np_raw, dtype=np.float32)
+        if tuple(np_arr.shape) != expected_shape:
+            raise ValueError(
+                f"{name} shape {tuple(np_arr.shape)} must match expected {expected_shape}"
+            )
+        if not (np.isfinite(np_arr).all() and np.all(np_arr >= 0.0)):
+            raise ValueError(f"{name} must be finite and non-negative")
+        return mx.array(np_arr, dtype=mx.float32)
 
     def fit_summary_whitening(
         self,
@@ -911,31 +981,31 @@ class MlxBNN:
         device_key = "cpu" if stream == mx.cpu else "gpu"
         w_var_arr = None
         s_var_arr = None
+        batch = int(w_arr.shape[0])
         if window_variance is not None:
-            w_var_arr = (
-                window_variance
-                if isinstance(window_variance, mx.array)
-                else mx.array(np.asarray(window_variance, dtype=np.float32), dtype=mx.float32)
+            w_var_arr = self._validate_variance_array(
+                window_variance, tuple(w_arr.shape), "window_variance"
             )
-            if w_var_arr.dtype != mx.float32:
-                w_var_arr = w_var_arr.astype(mx.float32)
-            if tuple(w_var_arr.shape) != tuple(w_arr.shape):
-                raise ValueError(
-                    f"window_variance shape {tuple(w_var_arr.shape)} must match "
-                    f"window_inputs {tuple(w_arr.shape)}"
-                )
-        if static_variance is not None and s_arr is not None:
-            s_var_arr = (
-                static_variance
-                if isinstance(static_variance, mx.array)
-                else mx.array(np.asarray(static_variance, dtype=np.float32), dtype=mx.float32)
-            )
-            if s_var_arr.dtype != mx.float32:
-                s_var_arr = s_var_arr.astype(mx.float32)
-            if tuple(s_var_arr.shape) != tuple(s_arr.shape):
-                raise ValueError(
-                    f"static_variance shape {tuple(s_var_arr.shape)} must match "
-                    f"static_inputs {tuple(s_arr.shape)}"
+        if static_variance is not None:
+            if self.config.num_static_features == 0:
+                if isinstance(static_variance, mx.array):
+                    sv_shape = tuple(static_variance.shape)
+                else:
+                    sv_raw = (
+                        static_variance.detach().cpu().numpy()
+                        if hasattr(static_variance, "detach")
+                        else static_variance
+                    )
+                    sv_shape = tuple(np.asarray(sv_raw).shape)
+                if len(sv_shape) != 2 or sv_shape != (batch, 0):
+                    raise ValueError(
+                        f"expected empty static_variance ({batch}, 0) when "
+                        f"num_static_features=0, got {sv_shape}"
+                    )
+            else:
+                assert s_arr is not None
+                s_var_arr = self._validate_variance_array(
+                    static_variance, tuple(s_arr.shape), "static_variance"
                 )
 
         cache_tup = self._get_eval_cache_tuple()
